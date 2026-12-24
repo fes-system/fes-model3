@@ -84,9 +84,6 @@ module ppc603e
     logic [31:0] id_ex_ra_val;
     logic [31:0] id_ex_rb_val;
     logic [31:0] id_ex_rs_val;
-    logic [63:0] id_ex_fra_val;
-    logic [63:0] id_ex_frb_val;
-    logic [63:0] id_ex_frc_val;
     logic [31:0] fpscr;
 
     // EX/MEM and MEM/WB commit/forwarding bundles
@@ -170,9 +167,13 @@ module ppc603e
     assign fpr_wdata = lsu_fp_rf_we ? lsu_fp_rf_wdata : (fp_trap_wr_fpr ? fpu_fpr_res : mem_wb.fpr_val);
 
     // stf*/stfiwx encode frS in inst[25:21] (id_dec.rs); FP ops read frA/frB/frC.
+    // Registered read enable matches the ID->EX capture condition exactly.
+    logic fpr_re;
+    assign fpr_re = !ex_redirect && !ex_stall && if_id_valid && !id_stall;
+
     ppc603e_fpr u_fpr (
         .clk     (clk),
-        .rst     (rst),
+        .re      (fpr_re),
         .ra_addr (id_dec.ra),
         .ra_data (fpr_ra_data),
         .rb_addr (id_dec.rb),
@@ -196,9 +197,9 @@ module ppc603e
         .rst       (rst),
         .start     (fpu_start),
         .op        (id_ex_dec.fp_op),
-        .fra       (id_ex_fra_val),
-        .frb       (id_ex_frb_val),
-        .frc       (id_ex_frc_val),
+        .fra       (fpr_ra_data),
+        .frb       (fpr_rb_data),
+        .frc       (fpr_rc_data),
         .fpscr_in  (fpscr),
         .fm        (id_ex_dec.crm),
         .imm4      (id_ex_dec.rb[4:1]),
@@ -398,7 +399,7 @@ module ppc603e
         .nb_field    (id_ex_dec.sh),
         .xer_cnt     (xer_fwd[6:0]),
         .store_val    (ex_rs_fwd),
-        .fp_store_val (id_ex_frc_val),
+        .fp_store_val (fpr_rc_data),
         .rf_raddr     (lsu_rf_raddr),
         .rf_rdata     (rf_rs_data),
         .rf_we        (lsu_rf_we),
@@ -962,9 +963,6 @@ module ppc603e
             id_ex_ra_val  <= 32'd0;
             id_ex_rb_val  <= 32'd0;
             id_ex_rs_val  <= 32'd0;
-            id_ex_fra_val <= 64'd0;
-            id_ex_frb_val <= 64'd0;
-            id_ex_frc_val <= 64'd0;
             fpscr         <= 32'd0;
             ex_mem        <= '0;
             mem_wb        <= '0;
@@ -1053,9 +1051,6 @@ module ppc603e
                     id_ex_ra_val  <= rf_ra_data;
                     id_ex_rb_val  <= rf_rb_data;
                     id_ex_rs_val  <= rf_rs_data;
-                    id_ex_fra_val <= fpr_ra_data;
-                    id_ex_frb_val <= fpr_rb_data;
-                    id_ex_frc_val <= fpr_rc_data;
                 end else begin
                     id_ex_valid <= 1'b0;
                 end

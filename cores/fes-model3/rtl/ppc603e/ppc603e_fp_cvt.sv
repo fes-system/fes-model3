@@ -193,4 +193,15 @@ package ppc603e_fp_pkg;
         lzc112 = c;
     endfunction
 
+    // Trailing-zero count for 112-bit accumulator (returns 0..112).
+    function automatic logic [6:0] tzc112(input logic [111:0] v);
+        logic [6:0] c;
+        int i;
+        c = 7'd112;
+        for (i = 111; i >= 0; i = i - 1) begin
+            if (v[i]) c = 7'(i);
+        end
+        tzc112 = c;
+    endfunction
+
 endpackage

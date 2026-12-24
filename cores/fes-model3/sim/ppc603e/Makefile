@@ -19,7 +19,7 @@ COUNT     ?= 20000
 SEED      ?= 1
 
 SRCS := $(addprefix $(RTL)/, \
-	ppc603e_fp_cvt.sv ppc603e_pkg.sv ppc603e_regfile.sv ppc603e_fpr.sv \
+	ppc603e_fp_cvt.sv ppc603e_pkg.sv ppc603e_sdpram.sv ppc603e_regfile.sv ppc603e_fpr.sv \
 	ppc603e_fp_mul.sv ppc603e_fp_div.sv ppc603e_fp_rsqrte.sv ppc603e_fpu.sv \
 	ppc603e_alu.sv ppc603e_rotate.sv ppc603e_muldiv.sv ppc603e_decode.sv \
 	ppc603e_spr.sv ppc603e_except.sv ppc603e_lsu.sv ppc603e.sv)
