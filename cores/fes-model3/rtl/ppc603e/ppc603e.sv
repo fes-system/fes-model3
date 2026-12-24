@@ -85,7 +85,7 @@ module ppc603e
     logic        if_fault_buf_valid;
     logic [31:0] if_fault_buf_pc;
     exc_t        if_fault_buf_exc;
-    logic [31:0] if_fault_buf_srr1;
+    logic [1:0]  if_fault_buf_code; // 0=none, 1=ISI_PROT, 2=ISI_NOG
     logic        if_fault_buf_key, if_fault_buf_way;
 
     // IF/ID
@@ -94,7 +94,7 @@ module ppc603e
     logic [31:0] if_id_inst;
     logic        if_id_fault;
     exc_t        if_id_fault_exc;
-    logic [31:0] if_id_fault_srr1;
+    logic [1:0]  if_id_fault_code;
     logic        if_id_fault_key, if_id_fault_way;
 
     // ID/EX
@@ -104,7 +104,7 @@ module ppc603e
     dec_t        id_ex_dec;
     logic        id_ex_fault;
     exc_t        id_ex_fault_exc;
-    logic [31:0] id_ex_fault_srr1;
+    logic [1:0]  id_ex_fault_code;
     logic        id_ex_fault_key, id_ex_fault_way;
     logic [31:0] id_ex_ra_val;
     logic [31:0] id_ex_rb_val;
@@ -132,18 +132,14 @@ module ppc603e
         logic        wr_ctr;
         logic [31:0] ctr_val;
         logic        wr_msr;
-        logic [31:0] msr_val;
         logic        wr_spr;
         logic [9:0]  spr_addr;
-        logic [31:0] spr_val;
         logic        wr_sr;
         logic [3:0]  sr_addr;
-        logic [31:0] sr_val;
         logic        wr_fpr;
         logic [4:0]  fpr_rd;
         logic [63:0] fpr_val;
         logic        wr_fpscr;
-        logic [31:0] fpscr_val;
     } pipe_wb_t;
 
     pipe_wb_t ex_mem, mem_wb;
@@ -701,7 +697,8 @@ module ppc603e
     always_comb begin
         exc_srr1_extra = 32'd0;
         if (ex_exc == EXC_ISI)
-            exc_srr1_extra = id_ex_fault_srr1;
+            exc_srr1_extra = (id_ex_fault_code == 2'd1) ? SRR1_ISI_PROT :
+                             (id_ex_fault_code == 2'd2) ? SRR1_ISI_NOG  : 32'd0;
         else if (exc_is_itlb)
             exc_srr1_extra = {cr[31:28], 8'd0, id_ex_fault_key, 1'b1, id_ex_fault_way, 1'b0, 16'd0};
         else if (exc_is_dtlb)
@@ -763,9 +760,9 @@ module ppc603e
         .dec_pending_o     (dec_pending),
         .spr_we            (mem_wb.valid && mem_wb.wr_spr),
         .spr_waddr         (mem_wb.spr_addr),
-        .spr_wdata         (mem_wb.spr_val),
+        .spr_wdata         (mem_wb.rd_val),
         .msr_we            (mem_wb.valid && mem_wb.wr_msr),
-        .msr_wdata         (mem_wb.msr_val),
+        .msr_wdata         (mem_wb.rd_val),
         .cr_we             (mem_wb.valid && mem_wb.wr_cr),
         .cr_wdata          (mem_wb.cr_val),
         .xer_we            (mem_wb.valid && mem_wb.wr_xer),
@@ -776,7 +773,7 @@ module ppc603e
         .ctr_wdata         (mem_wb.ctr_val),
         .sr_we             (mem_wb.valid && mem_wb.wr_sr),
         .sr_waddr          (mem_wb.sr_addr),
-        .sr_wdata          (mem_wb.sr_val),
+        .sr_wdata          (mem_wb.rd_val),
         .exc_take          (ex_take_exc),
         .exc_srr0          (exc_srr0),
         .exc_srr1          (exc_srr1),
@@ -1008,8 +1005,8 @@ module ppc603e
                             ex_out.rd_val = msr;
                         end
                         SYS_MTMSR: begin
-                            ex_out.wr_msr  = 1'b1;
-                            ex_out.msr_val = ex_rs_fwd;
+                            ex_out.wr_msr = 1'b1;
+                            ex_out.rd_val = ex_rs_fwd;
                         end
                         SYS_MFSPR: begin
                             ex_out.wr_rd = 1'b1;
@@ -1038,7 +1035,7 @@ module ppc603e
                                 default: begin
                                     ex_out.wr_spr   = 1'b1;
                                     ex_out.spr_addr = id_ex_dec.spr;
-                                    ex_out.spr_val  = ex_rs_fwd;
+                                    ex_out.rd_val   = ex_rs_fwd;
                                 end
                             endcase
                         end
@@ -1048,10 +1045,10 @@ module ppc603e
                             ex_out.rd_val = tb_rdata;
                         end
                         SYS_RFI: begin
-                            ex_out.wr_msr  = 1'b1;
+                            ex_out.wr_msr = 1'b1;
                             // rfi always clears TGPR and POW (MPC603EUM p223: SRR1[14] is WAY).
-                            ex_out.msr_val = (msr & ~(MSR_RFI_MASK | (32'd1 << MSR_TGPR) | (32'd1 << MSR_POW))) |
-                                             (srr1 & MSR_RFI_MASK);
+                            ex_out.rd_val = (msr & ~(MSR_RFI_MASK | (32'd1 << MSR_TGPR) | (32'd1 << MSR_POW))) |
+                                            (srr1 & MSR_RFI_MASK);
                         end
                         SYS_MFSR, SYS_MFSRIN: begin
                             ex_out.wr_rd  = 1'b1;
@@ -1061,12 +1058,12 @@ module ppc603e
                         SYS_MTSR: begin
                             ex_out.wr_sr   = 1'b1;
                             ex_out.sr_addr = id_ex_dec.sr;
-                            ex_out.sr_val  = ex_rs_fwd;
+                            ex_out.rd_val  = ex_rs_fwd;
                         end
                         SYS_MTSRIN: begin
                             ex_out.wr_sr   = 1'b1;
                             ex_out.sr_addr = ex_rb_fwd[31:28];
-                            ex_out.sr_val  = ex_rs_fwd;
+                            ex_out.rd_val  = ex_rs_fwd;
                         end
                         default: ;
                     endcase
@@ -1095,8 +1092,8 @@ module ppc603e
                         ex_out.fpr_val = fpu_fpr_res;
                     end
                     if (fpu_wr_fpscr) begin
-                        ex_out.wr_fpscr  = 1'b1;
-                        ex_out.fpscr_val = fpu_fpscr_out;
+                        ex_out.wr_fpscr = 1'b1;
+                        ex_out.rd_val   = fpu_fpscr_out;
                     end
                     if (fpu_wr_crf) begin
                         cr_next[31 - 4*int'(id_ex_dec.crf_d) -: 4] = fpu_crf_out;
@@ -1153,7 +1150,7 @@ module ppc603e
             if_fault_buf_valid <= 1'b0;
             if_fault_buf_pc    <= 32'd0;
             if_fault_buf_exc   <= EXC_NONE;
-            if_fault_buf_srr1  <= 32'd0;
+            if_fault_buf_code  <= 2'd0;
             if_fault_buf_key   <= 1'b0;
             if_fault_buf_way   <= 1'b0;
             if_id_valid   <= 1'b0;
@@ -1161,7 +1158,7 @@ module ppc603e
             if_id_inst    <= 32'd0;
             if_id_fault      <= 1'b0;
             if_id_fault_exc  <= EXC_NONE;
-            if_id_fault_srr1 <= 32'd0;
+            if_id_fault_code <= 2'd0;
             if_id_fault_key  <= 1'b0;
             if_id_fault_way  <= 1'b0;
             id_ex_valid   <= 1'b0;
@@ -1170,7 +1167,7 @@ module ppc603e
             id_ex_dec     <= '0;
             id_ex_fault      <= 1'b0;
             id_ex_fault_exc  <= EXC_NONE;
-            id_ex_fault_srr1 <= 32'd0;
+            id_ex_fault_code <= 2'd0;
             id_ex_fault_key  <= 1'b0;
             id_ex_fault_way  <= 1'b0;
             id_ex_ra_val  <= 32'd0;
@@ -1224,7 +1221,7 @@ module ppc603e
             // POW halt: arm when mtmsr commits POW=1 with HID0 DOZE/NAP/SLEEP set.
             if (ex_take_exc)
                 power_halt <= 1'b0;
-            else if (mem_wb.valid && mem_wb.wr_msr && mem_wb.msr_val[MSR_POW] &&
+            else if (mem_wb.valid && mem_wb.wr_msr && mem_wb.rd_val[MSR_POW] &&
                      (hid0[HID0_DOZE] || hid0[HID0_NAP] || hid0[HID0_SLEEP]))
                 power_halt <= 1'b1;
 
@@ -1237,7 +1234,7 @@ module ppc603e
             if (ex_take_exc && ex_exc == EXC_PROG_FP && fpu_wr_fpscr)
                 fpscr <= fpu_fpscr_out;
             else if (mem_wb.valid && mem_wb.wr_fpscr)
-                fpscr <= mem_wb.fpscr_val;
+                fpscr <= mem_wb.rd_val;
 
             // Advance MEM -> WB and EX -> MEM.
             mem_wb <= ex_mem;
@@ -1266,7 +1263,7 @@ module ppc603e
                     id_ex_inst       <= if_id_fault ? 32'd0 : if_id_inst;
                     id_ex_fault      <= if_id_fault;
                     id_ex_fault_exc  <= if_id_fault_exc;
-                    id_ex_fault_srr1 <= if_id_fault_srr1;
+                    id_ex_fault_code <= if_id_fault_code;
                     id_ex_fault_key  <= if_id_fault_key;
                     id_ex_fault_way  <= if_id_fault_way;
                     if (if_id_fault) begin
@@ -1343,7 +1340,7 @@ module ppc603e
                     if_id_inst         <= 32'd0;
                     if_id_fault        <= 1'b1;
                     if_id_fault_exc    <= if_fault_buf_exc;
-                    if_id_fault_srr1   <= if_fault_buf_srr1;
+                    if_id_fault_code   <= if_fault_buf_code;
                     if_id_fault_key    <= if_fault_buf_key;
                     if_id_fault_way    <= if_fault_buf_way;
                     if_fault_buf_valid <= 1'b0;
@@ -1360,8 +1357,8 @@ module ppc603e
                             i_kill        <= 1'b0;
                             redir_pending <= 1'b0;
                             if (!msr[MSR_IR] &&
-                                !(ex_mem.valid && ex_mem.wr_msr && ex_mem.msr_val[MSR_IR]) &&
-                                !(mem_wb.valid && mem_wb.wr_msr && mem_wb.msr_val[MSR_IR])) begin
+                                !(ex_mem.valid && ex_mem.wr_msr && ex_mem.rd_val[MSR_IR]) &&
+                                !(mem_wb.valid && mem_wb.wr_msr && mem_wb.rd_val[MSR_IR])) begin
                                 i_active    <= 1'b1;
                                 i_req_addr  <= redir_pc;
                                 i_req_vaddr <= redir_pc;
@@ -1404,7 +1401,7 @@ module ppc603e
                         if_fault_buf_valid <= 1'b1;
                         if_fault_buf_pc    <= {fetch_pc, 2'b00};
                         if_fault_buf_exc   <= EXC_ITLB;
-                        if_fault_buf_srr1  <= 32'd0;
+                        if_fault_buf_code  <= 2'd0;
                         if_fault_buf_key   <= i_cur_key;
                         if_fault_buf_way   <= itlb_lru_q;
                     end else if (itlb_wimg[0]) begin
@@ -1413,7 +1410,7 @@ module ppc603e
                         if_fault_buf_valid <= 1'b1;
                         if_fault_buf_pc    <= {fetch_pc, 2'b00};
                         if_fault_buf_exc   <= EXC_ISI;
-                        if_fault_buf_srr1  <= SRR1_ISI_NOG;
+                        if_fault_buf_code  <= 2'd2;
                         if_fault_buf_key   <= i_cur_key;
                         if_fault_buf_way   <= itlb_lru_q;
                     end else if (!pte_can_read(i_cur_key, itlb_pp)) begin
@@ -1421,7 +1418,7 @@ module ppc603e
                         if_fault_buf_valid <= 1'b1;
                         if_fault_buf_pc    <= {fetch_pc, 2'b00};
                         if_fault_buf_exc   <= EXC_ISI;
-                        if_fault_buf_srr1  <= SRR1_ISI_PROT;
+                        if_fault_buf_code  <= 2'd1;
                         if_fault_buf_key   <= i_cur_key;
                         if_fault_buf_way   <= itlb_lru_q;
                     end else begin
@@ -1437,8 +1434,8 @@ module ppc603e
                         fetch_pc    <= fetch_pc + 30'd1;
                     end
                 end else if (!if_fault_hold && (!if_buf_valid || fed_id)) begin
-                    if ((ex_mem.valid && ex_mem.wr_msr && ex_mem.msr_val[MSR_IR]) ||
-                        (mem_wb.valid && mem_wb.wr_msr && mem_wb.msr_val[MSR_IR])) begin
+                    if ((ex_mem.valid && ex_mem.wr_msr && ex_mem.rd_val[MSR_IR]) ||
+                        (mem_wb.valid && mem_wb.wr_msr && mem_wb.rd_val[MSR_IR])) begin
                         // Wait for pending rfi/mtmsr enabling IR=1 to commit before translating.
                         i_active <= 1'b0;
                     end else if (!msr[MSR_IR]) begin
@@ -1461,7 +1458,7 @@ module ppc603e
                             if_fault_buf_valid <= 1'b1;
                             if_fault_buf_pc    <= {fetch_pc, 2'b00};
                             if_fault_buf_exc   <= EXC_ISI;
-                            if_fault_buf_srr1  <= SRR1_ISI_PROT;
+                            if_fault_buf_code  <= 2'd1;
                             if_fault_buf_key   <= 1'b0;
                             if_fault_buf_way   <= 1'b0;
                         end else begin
@@ -1481,7 +1478,7 @@ module ppc603e
                         if_fault_buf_valid <= 1'b1;
                         if_fault_buf_pc    <= {fetch_pc, 2'b00};
                         if_fault_buf_exc   <= EXC_ISI;
-                        if_fault_buf_srr1  <= SRR1_ISI_NOG;
+                        if_fault_buf_code  <= 2'd2;
                         if_fault_buf_key   <= i_cur_key;
                         if_fault_buf_way   <= 1'b0;
                     end else begin

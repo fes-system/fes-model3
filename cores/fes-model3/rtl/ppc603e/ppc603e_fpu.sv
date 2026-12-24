@@ -4,8 +4,9 @@
 // Datapath sharing for Agilex 5 area:
 //   - Single 27x27 multiplier (ppc603e_fp_mul, 4 cycles)
 //   - Single radix-2 restoring divider (ppc603e_fp_div, shared by fdiv/fdivs/fres)
-//   - Single 112-bit right shifter (left shifts via bit-reverse; sticky via tzc112)
-//     shared by ST_PRENORM, ST_ALIGN, ST_NORM, ST_DENORM, and ST_CTIW
+//   - Multi-cycle {16, 4, 1} shifter operating only on acc_a (shared by
+//     ST_ALIGN, ST_NORM, ST_DENORM, ST_CTIW, and single-subnormal repack)
+//   - Two 112-bit accumulators (acc_a, acc_b) reused across all pipeline stages
 //   - Single 113-bit adder/subtractor in ST_ADD (operands ordered hi >= lo in ST_ALIGN)
 //   - Single apply_fpscr / fp_classify_fprf call in ST_FINISH
 // Exact 112-bit fused multiply-add, full denormal handling, all 4 IEEE rounding
@@ -40,22 +41,23 @@ module ppc603e_fpu
     output logic        fp_trap
 );
 
-    typedef enum logic [4:0] {
-        ST_IDLE     = 5'd0,
-        ST_PRENORM  = 5'd1,
-        ST_MUL_WAIT = 5'd2,
-        ST_DIV_WAIT = 5'd3,
-        ST_ALIGN    = 5'd4,
-        ST_ADD      = 5'd5,
-        ST_LZC      = 5'd6,
-        ST_NORM     = 5'd7,
-        ST_DENORM   = 5'd8,
-        ST_ROUND    = 5'd9,
-        ST_CTIW     = 5'd10,
-        ST_FINISH   = 5'd11
+    typedef enum logic [3:0] {
+        ST_IDLE        = 4'd0,
+        ST_PRENORM     = 4'd1,
+        ST_MUL_WAIT    = 4'd2,
+        ST_DIV_WAIT    = 4'd3,
+        ST_ALIGN       = 4'd4,
+        ST_SHIFT_R     = 4'd5,
+        ST_ADD         = 4'd6,
+        ST_NORM        = 4'd7,
+        ST_DENORM_DONE = 4'd8,
+        ST_ROUND       = 4'd9,
+        ST_PACK_SN     = 4'd10,
+        ST_CTIW_DONE   = 4'd11,
+        ST_FINISH      = 4'd12
     } state_t;
 
-    state_t      state;
+    state_t      state, sh_ret;
     fp_op_t      cur_op;
     logic [31:0] cur_fpscr;
     logic [1:0]  cur_fe;
@@ -71,35 +73,16 @@ module ppc603e_fpu
     logic               a_zero, b_zero, c_zero;
     logic [1:0]         pn_step;
 
-    // Product / addend alignment staging
-    logic               p_sign, y_sign;
-    logic signed [13:0] p_exp, y_exp;
-    logic [109:0]       p_mag, y_mag;
-
-    // Aligned operands entering ST_ADD (invariant: al_hi_mag >= al_lo_mag)
-    logic               al_hi_sign;
-    logic signed [13:0] al_exp;
-    logic [111:0]       al_hi_mag, al_lo_mag;
-    logic               al_sticky;
+    // Shared 112-bit accumulators (reused across align/add/norm/denorm/round/ctiw/pack_sn)
+    logic               sign_a, sign_b;
+    logic signed [13:0] exp_a, exp_b;
+    logic [111:0]       acc_a, acc_b;
+    logic               acc_sticky;
     logic               al_sub;
+    logic [13:0]        sh_rem;
 
-    // Sum / normalize staging
-    logic               sum_sign;
-    logic signed [13:0] sum_exp;
-    logic [111:0]       sum_mag;
-    logic               sum_sticky;
-    logic [6:0]         norm_lzc;
-
-    // Denormalization staging (between ST_NORM and ST_DENORM)
-    logic               dn_sign;
-    logic signed [13:0] dn_exp;
-    logic [111:0]       dn_mag;
-    logic               dn_extra_stk;
-
-    // Round staging
-    logic               rnd_sign, rnd_is_zero, rnd_zero_sign, rnd_tiny_before;
-    logic signed [13:0] rnd_exp;
-    logic [52:0]        rnd_sig;
+    // Round staging (sign=sign_a, exp=exp_a, sig derived from acc_a[109:57])
+    logic               rnd_is_zero, rnd_zero_sign, rnd_tiny_before;
     logic               rnd_g, rnd_r, rnd_s;
 
     // Finish staging (single apply_fpscr / FPRF classifier)
@@ -184,118 +167,34 @@ module ppc603e_fpu
         apply_fpscr = fpscr_recompute(f);
     endfunction
 
-    function automatic logic [111:0] bitrev112(input logic [111:0] v);
-        for (int i = 0; i < 112; i = i + 1)
-            bitrev112[i] = v[111 - i];
-    endfunction
-
-    // Active prenorm operand fraction & LZC
-    logic [51:0] pn_frac;
-    logic [5:0]  pn_lz;
-    always_comb begin
-        unique case (pn_step)
-            2'd0:    pn_frac = ma[51:0];
-            2'd1:    pn_frac = mb[51:0];
-            default: pn_frac = mc[51:0];
-        endcase
-        pn_lz = lzc52(pn_frac);
-    end
-
-    // ST_ALIGN operand ordering (exponent, then magnitude tie-break so hi >= lo).
-    logic               al_hi_s, al_lo_s;
-    logic signed [13:0] al_hi_e, al_diff;
-    logic [111:0]       al_hi_m, al_lo_m;
-    always_comb begin
-        if (p_mag == 110'd0) begin
-            al_hi_s = y_sign; al_hi_e = y_exp; al_hi_m = {2'b00, y_mag};
-            al_lo_s = p_sign; al_lo_m = 112'd0; al_diff = 14'd0;
-        end else if (y_mag == 110'd0) begin
-            al_hi_s = p_sign; al_hi_e = p_exp; al_hi_m = {2'b00, p_mag};
-            al_lo_s = y_sign; al_lo_m = 112'd0; al_diff = 14'd0;
-        end else if ((p_exp > y_exp) || ((p_exp == y_exp) && (p_mag >= y_mag))) begin
-            al_hi_s = p_sign; al_hi_e = p_exp; al_hi_m = {2'b00, p_mag};
-            al_lo_s = y_sign; al_lo_m = {2'b00, y_mag}; al_diff = p_exp - y_exp;
-        end else begin
-            al_hi_s = y_sign; al_hi_e = y_exp; al_hi_m = {2'b00, y_mag};
-            al_lo_s = p_sign; al_lo_m = {2'b00, p_mag}; al_diff = y_exp - p_exp;
-        end
-    end
-
-    // Shared 112-bit barrel shifter (right shift only; left shifts via bit-reverse).
-    // Sticky computed via tzc112(sh_in) < sh_amt, eliminating mask generation.
-    logic [111:0]       sh_in, sh_rev_in, sh_raw, sh_out;
-    logic [13:0]        sh_amt;
-    logic               sh_left, sh_sticky;
     logic signed [13:0] norm_emin;
     assign norm_emin = cur_single ? -14'sd126 : -14'sd1022;
 
-    always_comb begin
-        sh_in   = 112'd0;
-        sh_amt  = 14'd0;
-        sh_left = 1'b0;
-        unique case (state)
-            ST_PRENORM: begin
-                sh_in   = {pn_frac, 60'd0};
-                sh_amt  = {8'd0, pn_lz} + 14'd1;
-                sh_left = 1'b1;
-            end
-            ST_ALIGN: begin
-                sh_in   = al_lo_m;
-                sh_amt  = al_diff;
-                sh_left = 1'b0;
-            end
-            ST_NORM: begin
-                sh_in = sum_mag;
-                if (norm_lzc < 7'd2) begin
-                    sh_amt  = 14'd2 - {7'd0, norm_lzc};
-                    sh_left = 1'b0;
-                end else begin
-                    sh_amt  = {7'd0, norm_lzc} - 14'd2;
-                    sh_left = 1'b1;
-                end
-            end
-            ST_DENORM: begin
-                sh_in   = dn_mag;
-                sh_amt  = norm_emin - dn_exp;
-                sh_left = 1'b0;
-            end
-            ST_CTIW: begin
-                sh_in   = {mb, 59'd0};
-                sh_amt  = 14'sd52 - eb;
-                sh_left = 1'b0;
-            end
-            default: ;
-        endcase
-    end
-
-    assign sh_rev_in = sh_left ? bitrev112(sh_in) : sh_in;
-    assign sh_raw    = (sh_amt >= 14'd112) ? 112'd0 : (sh_rev_in >> sh_amt[6:0]);
-    assign sh_out    = sh_left ? bitrev112(sh_raw) : sh_raw;
-    assign sh_sticky = (sh_amt == 14'd0) ? 1'b0 :
-                       ((sh_amt >= 14'd112) ? (|sh_in) : (tzc112(sh_in) < sh_amt[6:0]));
-
-    // Combinational round & pack stage (runs in ST_ROUND only, from registered inputs).
+    // Combinational round & pack stage (runs in ST_ROUND only, from acc_a/exp_a/sign_a).
     logic [63:0] pack_res;
     logic [31:0] pack_flags;
     logic        pack_fr, pack_fi;
+    logic        pack_need_sn;
+    logic [51:0] pack_sn_frac;
     always_comb begin
         logic [1:0]         rn;
         logic               oe, ue;
         logic signed [13:0] emin, emax, adj;
         logic               inc, lsb_bit, inexact, to_inf;
+        logic [52:0]        rnd_sig;
         logic [53:0]        q_inc;
         logic [52:0]        sig_f;
         logic signed [13:0] exp_f;
         logic [10:0]        b_exp;
-        logic [51:0]        b_frac, sfn;
-        logic [5:0]         slz;
+        logic [51:0]        b_frac;
 
         rn      = cur_fpscr[1:0];
         oe      = cur_fpscr[FPSCR_OE];
         ue      = cur_fpscr[FPSCR_UE];
-        emin    = cur_single ? -14'sd126 : -14'sd1022;
+        emin    = norm_emin;
         emax    = cur_single ?  14'sd127 :  14'sd1023;
         adj     = cur_single ?  14'sd192 :  14'sd1536;
+        rnd_sig = cur_single ? {acc_a[109:86], 29'd0} : acc_a[109:57];
         inexact = 1'b0;
         inc     = 1'b0;
         lsb_bit = 1'b0;
@@ -305,13 +204,13 @@ module ppc603e_fpu
         to_inf  = 1'b0;
         b_exp   = 11'd0;
         b_frac  = 52'd0;
-        slz     = 6'd0;
-        sfn     = 52'd0;
 
-        pack_flags = 32'd0;
-        pack_fr    = 1'b0;
-        pack_fi    = 1'b0;
-        pack_res   = FP_POS_ZERO;
+        pack_flags   = 32'd0;
+        pack_fr      = 1'b0;
+        pack_fi      = 1'b0;
+        pack_res     = FP_POS_ZERO;
+        pack_need_sn = 1'b0;
+        pack_sn_frac = 52'd0;
 
         if (rnd_is_zero) begin
             pack_res = {rnd_zero_sign, 63'd0};
@@ -321,8 +220,8 @@ module ppc603e_fpu
             unique case (rn)
                 2'd0: inc = rnd_g && (rnd_r || rnd_s || lsb_bit);
                 2'd1: inc = 1'b0;
-                2'd2: inc = (!rnd_sign) && inexact;
-                2'd3: inc = (rnd_sign)  && inexact;
+                2'd2: inc = (!sign_a) && inexact;
+                2'd3: inc = (sign_a)  && inexact;
             endcase
             if (inexact) begin
                 pack_fi = 1'b1;
@@ -333,14 +232,14 @@ module ppc603e_fpu
 
             q_inc = {1'b0, rnd_sig} + (inc ? (cur_single ? (54'd1 << 29) : 54'd1) : 54'd0);
 
-            if (rnd_exp < emin) begin
+            if (exp_a < emin) begin
                 exp_f = q_inc[52] ? emin : (emin - 14'sd1);
                 sig_f = q_inc[52:0];
             end else if (q_inc[53]) begin
-                exp_f = rnd_exp + 14'sd1;
+                exp_f = exp_a + 14'sd1;
                 sig_f = q_inc[53:1];
             end else begin
-                exp_f = rnd_exp;
+                exp_f = exp_a;
                 sig_f = q_inc[52:0];
             end
 
@@ -354,35 +253,33 @@ module ppc603e_fpu
                 if (oe) begin
                     b_exp    = 11'(exp_f - adj + 14'sd1023);
                     b_frac   = cur_single ? {sig_f[51:29], 29'd0} : sig_f[51:0];
-                    pack_res = {rnd_sign, b_exp, b_frac};
+                    pack_res = {sign_a, b_exp, b_frac};
                 end else begin
-                    to_inf = (rn == 2'd0) || (rn == 2'd2 && !rnd_sign) || (rn == 2'd3 && rnd_sign);
+                    to_inf = (rn == 2'd0) || (rn == 2'd2 && !sign_a) || (rn == 2'd3 && sign_a);
                     if (to_inf) begin
                         pack_fr  = 1'b1;
-                        pack_res = {rnd_sign, 11'h7FF, 52'd0};
+                        pack_res = {sign_a, 11'h7FF, 52'd0};
                     end else begin
                         pack_fr  = 1'b0;
                         b_exp    = 11'(emax + 14'sd1023);
                         b_frac   = cur_single ? {23'h7F_FFFF, 29'd0} : 52'hF_FFFF_FFFF_FFFF;
-                        pack_res = {rnd_sign, b_exp, b_frac};
+                        pack_res = {sign_a, b_exp, b_frac};
                     end
                 end
             end else if (sig_f == 53'd0) begin
-                pack_res = {rnd_sign, 63'd0};
+                pack_res = {sign_a, 63'd0};
             end else if (exp_f < emin) begin
                 if (cur_single) begin
-                    slz      = lzc52(sig_f[51:0]);
-                    sfn      = sig_f[51:0] << (slz + 6'd1);
-                    b_exp    = 11'(14'sd1022 - 14'sd126 - {8'd0, slz});
-                    b_frac   = {sfn[51:29], 29'd0};
-                    pack_res = {rnd_sign, b_exp, b_frac};
+                    // Repack single-precision subnormal into double via ST_PACK_SN.
+                    pack_need_sn = 1'b1;
+                    pack_sn_frac = sig_f[51:0];
                 end else begin
-                    pack_res = {rnd_sign, 11'd0, sig_f[51:0]};
+                    pack_res = {sign_a, 11'd0, sig_f[51:0]};
                 end
             end else begin
                 b_exp    = 11'(exp_f + 14'sd1023);
                 b_frac   = cur_single ? {sig_f[51:29], 29'd0} : sig_f[51:0];
-                pack_res = {rnd_sign, b_exp, b_frac};
+                pack_res = {sign_a, b_exp, b_frac};
             end
         end
     end
@@ -391,6 +288,7 @@ module ppc603e_fpu
     always_ff @(posedge clk) begin
         if (rst) begin
             state        <= ST_IDLE;
+            sh_ret       <= ST_ADD;
             done         <= 1'b0;
             wr_fpr       <= 1'b0;
             fpr_res      <= 64'd0;
@@ -406,6 +304,8 @@ module ppc603e_fpu
             cur_fe       <= 2'b00;
             cur_single   <= 1'b0;
             pn_step      <= 2'd0;
+            sh_rem       <= 14'd0;
+            acc_sticky   <= 1'b0;
             fin_res      <= 64'd0;
             fin_flags    <= 32'd0;
             fin_fr       <= 1'b0;
@@ -772,24 +672,49 @@ module ppc603e_fpu
                     unique case (pn_step)
                         2'd0: begin
                             if (cur_has_a && !a_zero && !ma[52]) begin
-                                ma <= {1'b1, sh_out[111:60]};
-                                ea <= ea - {8'd0, pn_lz} - 14'sd1;
+                                if (ma[51:36] == 16'd0) begin
+                                    ma <= {ma[36:0], 16'd0};
+                                    ea <= ea - 14'sd16;
+                                end else if (ma[51:48] == 4'd0) begin
+                                    ma <= {ma[48:0], 4'd0};
+                                    ea <= ea - 14'sd4;
+                                end else begin
+                                    ma <= {ma[51:0], 1'd0};
+                                    ea <= ea - 14'sd1;
+                                end
+                            end else begin
+                                pn_step <= 2'd1;
                             end
-                            pn_step <= 2'd1;
                         end
                         2'd1: begin
                             if (cur_has_b && !b_zero && !mb[52]) begin
-                                mb <= {1'b1, sh_out[111:60]};
-                                eb <= eb - {8'd0, pn_lz} - 14'sd1;
+                                if (mb[51:36] == 16'd0) begin
+                                    mb <= {mb[36:0], 16'd0};
+                                    eb <= eb - 14'sd16;
+                                end else if (mb[51:48] == 4'd0) begin
+                                    mb <= {mb[48:0], 4'd0};
+                                    eb <= eb - 14'sd4;
+                                end else begin
+                                    mb <= {mb[51:0], 1'd0};
+                                    eb <= eb - 14'sd1;
+                                end
+                            end else begin
+                                pn_step <= 2'd2;
                             end
-                            pn_step <= 2'd2;
                         end
                         default: begin
                             if (cur_has_c && !c_zero && !mc[52]) begin
-                                mc <= {1'b1, sh_out[111:60]};
-                                ec <= ec - {8'd0, pn_lz} - 14'sd1;
-                            end
-                            if (cur_op == FP_RSQRTE) begin
+                                if (mc[51:36] == 16'd0) begin
+                                    mc <= {mc[36:0], 16'd0};
+                                    ec <= ec - 14'sd16;
+                                end else if (mc[51:48] == 4'd0) begin
+                                    mc <= {mc[48:0], 4'd0};
+                                    ec <= ec - 14'sd4;
+                                end else begin
+                                    mc <= {mc[51:0], 1'd0};
+                                    ec <= ec - 14'sd1;
+                                end
+                            end else if (cur_op == FP_RSQRTE) begin
                                 logic signed [13:0] re;
                                 re           = 14'sd1022 - (eb >>> 1);
                                 fin_res      <= {1'b0, re[10:0], rsq_frac, 40'd0};
@@ -803,13 +728,21 @@ module ppc603e_fpu
                                 fin_is_cmp   <= 1'b0;
                                 state        <= ST_FINISH;
                             end else if (cur_op == FP_CTIW || cur_op == FP_CTIWZ) begin
-                                state <= ST_CTIW;
+                                if (eb > 14'sd31 || eb < -14'sd1) begin
+                                    state <= ST_CTIW_DONE;
+                                end else begin
+                                    acc_a      <= {mb, 59'd0};
+                                    acc_sticky <= 1'b0;
+                                    sh_rem     <= 14'sd52 - eb;
+                                    sh_ret     <= ST_CTIW_DONE;
+                                    state      <= ST_SHIFT_R;
+                                end
                             end else if (cur_is_frsp) begin
-                                sum_sign   <= sb;
-                                sum_exp    <= eb;
-                                sum_mag    <= {2'b00, mb, 57'd0};
-                                sum_sticky <= 1'b0;
-                                state      <= ST_LZC;
+                                sign_a     <= sb;
+                                exp_a      <= eb;
+                                acc_a      <= {2'b00, mb, 57'd0};
+                                acc_sticky <= 1'b0;
+                                state      <= ST_NORM;
                             end else if (cur_is_div) begin
                                 div_start <= 1'b1;
                                 state     <= ST_DIV_WAIT;
@@ -817,12 +750,12 @@ module ppc603e_fpu
                                 mul_start <= 1'b1;
                                 state     <= ST_MUL_WAIT;
                             end else begin
-                                p_sign <= sa;
-                                p_exp  <= ea;
-                                p_mag  <= {ma, 57'd0};
-                                y_sign <= sb ^ cur_is_sub;
-                                y_exp  <= eb;
-                                y_mag  <= b_zero ? 110'd0 : {mb, 57'd0};
+                                sign_a <= sa;
+                                exp_a  <= ea;
+                                acc_a  <= a_zero ? 112'd0 : {2'b00, ma, 57'd0};
+                                sign_b <= sb ^ cur_is_sub;
+                                exp_b  <= eb;
+                                acc_b  <= b_zero ? 112'd0 : {2'b00, mb, 57'd0};
                                 state  <= ST_ALIGN;
                             end
                         end
@@ -843,18 +776,18 @@ module ppc603e_fpu
                             pm = {mul_prod[104:0], 5'd0};
                         end
                         if (cur_is_mul) begin
-                            sum_sign   <= ps;
-                            sum_exp    <= pe;
-                            sum_mag    <= {2'b00, pm};
-                            sum_sticky <= 1'b0;
-                            state      <= ST_LZC;
+                            sign_a     <= ps;
+                            exp_a      <= pe;
+                            acc_a      <= {2'b00, pm};
+                            acc_sticky <= 1'b0;
+                            state      <= ST_NORM;
                         end else begin
-                            p_sign <= ps ^ cur_neg_all;
-                            p_exp  <= (a_zero || c_zero) ? -14'sd4096 : pe;
-                            p_mag  <= (a_zero || c_zero) ? 110'd0 : pm;
-                            y_sign <= sb ^ cur_is_sub ^ cur_neg_all;
-                            y_exp  <= b_zero ? -14'sd4096 : eb;
-                            y_mag  <= b_zero ? 110'd0 : {mb, 57'd0};
+                            sign_a <= ps ^ cur_neg_all;
+                            exp_a  <= (a_zero || c_zero) ? -14'sd4096 : pe;
+                            acc_a  <= (a_zero || c_zero) ? 112'd0 : {2'b00, pm};
+                            sign_b <= sb ^ cur_is_sub ^ cur_neg_all;
+                            exp_b  <= b_zero ? -14'sd4096 : eb;
+                            acc_b  <= b_zero ? 112'd0 : {2'b00, mb, 57'd0};
                             state  <= ST_ALIGN;
                         end
                     end
@@ -873,118 +806,148 @@ module ppc603e_fpu
                             dm = {div_quot[54:0], 55'd0};
                             de = de - 14'sd1;
                         end
-                        sum_sign   <= ds;
-                        sum_exp    <= de;
-                        sum_mag    <= {2'b00, dm};
-                        sum_sticky <= div_rem_nz;
-                        state      <= ST_LZC;
+                        sign_a     <= ds;
+                        exp_a      <= de;
+                        acc_a      <= {2'b00, dm};
+                        acc_sticky <= div_rem_nz;
+                        state      <= ST_NORM;
                     end
                 end
 
                 ST_ALIGN: begin
-                    al_hi_sign <= al_hi_s;
-                    al_exp     <= al_hi_e;
-                    al_hi_mag  <= al_hi_m;
-                    al_lo_mag  <= sh_out;
-                    al_sticky  <= sh_sticky;
-                    al_sub     <= (al_hi_s != al_lo_s);
-                    state      <= ST_ADD;
+                    // Order so acc_b >= acc_a (hi in acc_b, lo in acc_a to shift right).
+                    acc_sticky <= 1'b0;
+                    al_sub     <= (sign_a != sign_b);
+                    sh_ret     <= ST_ADD;
+                    if (acc_a == 112'd0) begin
+                        sh_rem <= 14'd0;
+                        state  <= ST_ADD;
+                    end else if (acc_b == 112'd0) begin
+                        acc_b  <= acc_a;
+                        exp_b  <= exp_a;
+                        sign_b <= sign_a;
+                        acc_a  <= 112'd0;
+                        sh_rem <= 14'd0;
+                        state  <= ST_ADD;
+                    end else if ((exp_a > exp_b) || ((exp_a == exp_b) && (acc_a >= acc_b))) begin
+                        logic [13:0] diff;
+                        diff   = exp_a - exp_b;
+                        acc_b  <= acc_a;
+                        exp_b  <= exp_a;
+                        sign_b <= sign_a;
+                        acc_a  <= acc_b;
+                        sh_rem <= diff;
+                        state  <= (diff == 14'd0) ? ST_ADD : ST_SHIFT_R;
+                    end else begin
+                        logic [13:0] diff;
+                        diff   = exp_b - exp_a;
+                        sh_rem <= diff;
+                        state  <= (diff == 14'd0) ? ST_ADD : ST_SHIFT_R;
+                    end
+                end
+
+                ST_SHIFT_R: begin
+                    if (sh_rem == 14'd0) begin
+                        state <= sh_ret;
+                    end else if (sh_rem >= 14'd112) begin
+                        acc_sticky <= acc_sticky | (|acc_a);
+                        acc_a      <= 112'd0;
+                        sh_rem     <= 14'd0;
+                        state      <= sh_ret;
+                    end else if (sh_rem >= 14'd16) begin
+                        acc_sticky <= acc_sticky | (|acc_a[15:0]);
+                        acc_a      <= {16'd0, acc_a[111:16]};
+                        sh_rem     <= sh_rem - 14'd16;
+                    end else if (sh_rem >= 14'd4) begin
+                        acc_sticky <= acc_sticky | (|acc_a[3:0]);
+                        acc_a      <= {4'd0, acc_a[111:4]};
+                        sh_rem     <= sh_rem - 14'd4;
+                    end else begin
+                        acc_sticky <= acc_sticky | acc_a[0];
+                        acc_a      <= {1'b0, acc_a[111:1]};
+                        sh_rem     <= sh_rem - 14'd1;
+                    end
                 end
 
                 ST_ADD: begin
                     // Single 113-bit carry chain. Since ST_ALIGN guarantees hi >= lo:
                     //   add (al_sub=0):             hi + lo
-                    //   sub, al_sticky=0 (exact):   hi + ~lo + 1 = hi - lo
-                    //   sub, al_sticky=1 (borrow):  hi + ~lo + 0 = hi - lo - 1
-                    // (hi == lo with al_sticky=1 cannot occur because sticky implies
-                    // lo was shifted right >= 1 place below a normalized hi.)
+                    //   sub, acc_sticky=0 (exact):  hi + ~lo + 1 = hi - lo
+                    //   sub, acc_sticky=1 (borrow): hi + ~lo + 0 = hi - lo - 1
                     logic [112:0] add_sum;
-                    add_sum = {1'b0, al_hi_mag} +
-                              {1'b0, al_sub ? ~al_lo_mag : al_lo_mag} +
-                              {112'd0, (al_sub && !al_sticky)};
-                    if (al_sub && (add_sum[111:0] == 112'd0) && !al_sticky) begin
-                        sum_sign   <= (cur_fpscr[1:0] == 2'd3); // RM gives -0
-                        sum_mag    <= 112'd0;
-                        sum_sticky <= 1'b0;
+                    add_sum = {1'b0, acc_b} +
+                              {1'b0, al_sub ? ~acc_a : acc_a} +
+                              {112'd0, (al_sub && !acc_sticky)};
+                    if (al_sub && (add_sum[111:0] == 112'd0) && !acc_sticky) begin
+                        sign_a     <= (cur_fpscr[1:0] == 2'd3); // RM gives -0
+                        acc_a      <= 112'd0;
+                        acc_sticky <= 1'b0;
                     end else begin
-                        sum_sign   <= al_hi_sign;
-                        sum_mag    <= add_sum[111:0];
-                        sum_sticky <= al_sticky;
+                        sign_a <= sign_b;
+                        acc_a  <= add_sum[111:0];
                     end
-                    sum_exp <= al_exp;
-                    state   <= ST_LZC;
-                end
-
-                ST_LZC: begin
-                    norm_lzc <= lzc112(sum_mag);
-                    state    <= ST_NORM;
+                    exp_a <= exp_b;
+                    state <= ST_NORM;
                 end
 
                 ST_NORM: begin
-                    logic signed [13:0] e_n;
-                    logic               tiny, ex_stk;
-                    if (sum_mag == 112'd0 && !sum_sticky) begin
+                    if (acc_a == 112'd0 && !acc_sticky) begin
                         rnd_is_zero     <= 1'b1;
-                        rnd_zero_sign   <= sum_sign;
+                        rnd_zero_sign   <= sign_a;
                         rnd_tiny_before <= 1'b0;
-                        rnd_sign        <= sum_sign;
-                        rnd_exp         <= 14'd0;
-                        rnd_sig         <= 53'd0;
                         rnd_g <= 1'b0; rnd_r <= 1'b0; rnd_s <= 1'b0;
                         state <= ST_ROUND;
+                    end else if (acc_a[111] || acc_a[110]) begin
+                        acc_sticky <= acc_sticky | acc_a[0];
+                        acc_a      <= {1'b0, acc_a[111:1]};
+                        exp_a      <= exp_a + 14'sd1;
+                    end else if (acc_a[109:94] == 16'd0) begin
+                        acc_a <= {acc_a[95:0], 16'd0};
+                        exp_a <= exp_a - 14'sd16;
+                    end else if (acc_a[109:106] == 4'd0) begin
+                        acc_a <= {acc_a[107:0], 4'd0};
+                        exp_a <= exp_a - 14'sd4;
+                    end else if (!acc_a[109]) begin
+                        acc_a <= {acc_a[110:0], 1'd0};
+                        exp_a <= exp_a - 14'sd1;
                     end else begin
-                        if (norm_lzc < 7'd2) begin
-                            e_n    = sum_exp + (14'sd2 - {7'd0, norm_lzc});
-                            ex_stk = sh_sticky;
-                        end else begin
-                            e_n    = sum_exp - ({7'd0, norm_lzc} - 14'sd2);
-                            ex_stk = 1'b0;
-                        end
-                        tiny = (e_n < norm_emin);
-
+                        logic tiny;
+                        tiny = (exp_a < norm_emin);
                         if (tiny && !cur_fpscr[FPSCR_UE]) begin
-                            // Defer denormalizing right shift to ST_DENORM so it shares the shifter.
-                            dn_sign      <= sum_sign;
-                            dn_exp       <= e_n;
-                            dn_mag       <= sh_out;
-                            dn_extra_stk <= ex_stk;
-                            state        <= ST_DENORM;
+                            sh_rem <= norm_emin - exp_a;
+                            sh_ret <= ST_DENORM_DONE;
+                            state  <= ST_SHIFT_R;
                         end else begin
                             rnd_is_zero     <= 1'b0;
-                            rnd_sign        <= sum_sign;
                             rnd_tiny_before <= tiny;
-                            rnd_exp         <= tiny ? (e_n + (cur_single ? 14'sd192 : 14'sd1536)) : e_n;
+                            if (tiny)
+                                exp_a <= exp_a + (cur_single ? 14'sd192 : 14'sd1536);
                             if (cur_single) begin
-                                rnd_sig <= {sh_out[109:86], 29'd0};
-                                rnd_g   <= sh_out[85];
-                                rnd_r   <= sh_out[84];
-                                rnd_s   <= (|sh_out[83:0]) || sum_sticky || ex_stk;
+                                rnd_g <= acc_a[85];
+                                rnd_r <= acc_a[84];
+                                rnd_s <= (|acc_a[83:0]) || acc_sticky;
                             end else begin
-                                rnd_sig <= sh_out[109:57];
-                                rnd_g   <= sh_out[56];
-                                rnd_r   <= sh_out[55];
-                                rnd_s   <= (|sh_out[54:0]) || sum_sticky || ex_stk;
+                                rnd_g <= acc_a[56];
+                                rnd_r <= acc_a[55];
+                                rnd_s <= (|acc_a[54:0]) || acc_sticky;
                             end
                             state <= ST_ROUND;
                         end
                     end
                 end
 
-                ST_DENORM: begin
+                ST_DENORM_DONE: begin
                     rnd_is_zero     <= 1'b0;
-                    rnd_sign        <= dn_sign;
                     rnd_tiny_before <= 1'b1;
-                    rnd_exp         <= norm_emin - 14'sd1;
+                    exp_a           <= norm_emin - 14'sd1;
                     if (cur_single) begin
-                        rnd_sig <= {sh_out[109:86], 29'd0};
-                        rnd_g   <= sh_out[85];
-                        rnd_r   <= sh_out[84];
-                        rnd_s   <= (|sh_out[83:0]) || sum_sticky || dn_extra_stk || sh_sticky;
+                        rnd_g <= acc_a[85];
+                        rnd_r <= acc_a[84];
+                        rnd_s <= (|acc_a[83:0]) || acc_sticky;
                     end else begin
-                        rnd_sig <= sh_out[109:57];
-                        rnd_g   <= sh_out[56];
-                        rnd_r   <= sh_out[55];
-                        rnd_s   <= (|sh_out[54:0]) || sum_sticky || dn_extra_stk || sh_sticky;
+                        rnd_g <= acc_a[56];
+                        rnd_r <= acc_a[55];
+                        rnd_s <= (|acc_a[54:0]) || acc_sticky;
                     end
                     state <= ST_ROUND;
                 end
@@ -999,10 +962,32 @@ module ppc603e_fpu
                     fin_wr_fpr   <= 1'b1;
                     fin_wr_crf   <= 1'b0;
                     fin_is_cmp   <= 1'b0;
-                    state        <= ST_FINISH;
+                    if (pack_need_sn) begin
+                        acc_a <= {pack_sn_frac, 60'd0};
+                        exp_a <= 14'sd1022 - 14'sd126;
+                        state <= ST_PACK_SN;
+                    end else begin
+                        state <= ST_FINISH;
+                    end
                 end
 
-                ST_CTIW: begin
+                ST_PACK_SN: begin
+                    if (acc_a[111:96] == 16'd0) begin
+                        acc_a <= {acc_a[95:0], 16'd0};
+                        exp_a <= exp_a - 14'sd16;
+                    end else if (acc_a[111:108] == 4'd0) begin
+                        acc_a <= {acc_a[107:0], 4'd0};
+                        exp_a <= exp_a - 14'sd4;
+                    end else if (!acc_a[111]) begin
+                        acc_a <= {acc_a[110:0], 1'd0};
+                        exp_a <= exp_a - 14'sd1;
+                    end else begin
+                        fin_res <= {sign_a, exp_a[10:0], acc_a[110:88], 29'd0};
+                        state   <= ST_FINISH;
+                    end
+                end
+
+                ST_CTIW_DONE: begin
                     logic [1:0]         rm;
                     logic               g, r, s, inexact, inc, ve_trap;
                     logic [32:0]        mag;
@@ -1021,19 +1006,19 @@ module ppc603e_fpu
                         inc          = (rm == 2'd2 && !sb) || (rm == 2'd3 && sb);
                         ires         = inc ? (sb ? 32'hFFFF_FFFF : 32'd1) : 32'd0;
                     end else begin
-                        // Shared shifter outputs {mb, 59'd0} >> (52 - eb):
-                        // integer mag sits in sh_out[90:59], G=sh_out[58], R=sh_out[57].
-                        g       = sh_out[58];
-                        r       = sh_out[57];
-                        s       = (|sh_out[56:0]) || sh_sticky;
+                        // ST_SHIFT_R produced {mb, 59'd0} >> (52 - eb) in acc_a:
+                        // integer mag sits in acc_a[90:59], G=acc_a[58], R=acc_a[57].
+                        g       = acc_a[58];
+                        r       = acc_a[57];
+                        s       = (|acc_a[56:0]) || acc_sticky;
                         inexact = g | r | s;
                         unique case (rm)
-                            2'd0: inc = g && (r || s || sh_out[59]);
+                            2'd0: inc = g && (r || s || acc_a[59]);
                             2'd1: inc = 1'b0;
                             2'd2: inc = !sb && inexact;
                             2'd3: inc = sb && inexact;
                         endcase
-                        mag  = {1'b0, sh_out[90:59]} + (inc ? 33'd1 : 33'd0);
+                        mag  = {1'b0, acc_a[90:59]} + (inc ? 33'd1 : 33'd0);
                         sval = sb ? -$signed({1'b0, mag}) : $signed({1'b0, mag});
                         if (sval > 34'sh0_7FFF_FFFF) begin
                             ef[FPSCR_VXCVI] = 1'b1;

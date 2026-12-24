@@ -216,16 +216,21 @@ module ppc603e_lsu
                           !(cur_is_store ? !pte_can_write(cur_key, dtlb_pp) : !pte_can_read(cur_key, dtlb_pp)) &&
                           !(cur_is_store && !dtlb_c);
 
-    // Shared 64-bit byte-shifter signals for ST_REQ load/store alignment.
+    // Single shared 64-bit byte-rotator for ST_REQ load/store alignment.
+    logic        st_req_we;
     logic [3:0]  sent_bytes;
     logic [2:0]  keep_bytes;
-    logic [63:0] st_packed;
-    logic [7:0]  st_mask;
-    logic [63:0] ld_beat1, ld_merged, ld_word, ld_fp_single;
+    logic [2:0]  rot_amt;
+    logic [63:0] st_packed, rot_in, rot_out;
+    logic [7:0]  st_mask, merge_be;
+    logic [63:0] ld_merged, ld_word, ld_fp_single;
     logic [31:0] ld_int_raw, ld_int_fmt;
 
+    assign st_req_we  = (cur_op == LSU_STORE) || (cur_op == LSU_STWCX) ||
+                        (cur_op == LSU_FSTORE) || (cur_op == LSU_STFIWX);
     assign sent_bytes = nbytes_single[3:0] - {1'b0, byte_off};
     assign keep_bytes = 3'(4'd8 - sent_bytes);
+    assign merge_be   = 8'hFF << keep_bytes;
 
     always_comb begin
         unique case (cur_size)
@@ -236,10 +241,19 @@ module ppc603e_lsu
         endcase
     end
 
-    assign ld_beat1     = d_rdata << {cur_ea[2:0], 3'b000};
-    assign ld_merged    = (fp_accum & (64'hFFFF_FFFF_FFFF_FFFF << {keep_bytes, 3'b000})) |
-                          (d_rdata >> {sent_bytes[2:0], 3'b000});
-    assign ld_word      = split_second ? ld_merged : ld_beat1;
+    assign rot_in  = st_req_we ? st_packed : d_rdata;
+    assign rot_amt = st_req_we
+                   ? (split_second ? 3'(4'd8 - sent_bytes) : cur_ea[2:0])
+                   : (split_second ? sent_bytes[2:0]       : 3'(4'd8 - {1'b0, cur_ea[2:0]}));
+    assign rot_out = (rot_amt == 3'd0) ? rot_in :
+                     ((rot_in >> {rot_amt, 3'b000}) | (rot_in << {3'(4'd8 - {1'b0, rot_amt}), 3'b000}));
+
+    always_comb begin
+        for (int i = 0; i < 8; i++)
+            ld_merged[63 - 8*i -: 8] = merge_be[7 - i] ? fp_accum[63 - 8*i -: 8] : rot_out[63 - 8*i -: 8];
+    end
+
+    assign ld_word      = split_second ? ld_merged : rot_out;
     assign ld_fp_single = fp_single_to_double_load(ld_word[63:32]);
     assign ld_int_raw   = (cur_size == 2'd0) ? {24'd0, ld_word[63:56]} :
                           (cur_size == 2'd1) ? {16'd0, ld_word[63:48]} :
@@ -264,17 +278,11 @@ module ppc603e_lsu
 
         unique case (state)
             ST_REQ: begin
-                d_req  = 1'b1;
-                d_we   = (cur_op == LSU_STORE) || (cur_op == LSU_STWCX) ||
-                         (cur_op == LSU_FSTORE) || (cur_op == LSU_STFIWX);
-                d_addr = cur_pa[31:3];
-                if (!split_second) begin
-                    d_be    = st_mask >> cur_ea[2:0];
-                    d_wdata = st_packed >> {cur_ea[2:0], 3'b000};
-                end else begin
-                    d_be    = 8'hFF << 3'(4'd8 - {1'b0, byte_off});
-                    d_wdata = st_packed << {sent_bytes[2:0], 3'b000};
-                end
+                d_req   = 1'b1;
+                d_we    = st_req_we;
+                d_addr  = cur_pa[31:3];
+                d_wdata = rot_out;
+                d_be    = split_second ? (8'hFF << 3'(4'd8 - {1'b0, byte_off})) : (st_mask >> cur_ea[2:0]);
             end
 
             ST_MULT: begin
@@ -659,7 +667,7 @@ module ppc603e_lsu
                                 state <= ST_IDLE;
                             end else begin
                                 // Crosses 8-byte boundary: save left-aligned first beat.
-                                fp_accum     <= ld_beat1;
+                                fp_accum     <= rot_out;
                                 byte_off     <= 3'(int'(nbytes_single) - int'(first_fit));
                                 cur_ea       <= {cur_ea[31:3] + 29'd1, 3'b000};
                                 cur_pa       <= {cur_pa[31:3] + 29'd1, 3'b000};

@@ -171,37 +171,4 @@ package ppc603e_fp_pkg;
         end
     endfunction
 
-    // Leading-zero count for 52-bit fraction (returns 0..52).
-    function automatic logic [5:0] lzc52(input logic [51:0] v);
-        logic [5:0] c;
-        int i;
-        c = 6'd52;
-        for (i = 0; i < 52; i = i + 1) begin
-            if (v[i]) c = 6'(51 - i);
-        end
-        lzc52 = c;
-    endfunction
-
-    // Leading-zero count for 112-bit accumulator (returns 0..112).
-    function automatic logic [6:0] lzc112(input logic [111:0] v);
-        logic [6:0] c;
-        int i;
-        c = 7'd112;
-        for (i = 0; i < 112; i = i + 1) begin
-            if (v[i]) c = 7'(111 - i);
-        end
-        lzc112 = c;
-    endfunction
-
-    // Trailing-zero count for 112-bit accumulator (returns 0..112).
-    function automatic logic [6:0] tzc112(input logic [111:0] v);
-        logic [6:0] c;
-        int i;
-        c = 7'd112;
-        for (i = 111; i >= 0; i = i - 1) begin
-            if (v[i]) c = 7'(i);
-        end
-        tzc112 = c;
-    endfunction
-
 endpackage
