@@ -12,6 +12,7 @@ Gates: `u_cpu` ≤ **9,000 ALMs**; all published corners pass at **66.67 MHz** (
 | Baseline (int only) | `10f27a1` | 100.0 | **4,322.5** | 4,722 | 2 | 2 | 4,521.0 | +1.448 | +0.002 | +4.468 | 116.93 | **PASS** |
 | Phase 2 (FPU, unoptimised) | `d1c41bd` | 100.0 | **10,428.8** | 9,747 | 6 | 3 | 10,626.2 | +1.008 | +0.010 | +4.467 | 111.21 | **PASS timing / FAIL area gate** |
 | Phase 2+3a (FPU opt, TGPR) | `f0fb76f` | 100.0 | **9,364.5** | 11,428 | 6 | 3 | 9,562.2 | +0.712 | +0.003 | +4.468 | 107.67 | **PASS timing / FAIL area gate** |
+| Phase 3 (MMU + GPR BRAM) | `1523313` | 100.0 | **8,801.9** | 9,945 | 17 | 3 | 9,006.6 | +0.232 | +0.000 | +4.467 | 102.38 | **PASS timing / FAIL area gate** |
 
 ## Phase 2 (FPU, unoptimised) per-entity breakdown
 
@@ -34,6 +35,21 @@ Moving `u_fpr` to 3 registered-read M20K `ppc603e_sdpram` banks and sharing the 
 - `u_cpu` self: **1,671.0 ALMs** (down from 1,910.2 ALMs).
 - `u_lsu`: **1,210.2 ALMs** (awaiting shared 64-bit byte-rotator rewrite).
 - `u_rf`: **1,775.0 ALMs** (up from 569.7 ALMs, **0 M20K**, 3,510 regs) — widening GPR to 64 entries for TGPR caused all 3 banks to fall back to FFs. Fixing `u_rf` to explicit `ppc603e_sdpram #(32, 64)` recovers ~1,700 ALMs.
+
+## Phase 3 (MMU + GPR BRAM) per-entity breakdown
+
+Moving `u_rf` to 3 registered-read M20K `ppc603e_sdpram #(32, 64)` banks cut `u_rf` by
+1,737 ALMs while closing 100 MHz (`102.38 MHz` min restricted Fmax, 17 M20K, 3 DSP),
+but `u_cpu` landed at **8,801.9 ALMs** (over the 8,300-ALM Phase 3 checkpoint gate):
+
+- `u_rf`: **37.6 ALMs** (down from 1,775.0 ALMs; 3 M20K, 109 regs).
+- `u_fpr`: **0.0 ALMs** (6 M20K, 79 regs).
+- `u_dtlb` + `u_itlb` + `u_ibat`: **113.4 + 145.7 + 65.1 = 324.2 ALMs** (8 M20K).
+- `u_fpu`: **3,138.7 ALMs** (`2,893.2` self, 5,105 ALUTs, 3,050 regs; `u_mul` 147.0, `u_div` 88.5, `u_rsqrte` 10.0).
+- `u_cpu` self: **2,181.4 ALMs** (3,184 ALUTs, 2,860 regs — up from 1,671.0 ALMs).
+- `u_lsu`: **1,328.2 ALMs** (`1,294.4` self, 2,224 ALUTs, 869 regs — 5 separate 64-bit shifters).
+- `u_spr`: **757.6 ALMs** (680 ALUTs, 2,304 regs).
+- `u_rot` 386.8, `u_alu` 243.5, `u_muldiv` 209.1, `u_decode` 189.7, `u_except` 5.2 ALMs.
 
 ## Baseline vs Yosys estimate
 
