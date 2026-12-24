@@ -109,6 +109,7 @@ module ppc603e
     logic [31:0] id_ex_ra_val;
     logic [31:0] id_ex_rb_val;
     logic [31:0] id_ex_rs_val;
+    logic        ex_hold_valid;
     logic [31:0] fpscr;
 
     // EX/MEM and MEM/WB commit/forwarding bundles
@@ -335,10 +336,13 @@ module ppc603e
         .fp_trap   (fpu_fp_trap)
     );
 
-    // Multiplex rs_addr with LSU read port when LSU is busy (serialised, so ID is stalled).
+    // Multiplex rs_addr with LSU read port when LSU starts or is busy (serialised, so ID is stalled).
+    logic rf_re_ab, rf_re_s;
+    assign rf_re_ab   = !ex_redirect && !ex_stall && if_id_valid && !id_stall;
+    assign rf_re_s    = lsu_start || lsu_busy || rf_re_ab;
     assign rf_ra_addr = id_dec.ra;
     assign rf_rb_addr = id_dec.rb;
-    assign rf_rs_addr = lsu_busy ? lsu_rf_raddr : id_dec.rs;
+    assign rf_rs_addr = (lsu_start || lsu_busy) ? lsu_rf_raddr : id_dec.rs;
 
     // Single write port: LSU writes directly while serialised/stalled; else WB writes rd (or ra).
     // Note: if WB has both wr_rd and wr_ra (never happens for LSU here because LSU writes rd directly),
@@ -370,6 +374,8 @@ module ppc603e
     ppc603e_regfile u_rf (
         .clk     (clk),
         .tgpr    (msr[MSR_TGPR]),
+        .re_ab   (rf_re_ab),
+        .re_s    (rf_re_s),
         .ra_addr (rf_ra_addr),
         .rb_addr (rf_rb_addr),
         .rs_addr (rf_rs_addr),
@@ -401,9 +407,9 @@ module ppc603e
     logic [31:0] ex_op_a, ex_op_b;
     logic [31:0] cr_fwd, xer_fwd, lr_fwd, ctr_fwd;
 
-    assign ex_ra_fwd = fwd_gpr(id_ex_dec.ra, id_ex_ra_val, ex_mem, mem_wb);
-    assign ex_rb_fwd = fwd_gpr(id_ex_dec.rb, id_ex_rb_val, ex_mem, mem_wb);
-    assign ex_rs_fwd = fwd_gpr(id_ex_dec.rs, id_ex_rs_val, ex_mem, mem_wb);
+    assign ex_ra_fwd = fwd_gpr(id_ex_dec.ra, ex_hold_valid ? id_ex_ra_val : rf_ra_data, ex_mem, mem_wb);
+    assign ex_rb_fwd = fwd_gpr(id_ex_dec.rb, ex_hold_valid ? id_ex_rb_val : rf_rb_data, ex_mem, mem_wb);
+    assign ex_rs_fwd = fwd_gpr(id_ex_dec.rs, ex_hold_valid ? id_ex_rs_val : rf_rs_data, ex_mem, mem_wb);
 
     always_comb begin
         if (id_ex_dec.use_rs && !id_ex_dec.use_ra)
@@ -1170,6 +1176,7 @@ module ppc603e
             id_ex_ra_val  <= 32'd0;
             id_ex_rb_val  <= 32'd0;
             id_ex_rs_val  <= 32'd0;
+            ex_hold_valid <= 1'b0;
             fpscr         <= 32'd0;
             ex_mem        <= '0;
             mem_wb        <= '0;
@@ -1248,9 +1255,11 @@ module ppc603e
 
             // ID -> EX.
             if (ex_redirect) begin
-                id_ex_valid <= 1'b0;
-                id_ex_fault <= 1'b0;
+                id_ex_valid   <= 1'b0;
+                id_ex_fault   <= 1'b0;
+                ex_hold_valid <= 1'b0;
             end else if (!ex_stall) begin
+                ex_hold_valid <= 1'b0;
                 if (if_id_valid && !id_stall) begin
                     id_ex_valid      <= 1'b1;
                     id_ex_pc         <= if_id_pc;
@@ -1267,19 +1276,17 @@ module ppc603e
                     end else begin
                         id_ex_dec <= id_dec;
                     end
-                    id_ex_ra_val <= rf_ra_data;
-                    id_ex_rb_val <= rf_rb_data;
-                    id_ex_rs_val <= rf_rs_data;
                 end else begin
                     id_ex_valid <= 1'b0;
                     id_ex_fault <= 1'b0;
                 end
-            end else begin
+            end else if (id_ex_valid) begin
                 // Refresh operand registers while EX waits (e.g. LSU drain) so values
                 // retiring out of ex_mem/mem_wb are not lost.
-                id_ex_ra_val <= ex_ra_fwd;
-                id_ex_rb_val <= ex_rb_fwd;
-                id_ex_rs_val <= ex_rs_fwd;
+                ex_hold_valid <= 1'b1;
+                id_ex_ra_val  <= ex_ra_fwd;
+                id_ex_rb_val  <= ex_rb_fwd;
+                id_ex_rs_val  <= ex_rs_fwd;
             end
 
             if (imtlb_inv)

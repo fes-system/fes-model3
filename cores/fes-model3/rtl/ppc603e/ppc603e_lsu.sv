@@ -49,7 +49,7 @@ module ppc603e_lsu
     input  logic [31:0] store_val,  // single-word store data
     input  logic [63:0] fp_store_val, // FP store data (from FPR)
 
-    // GPR read port for stmw/stsw* (combinational read from core)
+    // GPR read port for stmw/stsw* (registered read from core; drive next index)
     output logic [4:0]  rf_raddr,
     input  logic [31:0] rf_rdata,
 
@@ -225,7 +225,14 @@ module ppc603e_lsu
         d_addr   = cur_pa[31:3];
         d_be     = 8'd0;
         d_wdata  = 64'd0;
-        rf_raddr = cur_reg;
+        if (state == ST_IDLE && start)
+            rf_raddr = rd_start;
+        else if (state == ST_MULT && d_ack)
+            rf_raddr = cur_reg + 5'd1;
+        else if (state == ST_STR_WR && d_ack && byte_idx[1:0] == 2'b11)
+            rf_raddr = cur_reg + 5'd1;
+        else
+            rf_raddr = cur_reg;
 
         unique case (state)
             ST_REQ: begin
