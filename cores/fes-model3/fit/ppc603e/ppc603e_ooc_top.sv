@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Out-of-context Quartus wrapper for the standalone PowerPC 603e core.
+// Registers every core input and output once so TimeQuest measures internal
+// register-to-register paths cleanly. All ports except clk are virtual pins.
+
+module ppc603e_ooc_top
+    import ppc603e_pkg::*;
+(
+    input  logic        clk,
+    input  logic        rst,
+    input  logic        int_n,
+    input  logic        tb_tick,
+
+    output logic        i_req,
+    output logic [31:2] i_addr,
+    input  logic        i_ack,
+    input  logic [31:0] i_rdata,
+
+    output logic        d_req,
+    output logic        d_we,
+    output logic [31:3] d_addr,
+    output logic [7:0]  d_be,
+    output logic [63:0] d_wdata,
+    input  logic        d_ack,
+    input  logic [63:0] d_rdata,
+
+    output logic        dbg_retire,
+    output logic [31:0] dbg_pc,
+    output logic [31:0] dbg_inst
+);
+
+    logic        rst_q, int_n_q, tb_tick_q;
+    logic        i_ack_q, d_ack_q;
+    logic [31:0] i_rdata_q;
+    logic [63:0] d_rdata_q;
+
+    logic        i_req_w, d_req_w, d_we_w, dbg_retire_w;
+    logic [31:2] i_addr_w;
+    logic [31:3] d_addr_w;
+    logic [7:0]  d_be_w;
+    logic [63:0] d_wdata_w;
+    logic [31:0] dbg_pc_w, dbg_inst_w;
+
+    always_ff @(posedge clk) begin
+        rst_q      <= rst;
+        int_n_q    <= int_n;
+        tb_tick_q  <= tb_tick;
+        i_ack_q    <= i_ack;
+        i_rdata_q  <= i_rdata;
+        d_ack_q    <= d_ack;
+        d_rdata_q  <= d_rdata;
+
+        i_req      <= i_req_w;
+        i_addr     <= i_addr_w;
+        d_req      <= d_req_w;
+        d_we       <= d_we_w;
+        d_addr     <= d_addr_w;
+        d_be       <= d_be_w;
+        d_wdata    <= d_wdata_w;
+        dbg_retire <= dbg_retire_w;
+        dbg_pc     <= dbg_pc_w;
+        dbg_inst   <= dbg_inst_w;
+    end
+
+    ppc603e u_cpu (
+        .clk        (clk),
+        .rst        (rst_q),
+        .int_n      (int_n_q),
+        .tb_tick    (tb_tick_q),
+        .i_req      (i_req_w),
+        .i_addr     (i_addr_w),
+        .i_ack      (i_ack_q),
+        .i_rdata    (i_rdata_q),
+        .d_req      (d_req_w),
+        .d_we       (d_we_w),
+        .d_addr     (d_addr_w),
+        .d_be       (d_be_w),
+        .d_wdata    (d_wdata_w),
+        .d_ack      (d_ack_q),
+        .d_rdata    (d_rdata_q),
+        .dbg_retire (dbg_retire_w),
+        .dbg_pc     (dbg_pc_w),
+        .dbg_inst   (dbg_inst_w)
+    );
+
+endmodule
