@@ -216,10 +216,38 @@ module ppc603e_lsu
                           !(cur_is_store ? !pte_can_write(cur_key, dtlb_pp) : !pte_can_read(cur_key, dtlb_pp)) &&
                           !(cur_is_store && !dtlb_c);
 
-    // Compute bus signals from current state.
-    int lsu_bi;
+    // Shared 64-bit byte-shifter signals for ST_REQ load/store alignment.
+    logic [3:0]  sent_bytes;
+    logic [2:0]  keep_bytes;
+    logic [63:0] st_packed;
+    logic [7:0]  st_mask;
+    logic [63:0] ld_beat1, ld_merged, ld_word, ld_fp_single;
+    logic [31:0] ld_int_raw, ld_int_fmt;
+
+    assign sent_bytes = nbytes_single[3:0] - {1'b0, byte_off};
+    assign keep_bytes = 3'(4'd8 - sent_bytes);
+
     always_comb begin
-        lsu_bi   = 0;
+        unique case (cur_size)
+            2'd0: begin st_packed = {single_wdata_raw[7:0],  56'd0}; st_mask = 8'h80; end
+            2'd1: begin st_packed = {single_wdata_raw[15:0], 48'd0}; st_mask = 8'hC0; end
+            2'd2: begin st_packed = {single_wdata_raw,       32'd0}; st_mask = 8'hF0; end
+            default: begin st_packed = cur_fp_wdata;                 st_mask = 8'hFF; end
+        endcase
+    end
+
+    assign ld_beat1     = d_rdata << {cur_ea[2:0], 3'b000};
+    assign ld_merged    = (fp_accum & (64'hFFFF_FFFF_FFFF_FFFF << {keep_bytes, 3'b000})) |
+                          (d_rdata >> {sent_bytes[2:0], 3'b000});
+    assign ld_word      = split_second ? ld_merged : ld_beat1;
+    assign ld_fp_single = fp_single_to_double_load(ld_word[63:32]);
+    assign ld_int_raw   = (cur_size == 2'd0) ? {24'd0, ld_word[63:56]} :
+                          (cur_size == 2'd1) ? {16'd0, ld_word[63:48]} :
+                                               ld_word[63:32];
+    assign ld_int_fmt   = format_load(ld_int_raw, cur_size, cur_sign, cur_rev);
+
+    // Compute bus signals from current state.
+    always_comb begin
         d_req    = 1'b0;
         d_we     = 1'b0;
         d_addr   = cur_pa[31:3];
@@ -240,51 +268,12 @@ module ppc603e_lsu
                 d_we   = (cur_op == LSU_STORE) || (cur_op == LSU_STWCX) ||
                          (cur_op == LSU_FSTORE) || (cur_op == LSU_STFIWX);
                 d_addr = cur_pa[31:3];
-                if (cur_size == 2'd3) begin
-                    // Byte-granular 8-byte FP double load/store (splits across 8B boundary).
-                    if (!split_second) begin
-                        for (int i = 0; i < 8; i++) begin
-                            if (i >= int'(cur_ea[2:0])) begin
-                                lsu_bi = i - int'(cur_ea[2:0]);
-                                d_be[7 - i] = 1'b1;
-                                d_wdata[63 - 8*i -: 8] = cur_fp_wdata[8*(7 - lsu_bi) +: 8];
-                            end
-                        end
-                    end else begin
-                        for (int i = 0; i < 8; i++) begin
-                            if (i < int'(byte_off)) begin
-                                lsu_bi = (8 - int'(byte_off)) + i;
-                                d_be[7 - i] = 1'b1;
-                                d_wdata[63 - 8*i -: 8] = cur_fp_wdata[8*(7 - lsu_bi) +: 8];
-                            end
-                        end
-                    end
-                end else if (!split_second) begin
-                    // First beat: bytes from cur_ea[2:0] up to min(nbytes_single, 8 - cur_ea[2:0]).
-                    for (int i = 0; i < 8; i++) begin
-                        if (i >= int'(cur_ea[2:0]) && i < int'(cur_ea[2:0]) + int'(nbytes_single)) begin
-                            lsu_bi = i - int'(cur_ea[2:0]);
-                            d_be[7 - i] = 1'b1;
-                            if (cur_size == 2'd0)
-                                d_wdata[63 - 8*i -: 8] = single_wdata_raw[7:0];
-                            else if (cur_size == 2'd1)
-                                d_wdata[63 - 8*i -: 8] = single_wdata_raw[8*(1 - lsu_bi) +: 8];
-                            else
-                                d_wdata[63 - 8*i -: 8] = single_wdata_raw[8*(3 - lsu_bi) +: 8];
-                        end
-                    end
+                if (!split_second) begin
+                    d_be    = st_mask >> cur_ea[2:0];
+                    d_wdata = st_packed >> {cur_ea[2:0], 3'b000};
                 end else begin
-                    // Second beat at next 8-byte aligned address (cur_ea already advanced to 8B boundary).
-                    for (int i = 0; i < 8; i++) begin
-                        if (i < int'(byte_off)) begin
-                            lsu_bi = (int'(nbytes_single) - int'(byte_off)) + i;
-                            d_be[7 - i] = 1'b1;
-                            if (cur_size == 2'd1)
-                                d_wdata[63 - 8*i -: 8] = single_wdata_raw[8*(1 - lsu_bi) +: 8];
-                            else
-                                d_wdata[63 - 8*i -: 8] = single_wdata_raw[8*(3 - lsu_bi) +: 8];
-                        end
-                    end
+                    d_be    = 8'hFF << 3'(4'd8 - {1'b0, byte_off});
+                    d_wdata = st_packed << {sent_bytes[2:0], 3'b000};
                 end
             end
 
@@ -652,104 +641,40 @@ module ppc603e_lsu
 
                 ST_REQ: begin
                     if (d_ack) begin
-                        logic [31:0] next_acc;
-                        next_acc = accum;
                         if (!split_second) begin
-                            if (cur_op == LSU_FLOAD && cur_size == 2'd3) begin
-                                if (cur_ea[2:0] == 3'b000) begin
+                            if (nbytes_single <= {28'd0, first_fit}) begin
+                                // Fits in one 64-bit beat.
+                                if (cur_op == LSU_FLOAD) begin
                                     fp_rf_we    <= 1'b1;
                                     fp_rf_waddr <= cur_reg;
-                                    fp_rf_wdata <= d_rdata;
-                                    done        <= 1'b1;
-                                    state       <= ST_IDLE;
+                                    fp_rf_wdata <= (cur_size == 2'd3) ? ld_word : ld_fp_single;
+                                end else if (cur_op == LSU_LOAD || cur_op == LSU_LWARX) begin
+                                    rf_we    <= 1'b1;
+                                    rf_waddr <= cur_reg;
+                                    rf_wdata <= ld_int_fmt;
                                 end else begin
-                                    logic [63:0] fp_next;
-                                    fp_next = 64'd0;
-                                    for (int i = 0; i < 8; i++) begin
-                                        if (i < int'(first_fit))
-                                            fp_next[8*(7 - i) +: 8] = get_byte_be(d_rdata, cur_ea[2:0] + 3'(i));
-                                    end
-                                    fp_accum     <= fp_next;
-                                    byte_off     <= 3'(4'd8 - first_fit);
-                                    cur_ea       <= {cur_ea[31:3] + 29'd1, 3'b000};
-                                    cur_pa       <= {cur_pa[31:3] + 29'd1, 3'b000};
-                                    split_second <= 1'b1;
-                                end
-                            end else if (cur_op == LSU_LOAD || cur_op == LSU_LWARX ||
-                                         (cur_op == LSU_FLOAD && cur_size == 2'd2)) begin
-                                if (nbytes_single <= {28'd0, first_fit}) begin
-                                    // Fits in one 64-bit beat.
-                                    for (int i = 0; i < 4; i++) begin
-                                        if (i < int'(nbytes_single))
-                                            next_acc[8*(int'(nbytes_single) - 1 - i) +: 8] = get_byte_be(d_rdata, cur_ea[2:0] + 3'(i));
-                                    end
-                                    if (cur_op == LSU_FLOAD) begin
-                                        fp_rf_we    <= 1'b1;
-                                        fp_rf_waddr <= cur_reg;
-                                        fp_rf_wdata <= fp_single_to_double_load(next_acc);
-                                    end else begin
-                                        rf_we    <= 1'b1;
-                                        rf_waddr <= cur_reg;
-                                        rf_wdata <= format_load(next_acc, cur_size, cur_sign, cur_rev);
-                                    end
-                                    done     <= 1'b1;
-                                    state    <= ST_IDLE;
-                                end else begin
-                                    // Crosses 8-byte boundary: collect first half.
-                                    for (int i = 0; i < 4; i++) begin
-                                        if (i < int'(first_fit))
-                                            next_acc[8*(int'(nbytes_single) - 1 - i) +: 8] = get_byte_be(d_rdata, cur_ea[2:0] + 3'(i));
-                                    end
-                                    accum        <= next_acc;
-                                    byte_off     <= 3'(int'(nbytes_single) - int'(first_fit));
-                                    cur_ea       <= {cur_ea[31:3] + 29'd1, 3'b000};
-                                    cur_pa       <= {cur_pa[31:3] + 29'd1, 3'b000};
-                                    split_second <= 1'b1;
-                                end
-                            end else begin
-                                // Store / stwcx.
-                                if (nbytes_single <= {28'd0, first_fit}) begin
                                     stwcx_ok <= (cur_op == LSU_STWCX);
-                                    done     <= 1'b1;
-                                    state    <= ST_IDLE;
-                                end else begin
-                                    byte_off     <= 3'(int'(nbytes_single) - int'(first_fit));
-                                    cur_ea       <= {cur_ea[31:3] + 29'd1, 3'b000};
-                                    cur_pa       <= {cur_pa[31:3] + 29'd1, 3'b000};
-                                    split_second <= 1'b1;
                                 end
+                                done  <= 1'b1;
+                                state <= ST_IDLE;
+                            end else begin
+                                // Crosses 8-byte boundary: save left-aligned first beat.
+                                fp_accum     <= ld_beat1;
+                                byte_off     <= 3'(int'(nbytes_single) - int'(first_fit));
+                                cur_ea       <= {cur_ea[31:3] + 29'd1, 3'b000};
+                                cur_pa       <= {cur_pa[31:3] + 29'd1, 3'b000};
+                                split_second <= 1'b1;
                             end
                         end else begin
                             // Second beat completes the misaligned access.
-                            if (cur_op == LSU_FLOAD && cur_size == 2'd3) begin
-                                logic [63:0] fp_next;
-                                fp_next = fp_accum;
-                                for (int i = 0; i < 8; i++) begin
-                                    if (i < int'(byte_off))
-                                        fp_next[8*(int'(byte_off) - 1 - i) +: 8] = get_byte_be(d_rdata, 3'(i));
-                                end
+                            if (cur_op == LSU_FLOAD) begin
                                 fp_rf_we    <= 1'b1;
                                 fp_rf_waddr <= cur_reg;
-                                fp_rf_wdata <= fp_next;
-                            end else if (cur_op == LSU_FLOAD && cur_size == 2'd2) begin
-                                for (int i = 0; i < 4; i++) begin
-                                    if (i < int'(byte_off))
-                                        next_acc[8*(int'(byte_off) - 1 - i) +: 8] = get_byte_be(d_rdata, 3'(i));
-                                end
-                                fp_rf_we    <= 1'b1;
-                                fp_rf_waddr <= cur_reg;
-                                fp_rf_wdata <= fp_single_to_double_load(next_acc);
+                                fp_rf_wdata <= (cur_size == 2'd3) ? ld_word : ld_fp_single;
                             end else if (cur_op == LSU_LOAD) begin
-                                logic [31:0] got;
-                                got = 32'd0;
-                                for (int i = 0; i < 4; i++) begin
-                                    if (i < int'(byte_off))
-                                        next_acc[8*(int'(byte_off) - 1 - i) +: 8] = get_byte_be(d_rdata, 3'(i));
-                                end
-                                got      = format_load(next_acc, cur_size, cur_sign, cur_rev);
                                 rf_we    <= 1'b1;
                                 rf_waddr <= cur_reg;
-                                rf_wdata <= got;
+                                rf_wdata <= ld_int_fmt;
                             end
                             done         <= 1'b1;
                             split_second <= 1'b0;
