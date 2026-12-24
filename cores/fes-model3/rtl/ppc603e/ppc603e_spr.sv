@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// PowerPC 603e SPR bank, timebase, decrementer, MSR, BAT/SR storage.
+
+module ppc603e_spr
+    import ppc603e_pkg::*;
+#(
+    parameter logic [31:0] PVR_VAL = DEFAULT_PVR
+) (
+    input  logic        clk,
+    input  logic        rst,
+    input  logic        tb_tick,
+
+    // Read interface
+    input  logic [9:0]  r_addr,
+    output logic [31:0] r_data,
+    output logic [31:0] tb_rdata,
+    input  logic [3:0]  sr_raddr,
+    output logic [31:0] sr_rdata,
+
+    // Direct state outputs
+    output logic [31:0] msr_o,
+    output logic [31:0] cr_o,
+    output logic [31:0] xer_o,
+    output logic [31:0] lr_o,
+    output logic [31:0] ctr_o,
+    output logic [31:0] srr0_o,
+    output logic [31:0] srr1_o,
+    output logic        dec_pending_o,
+
+    // Commit writes
+    input  logic        spr_we,
+    input  logic [9:0]  spr_waddr,
+    input  logic [31:0] spr_wdata,
+
+    input  logic        msr_we,
+    input  logic [31:0] msr_wdata,
+
+    input  logic        cr_we,
+    input  logic [31:0] cr_wdata,
+
+    input  logic        xer_we,
+    input  logic [31:0] xer_wdata,
+
+    input  logic        lr_we,
+    input  logic [31:0] lr_wdata,
+
+    input  logic        ctr_we,
+    input  logic [31:0] ctr_wdata,
+
+    input  logic        sr_we,
+    input  logic [3:0]  sr_waddr,
+    input  logic [31:0] sr_wdata,
+
+    // Exception entry update
+    input  logic        exc_take,
+    input  logic [31:0] exc_srr0,
+    input  logic [31:0] exc_srr1,
+    input  logic [31:0] exc_msr,
+    input  logic        exc_set_dar_dsisr,
+    input  logic [31:0] exc_dar,
+    input  logic [31:0] exc_dsisr,
+    input  logic        dec_ack
+);
+
+    logic [31:0] msr, cr, xer, lr, ctr;
+    logic [31:0] dsisr, dar, dec_reg, sdr1, srr0, srr1;
+    logic        dec_pend;
+    logic [31:0] sprg [0:3];
+    logic [31:0] tbl, tbu;
+    logic [31:0] ibat_u [0:3], ibat_l [0:3];
+    logic [31:0] dbat_u [0:3], dbat_l [0:3];
+    logic [31:0] hid0, hid1;
+    logic [31:0] sr [0:15];
+
+    assign msr_o         = msr;
+    assign cr_o          = cr;
+    assign xer_o         = xer;
+    assign lr_o          = lr;
+    assign ctr_o         = ctr;
+    assign srr0_o        = srr0;
+    assign srr1_o        = srr1;
+    // MPC603EUM: decrementer exception is requested on 0->1 transition of DEC[0] (MSB).
+    assign dec_pending_o = dec_pend;
+
+    assign tb_rdata = (r_addr == SPR_TBU_R) ? tbu : tbl;
+    assign sr_rdata = sr[sr_raddr];
+
+    always_comb begin
+        r_data = 32'd0;
+        unique case (r_addr)
+            SPR_XER:    r_data = xer;
+            SPR_LR:     r_data = lr;
+            SPR_CTR:    r_data = ctr;
+            SPR_DSISR:  r_data = dsisr;
+            SPR_DAR:    r_data = dar;
+            SPR_DEC:    r_data = dec_reg;
+            SPR_SDR1:   r_data = sdr1;
+            SPR_SRR0:   r_data = srr0;
+            SPR_SRR1:   r_data = srr1;
+            SPR_SPRG0:  r_data = sprg[0];
+            SPR_SPRG1:  r_data = sprg[1];
+            SPR_SPRG2:  r_data = sprg[2];
+            SPR_SPRG3:  r_data = sprg[3];
+            SPR_PVR:    r_data = PVR_VAL;
+            SPR_IBAT0U: r_data = ibat_u[0];
+            SPR_IBAT0L: r_data = ibat_l[0];
+            SPR_IBAT1U: r_data = ibat_u[1];
+            SPR_IBAT1L: r_data = ibat_l[1];
+            SPR_IBAT2U: r_data = ibat_u[2];
+            SPR_IBAT2L: r_data = ibat_l[2];
+            SPR_IBAT3U: r_data = ibat_u[3];
+            SPR_IBAT3L: r_data = ibat_l[3];
+            SPR_DBAT0U: r_data = dbat_u[0];
+            SPR_DBAT0L: r_data = dbat_l[0];
+            SPR_DBAT1U: r_data = dbat_u[1];
+            SPR_DBAT1L: r_data = dbat_l[1];
+            SPR_DBAT2U: r_data = dbat_u[2];
+            SPR_DBAT2L: r_data = dbat_l[2];
+            SPR_DBAT3U: r_data = dbat_u[3];
+            SPR_DBAT3L: r_data = dbat_l[3];
+            SPR_HID0:   r_data = hid0;
+            SPR_HID1:   r_data = hid1;
+            default:    r_data = 32'd0;
+        endcase
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            msr     <= MSR_RESET;
+            cr      <= 32'd0;
+            xer     <= 32'd0;
+            lr      <= 32'd0;
+            ctr     <= 32'd0;
+            dsisr    <= 32'd0;
+            dar      <= 32'd0;
+            dec_reg  <= 32'h7FFF_FFFF; // undefined at reset per MPC603EUM; avoid immediate wrap
+            dec_pend <= 1'b0;
+            sdr1    <= 32'd0;
+            srr0    <= 32'd0;
+            srr1    <= 32'd0;
+            tbl     <= 32'd0;
+            tbu     <= 32'd0;
+            hid0    <= 32'd0;
+            hid1    <= 32'd0;
+            for (int i = 0; i < 4; i++) begin
+                sprg[i]   <= 32'd0;
+                ibat_u[i] <= 32'd0;
+                ibat_l[i] <= 32'd0;
+                dbat_u[i] <= 32'd0;
+                dbat_l[i] <= 32'd0;
+            end
+            for (int i = 0; i < 16; i++)
+                sr[i] <= 32'd0;
+        end else begin
+            // Timebase & decrementer advance on tb_tick (writes below take priority).
+            if (dec_ack) dec_pend <= 1'b0;
+            if (tb_tick) begin
+                logic [31:0] dec_next;
+                dec_next = dec_reg - 32'd1;
+                dec_reg <= dec_next;
+                if (!dec_reg[31] && dec_next[31])
+                    dec_pend <= 1'b1;
+                if (tbl == 32'hFFFF_FFFF) begin
+                    tbl <= 32'd0;
+                    tbu <= tbu + 32'd1;
+                end else begin
+                    tbl <= tbl + 32'd1;
+                end
+            end
+
+            if (cr_we)  cr  <= cr_wdata;
+            if (xer_we) xer <= xer_wdata;
+            if (lr_we)  lr  <= lr_wdata;
+            if (ctr_we) ctr <= ctr_wdata;
+            if (msr_we) msr <= (msr_wdata & MSR_WRITE_MASK);
+            if (sr_we)  sr[sr_waddr] <= sr_wdata;
+
+            if (spr_we) begin
+                unique case (spr_waddr)
+                    SPR_XER:    xer       <= spr_wdata & 32'hE000_007F;
+                    SPR_LR:     lr        <= spr_wdata;
+                    SPR_CTR:    ctr       <= spr_wdata;
+                    SPR_DSISR:  dsisr     <= spr_wdata;
+                    SPR_DAR:    dar       <= spr_wdata;
+                    SPR_DEC:    dec_reg   <= spr_wdata;
+                    SPR_SDR1:   sdr1      <= spr_wdata;
+                    SPR_SRR0:   srr0      <= spr_wdata;
+                    SPR_SRR1:   srr1      <= spr_wdata;
+                    SPR_SPRG0:  sprg[0]   <= spr_wdata;
+                    SPR_SPRG1:  sprg[1]   <= spr_wdata;
+                    SPR_SPRG2:  sprg[2]   <= spr_wdata;
+                    SPR_SPRG3:  sprg[3]   <= spr_wdata;
+                    SPR_TBL_W:  tbl       <= spr_wdata;
+                    SPR_TBU_W:  tbu       <= spr_wdata;
+                    SPR_IBAT0U: ibat_u[0] <= spr_wdata;
+                    SPR_IBAT0L: ibat_l[0] <= spr_wdata;
+                    SPR_IBAT1U: ibat_u[1] <= spr_wdata;
+                    SPR_IBAT1L: ibat_l[1] <= spr_wdata;
+                    SPR_IBAT2U: ibat_u[2] <= spr_wdata;
+                    SPR_IBAT2L: ibat_l[2] <= spr_wdata;
+                    SPR_IBAT3U: ibat_u[3] <= spr_wdata;
+                    SPR_IBAT3L: ibat_l[3] <= spr_wdata;
+                    SPR_DBAT0U: dbat_u[0] <= spr_wdata;
+                    SPR_DBAT0L: dbat_l[0] <= spr_wdata;
+                    SPR_DBAT1U: dbat_u[1] <= spr_wdata;
+                    SPR_DBAT1L: dbat_l[1] <= spr_wdata;
+                    SPR_DBAT2U: dbat_u[2] <= spr_wdata;
+                    SPR_DBAT2L: dbat_l[2] <= spr_wdata;
+                    SPR_DBAT3U: dbat_u[3] <= spr_wdata;
+                    SPR_DBAT3L: dbat_l[3] <= spr_wdata;
+                    SPR_HID0:   hid0      <= spr_wdata;
+                    SPR_HID1:   hid1      <= spr_wdata;
+                    default: ;
+                endcase
+            end
+
+            if (exc_take) begin
+                srr0 <= exc_srr0;
+                srr1 <= exc_srr1;
+                msr  <= exc_msr;
+                if (exc_set_dar_dsisr) begin
+                    dar   <= exc_dar;
+                    dsisr <= exc_dsisr;
+                end
+            end
+        end
+    end
+
+endmodule
