@@ -10,6 +10,17 @@ Gates: `u_cpu` ≤ **9,000 ALMs**; all published corners pass at **66.67 MHz** (
 | Phase | Head SHA | Clock (MHz) | `u_cpu` ALMs | `u_cpu` Regs | `u_cpu` M20K | `u_cpu` DSP | Top ALMs | Worst Setup (ns) | Worst Hold (ns) | Worst Pulse (ns) | Min Rest. Fmax (MHz) | Status |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | Baseline (int only) | `10f27a1` | 100.0 | **4,322.5** | 4,722 | 2 | 2 | 4,521.0 | +1.448 | +0.002 | +4.468 | 116.93 | **PASS** |
+| Phase 2 (FPU, unoptimised) | `d1c41bd` | 100.0 | **10,428.8** | 9,747 | 6 | 3 | 10,626.2 | +1.008 | +0.010 | +4.467 | 111.21 | **PASS timing / FAIL area gate** |
+
+## Phase 2 (FPU, unoptimised) per-entity breakdown
+
+Timing closed cleanly at 100 MHz (`111.21 MHz` min restricted Fmax, 3 DSP, 6 M20K),
+but `u_cpu` exceeded the 9,000-ALM budget (`10,428.8` ALMs, +6,106.3 ALMs over baseline):
+
+- `u_fpu`: 4,108.6 ALMs total (`3,859.2` self, `150.4` `u_mul`, `88.0` `u_div`, `11.0` `u_rsqrte`) — duplicated 112-bit/52-bit shifters, dual subtractors, and 8 `apply_fpscr`/FPRF instantiations.
+- `u_fpr`: 1,036.7 ALMs, 2,198 regs — `bank_a` and `bank_b` inferred 2 M20Ks each, while `bank_c` fell back to FFs (combinational read + bypass).
+- `u_lsu`: 1,187.5 ALMs (up from 568.2 ALMs) — per-size byte-assembly loops for FP 8-byte splits.
+- `u_cpu` self: 1,910.2 ALMs (up from 1,562.5 ALMs) — includes 192 bits of `id_ex_fr*_val` registers.
 
 ## Baseline vs Yosys estimate
 
