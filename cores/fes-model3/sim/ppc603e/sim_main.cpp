@@ -115,6 +115,7 @@ int main(int argc, char **argv) {
     uint64_t max_cycles = 20000000ULL;
     uint32_t expect_val = 0x600DCAFEu;
     bool has_expect = false;
+    bool expect_checkstop = false;
 
     for (int i = 3; i < argc; i++) {
         std::string a = argv[i];
@@ -127,6 +128,8 @@ int main(int argc, char **argv) {
         else if (a == "--expect" && i + 1 < argc) {
             expect_val = uint32_t(std::stoul(argv[++i], nullptr, 0));
             has_expect = true;
+        } else if (a == "--expect-checkstop") {
+            expect_checkstop = true;
         } else if (out_path.empty()) out_path = a;
     }
 
@@ -179,6 +182,9 @@ int main(int argc, char **argv) {
     Vppc603e dut;
     dut.rst = 1;
     dut.int_n = 1;
+    dut.smi_n = 1;
+    dut.mcp_n = 1;
+    dut.sreset_n = 1;
     dut.tb_tick = 0;
     dut.i_ack = 0;
     dut.i_rdata = 0;
@@ -193,6 +199,10 @@ int main(int argc, char **argv) {
     bool i_armed = false, d_armed = false;
     bool done = false;
     bool ext_irq_line = false;
+    bool smi_irq_line = false;
+    int  mcp_pulse = 0;
+    int  sreset_pulse = 0;
+    bool hit_checkstop = false;
     uint32_t tb_div = 0;
     uint64_t retired = 0;
     uint32_t mb_val = 0, mb_detail = 0;
@@ -212,6 +222,11 @@ int main(int argc, char **argv) {
             ext_irq_line = true;
         }
         dut.int_n = ext_irq_line ? 0 : 1;
+        dut.smi_n = smi_irq_line ? 0 : 1;
+        if (mcp_pulse > 0) { dut.mcp_n = 0; mcp_pulse--; }
+        else { dut.mcp_n = 1; }
+        if (sreset_pulse > 0) { dut.sreset_n = 0; sreset_pulse--; }
+        else { dut.sreset_n = 1; }
 
         // Instruction bus handshake (hold request until ack)
         dut.i_ack = 0;
@@ -255,6 +270,10 @@ int main(int argc, char **argv) {
                             uint32_t cmd = uint32_t(wdata & 0xFFFFFFFFu);
                             if (cmd == 0) ext_irq_line = false;
                             else if (cmd == 1) ext_irq_line = true;
+                            else if (cmd == 2) smi_irq_line = false;
+                            else if (cmd == 3) smi_irq_line = true;
+                            else if (cmd == 4) mcp_pulse = 2;
+                            else if (cmd == 5) sreset_pulse = 2;
                             mb_detail = cmd;
                         }
                     } else if (addr == MAILBOX + 8) {
@@ -273,6 +292,10 @@ int main(int argc, char **argv) {
         }
 
         tick(&dut);
+        if (dut.checkstop) {
+            hit_checkstop = true;
+            done = true;
+        }
         if (dut.dbg_retire) {
             if (retired < opt_trace) {
                 std::printf("  [%4llu] pc=0x%08x inst=0x%08x\n",
@@ -304,6 +327,21 @@ int main(int argc, char **argv) {
         }
         std::cout << "ran " << ntests << " tests in " << cyc << " cycles (" << retired << " retired)\n";
         return 0;
+    }
+
+    if (expect_checkstop) {
+        if (!hit_checkstop) {
+            std::cerr << "FAIL (" << mode << "): checkstop did not assert (mb=0x"
+                      << std::hex << mb_val << " detail=0x" << mb_detail << std::dec << ")\n";
+            return 1;
+        }
+        std::cout << "PASS (" << mode << "): checkstop in " << cyc << " cycles (" << retired << " retired)\n";
+        return 0;
+    }
+
+    if (hit_checkstop) {
+        std::cerr << "FAIL (" << mode << "): unexpected checkstop at cycle " << cyc << "\n";
+        return 1;
     }
 
     if (has_expect) {

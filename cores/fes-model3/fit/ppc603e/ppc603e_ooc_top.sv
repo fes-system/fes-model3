@@ -9,7 +9,11 @@ module ppc603e_ooc_top
     input  logic        clk,
     input  logic        rst,
     input  logic        int_n,
+    input  logic        smi_n,
+    input  logic        mcp_n,
+    input  logic        sreset_n,
     input  logic        tb_tick,
+    output logic        checkstop,
 
     output logic        i_req,
     output logic [31:2] i_addr,
@@ -29,11 +33,12 @@ module ppc603e_ooc_top
     output logic [31:0] dbg_inst
 );
 
-    logic        rst_q, int_n_q, tb_tick_q;
+    logic        rst_q, int_n_q, smi_n_q, mcp_n_q, sreset_n_q, tb_tick_q;
     logic        i_ack_q, d_ack_q;
     logic [31:0] i_rdata_q;
     logic [63:0] d_rdata_q;
 
+    logic        checkstop_w;
     logic        i_req_w, d_req_w, d_we_w, dbg_retire_w;
     logic [31:2] i_addr_w;
     logic [31:3] d_addr_w;
@@ -44,12 +49,16 @@ module ppc603e_ooc_top
     always_ff @(posedge clk) begin
         rst_q      <= rst;
         int_n_q    <= int_n;
+        smi_n_q    <= smi_n;
+        mcp_n_q    <= mcp_n;
+        sreset_n_q <= sreset_n;
         tb_tick_q  <= tb_tick;
         i_ack_q    <= i_ack;
         i_rdata_q  <= i_rdata;
         d_ack_q    <= d_ack;
         d_rdata_q  <= d_rdata;
 
+        checkstop  <= checkstop_w;
         i_req      <= i_req_w;
         i_addr     <= i_addr_w;
         d_req      <= d_req_w;
@@ -66,7 +75,11 @@ module ppc603e_ooc_top
         .clk        (clk),
         .rst        (rst_q),
         .int_n      (int_n_q),
+        .smi_n      (smi_n_q),
+        .mcp_n      (mcp_n_q),
+        .sreset_n   (sreset_n_q),
         .tb_tick    (tb_tick_q),
+        .checkstop  (checkstop_w),
         .i_req      (i_req_w),
         .i_addr     (i_addr_w),
         .i_ack      (i_ack_q),

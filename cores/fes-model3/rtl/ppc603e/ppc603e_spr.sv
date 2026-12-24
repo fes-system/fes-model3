@@ -25,6 +25,10 @@ module ppc603e_spr
     output logic [31:0] ctr_o,
     output logic [31:0] srr0_o,
     output logic [31:0] srr1_o,
+    output logic [31:0] hid0_o,
+    output logic [31:0] iabr_o,
+    output logic [31:0] ear_o,
+    output logic [31:0] rpa_o,
     output logic        dec_pending_o,
 
     // Commit writes
@@ -59,6 +63,13 @@ module ppc603e_spr
     input  logic        exc_set_dar_dsisr,
     input  logic [31:0] exc_dar,
     input  logic [31:0] exc_dsisr,
+    input  logic        exc_clear_ice,
+    input  logic        exc_set_tlb_spr,
+    input  logic [31:0] exc_tlb_miss_ea,
+    input  logic [31:0] exc_tlb_cmp,
+    input  logic [31:0] exc_tlb_hash1,
+    input  logic [31:0] exc_tlb_hash2,
+    input  logic        exc_tlb_is_inst,
     input  logic        dec_ack
 );
 
@@ -70,6 +81,7 @@ module ppc603e_spr
     logic [31:0] ibat_u [0:3], ibat_l [0:3];
     logic [31:0] dbat_u [0:3], dbat_l [0:3];
     logic [31:0] hid0, hid1;
+    logic [31:0] dmiss, dcmp, hash1, hash2, imiss, icmp, rpa, iabr, ear;
     logic [31:0] sr [0:15];
 
     assign msr_o         = msr;
@@ -79,6 +91,10 @@ module ppc603e_spr
     assign ctr_o         = ctr;
     assign srr0_o        = srr0;
     assign srr1_o        = srr1;
+    assign hid0_o        = hid0;
+    assign iabr_o        = iabr;
+    assign ear_o         = ear;
+    assign rpa_o         = rpa;
     // MPC603EUM: decrementer exception is requested on 0->1 transition of DEC[0] (MSB).
     assign dec_pending_o = dec_pend;
 
@@ -118,8 +134,17 @@ module ppc603e_spr
             SPR_DBAT2L: r_data = dbat_l[2];
             SPR_DBAT3U: r_data = dbat_u[3];
             SPR_DBAT3L: r_data = dbat_l[3];
+            SPR_EAR:    r_data = ear;
+            SPR_DMISS:  r_data = dmiss;
+            SPR_DCMP:   r_data = dcmp;
+            SPR_HASH1:  r_data = hash1;
+            SPR_HASH2:  r_data = hash2;
+            SPR_IMISS:  r_data = imiss;
+            SPR_ICMP:   r_data = icmp;
+            SPR_RPA:    r_data = rpa;
             SPR_HID0:   r_data = hid0;
             SPR_HID1:   r_data = hid1;
+            SPR_IABR:   r_data = iabr;
             default:    r_data = 32'd0;
         endcase
     end
@@ -142,6 +167,15 @@ module ppc603e_spr
             tbu     <= 32'd0;
             hid0    <= 32'd0;
             hid1    <= 32'd0;
+            dmiss   <= 32'd0;
+            dcmp    <= 32'd0;
+            hash1   <= 32'd0;
+            hash2   <= 32'd0;
+            imiss   <= 32'd0;
+            icmp    <= 32'd0;
+            rpa     <= 32'd0;
+            iabr    <= 32'd0;
+            ear     <= 32'd0;
             for (int i = 0; i < 4; i++) begin
                 sprg[i]   <= 32'd0;
                 ibat_u[i] <= 32'd0;
@@ -208,8 +242,13 @@ module ppc603e_spr
                     SPR_DBAT2L: dbat_l[2] <= spr_wdata;
                     SPR_DBAT3U: dbat_u[3] <= spr_wdata;
                     SPR_DBAT3L: dbat_l[3] <= spr_wdata;
+                    SPR_EAR:    ear       <= spr_wdata;
+                    SPR_RPA:    rpa       <= spr_wdata;
                     SPR_HID0:   hid0      <= spr_wdata;
                     SPR_HID1:   hid1      <= spr_wdata;
+                    SPR_IABR:   iabr      <= spr_wdata;
+                    // DMISS/DCMP/HASH1/HASH2/IMISS/ICMP: mtspr accepted as no-op
+                    // (MPC603EUM p224 says read-only; p84 says R/W).
                     default: ;
                 endcase
             end
@@ -221,6 +260,19 @@ module ppc603e_spr
                 if (exc_set_dar_dsisr) begin
                     dar   <= exc_dar;
                     dsisr <= exc_dsisr;
+                end
+                if (exc_clear_ice)
+                    hid0[HID0_ICE] <= 1'b0;
+                if (exc_set_tlb_spr) begin
+                    hash1 <= exc_tlb_hash1;
+                    hash2 <= exc_tlb_hash2;
+                    if (exc_tlb_is_inst) begin
+                        imiss <= exc_tlb_miss_ea;
+                        icmp  <= exc_tlb_cmp;
+                    end else begin
+                        dmiss <= exc_tlb_miss_ea;
+                        dcmp  <= exc_tlb_cmp;
+                    end
                 end
             end
         end

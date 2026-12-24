@@ -47,7 +47,9 @@ module ppc603e_decode
             SPR_IBAT2U, SPR_IBAT2L, SPR_IBAT3U, SPR_IBAT3L,
             SPR_DBAT0U, SPR_DBAT0L, SPR_DBAT1U, SPR_DBAT1L,
             SPR_DBAT2U, SPR_DBAT2L, SPR_DBAT3U, SPR_DBAT3L,
-            SPR_HID0, SPR_HID1:
+            SPR_EAR, SPR_DMISS, SPR_DCMP, SPR_HASH1, SPR_HASH2,
+            SPR_IMISS, SPR_ICMP, SPR_RPA,
+            SPR_HID0, SPR_HID1, SPR_IABR:
                 is_known_mfspr = 1'b1;
             default:
                 is_known_mfspr = 1'b0;
@@ -64,7 +66,9 @@ module ppc603e_decode
             SPR_IBAT2U, SPR_IBAT2L, SPR_IBAT3U, SPR_IBAT3L,
             SPR_DBAT0U, SPR_DBAT0L, SPR_DBAT1U, SPR_DBAT1L,
             SPR_DBAT2U, SPR_DBAT2L, SPR_DBAT3U, SPR_DBAT3L,
-            SPR_HID0, SPR_HID1:
+            SPR_EAR, SPR_DMISS, SPR_DCMP, SPR_HASH1, SPR_HASH2,
+            SPR_IMISS, SPR_ICMP, SPR_RPA,
+            SPR_HID0, SPR_HID1, SPR_IABR:
                 is_known_mtspr = 1'b1;
             default:
                 is_known_mtspr = 1'b0;
@@ -484,6 +488,73 @@ module ppc603e_decode
                     10'd242: begin // mtsrin
                         if (priv_mode) begin dec.unit = UNIT_EXC; dec.dec_exc = EXC_PROG_PRV; end
                         else begin dec.unit = UNIT_SYS; dec.dec_exc = EXC_NONE; dec.sys_op = SYS_MTSRIN; dec.use_rs = 1'b1; dec.use_rb = 1'b1; dec.is_serial = 1'b1; end
+                    end
+                    10'd306: begin // tlbie rB
+                        if (priv_mode) begin
+                            dec.unit = UNIT_EXC; dec.dec_exc = EXC_PROG_PRV;
+                        end else begin
+                            dec.unit      = UNIT_SYS;
+                            dec.dec_exc   = EXC_NONE;
+                            dec.sys_op    = SYS_TLBIE;
+                            dec.use_rb    = 1'b1;
+                            dec.is_serial = 1'b1;
+                        end
+                    end
+                    10'd566: begin // tlbsync
+                        if (priv_mode) begin
+                            dec.unit = UNIT_EXC; dec.dec_exc = EXC_PROG_PRV;
+                        end else begin
+                            dec.unit      = UNIT_SYS;
+                            dec.dec_exc   = EXC_NONE;
+                            dec.sys_op    = SYS_SYNC;
+                            dec.is_serial = 1'b1;
+                        end
+                    end
+                    10'd978: begin // tlbld rB
+                        if (priv_mode) begin
+                            dec.unit = UNIT_EXC; dec.dec_exc = EXC_PROG_PRV;
+                        end else begin
+                            dec.unit      = UNIT_SYS;
+                            dec.dec_exc   = EXC_NONE;
+                            dec.sys_op    = SYS_TLBLD;
+                            dec.use_rb    = 1'b1;
+                            dec.is_serial = 1'b1;
+                        end
+                    end
+                    10'd1010: begin // tlbli rB
+                        if (priv_mode) begin
+                            dec.unit = UNIT_EXC; dec.dec_exc = EXC_PROG_PRV;
+                        end else begin
+                            dec.unit      = UNIT_SYS;
+                            dec.dec_exc   = EXC_NONE;
+                            dec.sys_op    = SYS_TLBLI;
+                            dec.use_rb    = 1'b1;
+                            dec.is_serial = 1'b1;
+                        end
+                    end
+                    10'd310: begin // eciwx rD, rA, rB
+                        dec.unit      = UNIT_LSU;
+                        dec.dec_exc   = EXC_NONE;
+                        dec.lsu_op    = LSU_LOAD;
+                        dec.mem_size  = 2'd2;
+                        dec.use_ra    = 1'b1;
+                        dec.ra_zero   = 1'b1;
+                        dec.use_rb    = 1'b1;
+                        dec.wr_rd     = 1'b1;
+                        dec.is_ext    = 1'b1;
+                        dec.is_serial = 1'b1;
+                    end
+                    10'd438: begin // ecowx rS, rA, rB
+                        dec.unit      = UNIT_LSU;
+                        dec.dec_exc   = EXC_NONE;
+                        dec.lsu_op    = LSU_STORE;
+                        dec.mem_size  = 2'd2;
+                        dec.use_ra    = 1'b1;
+                        dec.ra_zero   = 1'b1;
+                        dec.use_rb    = 1'b1;
+                        dec.use_rs    = 1'b1;
+                        dec.is_ext    = 1'b1;
+                        dec.is_serial = 1'b1;
                     end
                     10'd598, 10'd854: begin // sync, eieio
                         dec.unit      = UNIT_SYS;

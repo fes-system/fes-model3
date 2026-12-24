@@ -29,9 +29,9 @@ IMAGES := $(BUILD)/images
 FP_COUNT ?= 20000
 FP_SEED  ?= 11
 
-.PHONY: test lint random fprandom except fp prog fptorture fpref-selftest images clean
+.PHONY: test lint random fprandom except exc2 ckstp fp prog fptorture fpref-selftest images clean
 
-test: lint fpref-selftest random fprandom except fp prog fptorture
+test: lint fpref-selftest random fprandom except exc2 ckstp fp prog fptorture
 
 fpref-selftest:
 	$(PYTHON) fpref.py --selftest
@@ -73,6 +73,12 @@ fprandom: $(SIM) $(IMAGES)/random.bin
 except: $(SIM) $(IMAGES)/random.bin
 	$(SIM) except $(IMAGES)/except.fesb --max 500000
 
+exc2: $(SIM) $(IMAGES)/random.bin
+	$(SIM) except $(IMAGES)/exc2.fesb --max 500000
+
+ckstp: $(SIM) $(IMAGES)/random.bin
+	$(SIM) except $(IMAGES)/ckstp.fesb --expect-checkstop --max 500000
+
 fp: $(SIM) $(IMAGES)/random.bin
 	$(SIM) except $(IMAGES)/fp.fesb --max 500000
 
@@ -94,6 +100,16 @@ images:
 		-o $(BUILD)/images/except.elf program.S
 	$(PYTHON) elf2fesb.py $(IMAGES)/except.elf $(IMAGES)/except.fesb
 	docker run --rm -u $$(id -u):$$(id -g) -v $(CURDIR):/work -w /work $(DOCKER_CROSS) \
+		powerpc-linux-gnu-gcc -mcpu=603e -msoft-float -O2 -ffreestanding -fno-builtin -nostdlib \
+		-Wl,-T,link.ld -Wl,--build-id=none -Wl,-z,noexecstack \
+		-o $(BUILD)/images/exc2.elf exc2.S
+	$(PYTHON) elf2fesb.py $(IMAGES)/exc2.elf $(IMAGES)/exc2.fesb
+	docker run --rm -u $$(id -u):$$(id -g) -v $(CURDIR):/work -w /work $(DOCKER_CROSS) \
+		powerpc-linux-gnu-gcc -mcpu=603e -msoft-float -O2 -ffreestanding -fno-builtin -nostdlib \
+		-Wl,-T,link.ld -Wl,--build-id=none -Wl,-z,noexecstack \
+		-o $(BUILD)/images/ckstp.elf ckstp.S
+	$(PYTHON) elf2fesb.py $(IMAGES)/ckstp.elf $(IMAGES)/ckstp.fesb
+	docker run --rm -u $$(id -u):$$(id -g) -v $(CURDIR):/work -w /work $(DOCKER_CROSS) \
 		powerpc-linux-gnu-gcc -mcpu=603e -mhard-float -O2 -ffreestanding -fno-builtin -nostdlib \
 		-Wl,-T,link.ld -Wl,--build-id=none -Wl,-z,noexecstack \
 		-o $(BUILD)/images/fp.elf fp.S
@@ -111,7 +127,7 @@ images:
 	$(UNICORN_PY) elf2fesb.py $(IMAGES)/fptorture.elf $(IMAGES)/fptorture.fesb --unicorn-checksum > $(IMAGES)/fptorture.checksum
 	tar -C $(IMAGES) -cJf images.tar.xz \
 		random.bin random.expected fprandom.bin fprandom.expected \
-		except.fesb fp.fesb prog.fesb prog.checksum fptorture.fesb fptorture.checksum
+		except.fesb exc2.fesb ckstp.fesb fp.fesb prog.fesb prog.checksum fptorture.fesb fptorture.checksum
 	@ls -lh images.tar.xz
 
 clean:

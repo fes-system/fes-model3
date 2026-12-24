@@ -27,16 +27,41 @@ package ppc603e_pkg;
     localparam int MSR_RI  = 1;  // PPC bit 30
     localparam int MSR_LE  = 0;  // PPC bit 31
 
-    // Writable MSR bits (ignores LE and POW; TGPR/IR/DR/FE0/FE1/SE/BE/ILE stored).
-    localparam logic [31:0] MSR_WRITE_MASK = 32'h0003_FF72;
+    // Writable MSR bits (POW, TGPR, ILE, EE, PR, FP, ME, FE0, SE, BE, FE1, IP, IR, DR, RI; ignores LE).
+    localparam logic [31:0] MSR_WRITE_MASK = 32'h0007_FF72;
     // Bits saved from MSR into SRR1[15:0] on exceptions (MPC603EUM Table 4-4).
     localparam logic [31:0] MSR_SRR1_MASK  = 32'h0000_FFFF;
-    // Bits cleared in MSR on exception entry (POW, EE, PR, FP, FE0, SE, BE, FE1, IR, DR, RI).
-    localparam logic [31:0] MSR_EXC_CLEAR  = 32'h0004_EF32;
+    // Bits cleared in MSR on exception entry (POW, TGPR, EE, PR, FP, FE0, SE, BE, FE1, IR, DR, RI).
+    localparam logic [31:0] MSR_EXC_CLEAR  = 32'h0006_EF32;
     // Bits restored by rfi from SRR1 (MPCFPE32B: bits 16..23, 25..27, 30..31 -> masked by writable).
     localparam logic [31:0] MSR_RFI_MASK   = 32'h0000_FF72;
     // Reset MSR value: IP=1 (vectors at 0xFFF0_0000), everything else 0.
     localparam logic [31:0] MSR_RESET      = 32'h0000_0040;
+
+    // HID0 bit positions (Verilog bit index = 31 - PPC bit index; MPC603EUM Table 2-3).
+    localparam int HID0_EMCP  = 31; // PPC bit 0: enable machine check pin
+    localparam int HID0_DOZE  = 23; // PPC bit 8: doze mode enable
+    localparam int HID0_NAP   = 22; // PPC bit 9: nap mode enable
+    localparam int HID0_SLEEP = 21; // PPC bit 10: sleep mode enable
+    localparam int HID0_ICE   = 15; // PPC bit 16: instruction cache enable
+    localparam int HID0_DCE   = 14; // PPC bit 17: data cache enable
+    localparam int HID0_ILOCK = 13; // PPC bit 18: instruction cache lock
+    localparam int HID0_DLOCK = 12; // PPC bit 19: data cache lock
+    localparam int HID0_ICFI  = 11; // PPC bit 20: instruction cache flash invalidate
+    localparam int HID0_DCFI  = 10; // PPC bit 21: data cache flash invalidate
+
+    // SRR1 cause bits (Verilog bit index = 31 - PPC bit index).
+    localparam logic [31:0] SRR1_MCP       = 32'h0008_0000; // PPC bit 12 (Table 4-11)
+    localparam logic [31:0] SRR1_ISI_PROT  = 32'h0800_0000; // PPC bit 4
+    localparam logic [31:0] SRR1_ISI_NOG   = 32'h1000_0000; // PPC bit 3 (N=1, T=1, or G=1)
+    localparam logic [31:0] SRR1_ISI_PFLT  = 32'h4000_0000; // PPC bit 1 (page fault, SW)
+
+    // DSISR cause bits (MPC603EUM Table 4-12 + PEM for eciwx/ecowx).
+    localparam logic [31:0] DSISR_DSTORE   = 32'h8000_0000; // PPC bit 0
+    localparam logic [31:0] DSISR_PROT     = 32'h0800_0000; // PPC bit 4
+    localparam logic [31:0] DSISR_LARX_DS  = 32'h0400_0000; // PPC bit 5
+    localparam logic [31:0] DSISR_STORE    = 32'h0200_0000; // PPC bit 6
+    localparam logic [31:0] DSISR_EAR_DIS  = 32'h0010_0000; // PPC bit 11 (eciwx/ecowx, EAR[E]=0)
 
     // SRR1 program-exception cause bits (PPC bits 11..14 -> Verilog 20..17).
     localparam logic [31:0] SRR1_PROG_FP   = 32'h0010_0000;
@@ -87,6 +112,7 @@ package ppc603e_pkg;
     localparam logic [9:0] SPR_SPRG1  = 10'd273;
     localparam logic [9:0] SPR_SPRG2  = 10'd274;
     localparam logic [9:0] SPR_SPRG3  = 10'd275;
+    localparam logic [9:0] SPR_EAR    = 10'd282;
     localparam logic [9:0] SPR_TBL_W  = 10'd284;
     localparam logic [9:0] SPR_TBU_W  = 10'd285;
     localparam logic [9:0] SPR_PVR    = 10'd287;
@@ -106,22 +132,40 @@ package ppc603e_pkg;
     localparam logic [9:0] SPR_DBAT2L = 10'd541;
     localparam logic [9:0] SPR_DBAT3U = 10'd542;
     localparam logic [9:0] SPR_DBAT3L = 10'd543;
+    localparam logic [9:0] SPR_DMISS  = 10'd976;
+    localparam logic [9:0] SPR_DCMP   = 10'd977;
+    localparam logic [9:0] SPR_HASH1  = 10'd978;
+    localparam logic [9:0] SPR_HASH2  = 10'd979;
+    localparam logic [9:0] SPR_IMISS  = 10'd980;
+    localparam logic [9:0] SPR_ICMP   = 10'd981;
+    localparam logic [9:0] SPR_RPA    = 10'd982;
     localparam logic [9:0] SPR_HID0   = 10'd1008;
     localparam logic [9:0] SPR_HID1   = 10'd1009;
+    localparam logic [9:0] SPR_IABR   = 10'd1010;
 
-    // Exception types (priority order handled in ppc603e_except).
-    typedef enum logic [3:0] {
-        EXC_NONE     = 4'd0,
-        EXC_RESET    = 4'd1,
-        EXC_ALIGN    = 4'd2,
-        EXC_PROG_ILL = 4'd3,
-        EXC_PROG_PRV = 4'd4,
-        EXC_PROG_TRP = 4'd5,
-        EXC_FP_UNAV  = 4'd6,
-        EXC_SC       = 4'd7,
-        EXC_EXT      = 4'd8,
-        EXC_DEC      = 4'd9,
-        EXC_PROG_FP  = 4'd10
+    // Exception types (priority order handled in ppc603e_except / core).
+    typedef enum logic [4:0] {
+        EXC_NONE     = 5'd0,
+        EXC_RESET    = 5'd1,
+        EXC_ALIGN    = 5'd2,
+        EXC_PROG_ILL = 5'd3,
+        EXC_PROG_PRV = 5'd4,
+        EXC_PROG_TRP = 5'd5,
+        EXC_FP_UNAV  = 5'd6,
+        EXC_SC       = 5'd7,
+        EXC_EXT      = 5'd8,
+        EXC_DEC      = 5'd9,
+        EXC_PROG_FP  = 5'd10,
+        EXC_DSI      = 5'd11,
+        EXC_ISI      = 5'd12,
+        EXC_ITLB     = 5'd13,
+        EXC_DTLB_L   = 5'd14,
+        EXC_DTLB_S   = 5'd15,
+        EXC_TRACE    = 5'd16,
+        EXC_IABR     = 5'd17,
+        EXC_SMI      = 5'd18,
+        EXC_MCP      = 5'd19,
+        EXC_SRESET   = 5'd20
     } exc_t;
 
     // Instruction execution unit / class.
@@ -226,7 +270,10 @@ package ppc603e_pkg;
         SYS_MFSR    = 4'd7,
         SYS_MTSR    = 4'd8,
         SYS_MFSRIN  = 4'd9,
-        SYS_MTSRIN  = 4'd10
+        SYS_MTSRIN  = 4'd10,
+        SYS_TLBIE   = 4'd11,
+        SYS_TLBLD   = 4'd12,
+        SYS_TLBLI   = 4'd13
     } sys_op_t;
 
     // Load/Store operations.
@@ -289,6 +336,7 @@ package ppc603e_pkg;
         logic        mem_upd;    // update form
         logic        is_serial;  // drain pipeline before executing
         logic        is_fp;      // floating-point instruction
+        logic        is_ext;     // eciwx / ecowx external control op
         exc_t        dec_exc;    // decode-time exception (illegal / priv / fp_unavail / sc)
         logic        wr_cr_bit;  // CR logical writes a single bit
         logic        wr_cr_fld;  // cmp/mcrf/mcrxr writes a 4-bit CR field

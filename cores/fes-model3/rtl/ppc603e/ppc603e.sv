@@ -14,7 +14,11 @@ module ppc603e
     input  logic        clk,
     input  logic        rst,
     input  logic        int_n,    // active-low external interrupt level
+    input  logic        smi_n,    // active-low system management interrupt level
+    input  logic        mcp_n,    // active-low machine check input (falling-edge latched)
+    input  logic        sreset_n, // active-low soft reset input (falling-edge latched)
     input  logic        tb_tick,  // timebase & decrementer tick (bus clk / 4)
+    output logic        checkstop, // asserted and held until rst on MCP with ME=0
 
     // Instruction fetch port (32-bit aligned, hold req until ack)
     output logic        i_req,
@@ -41,8 +45,17 @@ module ppc603e
     // Architectural state signals (from ppc603e_spr)
     // -------------------------------------------------------------------------
     logic [31:0] msr, cr, xer, lr, ctr, srr0, srr1;
+    logic [31:0] hid0, iabr, ear, rpa;
     logic        dec_pending;
     logic [31:0] spr_rdata, tb_rdata, sr_rdata;
+
+    // Async edge-latched interrupt flags, trace, power halt, checkstop.
+    logic        prev_mcp_n, prev_sreset_n;
+    logic        mcp_pend, sreset_pend;
+    logic        trace_pending;
+    logic        power_halt;
+    logic        checkstop_r;
+    assign checkstop = checkstop_r;
 
     // -------------------------------------------------------------------------
     // Pipeline registers
@@ -136,7 +149,7 @@ module ppc603e
     logic        lsu_rf_we;
     logic [4:0]  lsu_rf_waddr;
     logic [31:0] lsu_rf_wdata;
-    logic        lsu_busy, lsu_done, lsu_align_exc, lsu_stwcx_ok;
+    logic        lsu_busy, lsu_done, lsu_align_exc, lsu_dsi_exc, lsu_stwcx_ok;
     logic [31:0] lsu_align_dar, lsu_align_dsisr;
     logic        lsu_fp_rf_we;
     logic [4:0]  lsu_fp_rf_waddr;
@@ -237,6 +250,7 @@ module ppc603e
 
     ppc603e_regfile u_rf (
         .clk     (clk),
+        .tgpr    (msr[MSR_TGPR]),
         .ra_addr (rf_ra_addr),
         .rb_addr (rf_rb_addr),
         .rs_addr (rf_rs_addr),
@@ -377,6 +391,8 @@ module ppc603e
         .mem_size    (id_ex_dec.mem_size),
         .mem_sign    (id_ex_dec.mem_sign),
         .mem_rev     (id_ex_dec.mem_rev),
+        .is_ext      (id_ex_dec.is_ext),
+        .ear_en      (ear[31]),
         .rd_start    (id_ex_dec.rd),
         .ra_idx      (id_ex_dec.ra),
         .nb_field    (id_ex_dec.sh),
@@ -394,6 +410,7 @@ module ppc603e
         .busy        (lsu_busy),
         .done        (lsu_done),
         .align_exc   (lsu_align_exc),
+        .dsi_exc     (lsu_dsi_exc),
         .align_dar   (lsu_align_dar),
         .align_dsisr (lsu_align_dsisr),
         .stwcx_ok    (lsu_stwcx_ok),
@@ -462,29 +479,56 @@ module ppc603e
     logic pipe_drained;
     assign pipe_drained = !ex_mem.valid && !mem_wb.valid;
 
+    logic mcp_irq_pend;
+    assign mcp_irq_pend = mcp_pend && hid0[HID0_EMCP] && msr[MSR_ME];
+    logic checkstop_enter;
+    assign checkstop_enter = id_ex_valid && pipe_drained && !lsu_started && !md_started && !fpu_started &&
+                             !checkstop_r && !sreset_pend && mcp_pend && hid0[HID0_EMCP] && !msr[MSR_ME];
+    logic smi_irq_pend;
+    assign smi_irq_pend = (!smi_n) && msr[MSR_EE];
     logic ext_irq_pend;
     assign ext_irq_pend = (!int_n) && msr[MSR_EE];
     logic dec_irq_pend;
     assign dec_irq_pend = dec_pending && msr[MSR_EE];
 
-    // Async interrupts are taken when an instruction sits in EX, pipeline is drained,
-    // and no multi-cycle LSU/MD op has started.
+    // True asynchronous interrupts (also wake MSR[POW] halt).
+    logic async_irq_any;
+    assign async_irq_any = sreset_pend || mcp_irq_pend || smi_irq_pend || ext_irq_pend || dec_irq_pend;
+
+    logic at_exc_boundary;
+    assign at_exc_boundary = id_ex_valid && pipe_drained && !lsu_started && !md_started && !fpu_started && !checkstop_r;
+
     logic async_irq_ok;
-    assign async_irq_ok = id_ex_valid && pipe_drained && !lsu_started && !md_started && !fpu_started &&
-                          (ext_irq_pend || dec_irq_pend);
+    assign async_irq_ok = at_exc_boundary && async_irq_any;
+
+    // IABR match (MPC603EUM Table 2-8: IABR[31:2] word addr, IABR[1] enable, IABR[0] reserved).
+    logic iabr_hit;
+    assign iabr_hit = id_ex_valid && !lsu_started && !md_started && !fpu_started &&
+                      iabr[1] && (id_ex_pc[31:2] == iabr[31:2]);
 
     exc_t ex_exc;
     always_comb begin
         ex_exc = EXC_NONE;
-        if (async_irq_ok) begin
-            ex_exc = ext_irq_pend ? EXC_EXT : EXC_DEC;
+        if (checkstop_r || checkstop_enter) begin
+            ex_exc = EXC_NONE;
+        end else if (at_exc_boundary && (async_irq_any || trace_pending)) begin
+            if (sreset_pend)        ex_exc = EXC_SRESET;
+            else if (mcp_irq_pend)  ex_exc = EXC_MCP;
+            else if (trace_pending) ex_exc = EXC_TRACE;
+            else if (smi_irq_pend)  ex_exc = EXC_SMI;
+            else if (ext_irq_pend)  ex_exc = EXC_EXT;
+            else                    ex_exc = EXC_DEC;
         end else if (id_ex_valid) begin
-            if (id_ex_dec.unit == UNIT_EXC)
+            if (iabr_hit)
+                ex_exc = EXC_IABR;
+            else if (id_ex_dec.unit == UNIT_EXC)
                 ex_exc = id_ex_dec.dec_exc;
             else if (id_ex_dec.unit == UNIT_ALU && alu_trap)
                 ex_exc = EXC_PROG_TRP;
             else if (fpu_started && fpu_done && fpu_fp_trap)
                 ex_exc = EXC_PROG_FP;
+            else if (lsu_started && lsu_done && lsu_dsi_exc)
+                ex_exc = EXC_DSI;
             else if (lsu_started && lsu_done && lsu_align_exc)
                 ex_exc = EXC_ALIGN;
         end
@@ -493,14 +537,18 @@ module ppc603e
     logic        ex_take_exc;
     logic [31:0] exc_vec_pc, exc_srr0, exc_srr1, exc_msr;
     logic        exc_set_dar_dsisr;
+    logic [31:0] exc_srr1_extra;
+    assign exc_srr1_extra = 32'd0;
 
     // Wait for pipeline drain before taking sync exception so all older writes commit.
-    assign ex_take_exc = (ex_exc != EXC_NONE) && pipe_drained;
+    assign ex_take_exc = (ex_exc != EXC_NONE) && pipe_drained && !checkstop_r;
 
     ppc603e_except u_except (
         .exc           (ex_exc),
         .cur_pc        (id_ex_pc),
+        .alt_srr0      (id_ex_pc),
         .msr           (msr),
+        .srr1_extra    (exc_srr1_extra),
         .vec_pc        (exc_vec_pc),
         .new_srr0      (exc_srr0),
         .new_srr1      (exc_srr1),
@@ -532,6 +580,10 @@ module ppc603e
         .ctr_o             (ctr),
         .srr0_o            (srr0),
         .srr1_o            (srr1),
+        .hid0_o            (hid0),
+        .iabr_o            (iabr),
+        .ear_o             (ear),
+        .rpa_o             (rpa),
         .dec_pending_o     (dec_pending),
         .spr_we            (mem_wb.valid && mem_wb.wr_spr),
         .spr_waddr         (mem_wb.spr_addr),
@@ -556,6 +608,13 @@ module ppc603e
         .exc_set_dar_dsisr (exc_set_dar_dsisr),
         .exc_dar           (lsu_align_dar),
         .exc_dsisr         (lsu_align_dsisr),
+        .exc_clear_ice     (ex_take_exc && (ex_exc == EXC_SRESET)),
+        .exc_set_tlb_spr   (1'b0),
+        .exc_tlb_miss_ea   (32'd0),
+        .exc_tlb_cmp       (32'd0),
+        .exc_tlb_hash1     (32'd0),
+        .exc_tlb_hash2     (32'd0),
+        .exc_tlb_is_inst   (1'b0),
         .dec_ack           (ex_take_exc && (ex_exc == EXC_DEC))
     );
 
@@ -570,14 +629,21 @@ module ppc603e
 
     // Start LSU/FPU only when older pipeline stages are drained (avoids RF write-port conflict
     // and guarantees exact precise exceptions and clean FPSCR state).
-    assign md_start  = is_md  && !md_started  && !ex_take_exc && !async_irq_ok;
-    assign lsu_start = is_lsu && !lsu_started && pipe_drained && !ex_take_exc && !async_irq_ok;
-    assign fpu_start = is_fpu && !fpu_started && pipe_drained && !ex_take_exc && !async_irq_ok;
+    logic ex_block_exec;
+    assign ex_block_exec = ex_take_exc || async_irq_ok || trace_pending ||
+                           iabr_hit || power_halt || checkstop_r || checkstop_enter ||
+                           (!sreset_pend && mcp_pend && hid0[HID0_EMCP] && !msr[MSR_ME]);
+    assign md_start  = is_md  && !md_started  && !ex_block_exec;
+    assign lsu_start = is_lsu && !lsu_started && pipe_drained && !ex_block_exec;
+    assign fpu_start = is_fpu && !fpu_started && pipe_drained && !ex_block_exec;
 
-    // Stall EX while waiting for sync exception drain, muldiv, FPU, or LSU completion.
+    // Stall EX while waiting for sync exception drain, POW halt, muldiv, FPU, or LSU completion.
     logic ex_stall;
     assign ex_stall = (id_ex_valid && !ex_take_exc) && (
-        ((id_ex_dec.unit == UNIT_EXC || (id_ex_dec.unit == UNIT_ALU && alu_trap)) && !pipe_drained) ||
+        checkstop_r || checkstop_enter ||
+        (power_halt && !async_irq_ok) ||
+        (((id_ex_dec.unit == UNIT_EXC) || (id_ex_dec.unit == UNIT_ALU && alu_trap) ||
+          trace_pending || iabr_hit) && !pipe_drained) ||
         (is_md  && !md_done) ||
         (is_fpu && !(fpu_started && fpu_done)) ||
         (is_lsu && !(lsu_started && lsu_done))
@@ -793,7 +859,9 @@ module ppc603e
                         end
                         SYS_RFI: begin
                             ex_out.wr_msr  = 1'b1;
-                            ex_out.msr_val = (msr & ~MSR_RFI_MASK) | (srr1 & MSR_RFI_MASK);
+                            // rfi always clears TGPR and POW (MPC603EUM p223: SRR1[14] is WAY).
+                            ex_out.msr_val = (msr & ~(MSR_RFI_MASK | (32'd1 << MSR_TGPR) | (32'd1 << MSR_POW))) |
+                                             (srr1 & MSR_RFI_MASK);
                         end
                         SYS_MFSR, SYS_MFSRIN: begin
                             ex_out.wr_rd  = 1'b1;
@@ -867,7 +935,7 @@ module ppc603e
     // -------------------------------------------------------------------------
     // Instruction fetch output signals (hold req/addr until ack)
     // -------------------------------------------------------------------------
-    assign i_req  = i_active;
+    assign i_req  = i_active && !checkstop_r;
     assign i_addr = i_req_addr;
 
     // -------------------------------------------------------------------------
@@ -903,10 +971,51 @@ module ppc603e
             md_started    <= 1'b0;
             lsu_started   <= 1'b0;
             fpu_started   <= 1'b0;
+            prev_mcp_n    <= 1'b1;
+            prev_sreset_n <= 1'b1;
+            mcp_pend      <= 1'b0;
+            sreset_pend   <= 1'b0;
+            trace_pending <= 1'b0;
+            power_halt    <= 1'b0;
+            checkstop_r   <= 1'b0;
             dbg_retire    <= 1'b0;
             dbg_pc        <= 32'd0;
             dbg_inst      <= 32'd0;
+        end else if (checkstop_r) begin
+            // Frozen in checkstop until hard reset.
+            dbg_retire <= 1'b0;
         end else begin
+            // Edge-detect mcp_n and sreset_n into sticky pending flags.
+            prev_mcp_n    <= mcp_n;
+            prev_sreset_n <= sreset_n;
+            if (prev_mcp_n && !mcp_n && hid0[HID0_EMCP])
+                mcp_pend <= 1'b1;
+            if (prev_sreset_n && !sreset_n)
+                sreset_pend <= 1'b1;
+
+            if (checkstop_enter) begin
+                checkstop_r <= 1'b1;
+                mcp_pend    <= 1'b0;
+                dbg_retire  <= 1'b0;
+            end else begin
+            if (ex_take_exc && ex_exc == EXC_MCP)
+                mcp_pend <= 1'b0;
+            if (ex_take_exc && ex_exc == EXC_SRESET)
+                sreset_pend <= 1'b0;
+
+            // Trace tracking: set after an instruction completes EX with SE=1 (or BE=1 on branch).
+            if (ex_take_exc)
+                trace_pending <= 1'b0;
+            else if (ex_out.valid && !is_rfi && (msr[MSR_SE] || (msr[MSR_BE] && id_ex_dec.unit == UNIT_BR)))
+                trace_pending <= 1'b1;
+
+            // POW halt: arm when mtmsr commits POW=1 with HID0 DOZE/NAP/SLEEP set.
+            if (ex_take_exc)
+                power_halt <= 1'b0;
+            else if (mem_wb.valid && mem_wb.wr_msr && mem_wb.msr_val[MSR_POW] &&
+                     (hid0[HID0_DOZE] || hid0[HID0_NAP] || hid0[HID0_SLEEP]))
+                power_halt <= 1'b1;
+
             // Retire trace from WB stage.
             dbg_retire <= mem_wb.valid;
             dbg_pc     <= mem_wb.pc;
@@ -1026,6 +1135,7 @@ module ppc603e
                     i_req_addr <= fetch_pc;
                     fetch_pc   <= fetch_pc + 30'd1;
                 end
+            end
             end
         end
     end

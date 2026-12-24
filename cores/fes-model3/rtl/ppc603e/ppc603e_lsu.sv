@@ -23,6 +23,8 @@ module ppc603e_lsu
     input  logic [1:0]  mem_size,   // 0=byte, 1=half, 2=word
     input  logic        mem_sign,
     input  logic        mem_rev,
+    input  logic        is_ext,     // eciwx / ecowx
+    input  logic        ear_en,     // EAR[E] (Verilog bit 31)
     input  logic [4:0]  rd_start,   // rD/rS index
     input  logic [4:0]  ra_idx,     // rA index (for lmw skip rule)
     input  logic [4:0]  nb_field,   // lswi/stswi NB field
@@ -48,6 +50,7 @@ module ppc603e_lsu
     output logic        busy,
     output logic        done,
     output logic        align_exc,
+    output logic        dsi_exc,
     output logic [31:0] align_dar,
     output logic [31:0] align_dsisr,
     output logic        stwcx_ok,   // CR0.EQ for stwcx.
@@ -291,6 +294,7 @@ module ppc603e_lsu
             fp_rf_wdata  <= 64'd0;
             done         <= 1'b0;
             align_exc    <= 1'b0;
+            dsi_exc      <= 1'b0;
             align_dar    <= 32'd0;
             align_dsisr  <= 32'd0;
             stwcx_ok     <= 1'b0;
@@ -299,6 +303,7 @@ module ppc603e_lsu
             fp_rf_we  <= 1'b0;
             done      <= 1'b0;
             align_exc <= 1'b0;
+            dsi_exc   <= 1'b0;
             stwcx_ok  <= 1'b0;
 
             unique case (state)
@@ -322,7 +327,19 @@ module ppc603e_lsu
 
                         unique case (op)
                             LSU_LOAD, LSU_STORE, LSU_FLOAD, LSU_FSTORE, LSU_STFIWX: begin
-                                state <= ST_REQ;
+                                if (is_ext && !ear_en) begin
+                                    dsi_exc     <= 1'b1;
+                                    align_dar   <= ea;
+                                    align_dsisr <= DSISR_EAR_DIS | ((op == LSU_STORE) ? DSISR_STORE : 32'd0);
+                                    done        <= 1'b1;
+                                end else if (is_ext && ea[1:0] != 2'b00) begin
+                                    align_exc   <= 1'b1;
+                                    align_dar   <= ea;
+                                    align_dsisr <= align_dsisr_from_inst(inst);
+                                    done        <= 1'b1;
+                                end else begin
+                                    state <= ST_REQ;
+                                end
                             end
                             LSU_LWARX: begin
                                 if (ea[1:0] != 2'b00) begin
