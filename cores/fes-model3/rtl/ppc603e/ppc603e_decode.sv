@@ -562,16 +562,49 @@ module ppc603e_decode
                         dec.sys_op    = SYS_SYNC;
                         dec.is_serial = 1'b1;
                     end
-                    // Cache management no-ops (dcbf, dcbst, dcbt, dcbtst, icbi) and privileged dcbi.
-                    10'd54, 10'd86, 10'd246, 10'd278, 10'd982: begin
+                    // Cache management hints (dcbt, dcbtst) stay no-ops.
+                    10'd246, 10'd278: begin
                         dec.unit    = UNIT_NOP;
                         dec.dec_exc = EXC_NONE;
+                    end
+                    10'd54: begin // dcbst
+                        dec.unit      = UNIT_LSU;
+                        dec.dec_exc   = EXC_NONE;
+                        dec.lsu_op    = LSU_DCBST;
+                        dec.use_ra    = 1'b1;
+                        dec.ra_zero   = 1'b1;
+                        dec.use_rb    = 1'b1;
+                        dec.is_serial = 1'b1;
+                    end
+                    10'd86: begin // dcbf
+                        dec.unit      = UNIT_LSU;
+                        dec.dec_exc   = EXC_NONE;
+                        dec.lsu_op    = LSU_DCBF;
+                        dec.use_ra    = 1'b1;
+                        dec.ra_zero   = 1'b1;
+                        dec.use_rb    = 1'b1;
+                        dec.is_serial = 1'b1;
+                    end
+                    10'd982: begin // icbi
+                        dec.unit      = UNIT_LSU;
+                        dec.dec_exc   = EXC_NONE;
+                        dec.lsu_op    = LSU_ICBI;
+                        dec.use_ra    = 1'b1;
+                        dec.ra_zero   = 1'b1;
+                        dec.use_rb    = 1'b1;
+                        dec.is_serial = 1'b1;
                     end
                     10'd470: begin // dcbi
                         if (priv_mode) begin
                             dec.unit = UNIT_EXC; dec.dec_exc = EXC_PROG_PRV;
                         end else begin
-                            dec.unit = UNIT_NOP; dec.dec_exc = EXC_NONE;
+                            dec.unit      = UNIT_LSU;
+                            dec.dec_exc   = EXC_NONE;
+                            dec.lsu_op    = LSU_DCBI;
+                            dec.use_ra    = 1'b1;
+                            dec.ra_zero   = 1'b1;
+                            dec.use_rb    = 1'b1;
+                            dec.is_serial = 1'b1;
                         end
                     end
                     10'd1014: begin // dcbz

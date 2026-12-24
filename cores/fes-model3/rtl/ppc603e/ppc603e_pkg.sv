@@ -277,21 +277,25 @@ package ppc603e_pkg;
     } sys_op_t;
 
     // Load/Store operations.
-    typedef enum logic [3:0] {
-        LSU_LOAD    = 4'd0,
-        LSU_STORE   = 4'd1,
-        LSU_LMW     = 4'd2,
-        LSU_STMW    = 4'd3,
-        LSU_LSWI    = 4'd4,
-        LSU_LSWX    = 4'd5,
-        LSU_STSWI   = 4'd6,
-        LSU_STSWX   = 4'd7,
-        LSU_DCBZ    = 4'd8,
-        LSU_LWARX   = 4'd9,
-        LSU_STWCX   = 4'd10,
-        LSU_FLOAD   = 4'd11,
-        LSU_FSTORE  = 4'd12,
-        LSU_STFIWX  = 4'd13
+    typedef enum logic [4:0] {
+        LSU_LOAD    = 5'd0,
+        LSU_STORE   = 5'd1,
+        LSU_LMW     = 5'd2,
+        LSU_STMW    = 5'd3,
+        LSU_LSWI    = 5'd4,
+        LSU_LSWX    = 5'd5,
+        LSU_STSWI   = 5'd6,
+        LSU_STSWX   = 5'd7,
+        LSU_DCBZ    = 5'd8,
+        LSU_LWARX   = 5'd9,
+        LSU_STWCX   = 5'd10,
+        LSU_FLOAD   = 5'd11,
+        LSU_FSTORE  = 5'd12,
+        LSU_STFIWX  = 5'd13,
+        LSU_DCBF    = 5'd14,
+        LSU_DCBST   = 5'd15,
+        LSU_DCBI    = 5'd16,
+        LSU_ICBI    = 5'd17
     } lsu_op_t;
 
     // Decoded instruction bundle (passed from ID to EX).

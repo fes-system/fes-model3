@@ -38,6 +38,8 @@ module ppc603e_spr
     output logic [3:0][31:0] dbat_l_o,
     output logic [15:0][31:0] sr_o,
     output logic        dec_pending_o,
+    output logic        icfi_pulse_o,
+    output logic        dcfi_pulse_o,
 
     // Commit writes
     input  logic        spr_we,
@@ -118,6 +120,8 @@ module ppc603e_spr
     end
     // MPC603EUM: decrementer exception is requested on 0->1 transition of DEC[0] (MSB).
     assign dec_pending_o = dec_pend;
+    assign icfi_pulse_o  = spr_we && (spr_waddr == SPR_HID0) && spr_wdata[HID0_ICFI];
+    assign dcfi_pulse_o  = spr_we && (spr_waddr == SPR_HID0) && spr_wdata[HID0_DCFI];
 
     assign tb_rdata = (r_addr == SPR_TBU_R) ? tbu : tbl;
     assign sr_rdata = sr[sr_raddr];

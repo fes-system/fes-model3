@@ -448,7 +448,7 @@ def generate_tests(ntests, seed):
             "cmp", "cmpi", "cmpl", "cmpli",
             "crlog", "mcrf", "mcrxr", "mfcr", "mtcrf",
             "load_d", "load_x", "store_d", "store_x",
-            "lmw", "stmw", "lswi", "stswi", "lswx", "stswx", "dcbz",
+            "lmw", "stmw", "lswi", "stswi", "lswx", "stswx",
             "mfspr_u", "mtspr_u", "branch",
         ]
         cat = cats[idx % len(cats)] if idx < len(cats) * 10 else rng.choice(cats)

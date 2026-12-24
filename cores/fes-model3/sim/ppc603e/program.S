@@ -290,7 +290,7 @@ twi_pc:
     cmpw 3, 4
     bne  fail_10e
 
-    # Test 11: dcbz clears 32-byte aligned line even with unaligned EA inside line
+    # Test 11: dcbz raises alignment 0x0600 when DCE=0; with DCE=1 clears 32-byte line
     LI32 7, SCRATCH + 0x40
     LI32 8, 0xDEADBEEF
     li   9, 8
@@ -298,7 +298,28 @@ twi_pc:
 11: stw  8, 0(7)
     addi 7, 7, 4
     bdnz 11b
+    # With DCE=0, dcbz must raise 0x0600 (alignment) and leave memory untouched.
+    stw  0, 0(20)
     LI32 7, SCRATCH + 0x4D
+    dcbz 0, 7
+    lwz  3, 0(20)
+    cmpwi 3, 0x0600
+    bne  fail_11
+    LI32 7, SCRATCH + 0x40
+    lwz  8, 0(7)
+    LI32 9, 0xDEADBEEF
+    cmpw 8, 9
+    bne  fail_11
+    LI32 7, SCRATCH + 0x4D
+    # Flash-invalidate and enable DCE (HID0[DCE]=0x4000, HID0[DCFI]=0x0400)
+    LI32 3, 0x4400
+    mtspr 1008, 3
+    sync
+    isync
+    LI32 3, 0x4000
+    mtspr 1008, 3
+    sync
+    isync
     dcbz 0, 7
     LI32 7, SCRATCH + 0x40
     li   9, 8
@@ -308,6 +329,14 @@ twi_pc:
     bne  fail_11
     addi 7, 7, 4
     bdnz 12b
+    # Flush the dirty zeroed line and disable DCE so later tests run uncached.
+    LI32 7, SCRATCH + 0x40
+    dcbf 0, 7
+    sync
+    li   3, 0
+    mtspr 1008, 3
+    sync
+    isync
 
     # Test 11a: back-to-back producer -> store data and producer -> load base forwarding
     LI32 7, SCRATCH + 0x20

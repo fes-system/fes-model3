@@ -28,6 +28,11 @@ module ppc603e_lsu
     input  logic        ear_en,     // EAR[E] (Verilog bit 31)
     input  logic        dr_en,      // MSR[DR]
     input  logic        pr_mode,    // MSR[PR]
+    input  logic        dce,        // HID0[DCE]
+    input  logic        dlock,      // HID0[DLOCK]
+    input  logic        ci_en,
+    input  logic [31:0] ci_base,
+    input  logic [31:0] ci_mask,
     input  logic [31:0] sdr1,
     input  logic [3:0][31:0]  dbat_u,
     input  logic [3:0][31:0]  dbat_l,
@@ -78,9 +83,17 @@ module ppc603e_lsu
     output logic        stwcx_ok,   // CR0.EQ for stwcx.
     output logic [3:0]  d_wimg,     // WIMG attributes for current access (Phase 4)
 
-    // 64-bit big-endian data bus
+    // icbi interface to I-cache
+    output logic        icbi_req,
+    output logic [6:0]  icbi_vidx,
+    output logic [19:0] icbi_ptag,
+    input  logic        icbi_ack,
+
+    // 64-bit big-endian data bus (to D-cache)
     output logic        d_req,
     output logic        d_we,
+    output logic [2:0]  d_cmo,      // 0=normal, 1=dcbf, 2=dcbst, 3=dcbi, 4=dcbz
+    output logic [31:3] d_vaddr,
     output logic [31:3] d_addr,
     output logic [7:0]  d_be,
     output logic [63:0] d_wdata,
@@ -88,15 +101,16 @@ module ppc603e_lsu
     input  logic [63:0] d_rdata
 );
 
-    typedef enum logic [2:0] {
-        ST_IDLE   = 3'd0,
-        ST_REQ    = 3'd1,
-        ST_STR_RD = 3'd2,
-        ST_STR_WR = 3'd3,
-        ST_DCBZ   = 3'd4,
-        ST_MULT   = 3'd5,
-        ST_XLATE  = 3'd6,
-        ST_XLATE2 = 3'd7
+    typedef enum logic [3:0] {
+        ST_IDLE   = 4'd0,
+        ST_REQ    = 4'd1,
+        ST_STR_RD = 4'd2,
+        ST_STR_WR = 4'd3,
+        ST_DCBZ   = 4'd4,
+        ST_MULT   = 4'd5,
+        ST_XLATE  = 4'd6,
+        ST_XLATE2 = 4'd7,
+        ST_CMO    = 4'd8
     } state_t;
 
     state_t      state;
@@ -187,7 +201,8 @@ module ppc603e_lsu
     assign cur_is_store   = (cur_op == LSU_STORE) || (cur_op == LSU_STMW) ||
                             (cur_op == LSU_STSWI) || (cur_op == LSU_STSWX) ||
                             (cur_op == LSU_DCBZ)  || (cur_op == LSU_STWCX) ||
-                            (cur_op == LSU_FSTORE)|| (cur_op == LSU_STFIWX);
+                            (cur_op == LSU_FSTORE)|| (cur_op == LSU_STFIWX)||
+                            (cur_op == LSU_DCBI);
     assign cur_is_fp_mem  = (cur_op == LSU_FLOAD) || (cur_op == LSU_FSTORE) || (cur_op == LSU_STFIWX);
     assign cur_is_larx_sc = (cur_op == LSU_LWARX) || (cur_op == LSU_STWCX);
     assign cur_is_elem    = (cur_op == LSU_LOAD)  || (cur_op == LSU_STORE) ||
@@ -260,13 +275,22 @@ module ppc603e_lsu
                                                ld_word[63:32];
     assign ld_int_fmt   = format_load(ld_int_raw, cur_size, cur_sign, cur_rev);
 
+    logic dcbz_ci, dcbz_bad;
+    assign dcbz_ci  = ci_en && ((cur_pa & ci_mask) == (ci_base & ci_mask));
+    assign dcbz_bad = !dce || dlock || d_wimg_r[3] || d_wimg_r[2] || dcbz_ci;
+
     // Compute bus signals from current state.
     always_comb begin
-        d_req    = 1'b0;
-        d_we     = 1'b0;
-        d_addr   = cur_pa[31:3];
-        d_be     = 8'd0;
-        d_wdata  = 64'd0;
+        d_req     = 1'b0;
+        d_we      = 1'b0;
+        d_cmo     = 3'd0;
+        d_vaddr   = cur_ea[31:3];
+        d_addr    = cur_pa[31:3];
+        d_be      = 8'd0;
+        d_wdata   = 64'd0;
+        icbi_req  = 1'b0;
+        icbi_vidx = cur_ea[11:5];
+        icbi_ptag = cur_pa[31:12];
         if (state == ST_IDLE && start)
             rf_raddr = rd_start;
         else if (state == ST_MULT && d_ack)
@@ -314,11 +338,29 @@ module ppc603e_lsu
             end
 
             ST_DCBZ: begin
-                d_req   = 1'b1;
-                d_we    = 1'b1;
-                d_addr  = {cur_pa[31:5], dcbz_beat};
-                d_be    = 8'hFF;
-                d_wdata = 64'd0;
+                if (!dcbz_bad) begin
+                    d_req   = 1'b1;
+                    d_we    = 1'b1;
+                    d_cmo   = 3'd4;
+                    d_vaddr = {cur_ea[31:5], 2'b00};
+                    d_addr  = {cur_pa[31:5], 2'b00};
+                    d_be    = 8'hFF;
+                    d_wdata = 64'd0;
+                end
+            end
+
+            ST_CMO: begin
+                if (cur_op == LSU_ICBI) begin
+                    icbi_req  = 1'b1;
+                    icbi_vidx = cur_ea[11:5];
+                    icbi_ptag = cur_pa[31:12];
+                end else begin
+                    d_req   = 1'b1;
+                    d_cmo   = (cur_op == LSU_DCBF)  ? 3'd1 :
+                              (cur_op == LSU_DCBST) ? 3'd2 : 3'd3;
+                    d_vaddr = {cur_ea[31:5], 2'b00};
+                    d_addr  = {cur_pa[31:5], 2'b00};
+                end
             end
 
             default: ;
@@ -528,6 +570,14 @@ module ppc603e_lsu
                                     state <= ST_DCBZ;
                                 end
                             end
+                            LSU_DCBF, LSU_DCBST, LSU_DCBI, LSU_ICBI: begin
+                                if (dr_en) begin
+                                    xlate_ret <= ST_CMO;
+                                    state     <= ST_XLATE;
+                                end else begin
+                                    state <= ST_CMO;
+                                end
+                            end
                             default: done <= 1'b1;
                         endcase
                     end
@@ -539,8 +589,9 @@ module ppc603e_lsu
                         access_len = {24'd0, (6'd32 - {1'b0, cur_reg}), 2'b00};
                     else if (cur_op == LSU_LSWI || cur_op == LSU_STSWI || cur_op == LSU_LSWX || cur_op == LSU_STSWX)
                         access_len = {25'd0, byte_total};
-                    else if (cur_op == LSU_DCBZ)
-                        access_len = 32'd32;
+                    else if (cur_op == LSU_DCBZ || cur_op == LSU_DCBF || cur_op == LSU_DCBST ||
+                             cur_op == LSU_DCBI || cur_op == LSU_ICBI)
+                        access_len = 32'd1;
                     else
                         access_len = nbytes_single;
                     last_ea = cur_ea + ((access_len == 32'd0) ? 32'd0 : (access_len - 32'd1));
@@ -785,13 +836,22 @@ module ppc603e_lsu
                 end
 
                 ST_DCBZ: begin
-                    if (d_ack) begin
-                        if (dcbz_beat == 2'd3) begin
-                            done  <= 1'b1;
-                            state <= ST_IDLE;
-                        end else begin
-                            dcbz_beat <= dcbz_beat + 2'd1;
-                        end
+                    if (dcbz_bad) begin
+                        align_exc   <= 1'b1;
+                        align_dar   <= cur_ea;
+                        align_dsisr <= align_dsisr_from_inst(inst);
+                        done        <= 1'b1;
+                        state       <= ST_IDLE;
+                    end else if (d_ack) begin
+                        done  <= 1'b1;
+                        state <= ST_IDLE;
+                    end
+                end
+
+                ST_CMO: begin
+                    if ((cur_op == LSU_ICBI) ? icbi_ack : d_ack) begin
+                        done  <= 1'b1;
+                        state <= ST_IDLE;
                     end
                 end
 

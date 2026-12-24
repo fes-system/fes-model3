@@ -110,6 +110,7 @@ int main(int argc, char **argv) {
     bool opt_waits = false;
     bool opt_irq = false;
     bool opt_tb = false;
+    bool opt_stats = false;
     uint32_t opt_trace = 0;
     uint32_t seed = 1;
     uint64_t max_cycles = 20000000ULL;
@@ -122,6 +123,7 @@ int main(int argc, char **argv) {
         if (a == "--waits") opt_waits = true;
         else if (a == "--irq") opt_irq = true;
         else if (a == "--tb") opt_tb = true;
+        else if (a == "--stats") opt_stats = true;
         else if (a == "--trace" && i + 1 < argc) opt_trace = uint32_t(std::stoul(argv[++i]));
         else if (a == "--seed" && i + 1 < argc) seed = uint32_t(std::stoul(argv[++i]));
         else if (a == "--max" && i + 1 < argc) max_cycles = std::stoull(argv[++i]);
@@ -205,6 +207,7 @@ int main(int argc, char **argv) {
     bool hit_checkstop = false;
     uint32_t tb_div = 0;
     uint64_t retired = 0;
+    uint64_t ic_hits = 0, ic_misses = 0, dc_hits = 0, dc_misses = 0;
     uint32_t mb_val = 0, mb_detail = 0;
 
     uint64_t cyc = 0;
@@ -292,6 +295,10 @@ int main(int argc, char **argv) {
         }
 
         tick(&dut);
+        if (dut.dbg_ic_hit)  ic_hits++;
+        if (dut.dbg_ic_miss) ic_misses++;
+        if (dut.dbg_dc_hit)  dc_hits++;
+        if (dut.dbg_dc_miss) dc_misses++;
         if (dut.checkstop) {
             hit_checkstop = true;
             done = true;
@@ -352,6 +359,15 @@ int main(int argc, char **argv) {
         }
         std::cout << "PASS (" << mode << "): 0x" << std::hex << mb_val << std::dec
                   << " in " << cyc << " cycles (" << retired << " retired)\n";
+        if (opt_stats) {
+            uint64_t itot = ic_hits + ic_misses;
+            uint64_t dtot = dc_hits + dc_misses;
+            std::printf("  cache stats: I hit=%llu miss=%llu (%.1f%%)  D hit=%llu miss=%llu (%.1f%%)\n",
+                        (unsigned long long)ic_hits, (unsigned long long)ic_misses,
+                        itot ? 100.0 * ic_hits / itot : 0.0,
+                        (unsigned long long)dc_hits, (unsigned long long)dc_misses,
+                        dtot ? 100.0 * dc_hits / dtot : 0.0);
+        }
         return 0;
     }
 
@@ -361,5 +377,14 @@ int main(int argc, char **argv) {
         return 1;
     }
     std::cout << "PASS (" << mode << "): " << cyc << " cycles (" << retired << " retired)\n";
+    if (opt_stats) {
+        uint64_t itot = ic_hits + ic_misses;
+        uint64_t dtot = dc_hits + dc_misses;
+        std::printf("  cache stats: I hit=%llu miss=%llu (%.1f%%)  D hit=%llu miss=%llu (%.1f%%)\n",
+                    (unsigned long long)ic_hits, (unsigned long long)ic_misses,
+                    itot ? 100.0 * ic_hits / itot : 0.0,
+                    (unsigned long long)dc_hits, (unsigned long long)dc_misses,
+                    dtot ? 100.0 * dc_hits / dtot : 0.0);
+    }
     return 0;
 }

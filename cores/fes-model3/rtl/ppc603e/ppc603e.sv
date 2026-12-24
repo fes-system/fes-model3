@@ -10,7 +10,10 @@ module ppc603e
     import ppc603e_fp_pkg::*;
     import ppc603e_mmu_pkg::*;
 #(
-    parameter logic [31:0] PVR_VAL = DEFAULT_PVR
+    parameter logic [31:0] PVR_VAL = DEFAULT_PVR,
+    parameter logic        CI_EN   = 1'b0,
+    parameter logic [31:0] CI_BASE = 32'h0000_0000,
+    parameter logic [31:0] CI_MASK = 32'h0000_0000
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -39,7 +42,11 @@ module ppc603e
     // Debug / trace outputs (one pulse per retired instruction)
     output logic        dbg_retire,
     output logic [31:0] dbg_pc,
-    output logic [31:0] dbg_inst
+    output logic [31:0] dbg_inst,
+    output logic        dbg_ic_hit,
+    output logic        dbg_ic_miss,
+    output logic        dbg_dc_hit,
+    output logic        dbg_dc_miss
 );
 
     // -------------------------------------------------------------------------
@@ -50,6 +57,7 @@ module ppc603e
     logic [3:0][31:0]  ibat_u, ibat_l, dbat_u, dbat_l;
     logic [15:0][31:0] sr_all;
     logic        dec_pending;
+    logic        icfi_pulse, dcfi_pulse;
     logic [31:0] spr_rdata, tb_rdata, sr_rdata;
 
     // Async edge-latched interrupt flags, trace, power halt, checkstop.
@@ -174,6 +182,19 @@ module ppc603e
     logic        lsu_tlb_key, lsu_tlb_way;
     logic [31:0] lsu_align_dar, lsu_align_dsisr;
     logic [3:0]  d_wimg_cur;
+
+    // Internal cache-side buses
+    logic        ic_cpu_req, ic_cpu_ack;
+    logic [31:0] ic_cpu_rdata;
+    logic        icbi_req, icbi_ack;
+    logic [6:0]  icbi_vidx;
+    logic [19:0] icbi_ptag;
+
+    logic        dc_cpu_req, dc_cpu_we, dc_cpu_ack;
+    logic [2:0]  dc_cpu_cmo;
+    logic [31:3] dc_cpu_vaddr, dc_cpu_paddr;
+    logic [7:0]  dc_cpu_be;
+    logic [63:0] dc_cpu_wdata, dc_cpu_rdata;
 
     // Instruction/Data TLBs (64 entries each, 32 sets x 2 ways in ppc603e_sdpram)
     logic        tlbie_fire, tlbld_fire, tlbli_fire;
@@ -516,6 +537,11 @@ module ppc603e
         .ear_en      (ear[31]),
         .dr_en       (msr[MSR_DR]),
         .pr_mode     (msr[MSR_PR]),
+        .dce         (hid0[HID0_DCE]),
+        .dlock       (hid0[HID0_DLOCK]),
+        .ci_en       (CI_EN),
+        .ci_base     (CI_BASE),
+        .ci_mask     (CI_MASK),
         .sdr1        (sdr1),
         .dbat_u      (dbat_u),
         .dbat_l      (dbat_l),
@@ -555,13 +581,76 @@ module ppc603e
         .align_dsisr     (lsu_align_dsisr),
         .stwcx_ok        (lsu_stwcx_ok),
         .d_wimg          (d_wimg_cur),
-        .d_req       (d_req),
-        .d_we        (d_we),
-        .d_addr      (d_addr),
-        .d_be        (d_be),
-        .d_wdata     (d_wdata),
-        .d_ack       (d_ack),
-        .d_rdata     (d_rdata)
+        .icbi_req    (icbi_req),
+        .icbi_vidx   (icbi_vidx),
+        .icbi_ptag   (icbi_ptag),
+        .icbi_ack    (icbi_ack),
+        .d_req       (dc_cpu_req),
+        .d_we        (dc_cpu_we),
+        .d_cmo       (dc_cpu_cmo),
+        .d_vaddr     (dc_cpu_vaddr),
+        .d_addr      (dc_cpu_paddr),
+        .d_be        (dc_cpu_be),
+        .d_wdata     (dc_cpu_wdata),
+        .d_ack       (dc_cpu_ack),
+        .d_rdata     (dc_cpu_rdata)
+    );
+
+    ppc603e_icache u_icache (
+        .clk       (clk),
+        .rst       (rst),
+        .ice       (hid0[HID0_ICE]),
+        .ilock     (hid0[HID0_ILOCK]),
+        .flash_inv (icfi_pulse),
+        .ci_en     (CI_EN),
+        .ci_base   (CI_BASE),
+        .ci_mask   (CI_MASK),
+        .cpu_req   (ic_cpu_req),
+        .cpu_vaddr (i_req_vaddr),
+        .cpu_paddr (i_req_addr),
+        .cpu_wimg  (i_wimg_r),
+        .cpu_ack   (ic_cpu_ack),
+        .cpu_rdata (ic_cpu_rdata),
+        .icbi_req  (icbi_req),
+        .icbi_vidx (icbi_vidx),
+        .icbi_ptag (icbi_ptag),
+        .icbi_ack  (icbi_ack),
+        .mem_req   (i_req),
+        .mem_addr  (i_addr),
+        .mem_ack   (i_ack),
+        .mem_rdata (i_rdata),
+        .stat_hit  (dbg_ic_hit),
+        .stat_miss (dbg_ic_miss)
+    );
+
+    ppc603e_dcache u_dcache (
+        .clk       (clk),
+        .rst       (rst),
+        .dce       (hid0[HID0_DCE]),
+        .dlock     (hid0[HID0_DLOCK]),
+        .flash_inv (dcfi_pulse),
+        .ci_en     (CI_EN),
+        .ci_base   (CI_BASE),
+        .ci_mask   (CI_MASK),
+        .cpu_req   (dc_cpu_req),
+        .cpu_we    (dc_cpu_we),
+        .cpu_cmo   (dc_cpu_cmo),
+        .cpu_vaddr (dc_cpu_vaddr),
+        .cpu_paddr (dc_cpu_paddr),
+        .cpu_be    (dc_cpu_be),
+        .cpu_wdata (dc_cpu_wdata),
+        .cpu_wimg  (d_wimg_cur),
+        .cpu_ack   (dc_cpu_ack),
+        .cpu_rdata (dc_cpu_rdata),
+        .mem_req   (d_req),
+        .mem_we    (d_we),
+        .mem_addr  (d_addr),
+        .mem_be    (d_be),
+        .mem_wdata (d_wdata),
+        .mem_ack   (d_ack),
+        .mem_rdata (d_rdata),
+        .stat_hit  (dbg_dc_hit),
+        .stat_miss (dbg_dc_miss)
     );
 
     // -------------------------------------------------------------------------
@@ -758,6 +847,8 @@ module ppc603e
         .dbat_l_o          (dbat_l),
         .sr_o              (sr_all),
         .dec_pending_o     (dec_pending),
+        .icfi_pulse_o      (icfi_pulse),
+        .dcfi_pulse_o      (dcfi_pulse),
         .spr_we            (mem_wb.valid && mem_wb.wr_spr),
         .spr_waddr         (mem_wb.spr_addr),
         .spr_wdata         (mem_wb.rd_val),
@@ -860,7 +951,10 @@ module ppc603e
                             id_ex_dec.sys_op == SYS_MTSRIN ||
                             (id_ex_dec.sys_op == SYS_MTSPR &&
                              (id_ex_dec.spr == SPR_SDR1 ||
-                              (id_ex_dec.spr >= SPR_IBAT0U && id_ex_dec.spr <= SPR_IBAT3L))));
+                              id_ex_dec.spr == SPR_HID0 ||
+                              (id_ex_dec.spr >= SPR_IBAT0U && id_ex_dec.spr <= SPR_IBAT3L)))) ||
+                           (id_ex_valid && !ex_take_exc && !ex_stall &&
+                            (id_ex_dec.unit == UNIT_LSU) && (id_ex_dec.lsu_op == LSU_ICBI));
 
     // Invalidate 1-entry instruction micro-TLB on any context/translation change.
     logic imtlb_inv;
@@ -1121,9 +1215,7 @@ module ppc603e
 
     // -------------------------------------------------------------------------
     // Instruction fetch output signals (hold req/addr until ack)
-    // -------------------------------------------------------------------------
-    assign i_req  = i_active && !checkstop_r;
-    assign i_addr = i_req_addr;
+    assign ic_cpu_req = i_active && !checkstop_r;
 
     // -------------------------------------------------------------------------
     // Pipeline sequential logic
@@ -1298,7 +1390,7 @@ module ppc603e
                 if_fault_hold      <= 1'b0;
                 if_xlate_wait      <= 1'b0;
 
-                if (i_active && !i_ack) begin
+                if (i_active && !ic_cpu_ack) begin
                     // Keep i_req/i_addr stable until ack; discard response when it arrives.
                     i_kill        <= 1'b1;
                     redir_pending <= 1'b1;
@@ -1352,7 +1444,7 @@ module ppc603e
 
                 // Handle instruction bus handshake & virtual fetch translation.
                 if (i_active) begin
-                    if (i_ack) begin
+                    if (ic_cpu_ack) begin
                         if (i_kill) begin
                             i_kill        <= 1'b0;
                             redir_pending <= 1'b0;
@@ -1374,7 +1466,7 @@ module ppc603e
                             if (id_can_take && !fed_id) begin
                                 if_id_valid <= 1'b1;
                                 if_id_pc    <= {i_req_vaddr, 2'b00};
-                                if_id_inst  <= i_rdata;
+                                if_id_inst  <= ic_cpu_rdata;
                                 if_id_fault <= 1'b0;
                                 if (can_issue_next) begin
                                     i_active    <= 1'b1;
@@ -1388,7 +1480,7 @@ module ppc603e
                             end else if (!if_buf_valid || fed_id) begin
                                 if_buf_valid <= 1'b1;
                                 if_buf_pc    <= {i_req_vaddr, 2'b00};
-                                if_buf_inst  <= i_rdata;
+                                if_buf_inst  <= ic_cpu_rdata;
                                 i_active     <= 1'b0;
                             end
                         end

@@ -30,7 +30,11 @@ module ppc603e_ooc_top
 
     output logic        dbg_retire,
     output logic [31:0] dbg_pc,
-    output logic [31:0] dbg_inst
+    output logic [31:0] dbg_inst,
+    output logic        dbg_ic_hit,
+    output logic        dbg_ic_miss,
+    output logic        dbg_dc_hit,
+    output logic        dbg_dc_miss
 );
 
     logic        rst_q, int_n_q, smi_n_q, mcp_n_q, sreset_n_q, tb_tick_q;
@@ -45,6 +49,7 @@ module ppc603e_ooc_top
     logic [7:0]  d_be_w;
     logic [63:0] d_wdata_w;
     logic [31:0] dbg_pc_w, dbg_inst_w;
+    logic        dbg_ic_hit_w, dbg_ic_miss_w, dbg_dc_hit_w, dbg_dc_miss_w;
 
     always_ff @(posedge clk) begin
         rst_q      <= rst;
@@ -67,8 +72,12 @@ module ppc603e_ooc_top
         d_be       <= d_be_w;
         d_wdata    <= d_wdata_w;
         dbg_retire <= dbg_retire_w;
-        dbg_pc     <= dbg_pc_w;
-        dbg_inst   <= dbg_inst_w;
+        dbg_pc      <= dbg_pc_w;
+        dbg_inst    <= dbg_inst_w;
+        dbg_ic_hit  <= dbg_ic_hit_w;
+        dbg_ic_miss <= dbg_ic_miss_w;
+        dbg_dc_hit  <= dbg_dc_hit_w;
+        dbg_dc_miss <= dbg_dc_miss_w;
     end
 
     ppc603e u_cpu (
@@ -92,8 +101,12 @@ module ppc603e_ooc_top
         .d_ack      (d_ack_q),
         .d_rdata    (d_rdata_q),
         .dbg_retire (dbg_retire_w),
-        .dbg_pc     (dbg_pc_w),
-        .dbg_inst   (dbg_inst_w)
+        .dbg_pc      (dbg_pc_w),
+        .dbg_inst    (dbg_inst_w),
+        .dbg_ic_hit  (dbg_ic_hit_w),
+        .dbg_ic_miss (dbg_ic_miss_w),
+        .dbg_dc_hit  (dbg_dc_hit_w),
+        .dbg_dc_miss (dbg_dc_miss_w)
     );
 
 endmodule
