@@ -298,6 +298,7 @@ module ppc603e
         .rst         (rst),
         .start       (lsu_start),
         .op          (id_ex_dec.lsu_op),
+        .inst        (id_ex_inst),
         .ea          (lsu_ea),
         .mem_size    (id_ex_dec.mem_size),
         .mem_sign    (id_ex_dec.mem_sign),

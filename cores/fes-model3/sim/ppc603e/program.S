@@ -12,6 +12,7 @@
 .set EXC_DAR,    0x0002010C
 .set EXC_CNT,    0x00020110
 .set EXC_VEC_HI, 0x00020114
+.set EXC_DSISR,  0x00020118
 
 .set MSR_IP,     0x00000040
 .set MSR_EE,     0x00008000
@@ -46,6 +47,8 @@
     stw   4, 8(3)
     mfdar  4
     stw   4, 12(3)
+    mfdsisr 4
+    stw   4, 24(3)
     lwz   4, 16(3)
     addi  4, 4, 1
     stw   4, 16(3)
@@ -126,6 +129,7 @@ _start:
     stw  0, 12(20)
     stw  0, 16(20)
     stw  0, 20(20)
+    stw  0, 24(20)
 
     # Test 1: Reset MSR has IP=1
     mfmsr 3
@@ -223,9 +227,10 @@ twi_pc:
     mtmsr 3
     isync
 
-    # Test 9: Misaligned lmw hits 0x0600 with DAR == ea
+    # Test 9: Misaligned lmw hits 0x0600 with DAR == ea and DSISR metadata
     LI32 7, SCRATCH + 2
     stw  0, 0(20)
+    stw  0, 24(20)
     lmw  28, 0(7)
     lwz  3, 0(20)
     cmpwi 3, 0x0600
@@ -233,10 +238,15 @@ twi_pc:
     lwz  3, 12(20)
     cmpw 3, 7
     bne  fail_9b
+    lwz  3, 24(20)
+    LI32 4, 0x00001F87
+    cmpw 3, 4
+    bne  fail_9c
 
-    # Test 10: Misaligned stmw hits 0x0600 with DAR == ea
+    # Test 10: Misaligned stmw hits 0x0600 with DAR == ea and DSISR metadata
     LI32 7, SCRATCH + 1
     stw  0, 0(20)
+    stw  0, 24(20)
     stmw 28, 0(7)
     lwz  3, 0(20)
     cmpwi 3, 0x0600
@@ -244,6 +254,41 @@ twi_pc:
     lwz  3, 12(20)
     cmpw 3, 7
     bne  fail_10b
+    lwz  3, 24(20)
+    LI32 4, 0x00005F87
+    cmpw 3, 4
+    bne  fail_10c
+
+    # Test 10d: Misaligned lwarx and stwcx. hit 0x0600 with X-form DSISR metadata
+    LI32 7, SCRATCH + 2
+    stw  0, 0(20)
+    stw  0, 24(20)
+    lwarx 9, 0, 7
+    lwz  3, 0(20)
+    cmpwi 3, 0x0600
+    bne  fail_10d
+    lwz  3, 12(20)
+    cmpw 3, 7
+    bne  fail_10d
+    lwz  3, 24(20)
+    LI32 4, 0x00000120
+    cmpw 3, 4
+    bne  fail_10d
+
+    LI32 7, SCRATCH + 3
+    stw  0, 0(20)
+    stw  0, 24(20)
+    stwcx. 10, 0, 7
+    lwz  3, 0(20)
+    cmpwi 3, 0x0600
+    bne  fail_10e
+    lwz  3, 12(20)
+    cmpw 3, 7
+    bne  fail_10e
+    lwz  3, 24(20)
+    LI32 4, 0x00010940
+    cmpw 3, 4
+    bne  fail_10e
 
     # Test 11: dcbz clears 32-byte aligned line even with unaligned EA inside line
     LI32 7, SCRATCH + 0x40
@@ -453,8 +498,12 @@ fail_8:   FAIL 0xE008
 fail_8b:  FAIL 0xE08B
 fail_9:   FAIL 0xE009
 fail_9b:  FAIL 0xE09B
+fail_9c:  FAIL 0xE09C
 fail_10:  FAIL 0xE010
 fail_10b: FAIL 0xE0AB
+fail_10c: FAIL 0xE0AC
+fail_10d: FAIL 0xE0AD
+fail_10e: FAIL 0xE0AE
 fail_11:  FAIL 0xE011
 fail_13:  FAIL 0xE013
 fail_13b: FAIL 0xE0DB

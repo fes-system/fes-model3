@@ -17,6 +17,7 @@ module ppc603e_lsu
     // Start command from core (pulsed when idle)
     input  logic        start,
     input  lsu_op_t     op,
+    input  logic [31:0] inst,       // faulting instruction word for alignment DSISR
     input  logic [31:0] ea,
     input  logic [1:0]  mem_size,   // 0=byte, 1=half, 2=word
     input  logic        mem_sign,
@@ -284,7 +285,7 @@ module ppc603e_lsu
                                 if (ea[1:0] != 2'b00) begin
                                     align_exc   <= 1'b1;
                                     align_dar   <= ea;
-                                    align_dsisr <= 32'h0000_0000;
+                                    align_dsisr <= align_dsisr_from_inst(inst);
                                     done        <= 1'b1;
                                 end else begin
                                     res_valid <= 1'b1;
@@ -296,7 +297,7 @@ module ppc603e_lsu
                                 if (ea[1:0] != 2'b00) begin
                                     align_exc   <= 1'b1;
                                     align_dar   <= ea;
-                                    align_dsisr <= 32'h0000_0000;
+                                    align_dsisr <= align_dsisr_from_inst(inst);
                                     res_valid   <= 1'b0;
                                     done        <= 1'b1;
                                 end else if (res_valid && res_addr == ea[31:2]) begin
@@ -312,7 +313,7 @@ module ppc603e_lsu
                                 if (ea[1:0] != 2'b00) begin
                                     align_exc   <= 1'b1;
                                     align_dar   <= ea;
-                                    align_dsisr <= DSISR_AL_XFORM;
+                                    align_dsisr <= align_dsisr_from_inst(inst);
                                     done        <= 1'b1;
                                 end else begin
                                     state <= ST_MULT;

@@ -42,8 +42,32 @@ package ppc603e_pkg;
     localparam logic [31:0] SRR1_PROG_PRIV = 32'h0004_0000;
     localparam logic [31:0] SRR1_PROG_TRAP = 32'h0002_0000;
 
-    // DSISR bits for alignment exceptions (MPCFPE32B Table 6-11).
-    localparam logic [31:0] DSISR_AL_XFORM = 32'h0000_0000;
+    // Encode DSISR for alignment exceptions from the faulting instruction
+    // (MPC603EUM Table 4-14 / MPCFPE32B Table 6-12; 32-bit D-form and X-form).
+    function automatic logic [31:0] align_dsisr_from_inst(input logic [31:0] raw_inst);
+        if (raw_inst[31:26] == 6'd31) begin
+            // X-form (e.g., lwarx, stwcx.): bits 15:16=inst[29:30], 17=inst[25],
+            // 18:21=inst[21:24], 22:26=inst[6:10], 27:31=inst[11:15].
+            align_dsisr_from_inst = {
+                15'd0,
+                raw_inst[2:1],
+                raw_inst[6],
+                raw_inst[10:7],
+                raw_inst[25:21],
+                raw_inst[20:16]
+            };
+        end else begin
+            // D-form (e.g., lmw, stmw): bits 15:16=0, 17=inst[5],
+            // 18:21=inst[1:4], 22:26=inst[6:10], 27:31=inst[11:15].
+            align_dsisr_from_inst = {
+                17'd0,
+                raw_inst[26],
+                raw_inst[30:27],
+                raw_inst[25:21],
+                raw_inst[20:16]
+            };
+        end
+    endfunction
 
     // SPR numbers (decoded: {inst[15:11], inst[20:16]}).
     localparam logic [9:0] SPR_XER    = 10'd1;

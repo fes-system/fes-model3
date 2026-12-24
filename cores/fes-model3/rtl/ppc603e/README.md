@@ -123,7 +123,7 @@ Docker using the committed `images.tar.xz` (2.1 MiB). Verified on both
 | `random` (`--waits`) | **20,000 / 20,000** | 31.38M cycles, random waits on both ports |
 | `random` (`--waits --irq`) | **20,000 / 20,000** | 41.28M cycles, 1.15M extra IRQ-handler insns retired |
 | `random` (`--waits --irq --tb`) | **20,000 / 20,000** | 41.34M cycles, toggling `tb_tick` |
-| `except` | **Pass** | 2,103 cycles, 684 retired (`MSR[IP]=1/0` high/low vector check, `sc`, `tw`/`twi`, illegal, unknown SPR, FP unavail, FP w/ `MSR[FP]=1`, misaligned `lmw`/`stmw`, `dcbz`, back-to-back store-data/load-base forwarding, `lwarx`/`stwcx.`, `lswi`/`stswi`/`lswx`, external IRQ, DEC wrap, user-mode priv faults) |
+| `except` | **Pass** | 2,539 cycles, 807 retired (`MSR[IP]=1/0` high/low vector check, `sc`, `tw`/`twi`, illegal, unknown SPR, FP unavail, FP w/ `MSR[FP]=1`, misaligned `lmw`/`stmw`/`lwarx`/`stwcx.` with `DAR` & `DSISR`, `dcbz`, back-to-back store-data/load-base forwarding, `lwarx`/`stwcx.`, `lswi`/`stswi`/`lswx`, external IRQ, DEC wrap, user-mode priv faults) |
 | `prog` (plain) | **Pass (`0x5d98295b`)** | 37,022 cycles, 24,202 retired (**1.53 CPI** on `-O2` GCC code: 64-bit mul/div, sort, struct copies, CRC32, byte-swap, misaligned accesses) |
 | `prog` (`--waits --irq --tb`) | **Pass (`0x5d98295b`)** | 91,444 cycles, 26,677 retired |
 
