@@ -19,7 +19,7 @@ COUNT     ?= 20000
 SEED      ?= 1
 
 SRCS := $(addprefix $(RTL)/, \
-	ppc603e_fp_cvt.sv ppc603e_pkg.sv ppc603e_sdpram.sv ppc603e_regfile.sv ppc603e_fpr.sv \
+	ppc603e_fp_cvt.sv ppc603e_pkg.sv ppc603e_mmu.sv ppc603e_sdpram.sv ppc603e_regfile.sv ppc603e_fpr.sv \
 	ppc603e_fp_mul.sv ppc603e_fp_div.sv ppc603e_fp_rsqrte.sv ppc603e_fpu.sv \
 	ppc603e_alu.sv ppc603e_rotate.sv ppc603e_muldiv.sv ppc603e_decode.sv \
 	ppc603e_spr.sv ppc603e_except.sv ppc603e_lsu.sv ppc603e.sv)
@@ -29,9 +29,9 @@ IMAGES := $(BUILD)/images
 FP_COUNT ?= 20000
 FP_SEED  ?= 11
 
-.PHONY: test lint random fprandom except exc2 ckstp fp prog fptorture fpref-selftest images clean
+.PHONY: test lint random fprandom except exc2 ckstp fp mmu prog prog-mmu fptorture fptorture-mmu fpref-selftest images clean
 
-test: lint fpref-selftest random fprandom except exc2 ckstp fp prog fptorture
+test: lint fpref-selftest random fprandom except exc2 ckstp fp mmu prog prog-mmu fptorture fptorture-mmu
 
 fpref-selftest:
 	$(PYTHON) fpref.py --selftest
@@ -82,13 +82,24 @@ ckstp: $(SIM) $(IMAGES)/random.bin
 fp: $(SIM) $(IMAGES)/random.bin
 	$(SIM) except $(IMAGES)/fp.fesb --max 500000
 
+mmu: $(SIM) $(IMAGES)/random.bin
+	$(SIM) except $(IMAGES)/mmu.fesb --max 500000
+
 prog: $(SIM) $(IMAGES)/random.bin
 	$(SIM) prog $(IMAGES)/prog.fesb --expect $$(cat $(IMAGES)/prog.checksum) --max 5000000
 	$(SIM) prog $(IMAGES)/prog.fesb --expect $$(cat $(IMAGES)/prog.checksum) --waits --irq --tb --seed 7 --max 10000000
 
+prog-mmu: $(SIM) $(IMAGES)/random.bin
+	$(SIM) prog $(IMAGES)/prog_mmu.fesb --expect $$(cat $(IMAGES)/prog.checksum) --max 5000000
+	$(SIM) prog $(IMAGES)/prog_mmu.fesb --expect $$(cat $(IMAGES)/prog.checksum) --waits --irq --tb --seed 7 --max 10000000
+
 fptorture: $(SIM) $(IMAGES)/random.bin
 	$(SIM) prog $(IMAGES)/fptorture.fesb --expect $$(cat $(IMAGES)/fptorture.checksum) --max 10000000
 	$(SIM) prog $(IMAGES)/fptorture.fesb --expect $$(cat $(IMAGES)/fptorture.checksum) --waits --irq --tb --seed 7 --max 20000000
+
+fptorture-mmu: $(SIM) $(IMAGES)/random.bin
+	$(SIM) prog $(IMAGES)/fptorture_mmu.fesb --expect $$(cat $(IMAGES)/fptorture.checksum) --max 10000000
+	$(SIM) prog $(IMAGES)/fptorture_mmu.fesb --expect $$(cat $(IMAGES)/fptorture.checksum) --waits --irq --tb --seed 7 --max 20000000
 
 images:
 	@mkdir -p $(IMAGES)
@@ -112,6 +123,11 @@ images:
 	docker run --rm -u $$(id -u):$$(id -g) -v $(CURDIR):/work -w /work $(DOCKER_CROSS) \
 		powerpc-linux-gnu-gcc -mcpu=603e -mhard-float -O2 -ffreestanding -fno-builtin -nostdlib \
 		-Wl,-T,link.ld -Wl,--build-id=none -Wl,-z,noexecstack \
+		-o $(BUILD)/images/mmu.elf mmu.S
+	$(PYTHON) elf2fesb.py $(IMAGES)/mmu.elf $(IMAGES)/mmu.fesb
+	docker run --rm -u $$(id -u):$$(id -g) -v $(CURDIR):/work -w /work $(DOCKER_CROSS) \
+		powerpc-linux-gnu-gcc -mcpu=603e -mhard-float -O2 -ffreestanding -fno-builtin -nostdlib \
+		-Wl,-T,link.ld -Wl,--build-id=none -Wl,-z,noexecstack \
 		-o $(BUILD)/images/fp.elf fp.S
 	$(PYTHON) elf2fesb.py $(IMAGES)/fp.elf $(IMAGES)/fp.fesb
 	$(UNICORN_PY) unicorn_run.py $(IMAGES)/fp.fesb
@@ -125,9 +141,20 @@ images:
 		-Wl,-T,prog_link.ld -Wl,--build-id=none -Wl,-z,noexecstack \
 		-o $(BUILD)/images/fptorture.elf fp_start.S fptorture.c -lgcc
 	$(UNICORN_PY) elf2fesb.py $(IMAGES)/fptorture.elf $(IMAGES)/fptorture.fesb --unicorn-checksum > $(IMAGES)/fptorture.checksum
+	docker run --rm -u $$(id -u):$$(id -g) -v $(CURDIR):/work -w /work $(DOCKER_CROSS) \
+		powerpc-linux-gnu-gcc -mcpu=603e -msoft-float -O2 -ffreestanding -fno-builtin -nostdlib \
+		-Wl,-T,prog_link.ld -Wl,--build-id=none -Wl,-z,noexecstack \
+		-o $(BUILD)/images/prog_mmu.elf prog_start_mmu.S torture.c -lgcc
+	$(PYTHON) elf2fesb.py $(IMAGES)/prog_mmu.elf $(IMAGES)/prog_mmu.fesb
+	docker run --rm -u $$(id -u):$$(id -g) -v $(CURDIR):/work -w /work $(DOCKER_CROSS) \
+		powerpc-linux-gnu-gcc -mcpu=603e -mhard-float -O2 -ffreestanding -fno-builtin -nostdlib \
+		-Wl,-T,prog_link.ld -Wl,--build-id=none -Wl,-z,noexecstack \
+		-o $(BUILD)/images/fptorture_mmu.elf fp_start_mmu.S fptorture.c -lgcc
+	$(PYTHON) elf2fesb.py $(IMAGES)/fptorture_mmu.elf $(IMAGES)/fptorture_mmu.fesb
 	tar -C $(IMAGES) -cJf images.tar.xz \
 		random.bin random.expected fprandom.bin fprandom.expected \
-		except.fesb exc2.fesb ckstp.fesb fp.fesb prog.fesb prog.checksum fptorture.fesb fptorture.checksum
+		except.fesb exc2.fesb ckstp.fesb fp.fesb mmu.fesb \
+		prog.fesb prog_mmu.fesb prog.checksum fptorture.fesb fptorture_mmu.fesb fptorture.checksum
 	@ls -lh images.tar.xz
 
 clean:

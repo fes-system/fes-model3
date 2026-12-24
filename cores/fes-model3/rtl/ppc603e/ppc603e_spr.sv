@@ -29,6 +29,14 @@ module ppc603e_spr
     output logic [31:0] iabr_o,
     output logic [31:0] ear_o,
     output logic [31:0] rpa_o,
+    output logic [31:0] sdr1_o,
+    output logic [31:0] dcmp_o,
+    output logic [31:0] icmp_o,
+    output logic [3:0][31:0] ibat_u_o,
+    output logic [3:0][31:0] ibat_l_o,
+    output logic [3:0][31:0] dbat_u_o,
+    output logic [3:0][31:0] dbat_l_o,
+    output logic [15:0][31:0] sr_o,
     output logic        dec_pending_o,
 
     // Commit writes
@@ -95,6 +103,19 @@ module ppc603e_spr
     assign iabr_o        = iabr;
     assign ear_o         = ear;
     assign rpa_o         = rpa;
+    assign sdr1_o        = sdr1;
+    assign dcmp_o        = dcmp;
+    assign icmp_o        = icmp;
+    always_comb begin
+        for (int i = 0; i < 4; i++) begin
+            ibat_u_o[i] = ibat_u[i];
+            ibat_l_o[i] = ibat_l[i];
+            dbat_u_o[i] = dbat_u[i];
+            dbat_l_o[i] = dbat_l[i];
+        end
+        for (int i = 0; i < 16; i++)
+            sr_o[i] = sr[i];
+    end
     // MPC603EUM: decrementer exception is requested on 0->1 transition of DEC[0] (MSB).
     assign dec_pending_o = dec_pend;
 
