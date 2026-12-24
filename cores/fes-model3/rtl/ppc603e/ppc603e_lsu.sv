@@ -10,6 +10,7 @@
 
 module ppc603e_lsu
     import ppc603e_pkg::*;
+    import ppc603e_fp_pkg::*;
 (
     input  logic        clk,
     input  logic        rst,
@@ -27,6 +28,7 @@ module ppc603e_lsu
     input  logic [4:0]  nb_field,   // lswi/stswi NB field
     input  logic [6:0]  xer_cnt,    // lswx/stswx byte count
     input  logic [31:0] store_val,  // single-word store data
+    input  logic [63:0] fp_store_val, // FP store data (from FPR)
 
     // GPR read port for stmw/stsw* (combinational read from core)
     output logic [4:0]  rf_raddr,
@@ -36,6 +38,11 @@ module ppc603e_lsu
     output logic        rf_we,
     output logic [4:0]  rf_waddr,
     output logic [31:0] rf_wdata,
+
+    // FPR write port for lfs/lfd
+    output logic        fp_rf_we,
+    output logic [4:0]  fp_rf_waddr,
+    output logic [63:0] fp_rf_wdata,
 
     // Completion status
     output logic        busy,
@@ -75,7 +82,9 @@ module ppc603e_lsu
     logic [6:0]  byte_idx;
     logic [6:0]  byte_total;
     logic [31:0] accum;
+    logic [63:0] fp_accum;
     logic [31:0] cur_wdata;
+    logic [63:0] cur_fp_wdata;
     logic [1:0]  dcbz_beat;
     logic [2:0]  byte_off;     // remaining bytes in single misaligned access
     logic        split_second; // second beat of split single access
@@ -100,11 +109,17 @@ module ppc603e_lsu
     // Combinational request builder.
     logic [31:0] single_wdata_raw;
     logic [31:0] nbytes_single;
-    assign nbytes_single = (cur_size == 2'd0) ? 32'd1 : (cur_size == 2'd1) ? 32'd2 : 32'd4;
+    assign nbytes_single = (cur_size == 2'd0) ? 32'd1 :
+                           (cur_size == 2'd1) ? 32'd2 :
+                           (cur_size == 2'd2) ? 32'd4 : 32'd8;
 
     always_comb begin
         single_wdata_raw = cur_wdata;
-        if (cur_rev) begin
+        if (cur_op == LSU_FSTORE && cur_size == 2'd2)
+            single_wdata_raw = fp_double_to_single_store(cur_fp_wdata);
+        else if (cur_op == LSU_STFIWX)
+            single_wdata_raw = cur_fp_wdata[31:0];
+        else if (cur_rev) begin
             if (cur_size == 2'd1)      single_wdata_raw = bswap16(cur_wdata[15:0]);
             else if (cur_size == 2'd2) single_wdata_raw = bswap32(cur_wdata);
         end
@@ -124,9 +139,29 @@ module ppc603e_lsu
         unique case (state)
             ST_REQ: begin
                 d_req  = 1'b1;
-                d_we   = (cur_op == LSU_STORE) || (cur_op == LSU_STWCX);
+                d_we   = (cur_op == LSU_STORE) || (cur_op == LSU_STWCX) ||
+                         (cur_op == LSU_FSTORE) || (cur_op == LSU_STFIWX);
                 d_addr = cur_ea[31:3];
-                if (!split_second) begin
+                if (cur_size == 2'd3) begin
+                    // Byte-granular 8-byte FP double load/store (splits across 8B boundary).
+                    if (!split_second) begin
+                        for (int i = 0; i < 8; i++) begin
+                            if (i >= int'(cur_ea[2:0])) begin
+                                lsu_bi = i - int'(cur_ea[2:0]);
+                                d_be[7 - i] = 1'b1;
+                                d_wdata[63 - 8*i -: 8] = cur_fp_wdata[8*(7 - lsu_bi) +: 8];
+                            end
+                        end
+                    end else begin
+                        for (int i = 0; i < 8; i++) begin
+                            if (i < int'(byte_off)) begin
+                                lsu_bi = (8 - int'(byte_off)) + i;
+                                d_be[7 - i] = 1'b1;
+                                d_wdata[63 - 8*i -: 8] = cur_fp_wdata[8*(7 - lsu_bi) +: 8];
+                            end
+                        end
+                    end
+                end else if (!split_second) begin
                     // First beat: bytes from cur_ea[2:0] up to min(nbytes_single, 8 - cur_ea[2:0]).
                     for (int i = 0; i < 8; i++) begin
                         if (i >= int'(cur_ea[2:0]) && i < int'(cur_ea[2:0]) + int'(nbytes_single)) begin
@@ -240,7 +275,9 @@ module ppc603e_lsu
             byte_idx     <= 7'd0;
             byte_total   <= 7'd0;
             accum        <= 32'd0;
+            fp_accum     <= 64'd0;
             cur_wdata    <= 32'd0;
+            cur_fp_wdata <= 64'd0;
             dcbz_beat    <= 2'd0;
             byte_off     <= 3'd0;
             split_second <= 1'b0;
@@ -249,6 +286,9 @@ module ppc603e_lsu
             rf_we        <= 1'b0;
             rf_waddr     <= 5'd0;
             rf_wdata     <= 32'd0;
+            fp_rf_we     <= 1'b0;
+            fp_rf_waddr  <= 5'd0;
+            fp_rf_wdata  <= 64'd0;
             done         <= 1'b0;
             align_exc    <= 1'b0;
             align_dar    <= 32'd0;
@@ -256,6 +296,7 @@ module ppc603e_lsu
             stwcx_ok     <= 1'b0;
         end else begin
             rf_we     <= 1'b0;
+            fp_rf_we  <= 1'b0;
             done      <= 1'b0;
             align_exc <= 1'b0;
             stwcx_ok  <= 1'b0;
@@ -271,20 +312,22 @@ module ppc603e_lsu
                         cur_reg      <= rd_start;
                         cur_ra       <= ra_idx;
                         cur_wdata    <= store_val;
+                        cur_fp_wdata <= fp_store_val;
                         accum        <= 32'd0;
+                        fp_accum     <= 64'd0;
                         byte_idx     <= 7'd0;
                         split_second <= 1'b0;
                         byte_off     <= 3'd0;
                         dcbz_beat    <= 2'd0;
 
                         unique case (op)
-                            LSU_LOAD, LSU_STORE: begin
+                            LSU_LOAD, LSU_STORE, LSU_FLOAD, LSU_FSTORE, LSU_STFIWX: begin
                                 state <= ST_REQ;
                             end
                             LSU_LWARX: begin
                                 if (ea[1:0] != 2'b00) begin
                                     align_exc   <= 1'b1;
-                                    align_dar   <= ea;
+                                    align_dar   <= ea + 32'd4;
                                     align_dsisr <= align_dsisr_from_inst(inst);
                                     done        <= 1'b1;
                                 end else begin
@@ -296,7 +339,7 @@ module ppc603e_lsu
                             LSU_STWCX: begin
                                 if (ea[1:0] != 2'b00) begin
                                     align_exc   <= 1'b1;
-                                    align_dar   <= ea;
+                                    align_dar   <= ea + 32'd4;
                                     align_dsisr <= align_dsisr_from_inst(inst);
                                     res_valid   <= 1'b0;
                                     done        <= 1'b1;
@@ -312,7 +355,7 @@ module ppc603e_lsu
                             LSU_LMW, LSU_STMW: begin
                                 if (ea[1:0] != 2'b00) begin
                                     align_exc   <= 1'b1;
-                                    align_dar   <= ea;
+                                    align_dar   <= ea + 32'd4;
                                     align_dsisr <= align_dsisr_from_inst(inst);
                                     done        <= 1'b1;
                                 end else begin
@@ -344,16 +387,42 @@ module ppc603e_lsu
                         logic [31:0] next_acc;
                         next_acc = accum;
                         if (!split_second) begin
-                            if (cur_op == LSU_LOAD || cur_op == LSU_LWARX) begin
+                            if (cur_op == LSU_FLOAD && cur_size == 2'd3) begin
+                                if (cur_ea[2:0] == 3'b000) begin
+                                    fp_rf_we    <= 1'b1;
+                                    fp_rf_waddr <= cur_reg;
+                                    fp_rf_wdata <= d_rdata;
+                                    done        <= 1'b1;
+                                    state       <= ST_IDLE;
+                                end else begin
+                                    logic [63:0] fp_next;
+                                    fp_next = 64'd0;
+                                    for (int i = 0; i < 8; i++) begin
+                                        if (i < int'(first_fit))
+                                            fp_next[8*(7 - i) +: 8] = get_byte_be(d_rdata, cur_ea[2:0] + 3'(i));
+                                    end
+                                    fp_accum     <= fp_next;
+                                    byte_off     <= 3'(4'd8 - first_fit);
+                                    cur_ea       <= {cur_ea[31:3] + 29'd1, 3'b000};
+                                    split_second <= 1'b1;
+                                end
+                            end else if (cur_op == LSU_LOAD || cur_op == LSU_LWARX ||
+                                         (cur_op == LSU_FLOAD && cur_size == 2'd2)) begin
                                 if (nbytes_single <= {28'd0, first_fit}) begin
                                     // Fits in one 64-bit beat.
                                     for (int i = 0; i < 4; i++) begin
                                         if (i < int'(nbytes_single))
                                             next_acc[8*(int'(nbytes_single) - 1 - i) +: 8] = get_byte_be(d_rdata, cur_ea[2:0] + 3'(i));
                                     end
-                                    rf_we    <= 1'b1;
-                                    rf_waddr <= cur_reg;
-                                    rf_wdata <= format_load(next_acc, cur_size, cur_sign, cur_rev);
+                                    if (cur_op == LSU_FLOAD) begin
+                                        fp_rf_we    <= 1'b1;
+                                        fp_rf_waddr <= cur_reg;
+                                        fp_rf_wdata <= fp_single_to_double_load(next_acc);
+                                    end else begin
+                                        rf_we    <= 1'b1;
+                                        rf_waddr <= cur_reg;
+                                        rf_wdata <= format_load(next_acc, cur_size, cur_sign, cur_rev);
+                                    end
                                     done     <= 1'b1;
                                     state    <= ST_IDLE;
                                 end else begin
@@ -381,7 +450,25 @@ module ppc603e_lsu
                             end
                         end else begin
                             // Second beat completes the misaligned access.
-                            if (cur_op == LSU_LOAD) begin
+                            if (cur_op == LSU_FLOAD && cur_size == 2'd3) begin
+                                logic [63:0] fp_next;
+                                fp_next = fp_accum;
+                                for (int i = 0; i < 8; i++) begin
+                                    if (i < int'(byte_off))
+                                        fp_next[8*(int'(byte_off) - 1 - i) +: 8] = get_byte_be(d_rdata, 3'(i));
+                                end
+                                fp_rf_we    <= 1'b1;
+                                fp_rf_waddr <= cur_reg;
+                                fp_rf_wdata <= fp_next;
+                            end else if (cur_op == LSU_FLOAD && cur_size == 2'd2) begin
+                                for (int i = 0; i < 4; i++) begin
+                                    if (i < int'(byte_off))
+                                        next_acc[8*(int'(byte_off) - 1 - i) +: 8] = get_byte_be(d_rdata, 3'(i));
+                                end
+                                fp_rf_we    <= 1'b1;
+                                fp_rf_waddr <= cur_reg;
+                                fp_rf_wdata <= fp_single_to_double_load(next_acc);
+                            end else if (cur_op == LSU_LOAD) begin
                                 logic [31:0] got;
                                 got = 32'd0;
                                 for (int i = 0; i < 4; i++) begin

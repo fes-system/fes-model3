@@ -646,6 +646,11 @@ def generate_tests(ntests, seed):
 
 
 def main():
+    if "--fp" in sys.argv[1:]:
+        sys.argv.remove("--fp")
+        import fpgen
+        fpgen.main()
+        return
     ap = argparse.ArgumentParser()
     ap.add_argument("out_image")
     ap.add_argument("out_expected")

@@ -155,7 +155,8 @@ int main(int argc, char **argv) {
         mem.write_blob(ARENA_BASE, &img[p], al); p += al;
         mem.write_blob(0x082Cu, &img[p], tl); p += tl;
         mem.ensure(0x00000000, 0x10000);
-        mem.ensure(OUT_BASE, ntests * out_stride);
+        uint32_t out_base = (out_stride == 264u) ? 0x01000000u : OUT_BASE;
+        mem.ensure(out_base, ntests * out_stride);
         mem.ensure(MAILBOX, 0x1000);
     } else {
         // Simple segment bundle: magic 'FESB', nsegs, then (addr, len, bytes...)
@@ -297,7 +298,8 @@ int main(int argc, char **argv) {
         if (!out_path.empty()) {
             std::ofstream f(out_path, std::ios::binary);
             std::vector<uint8_t> buf(ntests * out_stride);
-            for (size_t i = 0; i < buf.size(); i++) buf[i] = mem.read8(OUT_BASE + uint32_t(i));
+            uint32_t out_base = (out_stride == 264u) ? 0x01000000u : OUT_BASE;
+            for (size_t i = 0; i < buf.size(); i++) buf[i] = mem.read8(out_base + uint32_t(i));
             f.write(reinterpret_cast<const char *>(buf.data()), buf.size());
         }
         std::cout << "ran " << ntests << " tests in " << cyc << " cycles (" << retired << " retired)\n";

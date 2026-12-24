@@ -3,6 +3,8 @@
 
 package ppc603e_pkg;
 
+    import ppc603e_fp_pkg::fp_op_t;
+
     // Default PVR: MPC603r / "Goldeneye" 2.1 (Model 3 Step 1.0 uses this in Supermodel).
     // MPC603e / "Stretch" 1.3 is 32'h0006_0103.
     localparam logic [31:0] DEFAULT_PVR = 32'h0007_1202;
@@ -118,7 +120,8 @@ package ppc603e_pkg;
         EXC_FP_UNAV  = 4'd6,
         EXC_SC       = 4'd7,
         EXC_EXT      = 4'd8,
-        EXC_DEC      = 4'd9
+        EXC_DEC      = 4'd9,
+        EXC_PROG_FP  = 4'd10
     } exc_t;
 
     // Instruction execution unit / class.
@@ -132,7 +135,8 @@ package ppc603e_pkg;
         UNIT_LSU    = 4'd6,
         UNIT_CR     = 4'd7,
         UNIT_SYS    = 4'd8,
-        UNIT_EXC    = 4'd9
+        UNIT_EXC    = 4'd9,
+        UNIT_FPU    = 4'd10
     } unit_t;
 
     // ALU operations.
@@ -237,7 +241,10 @@ package ppc603e_pkg;
         LSU_STSWX   = 4'd7,
         LSU_DCBZ    = 4'd8,
         LSU_LWARX   = 4'd9,
-        LSU_STWCX   = 4'd10
+        LSU_STWCX   = 4'd10,
+        LSU_FLOAD   = 4'd11,
+        LSU_FSTORE  = 4'd12,
+        LSU_STFIWX  = 4'd13
     } lsu_op_t;
 
     // Decoded instruction bundle (passed from ID to EX).
@@ -293,6 +300,12 @@ package ppc603e_pkg;
         logic        rd_ctr;     // instruction reads CTR
         logic        wr_lr;      // instruction writes LR
         logic        wr_ctr;     // instruction writes CTR
+        fp_op_t      fp_op;      // FPU operation
+        logic [4:0]  frc;        // frC index (inst[10:6])
+        logic        rd_fpr;     // reads FPR/FPSCR/CR1 (scoreboard)
+        logic        wr_fpr;     // writes FPR
+        logic        rd_fpscr;   // reads FPSCR
+        logic        wr_fpscr;   // writes FPSCR
     } dec_t;
 
 endpackage

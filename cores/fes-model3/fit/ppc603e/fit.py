@@ -87,11 +87,16 @@ def verify_quartus(quartus_root: Path) -> tuple[Path, str, str, str]:
 
 def collect_rtl() -> list[Path]:
     files = sorted(RTL_DIR.glob("*.sv"))
-    pkg = RTL_DIR / "ppc603e_pkg.sv"
-    if pkg not in files:
-        raise FitError(f"missing {pkg}")
-    files.remove(pkg)
-    ordered = [pkg] + files
+    ordered: list[Path] = []
+    # Package files must precede their consumers in Quartus Pro.
+    for pkg_name in ("ppc603e_fp_cvt.sv", "ppc603e_pkg.sv"):
+        p = RTL_DIR / pkg_name
+        if p in files:
+            files.remove(p)
+            ordered.append(p)
+    if not ordered:
+        raise FitError("missing package files in RTL dir")
+    ordered.extend(files)
     return ordered
 
 

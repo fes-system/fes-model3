@@ -53,6 +53,11 @@ module ppc603e_except
                 srr1_cause = SRR1_PROG_TRAP;
                 new_srr0   = cur_pc;
             end
+            EXC_PROG_FP: begin
+                offset     = 32'h0000_0700;
+                srr1_cause = SRR1_PROG_FP;
+                new_srr0   = cur_pc;
+            end
             EXC_FP_UNAV: begin
                 offset     = 32'h0000_0800;
                 new_srr0   = cur_pc;

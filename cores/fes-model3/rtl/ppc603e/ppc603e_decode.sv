@@ -3,6 +3,7 @@
 
 module ppc603e_decode
     import ppc603e_pkg::*;
+    import ppc603e_fp_pkg::*;
 (
     input  logic [31:0] inst,
     input  logic [31:0] msr,
@@ -88,6 +89,7 @@ module ppc603e_decode
         dec.crm     = inst[19:12];
         dec.spr     = spr_num;
         dec.sr      = inst[19:16];
+        dec.frc     = inst[10:6];
         dec.imm     = {{16{inst[15]}}, inst[15:0]};
 
         unique case (opcd)
@@ -560,9 +562,27 @@ module ppc603e_decode
                     10'd535, 10'd567, 10'd599, 10'd631,
                     10'd663, 10'd695, 10'd727, 10'd759,
                     10'd983: begin
-                        dec.is_fp   = 1'b1;
-                        dec.unit    = UNIT_EXC;
-                        dec.dec_exc = fp_en ? EXC_PROG_ILL : EXC_FP_UNAV;
+                        dec.is_fp = 1'b1;
+                        if (!fp_en) begin
+                            dec.unit    = UNIT_EXC;
+                            dec.dec_exc = EXC_FP_UNAV;
+                        end else begin
+                            dec.unit    = UNIT_LSU;
+                            dec.dec_exc = EXC_NONE;
+                            dec.use_ra  = 1'b1;
+                            dec.use_rb  = 1'b1;
+                            unique case (xo10)
+                                10'd535: begin dec.lsu_op = LSU_FLOAD;  dec.mem_size = 2'd2; dec.ra_zero = 1'b1; dec.wr_fpr = 1'b1; end // lfsx
+                                10'd567: begin dec.lsu_op = LSU_FLOAD;  dec.mem_size = 2'd2; dec.mem_upd = 1'b1; dec.wr_ra = 1'b1; dec.wr_fpr = 1'b1; end // lfsux
+                                10'd599: begin dec.lsu_op = LSU_FLOAD;  dec.mem_size = 2'd3; dec.ra_zero = 1'b1; dec.wr_fpr = 1'b1; end // lfdx
+                                10'd631: begin dec.lsu_op = LSU_FLOAD;  dec.mem_size = 2'd3; dec.mem_upd = 1'b1; dec.wr_ra = 1'b1; dec.wr_fpr = 1'b1; end // lfdux
+                                10'd663: begin dec.lsu_op = LSU_FSTORE; dec.mem_size = 2'd2; dec.ra_zero = 1'b1; dec.rd_fpr = 1'b1; end // stfsx
+                                10'd695: begin dec.lsu_op = LSU_FSTORE; dec.mem_size = 2'd2; dec.mem_upd = 1'b1; dec.wr_ra = 1'b1; dec.rd_fpr = 1'b1; end // stfsux
+                                10'd727: begin dec.lsu_op = LSU_FSTORE; dec.mem_size = 2'd3; dec.ra_zero = 1'b1; dec.rd_fpr = 1'b1; end // stfdx
+                                10'd759: begin dec.lsu_op = LSU_FSTORE; dec.mem_size = 2'd3; dec.mem_upd = 1'b1; dec.wr_ra = 1'b1; dec.rd_fpr = 1'b1; end // stfdux
+                                default: begin dec.lsu_op = LSU_STFIWX; dec.mem_size = 2'd2; dec.ra_zero = 1'b1; dec.rd_fpr = 1'b1; end // stfiwx
+                            endcase
+                        end
                     end
 
                     // XO-form arithmetic/multiply/divide (9-bit XO, OE in bit 10).
@@ -606,13 +626,93 @@ module ppc603e_decode
             6'd46: begin dec.unit = UNIT_LSU; dec.dec_exc = EXC_NONE; dec.lsu_op = LSU_LMW;   dec.mem_size = 2'd2; dec.use_ra = 1'b1; dec.ra_zero = 1'b1; dec.use_imm = 1'b1; dec.is_serial = 1'b1; end // lmw
             6'd47: begin dec.unit = UNIT_LSU; dec.dec_exc = EXC_NONE; dec.lsu_op = LSU_STMW;  dec.mem_size = 2'd2; dec.use_ra = 1'b1; dec.ra_zero = 1'b1; dec.use_imm = 1'b1; dec.is_serial = 1'b1; end // stmw
 
-            // Floating-point primary opcodes (FPU arrives in M1b).
+            // Floating-point D-form loads/stores (opcd 48..55)
             6'd48, 6'd49, 6'd50, 6'd51,
-            6'd52, 6'd53, 6'd54, 6'd55,
-            6'd59, 6'd63: begin
-                dec.is_fp   = 1'b1;
-                dec.unit    = UNIT_EXC;
-                dec.dec_exc = fp_en ? EXC_PROG_ILL : EXC_FP_UNAV;
+            6'd52, 6'd53, 6'd54, 6'd55: begin
+                dec.is_fp = 1'b1;
+                if (!fp_en) begin
+                    dec.unit    = UNIT_EXC;
+                    dec.dec_exc = EXC_FP_UNAV;
+                end else begin
+                    dec.unit    = UNIT_LSU;
+                    dec.dec_exc = EXC_NONE;
+                    dec.use_ra  = 1'b1;
+                    dec.use_imm = 1'b1;
+                    unique case (opcd)
+                        6'd48: begin dec.lsu_op = LSU_FLOAD;  dec.mem_size = 2'd2; dec.ra_zero = 1'b1; dec.wr_fpr = 1'b1; end // lfs
+                        6'd49: begin dec.lsu_op = LSU_FLOAD;  dec.mem_size = 2'd2; dec.mem_upd = 1'b1; dec.wr_ra = 1'b1; dec.wr_fpr = 1'b1; end // lfsu
+                        6'd50: begin dec.lsu_op = LSU_FLOAD;  dec.mem_size = 2'd3; dec.ra_zero = 1'b1; dec.wr_fpr = 1'b1; end // lfd
+                        6'd51: begin dec.lsu_op = LSU_FLOAD;  dec.mem_size = 2'd3; dec.mem_upd = 1'b1; dec.wr_ra = 1'b1; dec.wr_fpr = 1'b1; end // lfdu
+                        6'd52: begin dec.lsu_op = LSU_FSTORE; dec.mem_size = 2'd2; dec.ra_zero = 1'b1; dec.rd_fpr = 1'b1; end // stfs
+                        6'd53: begin dec.lsu_op = LSU_FSTORE; dec.mem_size = 2'd2; dec.mem_upd = 1'b1; dec.wr_ra = 1'b1; dec.rd_fpr = 1'b1; end // stfsu
+                        6'd54: begin dec.lsu_op = LSU_FSTORE; dec.mem_size = 2'd3; dec.ra_zero = 1'b1; dec.rd_fpr = 1'b1; end // stfd
+                        default: begin dec.lsu_op = LSU_FSTORE; dec.mem_size = 2'd3; dec.mem_upd = 1'b1; dec.wr_ra = 1'b1; dec.rd_fpr = 1'b1; end // stfdu
+                    endcase
+                end
+            end
+
+            // Floating-point single-precision (primary 59)
+            6'd59: begin
+                dec.is_fp = 1'b1;
+                if (!fp_en) begin
+                    dec.unit    = UNIT_EXC;
+                    dec.dec_exc = EXC_FP_UNAV;
+                end else begin
+                    unique case (inst[5:1])
+                        5'd18: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_DIVS;   dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd20: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_SUBS;   dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd21: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_ADDS;   dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd24: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_RES;    dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd25: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_MULS;   dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd28: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_MSUBS;  dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd29: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_MADDS;  dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd30: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_NMSUBS; dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd31: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_NMADDS; dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        default: ;
+                    endcase
+                end
+            end
+
+            // Floating-point double-precision, move, compare, FPSCR (primary 63)
+            6'd63: begin
+                dec.is_fp = 1'b1;
+                if (!fp_en) begin
+                    dec.unit    = UNIT_EXC;
+                    dec.dec_exc = EXC_FP_UNAV;
+                end else begin
+                    unique case (inst[5:1])
+                        5'd18: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_DIV;    dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd20: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_SUB;    dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd21: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_ADD;    dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd23: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_SEL;    dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rc = rc; end
+                        5'd25: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_MUL;    dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd26: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_RSQRTE; dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd28: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_MSUB;   dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd29: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_MADD;   dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd30: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_NMSUB;  dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        5'd31: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_NMADD;  dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                        default: begin
+                            unique case (xo10)
+                                10'd0:   begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_CMPU;   dec.rd_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.wr_cr_fld = 1'b1; end
+                                10'd12:  begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_RSP;    dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                                10'd14:  begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_CTIW;   dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                                10'd15:  begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_CTIWZ;  dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                                10'd32:  begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_CMPO;   dec.rd_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.wr_cr_fld = 1'b1; end
+                                10'd38:  begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_MTFSB1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                                10'd40:  begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_NEG;    dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rc = rc; end
+                                10'd64:  begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_MCRFS;  dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.wr_cr_fld = 1'b1; end
+                                10'd70:  begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_MTFSB0; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                                10'd72:  begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_MR;     dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rc = rc; end
+                                10'd134: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_MTFSFI; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.rc = rc; end
+                                10'd136: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_NABS;   dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rc = rc; end
+                                10'd264: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_ABS;    dec.rd_fpr = 1'b1; dec.wr_fpr = 1'b1; dec.rc = rc; end
+                                10'd583: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_MFFS;   dec.rd_fpscr = 1'b1; dec.wr_fpr = 1'b1; dec.rc = rc; end
+                                10'd711: begin dec.unit = UNIT_FPU; dec.dec_exc = EXC_NONE; dec.fp_op = FP_MTFSF;  dec.rd_fpr = 1'b1; dec.rd_fpscr = 1'b1; dec.wr_fpscr = 1'b1; dec.crm = inst[24:17]; dec.rc = rc; end
+                                default: ;
+                            endcase
+                        end
+                    endcase
+                end
             end
 
             default: ;

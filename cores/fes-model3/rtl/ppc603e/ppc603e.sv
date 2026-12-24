@@ -7,6 +7,7 @@
 
 module ppc603e
     import ppc603e_pkg::*;
+    import ppc603e_fp_pkg::*;
 #(
     parameter logic [31:0] PVR_VAL = DEFAULT_PVR
 ) (
@@ -70,6 +71,10 @@ module ppc603e
     logic [31:0] id_ex_ra_val;
     logic [31:0] id_ex_rb_val;
     logic [31:0] id_ex_rs_val;
+    logic [63:0] id_ex_fra_val;
+    logic [63:0] id_ex_frb_val;
+    logic [63:0] id_ex_frc_val;
+    logic [31:0] fpscr;
 
     // EX/MEM and MEM/WB commit/forwarding bundles
     typedef struct packed {
@@ -98,6 +103,11 @@ module ppc603e
         logic        wr_sr;
         logic [3:0]  sr_addr;
         logic [31:0] sr_val;
+        logic        wr_fpr;
+        logic [4:0]  fpr_rd;
+        logic [63:0] fpr_val;
+        logic        wr_fpscr;
+        logic [31:0] fpscr_val;
     } pipe_wb_t;
 
     pipe_wb_t ex_mem, mem_wb;
@@ -128,6 +138,70 @@ module ppc603e
     logic [31:0] lsu_rf_wdata;
     logic        lsu_busy, lsu_done, lsu_align_exc, lsu_stwcx_ok;
     logic [31:0] lsu_align_dar, lsu_align_dsisr;
+    logic        lsu_fp_rf_we;
+    logic [4:0]  lsu_fp_rf_waddr;
+    logic [63:0] lsu_fp_rf_wdata;
+
+    // -------------------------------------------------------------------------
+    // Floating-point register file (3 read ports, 1 write port)
+    // -------------------------------------------------------------------------
+    logic [63:0] fpr_ra_data, fpr_rb_data, fpr_rc_data;
+    logic        fpr_we;
+    logic [4:0]  fpr_waddr;
+    logic [63:0] fpr_wdata;
+    logic        fp_trap_wr_fpr;
+    // On OE/UE/XE enabled traps, MPCFPE32B still writes the adjusted/rounded result to frD.
+    assign fp_trap_wr_fpr = ex_take_exc && (ex_exc == EXC_PROG_FP) && fpu_wr_fpr;
+    assign fpr_we    = lsu_fp_rf_we || fp_trap_wr_fpr || (mem_wb.valid && mem_wb.wr_fpr);
+    assign fpr_waddr = lsu_fp_rf_we ? lsu_fp_rf_waddr : (fp_trap_wr_fpr ? id_ex_dec.rd : mem_wb.fpr_rd);
+    assign fpr_wdata = lsu_fp_rf_we ? lsu_fp_rf_wdata : (fp_trap_wr_fpr ? fpu_fpr_res : mem_wb.fpr_val);
+
+    // stf*/stfiwx encode frS in inst[25:21] (id_dec.rs); FP ops read frA/frB/frC.
+    ppc603e_fpr u_fpr (
+        .clk     (clk),
+        .rst     (rst),
+        .ra_addr (id_dec.ra),
+        .ra_data (fpr_ra_data),
+        .rb_addr (id_dec.rb),
+        .rb_data (fpr_rb_data),
+        .rc_addr ((id_dec.unit == UNIT_LSU) ? id_dec.rs : id_dec.frc),
+        .rc_data (fpr_rc_data),
+        .we      (fpr_we),
+        .waddr   (fpr_waddr),
+        .wdata   (fpr_wdata)
+    );
+
+    // Sequenced IEEE FP64 FPU
+    logic        fpu_started, fpu_start, fpu_busy, fpu_done;
+    logic        fpu_wr_fpr, fpu_wr_fpscr, fpu_wr_crf, fpu_fp_trap;
+    logic [63:0] fpu_fpr_res;
+    logic [31:0] fpu_fpscr_out;
+    logic [3:0]  fpu_crf_out;
+
+    ppc603e_fpu u_fpu (
+        .clk       (clk),
+        .rst       (rst),
+        .start     (fpu_start),
+        .op        (id_ex_dec.fp_op),
+        .fra       (id_ex_fra_val),
+        .frb       (id_ex_frb_val),
+        .frc       (id_ex_frc_val),
+        .fpscr_in  (fpscr),
+        .fm        (id_ex_dec.crm),
+        .imm4      (id_ex_dec.rb[4:1]),
+        .crb_d     (id_ex_dec.rd),
+        .crf_s     (id_ex_dec.crf_s),
+        .fe_mode   ({msr[MSR_FE0], msr[MSR_FE1]}),
+        .busy      (fpu_busy),
+        .done      (fpu_done),
+        .wr_fpr    (fpu_wr_fpr),
+        .fpr_res   (fpu_fpr_res),
+        .wr_fpscr  (fpu_wr_fpscr),
+        .fpscr_out (fpu_fpscr_out),
+        .wr_crf    (fpu_wr_crf),
+        .crf_out   (fpu_crf_out),
+        .fp_trap   (fpu_fp_trap)
+    );
 
     // Multiplex rs_addr with LSU read port when LSU is busy (serialised, so ID is stalled).
     assign rf_ra_addr = id_dec.ra;
@@ -307,12 +381,16 @@ module ppc603e
         .ra_idx      (id_ex_dec.ra),
         .nb_field    (id_ex_dec.sh),
         .xer_cnt     (xer_fwd[6:0]),
-        .store_val   (ex_rs_fwd),
-        .rf_raddr    (lsu_rf_raddr),
-        .rf_rdata    (rf_rs_data),
-        .rf_we       (lsu_rf_we),
-        .rf_waddr    (lsu_rf_waddr),
-        .rf_wdata    (lsu_rf_wdata),
+        .store_val    (ex_rs_fwd),
+        .fp_store_val (id_ex_frc_val),
+        .rf_raddr     (lsu_rf_raddr),
+        .rf_rdata     (rf_rs_data),
+        .rf_we        (lsu_rf_we),
+        .rf_waddr     (lsu_rf_waddr),
+        .rf_wdata     (lsu_rf_wdata),
+        .fp_rf_we     (lsu_fp_rf_we),
+        .fp_rf_waddr  (lsu_fp_rf_waddr),
+        .fp_rf_wdata  (lsu_fp_rf_wdata),
         .busy        (lsu_busy),
         .done        (lsu_done),
         .align_exc   (lsu_align_exc),
@@ -392,7 +470,7 @@ module ppc603e
     // Async interrupts are taken when an instruction sits in EX, pipeline is drained,
     // and no multi-cycle LSU/MD op has started.
     logic async_irq_ok;
-    assign async_irq_ok = id_ex_valid && pipe_drained && !lsu_started && !md_started &&
+    assign async_irq_ok = id_ex_valid && pipe_drained && !lsu_started && !md_started && !fpu_started &&
                           (ext_irq_pend || dec_irq_pend);
 
     exc_t ex_exc;
@@ -405,6 +483,8 @@ module ppc603e
                 ex_exc = id_ex_dec.dec_exc;
             else if (id_ex_dec.unit == UNIT_ALU && alu_trap)
                 ex_exc = EXC_PROG_TRP;
+            else if (fpu_started && fpu_done && fpu_fp_trap)
+                ex_exc = EXC_PROG_FP;
             else if (lsu_started && lsu_done && lsu_align_exc)
                 ex_exc = EXC_ALIGN;
         end
@@ -482,23 +562,34 @@ module ppc603e
     // -------------------------------------------------------------------------
     // EX control: start multi-cycle units, stalls, redirects, next ex_mem
     // -------------------------------------------------------------------------
-    logic is_md, is_lsu, is_rfi;
+    logic is_md, is_lsu, is_rfi, is_fpu;
     assign is_md  = id_ex_valid && (id_ex_dec.unit == UNIT_MUL || id_ex_dec.unit == UNIT_DIV);
     assign is_lsu = id_ex_valid && (id_ex_dec.unit == UNIT_LSU);
     assign is_rfi = id_ex_valid && (id_ex_dec.unit == UNIT_SYS && id_ex_dec.sys_op == SYS_RFI);
+    assign is_fpu = id_ex_valid && (id_ex_dec.unit == UNIT_FPU);
 
-    // Start LSU only when older pipeline stages are drained (avoids RF write-port conflict
-    // and guarantees exact precise exceptions and direct RF reads for stmw/stsw*).
+    // Start LSU/FPU only when older pipeline stages are drained (avoids RF write-port conflict
+    // and guarantees exact precise exceptions and clean FPSCR state).
     assign md_start  = is_md  && !md_started  && !ex_take_exc && !async_irq_ok;
     assign lsu_start = is_lsu && !lsu_started && pipe_drained && !ex_take_exc && !async_irq_ok;
+    assign fpu_start = is_fpu && !fpu_started && pipe_drained && !ex_take_exc && !async_irq_ok;
 
-    // Stall EX while waiting for sync exception drain, muldiv, or LSU completion.
+    // Stall EX while waiting for sync exception drain, muldiv, FPU, or LSU completion.
     logic ex_stall;
     assign ex_stall = (id_ex_valid && !ex_take_exc) && (
         ((id_ex_dec.unit == UNIT_EXC || (id_ex_dec.unit == UNIT_ALU && alu_trap)) && !pipe_drained) ||
         (is_md  && !md_done) ||
+        (is_fpu && !(fpu_started && fpu_done)) ||
         (is_lsu && !(lsu_started && lsu_done))
     );
+
+    // FPR/FPSCR/CR1 scoreboard in ID: stall any FP consumer/producer while an older
+    // FPR/FPSCR writer is in EX, MEM, or WB (no FP forwarding).
+    logic fp_pipe_busy;
+    assign fp_pipe_busy =
+        (id_ex_valid && (id_ex_dec.wr_fpr || id_ex_dec.wr_fpscr || id_ex_dec.unit == UNIT_FPU)) ||
+        (ex_mem.valid && (ex_mem.wr_fpr || ex_mem.wr_fpscr)) ||
+        (mem_wb.valid && (mem_wb.wr_fpr || mem_wb.wr_fpscr));
 
     // Serialising instructions wait in ID until EX, MEM, WB are all empty.
     // Also hold ID while an MSR/SPR write is still propagating through MEM/WB so
@@ -508,6 +599,7 @@ module ppc603e
                       (ex_mem.valid && (ex_mem.wr_msr || ex_mem.wr_spr)) ||
                       (mem_wb.valid && (mem_wb.wr_msr || mem_wb.wr_spr)) ||
                       (if_id_valid && id_dec.is_serial && (id_ex_valid || ex_mem.valid || mem_wb.valid)) ||
+                      (if_id_valid && (id_dec.rd_fpr || id_dec.rd_fpscr || id_dec.is_fp) && fp_pipe_busy) ||
                       (id_ex_valid && id_ex_dec.is_serial);
 
     // Branch / rfi / exception redirects.
@@ -736,6 +828,28 @@ module ppc603e
                     end
                 end
 
+                UNIT_FPU: begin
+                    logic [31:0] eff_fpscr;
+                    eff_fpscr = fpu_wr_fpscr ? fpu_fpscr_out : fpscr;
+                    if (fpu_wr_fpr) begin
+                        ex_out.wr_fpr  = 1'b1;
+                        ex_out.fpr_rd  = id_ex_dec.rd;
+                        ex_out.fpr_val = fpu_fpr_res;
+                    end
+                    if (fpu_wr_fpscr) begin
+                        ex_out.wr_fpscr  = 1'b1;
+                        ex_out.fpscr_val = fpu_fpscr_out;
+                    end
+                    if (fpu_wr_crf) begin
+                        cr_next[31 - 4*int'(id_ex_dec.crf_d) -: 4] = fpu_crf_out;
+                        wr_cr_n = 1'b1;
+                    end else if (id_ex_dec.rc) begin
+                        // CR1 = FPSCR[0:3] = {FX, FEX, VX, OX}
+                        cr_next[27:24] = eff_fpscr[31:28];
+                        wr_cr_n = 1'b1;
+                    end
+                end
+
                 default: ;
             endcase
 
@@ -780,10 +894,15 @@ module ppc603e
             id_ex_ra_val  <= 32'd0;
             id_ex_rb_val  <= 32'd0;
             id_ex_rs_val  <= 32'd0;
+            id_ex_fra_val <= 64'd0;
+            id_ex_frb_val <= 64'd0;
+            id_ex_frc_val <= 64'd0;
+            fpscr         <= 32'd0;
             ex_mem        <= '0;
             mem_wb        <= '0;
             md_started    <= 1'b0;
             lsu_started   <= 1'b0;
+            fpu_started   <= 1'b0;
             dbg_retire    <= 1'b0;
             dbg_pc        <= 32'd0;
             dbg_inst      <= 32'd0;
@@ -793,6 +912,12 @@ module ppc603e
             dbg_pc     <= mem_wb.pc;
             dbg_inst   <= mem_wb.inst;
 
+            // Update FPSCR in WB, or immediately when an FP-enabled trap fires.
+            if (ex_take_exc && ex_exc == EXC_PROG_FP && fpu_wr_fpscr)
+                fpscr <= fpu_fpscr_out;
+            else if (mem_wb.valid && mem_wb.wr_fpscr)
+                fpscr <= mem_wb.fpscr_val;
+
             // Advance MEM -> WB and EX -> MEM.
             mem_wb <= ex_mem;
             ex_mem <= ex_out;
@@ -800,9 +925,11 @@ module ppc603e
             // Multi-cycle start flags.
             if (md_start)  md_started  <= 1'b1;
             if (lsu_start) lsu_started <= 1'b1;
+            if (fpu_start) fpu_started <= 1'b1;
             if (ex_take_exc || (!ex_stall && id_ex_valid)) begin
                 md_started  <= 1'b0;
                 lsu_started <= 1'b0;
+                fpu_started <= 1'b0;
             end
 
             // ID -> EX.
@@ -810,13 +937,16 @@ module ppc603e
                 id_ex_valid <= 1'b0;
             end else if (!ex_stall) begin
                 if (if_id_valid && !id_stall) begin
-                    id_ex_valid  <= 1'b1;
-                    id_ex_pc     <= if_id_pc;
-                    id_ex_inst   <= if_id_inst;
-                    id_ex_dec    <= id_dec;
-                    id_ex_ra_val <= rf_ra_data;
-                    id_ex_rb_val <= rf_rb_data;
-                    id_ex_rs_val <= rf_rs_data;
+                    id_ex_valid   <= 1'b1;
+                    id_ex_pc      <= if_id_pc;
+                    id_ex_inst    <= if_id_inst;
+                    id_ex_dec     <= id_dec;
+                    id_ex_ra_val  <= rf_ra_data;
+                    id_ex_rb_val  <= rf_rb_data;
+                    id_ex_rs_val  <= rf_rs_data;
+                    id_ex_fra_val <= fpr_ra_data;
+                    id_ex_frb_val <= fpr_rb_data;
+                    id_ex_frc_val <= fpr_rc_data;
                 end else begin
                     id_ex_valid <= 1'b0;
                 end
