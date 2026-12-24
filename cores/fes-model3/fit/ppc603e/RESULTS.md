@@ -13,6 +13,7 @@ Gates: `u_cpu` ≤ **9,000 ALMs**; all published corners pass at **66.67 MHz** (
 | Phase 2 (FPU, unoptimised) | `d1c41bd` | 100.0 | **10,428.8** | 9,747 | 6 | 3 | 10,626.2 | +1.008 | +0.010 | +4.467 | 111.21 | **PASS timing / FAIL area gate** |
 | Phase 2+3a (FPU opt, TGPR) | `f0fb76f` | 100.0 | **9,364.5** | 11,428 | 6 | 3 | 9,562.2 | +0.712 | +0.003 | +4.468 | 107.67 | **PASS timing / FAIL area gate** |
 | Phase 3 (MMU + GPR BRAM) | `1523313` | 100.0 | **8,801.9** | 9,945 | 17 | 3 | 9,006.6 | +0.232 | +0.000 | +4.467 | 102.38 | **PASS timing / FAIL area gate** |
+| Phase 3 (MMU + FPU/LSU/pipe opt) | `bc4073f` | 100.0 | **7,967.4** | 6,986 | 17 | 3 | 8,169.8 | +1.157 | +0.005 | +4.468 | 113.08 | **PASS** |
 
 ## Phase 2 (FPU, unoptimised) per-entity breakdown
 
@@ -50,6 +51,20 @@ but `u_cpu` landed at **8,801.9 ALMs** (over the 8,300-ALM Phase 3 checkpoint ga
 - `u_lsu`: **1,328.2 ALMs** (`1,294.4` self, 2,224 ALUTs, 869 regs — 5 separate 64-bit shifters).
 - `u_spr`: **757.6 ALMs** (680 ALUTs, 2,304 regs).
 - `u_rot` 386.8, `u_alu` 243.5, `u_muldiv` 209.1, `u_decode` 189.7, `u_except` 5.2 ALMs.
+
+## Phase 3 (MMU + FPU/LSU/pipe opt) per-entity breakdown
+
+Folding `u_fpu` onto two 112-bit accumulators with a multi-cycle `{16, 4, 1}` shifter
+(dropping `lzc52`/`lzc112`/`tzc112`/`bitrev112`), collapsing `u_lsu` `ST_REQ` to one
+64-bit byte rotator, reusing `pipe_wb_t.rd_val`, and narrowing `*_fault_srr1` to 2-bit
+codes cut **834.5 ALMs** and **2,959 registers** while raising Fmax to **113.08 MHz**
+(`+1.157 ns` setup, `17` M20K, `3` DSP; **1,032.6 ALMs** headroom under the 9,000-ALM final gate):
+
+- `u_fpu`: **2,179.8 ALMs** (down −958.9 from 3,138.7; self 1,904.6, 3,225 ALUTs, 1,068 regs; `u_mul` 174.1, `u_div` 91.1, `u_rsqrte` 10.0).
+- `u_cpu` self: **2,281.9 ALMs** (3,336 ALUTs, 1,744 regs — down −1,116 regs from 2,860).
+- `u_lsu`: **1,369.8 ALMs** (1,336.0 self, 2,205 ALUTs, 652 regs; `u_dbat` 33.9).
+- `u_spr`: **728.4 ALMs** (675 ALUTs, 2,140 regs).
+- `u_rot` 405.1, `u_alu` 272.3, `u_muldiv` 204.5, `u_decode` 177.9, `u_itlb` 135.9 (4 M20K), `u_dtlb` 104.1 (4 M20K), `u_ibat` 65.5, `u_rf` 38.0 (3 M20K), `u_fpr` 0.0 (6 M20K), `u_except` 4.2 ALMs.
 
 ## Baseline vs Yosys estimate
 
