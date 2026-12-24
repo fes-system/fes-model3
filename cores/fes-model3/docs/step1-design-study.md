@@ -371,7 +371,7 @@ only if real VF3 scenes stall Bank B.
 | **FP64 PowerPC FPU** | PPC 603e mandates IEEE FP64 + `fres`/`frsqrte`. Sequenced 53×53 mul over 4× 27×27 DSPs fits (~2.5–3.8k ALMs, 12–18 DSPs). Full IEEE corner-case compliance (denorms, NaNs, exact rounding) adds verification work. | **Risk** |
 | **Real3D documentation gap** | No gate-level spec exists. Supermodel is HLE (OpenGL shaders, approximate culling/LOD/lighting/texture wrapping; see `Real3D.cpp` and `R3DShaderCommon.h` comments). Hardware quirks (fog, specular, translator map, edge-AA, `tot_clks`, status bits) will need iterative debugging per game. | **Risk** |
 | **53C810 SCRIPTS DMA** | Model 3 uses initiator-mode DMA subset only (move, jump/call/ret, int). Small RTL (~0.8–1.4k ALMs). Must reproduce VF3's write-DSP-then-single-step quirk (`53C810.cpp:36–51`). | **Fine** |
-| **57.52 Hz vs fixed 720p60** | Native refresh is **57.524160 Hz** (`496×384`). Showing on fixed 720p60 drops/repeats a frame every ~0.4 s (noticeable in fighters/scrolls). A custom 57.52 Hz HDMI mode or VRR/ADV7513 PLL mode needs display-pipeline support if tear-free/judder-free output is required. | **Risk** |
+| **57.52 Hz vs fixed 720p60** | Native refresh is **57.524160 Hz** (`496×384`). Showing on fixed 720p60 drops/repeats a frame every ~0.4 s (noticeable in fighters/scrolls). A custom 57.52 Hz HDMI mode or VRR/ADV7513 PLL mode needs display-pipeline support if tear-free/judder-free output is required. | **Accepted for M1** |
 | **ROM delivery (90–107 MiB)** | Dreamcast diagnostic uses JTAG + LW-bridge mailbox. Production needs a Linux/agent path to stream ~107 MiB into FPGA Bank B (via DMA/F2SDRAM/loader bridge) before releasing PPC reset. | **Risk (integration)** |
 | **Frame pacing & IRQ timing** | Games poll Real3D ping-pong bit (flipped at Tilegen reg `0x08` line, typically 238–239) and rely on `IRQ2` at line 383 start (`Model3.cpp:2249–2260`). Real3D must finish rendering within 1 frame or emulate ping-pong backpressure cleanly. | **Risk** |
 | **DSB1/DSB2 MPEG board** | Zero Step 1.0 games have `<mpeg_board>` in `Games.xml` or real DSB ROMs in MAME. Not needed until Step 1.5 (`scud`). | **Fine (Step 1.0)** |
@@ -409,8 +409,9 @@ If the M1/M4 Quartus fit exceeds ~42,000–44,000 ALMs or misses timing/bandwidt
    (requires check against Supermodel output).
 6. **Move sound subsystem (68EC000 + 2× SCSP) to the HPS Cortex-A76.** Frees
    **~4,000–6,500 ALMs**, **~16–26 M20Ks**, and **~8–16 DSPs** plus board SDRAM
-   contention. *Policy decision for Deano:* moves Model 3 from pure-FPGA to
-   hybrid (like Dreamcast's earlier headless AICA phase). Last resort only.
+   contention. *Deferred; not expected to be needed* once the hard optimisation
+   phase runs. Would move Model 3 from pure-FPGA to hybrid (like Dreamcast's
+   earlier headless AICA phase). Last resort only.
 
 ---
 
@@ -422,7 +423,7 @@ If the M1/M4 Quartus fit exceeds ~42,000–44,000 ALMs or misses timing/bandwidt
 | **M2: Real3D Renderer (sim)** | Culling tree traversal, matrix stack, T&L, lighting/fog/trilinear/microtex/checkerboard rasteriser + LOS readback against our own synthetic test scenes. | Framebuffer output matches Supermodel reference renders on synthetic scenes; bandwidth/cycle counts measured. |
 | **M3: System integration (sim)** | MPC105, Step 1.0 memory map, Tilegen, 53C810 SCRIPTS DMA (incl. VF3 single-step quirk), JTAG, RTC, i8251, 315-5649. | Synthetic boot test passes; user-supplied local `vf3` ROM boots to attract in simulation (no ROMs committed). |
 | **M4: DE25 whole-machine fit** | DE25 shell + Bank B/SDRAM arbiters + ROM staging + scanout + timing closure at 66/100 MHz. | Quartus Pro 26.3 fit closes timing inside 46,800 ALMs / 358 M20Ks / 188 DSPs without relaxing constraints. |
-| **M5: Sound & `getbass`** | `fx68k` + time-multiplexed dual SCSP (+ optional KL5C80A16 for `getbass`). | Audio output validated; whole-machine re-fit closes timing. |
+| **M5: Sound** | `fx68k` + time-multiplexed dual SCSP (`getbass` / KL5C80A16 deferred). | Audio output validated; whole-machine re-fit closes timing. |
 
 *(Add `fes/core.toml`, `fes/core.mk`, and `.github/workflows/fes-core-ci.yml`
 in M1 once the first core, recipe, and simulation exist, per
@@ -447,3 +448,13 @@ in M1 once the first core, recipe, and simulation exist, per
 5. **M1 CPU start:** start a fresh from-scratch PPC 603e in `cores/fes-model3`
    targeting 66 MHz scalar, and commit to the ≤ ~9,000-ALM OOC gate before
    starting Real3D RTL?
+
+---
+
+## 11. Decisions (24 December 2026)
+
+1. **Sound fallback to HPS:** deferred; not expected to be needed once the hard optimisation phase runs.
+2. **Display refresh:** 57.52 Hz content judder on the fixed 720p60 output is accepted for the first milestone.
+3. **ROM loading:** evaluate when we get there, after recent improvements on `fes` main.
+4. **`getbass` / KL5C80A16:** deferred.
+5. **M1 CPU start:** approved — start a from-scratch, reusable, standalone PowerPC 603e (integer core first).
