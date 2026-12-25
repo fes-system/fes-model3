@@ -628,6 +628,36 @@ _start:
     cmpw 8, 7
     bne  fail_13
 
+    # ---- Test 14: rfi disabling IR (1 -> 0) must not translate 2nd inst ----
+    # Stub at PA 0x0086_0000: nop; li r15, 0x6677; blr
+    LI32 3, 0x00860000
+    LI32 4, 0x60000000          # nop
+    stw  4, 0(3)
+    LI32 4, 0x39E06677          # li r15, 0x6677
+    stw  4, 4(3)
+    LI32 4, 0x4E800020          # blr
+    stw  4, 8(3)
+    # Narrow IBAT0 to 128 KiB so 0x0086_0000 is NOT covered when IR=1
+    LI32 3, 0x00000003
+    mtspr 528, 3
+    isync
+    LI32 3, after_ir_off
+    mtlr 3
+    LI32 3, 0x00860000
+    mtsrr0 3
+    li   3, (MSR_FP | MSR_ME | MSR_IP)
+    mtsrr1 3
+    stw  0, 0(20)
+    li   15, 0
+    rfi
+after_ir_off:
+    LI32 4, 0x6677
+    cmpw 15, 4
+    bne  fail_14
+    lwz  4, 0(20)
+    cmpwi 4, 0
+    bne  fail_14
+
     # PASS! (turn off translation cleanly and report mailbox)
     li   3, (MSR_IP | MSR_ME)
     mtmsr 3
@@ -650,3 +680,4 @@ fail_10: FAIL 0xB00A
 fail_11: FAIL 0xB00B
 fail_12: FAIL 0xB00C
 fail_13: FAIL 0xB00D
+fail_14: FAIL 0xB00E

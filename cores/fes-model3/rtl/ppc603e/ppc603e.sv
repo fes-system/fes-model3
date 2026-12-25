@@ -1526,9 +1526,9 @@ module ppc603e
                         fetch_pc    <= fetch_pc + 30'd1;
                     end
                 end else if (!if_fault_hold && (!if_buf_valid || fed_id)) begin
-                    if ((ex_mem.valid && ex_mem.wr_msr && ex_mem.rd_val[MSR_IR]) ||
-                        (mem_wb.valid && mem_wb.wr_msr && mem_wb.rd_val[MSR_IR])) begin
-                        // Wait for pending rfi/mtmsr enabling IR=1 to commit before translating.
+                    if ((ex_mem.valid && ex_mem.wr_msr) ||
+                        (mem_wb.valid && mem_wb.wr_msr)) begin
+                        // Wait for pending rfi/mtmsr (IR/PR changes) to commit before translating.
                         i_active <= 1'b0;
                     end else if (!msr[MSR_IR]) begin
                         i_active    <= 1'b1;
