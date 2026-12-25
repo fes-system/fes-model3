@@ -69,6 +69,15 @@ module m3_de25_system #(
     input  logic         beacon_valid,
     input  logic [31:0]  beacon_word,
 
+    // Optional capture-window reset (from fes_de25_hps_window_capture p0_reset)
+    input  logic         cap_rst,
+
+    // Optional external active-low board inputs (ANDed with loader registers)
+    input  logic [7:0]   ext_sys_b0,
+    input  logic [7:0]   ext_sys_b1,
+    input  logic [7:0]   ext_p1,
+    input  logic [7:0]   ext_p2,
+
     // Status LEDs / top-level diagnostics
     output logic         running,
     output logic         axi_fault,
@@ -171,10 +180,10 @@ module m3_de25_system #(
     ) u_sys (
         .clk               (clk),
         .rst               (guest_rst),
-        .in_sys_b0         (in_sys_b0),
-        .in_sys_b1         (in_sys_b1),
-        .in_p1             (in_p1),
-        .in_p2             (in_p2),
+        .in_sys_b0         (in_sys_b0 & ext_sys_b0),
+        .in_sys_b1         (in_sys_b1 & ext_sys_b1),
+        .in_p1             (in_p1 & ext_p1),
+        .in_p2             (in_p2 & ext_p2),
         .in_dsw            (in_dsw),
         .out_port_e        (out_port_e),
         .out_port_f        (out_port_f),
@@ -375,7 +384,7 @@ module m3_de25_system #(
 
     m3_fvc1_capture u_capture (
         .clk                (clk),
-        .rst                (rst),
+        .rst                (rst || cap_rst),
         .vid_de             (vid_de),
         .vid_x              (vid_x),
         .vid_y              (vid_y),

@@ -47,13 +47,14 @@ DE25_SRCS := \
 	$(DE25_DIR)/m3_bankb_axi.sv \
 	$(DE25_DIR)/m3_fvc1_capture.sv \
 	$(DE25_DIR)/m3_de25_loader.sv \
+	$(DE25_DIR)/m3_hps_loader_bridge.sv \
 	$(DE25_DIR)/m3_de25_system.sv
 
 ALL_SRCS := $(PPC_SRCS) $(R3D_SRCS) $(PERIPH_SRCS) $(SYS_SRCS) $(DE25_SRCS)
 INC_FLAGS := -I$(PPC_DIR) -I$(R3D_DIR) -I$(PERIPH_DIR) -I$(SYS_DIR) -I$(DE25_DIR)
 LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM $(INC_FLAGS)
 
-.PHONY: all lint test test-fvc1 test-loader test-de25 clean
+.PHONY: all lint test test-fvc1 test-loader test-hps-bridge test-de25 clean
 
 all: test
 
@@ -81,6 +82,15 @@ test-loader:
 		|| { tail -40 $(BUILD)/loader.log; exit 1; }
 	./$(BUILD)/loader/Vm3_de25_loader
 
+test-hps-bridge:
+	@mkdir -p $(BUILD)/hps_bridge
+	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
+		$(LINT_FLAGS) --top-module m3_hps_loader_bridge \
+		-CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/hps_bridge $(DE25_DIR)/m3_hps_loader_bridge.sv $(CURDIR)/tb_m3_hps_bridge.cpp > $(BUILD)/hps_bridge.log \
+		|| { tail -40 $(BUILD)/hps_bridge.log; exit 1; }
+	./$(BUILD)/hps_bridge/Vm3_hps_loader_bridge
+
 test-de25:
 	@mkdir -p $(BUILD)/de25
 	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
@@ -92,7 +102,7 @@ test-de25:
 		|| { tail -40 $(BUILD)/de25.log; exit 1; }
 	./$(BUILD)/de25/Vm3_de25_system
 
-test: lint test-fvc1 test-loader test-de25
+test: lint test-fvc1 test-loader test-hps-bridge test-de25
 
 clean:
 	rm -rf $(BUILD)

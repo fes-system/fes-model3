@@ -767,6 +767,11 @@ int main(int argc, char** argv) {
     top->cap_avm_waitrequest = 0;
     top->beacon_valid = 0;
     top->beacon_word = 0;
+    top->cap_rst = 0;
+    top->ext_sys_b0 = 0xFF;
+    top->ext_sys_b1 = 0xFF;
+    top->ext_p1 = 0xFF;
+    top->ext_p2 = 0xFF;
     for (int i = 0; i < 8; i++) sim.tick();
     top->rst = 0;
     top->memory_reset = 0;
