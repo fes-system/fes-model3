@@ -113,6 +113,7 @@ def load_fes_module(fes_root: Path, rev: str, rel_path: str, name: str):
     data = git_read(fes_root, rev, rel_path)
     mod = types.ModuleType(name)
     mod.__file__ = str(fes_root / rel_path)
+    sys.modules[name] = mod
     exec(compile(data, mod.__file__, "exec"), mod.__dict__)
     return mod
 
@@ -208,7 +209,7 @@ def build_sidecar_sv(emif_ports: dict[str, tuple[str, str]], lpddr_map: dict[str
         "    assign m3_axi_awaddr = {2'b00, m3_awaddr28};",
         "    assign m3_axi_araddr = {2'b00, m3_araddr28};",
         "",
-        "    wire [29:0] m3_lite_awaddr, m3_lite_araddr;",
+        "    wire [26:0] m3_lite_awaddr, m3_lite_araddr;",
         "    wire [31:0] m3_lite_wdata, m3_lite_rdata;",
         "    wire [3:0]  m3_lite_wstrb;",
         "    wire [2:0]  m3_lite_awprot, m3_lite_arprot;",
@@ -232,10 +233,14 @@ def build_sidecar_sv(emif_ports: dict[str, tuple[str, str]], lpddr_map: dict[str
     for emif_name, pin_name in lpddr_map.items():
         lines.append(f"        .{emif_name:<22s} ({pin_name}),")
     lines.extend([
-        f"        .{prefix}s0_axi4_ctrl_ready_ctrl_ready (m3_controller_ready),",
+        f"        .{prefix}s0_axi4_ctrl_ready_reset_n (m3_controller_ready),",
         f"        .{axi_p}awid           (7'd0),",
         f"        .{axi_p}awaddr         (m3_axi_awaddr),",
         f"        .{axi_p}awlen          (m3_axi_awlen),",
+        f"        .{axi_p}awlock         (1'b0),",
+        f"        .{axi_p}awqos          (4'd0),",
+        f"        .{axi_p}awuser         (14'd0),",
+        f"        .{axi_p}awprot         (3'b000),",
         f"        .{axi_p}awsize         (3'd5),",
         f"        .{axi_p}awburst        (2'b01),",
         f"        .{axi_p}awvalid        (m3_axi_awvalid),",
@@ -252,6 +257,10 @@ def build_sidecar_sv(emif_ports: dict[str, tuple[str, str]], lpddr_map: dict[str
         f"        .{axi_p}arid           (7'd0),",
         f"        .{axi_p}araddr         (m3_axi_araddr),",
         f"        .{axi_p}arlen          (m3_axi_arlen),",
+        f"        .{axi_p}arlock         (1'b0),",
+        f"        .{axi_p}arqos          (4'd0),",
+        f"        .{axi_p}aruser         (14'd0),",
+        f"        .{axi_p}arprot         (3'b000),",
         f"        .{axi_p}arsize         (3'd5),",
         f"        .{axi_p}arburst        (2'b01),",
         f"        .{axi_p}arvalid        (m3_axi_arvalid),",
@@ -284,30 +293,29 @@ def build_sidecar_sv(emif_ports: dict[str, tuple[str, str]], lpddr_map: dict[str
         f"        .{lite_p}reset_n_reset_n (m3_cal_reset_n)",
         "    );",
         "",
-        "    axil_driver_calibration #(.AXI_ADDR_WIDTH(30), .AXI_DATA_WIDTH(32)) u_m3_cal (",
-        "        .clk                  (CLOCK0_50),",
-        "        .rst_n                (m3_cal_reset_n),",
-        "        .i_axil_awready       (m3_lite_awready),",
-        "        .o_axil_awaddr        (m3_lite_awaddr),",
-        "        .o_axil_awprot        (m3_lite_awprot),",
-        "        .o_axil_awvalid       (m3_lite_awvalid),",
-        "        .i_axil_wready        (m3_lite_wready),",
-        "        .o_axil_wdata         (m3_lite_wdata),",
-        "        .o_axil_wstrb         (m3_lite_wstrb),",
-        "        .o_axil_wvalid        (m3_lite_wvalid),",
-        "        .i_axil_bvalid        (m3_lite_bvalid),",
-        "        .i_axil_bresp         (m3_lite_bresp),",
-        "        .o_axil_bready        (m3_lite_bready),",
-        "        .i_axil_arready       (m3_lite_arready),",
-        "        .o_axil_araddr        (m3_lite_araddr),",
-        "        .o_axil_arprot        (m3_lite_arprot),",
-        "        .o_axil_arvalid       (m3_lite_arvalid),",
-        "        .i_axil_rvalid        (m3_lite_rvalid),",
-        "        .i_axil_rdata         (m3_lite_rdata),",
-        "        .i_axil_rresp         (m3_lite_rresp),",
-        "        .o_axil_rready        (m3_lite_rready),",
-        "        .o_cal_success        (m3_calibrated),",
-        "        .o_cal_fail           ()",
+        "    axil_driver_calibration #(.AXIL_DRIVER_ADDRESS_WIDTH(27)) u_m3_cal (",
+        "        .axil_driver_clk      (CLOCK0_50),",
+        "        .axil_driver_rst_n    (m3_cal_reset_n),",
+        "        .axil_driver_araddr   (m3_lite_araddr),",
+        "        .axil_driver_arprot   (m3_lite_arprot),",
+        "        .axil_driver_arvalid  (m3_lite_arvalid),",
+        "        .axil_driver_arready  (m3_lite_arready),",
+        "        .axil_driver_rdata    (m3_lite_rdata),",
+        "        .axil_driver_rresp    (m3_lite_rresp),",
+        "        .axil_driver_rvalid   (m3_lite_rvalid),",
+        "        .axil_driver_rready   (m3_lite_rready),",
+        "        .axil_driver_awaddr   (m3_lite_awaddr),",
+        "        .axil_driver_awprot   (m3_lite_awprot),",
+        "        .axil_driver_awvalid  (m3_lite_awvalid),",
+        "        .axil_driver_awready  (m3_lite_awready),",
+        "        .axil_driver_wdata    (m3_lite_wdata),",
+        "        .axil_driver_wstrb    (m3_lite_wstrb),",
+        "        .axil_driver_wvalid   (m3_lite_wvalid),",
+        "        .axil_driver_wready   (m3_lite_wready),",
+        "        .axil_driver_bresp    (m3_lite_bresp),",
+        "        .axil_driver_bvalid   (m3_lite_bvalid),",
+        "        .axil_driver_bready   (m3_lite_bready),",
+        "        .cal_done_rst_n       (m3_calibrated)",
         "    );",
         "",
         "    m3_hps_loader_bridge u_m3_hps_bridge (",
@@ -419,6 +427,13 @@ def check_sta_clean(sta_summary: Path, sta_rpt: Path) -> dict:
     }
 
 
+def _fcore_tar_bytes(ustar_header, manifest: bytes, payload: bytes) -> bytes:
+    """Build deterministic ustar .fcore archive matching FES export_core_package.py."""
+    def member(name: str, data: bytes) -> bytes:
+        return ustar_header(name, len(data)) + data + b"\0" * ((-len(data)) % 512)
+    return member("manifest.toml", manifest) + member("core.rbf", payload) + b"\0" * 1024
+
+
 def make_manifest(build_id: str, m3_rev: str, fes_rev: str, payload: Path, toolchain: str, encode_manifest):
     return encode_manifest({
         "format": 2,
@@ -460,7 +475,9 @@ def make_manifest(build_id: str, m3_rev: str, fes_rev: str, payload: Path, toolc
         },
         "source": {
             "license": "GPL-3.0-or-later",
-            "summary": f"Clean-room Sega Model 3 Step 1.0 RTL (fes-model3 {m3_rev[:12]}) integrated with FES DE25 Option 2 shell (fes {fes_rev[:12]}).",
+            "repository": "https://github.com/fes-system/fes-model3",
+            "revision": m3_rev,
+            "notice": f"Clean-room Sega Model 3 Step 1.0 RTL (fes-model3 {m3_rev[:12]}) integrated with FES DE25 Option 2 shell (fes {fes_rev[:12]}).",
         },
     })
 
@@ -474,6 +491,7 @@ def main():
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--stage-only", action="store_true", help="Prepare Quartus project without running compile")
+    p.add_argument("--compile-existing", action="store_true", help="Compile an already-staged project in --output")
     args = p.parse_args()
 
     fes_root = args.fes_root.resolve()
@@ -495,189 +513,210 @@ def main():
     scanout.ROOT = fes_root
     st_derive = load_fes_module(fes_root, fes_rev, BOARD + "atari-st/derive.py", "m3_st_derive")
     core_pkg = load_fes_module(fes_root, fes_rev, BOARD + "package/core_package.py", "m3_core_pkg")
+    hps_mod = load_fes_module(fes_root, fes_rev, BOARD + "hps/build.py", "m3_fes_hps")
 
-    # 1. Stage standard FES Option 2 HPS-first GHRD shell (window=True, minimal_scanout=True)
     shell_out = output / "shell"
-    selected, combined, hps, display = scanout.prepare(
-        archive, shell_out, fes_rev,
-        hps_first=True, linux_dma=True, package_build_id=build_id,
-        window=True, minimal_scanout=True,
-    )
-    directory = selected / "combined/hps"
+    directory = shell_out / "combined/hps"
     project = directory / "project"
-    local = project / "fes_mailbox"
+    qbin = args.quartus_root / "bin"
+    quartus_sh = qbin / "quartus_sh"
 
-    # 2. Stage fes_de25_model3_standard + FES shared shell RTL into fes_mailbox/
-    for name in ("fes_de25_model3_standard.sv", "fes_de25_model3_standard_hw.tcl"):
-        shutil.copyfile(RTL_DIR / "de25" / name, local / name)
-    for name in SHELL_FILES:
-        (local / name).write_bytes(git_read(fes_root, fes_rev, BOARD + "shared-rtl/" + name))
-    for name in COMMON_RTL:
-        (local / name).write_bytes(git_read(fes_root, fes_rev, COMMON + "rtl/" + name))
-    for name in DISPLAY_RTL:
-        (local / name).write_bytes(git_read(fes_root, fes_rev, BOARD + "scanout/" + name))
-    (local / "fes_de25_machine_audio.v").write_bytes(
-        git_read(fes_root, fes_rev, BOARD + "shared-rtl/fes_de25_machine_audio.v"))
-    transport_bytes, _ = st_derive.transport(git_read(fes_root, fes_rev, BOARD + "zx81-hps/fes_de25_computer.v"))
-    (local / "fes_de25_computer_transport.v").write_bytes(transport_bytes)
+    if args.compile_existing:
+        if not (project / "golden_top.qpf").is_file():
+            raise FileNotFoundError(f"Expected staged project missing: {project / 'golden_top.qpf'}")
+        tcl_text = (project / "integrate-mailbox.tcl").read_text()
+        m_bid = re.search(r"set_instance_parameter_value\s+fes_scanout\s+BUILD_ID\s+0x([0-9a-f]{32})", tcl_text)
+        if not m_bid:
+            raise ValueError("Could not recover BUILD_ID from staged integrate-mailbox.tcl")
+        build_id = m_bid.group(1)
+        print(f"COMPILE_EXISTING BUILD_ID={build_id} M3_REV={m3_rev[:12]} FES_REV={fes_rev[:12]}", flush=True)
+        tool_exe, version = hps_mod.BOARD_BUILD.locate_quartus(str(args.quartus_root))
+        hps = hps_mod
+    else:
+        # 1. Stage standard FES Option 2 HPS-first GHRD shell (window=True, minimal_scanout=True)
+        selected, combined, hps, display = scanout.prepare(
+            archive, shell_out, fes_rev,
+            hps_first=True, linux_dma=True, package_build_id=build_id,
+            window=True, minimal_scanout=True,
+        )
+        directory = selected / "combined/hps"
+        project = directory / "project"
+        local = project / "fes_mailbox"
 
-    gen = local / "generated"
-    gen.mkdir(parents=True, exist_ok=True)
-    for path in (
-        COMMON + "generated/fes_computer.vh",
-        COMMON + "generated/fes_application.vh",
-        COMMON + "generated/fes_display_plane.vh",
-        BOARD + "shared-rtl/generated/fes_firmware_upload.vh",
-        BOARD + "shared-rtl/generated/fes_de25_hps_window.vh",
-        BOARD + "zx81-hps/generated/fes_de25_computer.vh",
-        BOARD + "scanout/generated/fes_de25_scanout.vh",
-    ):
-        (gen / Path(path).name).write_bytes(git_read(fes_root, fes_rev, path))
+    if not args.compile_existing:
+        # 2. Stage fes_de25_model3_standard + FES shared shell RTL into fes_mailbox/
+        for name in ("fes_de25_model3_standard.sv", "fes_de25_model3_standard_hw.tcl"):
+            shutil.copyfile(RTL_DIR / "de25" / name, local / name)
+        for name in SHELL_FILES:
+            (local / name).write_bytes(git_read(fes_root, fes_rev, BOARD + "shared-rtl/" + name))
+        for name in COMMON_RTL:
+            (local / name).write_bytes(git_read(fes_root, fes_rev, COMMON + "rtl/" + name))
+        for name in DISPLAY_RTL:
+            (local / name).write_bytes(git_read(fes_root, fes_rev, BOARD + "scanout/" + name))
+        (local / "fes_de25_machine_audio.v").write_bytes(
+            git_read(fes_root, fes_rev, BOARD + "shared-rtl/fes_de25_machine_audio.v"))
+        transport_bytes, _ = st_derive.transport(git_read(fes_root, fes_rev, BOARD + "zx81-hps/fes_de25_computer.v"))
+        (local / "fes_de25_computer_transport.v").write_bytes(transport_bytes)
 
-    (local / "machine_pll.ip").write_bytes(git_read(fes_root, fes_rev, BOARD + "pcxt/machine_pll.ip"))
-    (local / "fes_de25_min_scanout_hw.tcl").unlink(missing_ok=True)
+        gen = local / "generated"
+        gen.mkdir(parents=True, exist_ok=True)
+        for path in (
+            COMMON + "generated/fes_computer.vh",
+            COMMON + "generated/fes_application.vh",
+            COMMON + "generated/fes_display_plane.vh",
+            BOARD + "shared-rtl/generated/fes_firmware_upload.vh",
+            BOARD + "shared-rtl/generated/fes_de25_hps_window.vh",
+            BOARD + "zx81-hps/generated/fes_de25_computer.vh",
+            BOARD + "scanout/generated/fes_de25_scanout.vh",
+        ):
+            (gen / Path(path).name).write_bytes(git_read(fes_root, fes_rev, path))
 
-    # 3. Stage Model 3 RTL + Bank B EMIF calibration into project/model3/
-    m3_proj = project / "model3"
-    m3_proj.mkdir(parents=True, exist_ok=True)
-    m3_sv_files = []
-    for subdir, names in (
-        ("ppc603e", PPC_SRCS),
-        ("real3d", R3D_SRCS),
-        ("periph", PERIPH_SRCS),
-        ("sys", SYS_SRCS),
-        ("de25", DE25_CORE_SRCS),
-    ):
-        for n in names:
-            shutil.copyfile(RTL_DIR / subdir / n, m3_proj / n)
-            m3_sv_files.append(f"model3/{n}")
-    shutil.copyfile(RTL_DIR / "real3d/r3d_fp32_luts.svh", m3_proj / "r3d_fp32_luts.svh")
-    shutil.copyfile(HERE / "model3-managed.sdc", m3_proj / "model3-managed.sdc")
+        (local / "machine_pll.ip").write_bytes(git_read(fes_root, fes_rev, BOARD + "pcxt/machine_pll.ip"))
+        (local / "fes_de25_min_scanout_hw.tcl").unlink(missing_ok=True)
 
-    with ZipFile(archive) as zf:
-        for rel in VENDOR_FILES:
-            data = zf.read(VENDOR_PREFIX + rel)
-            dst = m3_proj / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(data)
-        vendor_top = zf.read(VENDOR_PREFIX + "golden_top.v").decode()
+        # 3. Stage Model 3 RTL + Bank B EMIF calibration into project/model3/
+        m3_proj = project / "model3"
+        m3_proj.mkdir(parents=True, exist_ok=True)
+        m3_sv_files = []
+        for subdir, names in (
+            ("ppc603e", PPC_SRCS),
+            ("real3d", R3D_SRCS),
+            ("periph", PERIPH_SRCS),
+            ("sys", SYS_SRCS),
+            ("de25", DE25_CORE_SRCS),
+        ):
+            for n in names:
+                shutil.copyfile(RTL_DIR / subdir / n, m3_proj / n)
+                m3_sv_files.append(f"model3/{n}")
+        shutil.copyfile(RTL_DIR / "real3d/r3d_fp32_luts.svh", m3_proj / "r3d_fp32_luts.svh")
+        shutil.copyfile(HERE / "model3-managed.sdc", m3_proj / "model3-managed.sdc")
 
-    # Patch EMIF_Qsys_emif_ddr4a_0.ip device part to match DE25-Nano production silicon if needed
-    lpddr_map = dict(re.findall(r"\.(emif_lpddr4b_(?:mem|oct|ref_clk)\w*)\s*\(\s*(LPDDR4B_\w+)\s*\)", vendor_top))
-    if len(lpddr_map) != 12:
-        raise ValueError(f"Expected 12 LPDDR4B ports in vendor golden_top.v, got {len(lpddr_map)}")
+        with ZipFile(archive) as zf:
+            for rel in VENDOR_FILES:
+                data = zf.read(VENDOR_PREFIX + rel)
+                if rel.endswith((".ip", ".qsys")):
+                    data = data.replace(b"A5EB013BB23BE4SR1", DEVICE.encode())
+                    if rel == "ip/EMIF_Qsys/EMIF_Qsys_reset_in.ip":
+                        data = data.replace(b">310000000<", b">100000000<")
+                        data = data.replace(b"&gt;310000000&lt;", b"&gt;100000000&lt;")
+                dst = m3_proj / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(data)
+            vendor_top = zf.read(VENDOR_PREFIX + "golden_top.v").decode()
 
-    emif_ip_path = m3_proj / emif_b_ip(m3_proj / "EMIF_Qsys.qsys")
-    emif_ip_text = emif_ip_path.read_text()
-    emif_ports = {}
-    # Write prepare-emif.tcl pointing at absolute paths inside project/model3/
-    emif_tcl = (HERE / "emif-b-hps.tcl").read_text()
-    emif_tcl = emif_tcl.replace("@EMIF_SOURCE@", hps.tcl_word(m3_proj / "EMIF_Qsys.qsys"))
-    emif_tcl = emif_tcl.replace("@EMIF_SYSTEM@", hps.tcl_word(m3_proj / "model3_emif_b.qsys"))
-    (m3_proj / "prepare-emif.tcl").write_text(emif_tcl)
+        lpddr_map = dict(re.findall(r"\.(emif_lpddr4b_(?:mem|oct|ref_clk)\w*)\s*\(\s*(LPDDR4B_\w+)\s*\)", vendor_top))
+        if len(lpddr_map) != 12:
+            raise ValueError(f"Expected 12 LPDDR4B ports in vendor golden_top.v, got {len(lpddr_map)}")
 
-    # 4. Patch integrate-mailbox.tcl to swap fes_de25_min_scanout -> fes_de25_model3_standard
-    #    and attach window (0x10400), win->f2sdram, m3_sidecar conduit, and m3_loader (0x10440)
-    win_off = window_offset(fes_root, fes_rev)
-    win_bridge = (
-        "DATA_WIDTH 128 SYMBOL_WIDTH 8 ADDRESS_WIDTH 32 USE_AUTO_ADDRESS_WIDTH 0 "
-        "MAX_BURST_SIZE 128 COMMAND_FIFO_DEPTH 4 RESPONSE_FIFO_DEPTH 512 "
-        "MASTER_SYNC_DEPTH 2 SLAVE_SYNC_DEPTH 2 ENABLE_RESPONSE 1 SYNC_RESET 0 PIPELINE_ENABLE 0"
-    )
-    script_path = project / "integrate-mailbox.tcl"
-    script = script_path.read_text()
+        emif_ip_path = m3_proj / emif_b_ip(m3_proj / "EMIF_Qsys.qsys")
+        _ = emif_ip_path.read_text()
+        emif_tcl = (HERE / "emif-b-hps.tcl").read_text()
+        emif_tcl = emif_tcl.replace("@EMIF_SOURCE@", hps.tcl_word(m3_proj / "EMIF_Qsys.qsys"))
+        emif_tcl = emif_tcl.replace("@EMIF_SYSTEM@", hps.tcl_word(m3_proj / "model3_emif_b.qsys"))
+        (m3_proj / "prepare-emif.tcl").write_text(emif_tcl)
 
-    script = replace_once(
-        script,
-        "add_instance fes_scanout fes_de25_min_scanout 1.0",
-        "add_instance fes_scanout fes_de25_model3_standard 1.0",
-    )
-    script = replace_once(
-        script,
-        "add_connection periph_clk.out_clk fes_scanout.clk_sys",
-        "add_connection periph_clk.out_clk fes_scanout.clk_sys\n"
-        "add_connection periph_rst_in.out_reset fes_scanout.system_reset\n"
-        "add_connection pb_cpu_0.m0 fes_scanout.computer\n"
-        f"set_connection_parameter_value pb_cpu_0.m0/fes_scanout.computer baseAddress {COMPUTER_OFFSET:#x}\n"
-        "add_instance fes_machine_clk altera_clock_bridge 19.2.0\n"
-        f"set_instance_parameter_value fes_machine_clk EXPLICIT_CLOCK_RATE {MACHINE_HZ}\n"
-        "add_interface fes_scanout_machine_clk clock sink\n"
-        "set_interface_property fes_scanout_machine_clk EXPORT_OF fes_machine_clk.in_clk\n"
-        "add_connection fes_machine_clk.out_clk fes_scanout.machine_clk",
-    )
-    loader_tcl = (HERE / "loader-integrate.tcl").read_text()
-    periph_exports = (
-        "add_interface fes_scanout_audio conduit end\n"
-        "set_interface_property fes_scanout_audio EXPORT_OF fes_scanout.audio\n"
-        "add_interface fes_m3_sidecar conduit end\n"
-        "set_interface_property fes_m3_sidecar EXPORT_OF fes_scanout.m3_sidecar\n"
-        "add_connection fes_scanout_system_reset.out_reset fes_scanout.machine_reset\n"
-        "add_connection pb_cpu_0.m0 fes_scanout.window\n"
-        f"set_connection_parameter_value pb_cpu_0.m0/fes_scanout.window baseAddress {win_off:#x}\n"
-        "add_instance fes_win_cdc mm_ccb 19.4.1\n"
-        f"foreach {{name value}} [list {win_bridge} ADDRESS_UNITS SYMBOLS] {{\n"
-        "    set_instance_parameter_value fes_win_cdc $name $value\n}\n"
-        "add_connection fes_machine_clk.out_clk fes_win_cdc.s0_clk\n"
-        "add_connection periph_clk.out_clk fes_win_cdc.m0_clk\n"
-        "add_connection fes_scanout_system_reset.out_reset fes_win_cdc.s0_reset\n"
-        "add_connection fes_scanout_system_reset.out_reset fes_win_cdc.m0_reset\n"
-        "add_connection fes_scanout.win fes_win_cdc.s0\n"
-        "set_connection_parameter_value fes_scanout.win/fes_win_cdc.s0 baseAddress 0\n"
-        "add_interface fes_win_mem avalon start\n"
-        "set_interface_property fes_win_mem EXPORT_OF fes_win_cdc.m0\n"
-        + loader_tcl + "\n"
-    )
-    script = replace_once(
-        script,
-        "add_interface fes_scanout_mem avalon start\n",
-        periph_exports + "add_interface fes_scanout_mem avalon start\n",
-    )
-    top_anchor = (
-        "add_interface fes_scanout_video conduit end\n"
-        "set_interface_property fes_scanout_video EXPORT_OF subsys_periph.fes_scanout_video\n"
-    )
-    top_exports = (
-        "add_interface fes_scanout_audio conduit end\n"
-        "set_interface_property fes_scanout_audio EXPORT_OF subsys_periph.fes_scanout_audio\n"
-        "add_interface fes_m3_sidecar conduit end\n"
-        "set_interface_property fes_m3_sidecar EXPORT_OF subsys_periph.fes_m3_sidecar\n"
-        "add_interface fes_m3_loader avalon start\n"
-        "set_interface_property fes_m3_loader EXPORT_OF subsys_periph.fes_m3_loader\n"
-        "add_connection subsys_periph.fes_win_mem subsys_hps.f2sdram_adapter_axi4_sub\n"
-        "set_connection_parameter_value subsys_periph.fes_win_mem/subsys_hps.f2sdram_adapter_axi4_sub baseAddress 0x0\n"
-        "set_domain_assignment {$system} qsys_mm.maxAdditionalLatency 0\n"
-        "add_instance fes_scanout_machine_clock altera_clock_bridge 19.2.0\n"
-        f"set_instance_parameter_value fes_scanout_machine_clock EXPLICIT_CLOCK_RATE {MACHINE_HZ}\n"
-        "add_connection fes_scanout_machine_clock.out_clk subsys_periph.fes_scanout_machine_clk\n"
-        "add_interface fes_scanout_machine_clk clock sink\n"
-        "set_interface_property fes_scanout_machine_clk EXPORT_OF fes_scanout_machine_clock.in_clk\n"
-    )
-    script = replace_once(script, top_anchor, top_anchor + top_exports)
-    script_path.write_text(script)
+        # 4. Patch integrate-mailbox.tcl to swap fes_de25_min_scanout -> fes_de25_model3_standard
+        #    and attach window (0x10400), win->f2sdram, m3_sidecar conduit, and m3_loader (0x10440)
+        win_off = window_offset(fes_root, fes_rev)
+        win_bridge = (
+            "DATA_WIDTH 128 SYMBOL_WIDTH 8 ADDRESS_WIDTH 32 USE_AUTO_ADDRESS_WIDTH 0 "
+            "MAX_BURST_SIZE 128 COMMAND_FIFO_DEPTH 4 RESPONSE_FIFO_DEPTH 512 "
+            "MASTER_SYNC_DEPTH 2 SLAVE_SYNC_DEPTH 2 ENABLE_RESPONSE 1 SYNC_RESET 0 PIPELINE_ENABLE 0"
+        )
+        script_path = project / "integrate-mailbox.tcl"
+        script = script_path.read_text()
 
-    # 5. Patch golden_top.v with ENABLE_LPDDR4B, machine_pll, audio, window reset,
-    #    soc_inst conduits, and later (after qsys generate) u_m3_emif + u_model3
-    top_path = project / "golden_top.v"
-    top = top_path.read_text()
-    top = replace_once(top, "//`define ENABLE_LPDDR4B", "`define ENABLE_LPDDR4B")
-    for pin in ("HDMI_MCLK", "HDMI_SCLK", "HDMI_LRCLK", "HDMI_I2S"):
-        top = replace_once(top, f".{pin}({pin})", f".{pin}()")
-    top = replace_once(
-        top,
-        "wire                   top_reset_n;\n",
-        "wire                   top_reset_n;\n"
-        "wire                   hps_reset;\n"
-        "wire                   fabric_reset_requested = ninit_done | hps_reset;\n",
-    )
-    top = replace_once(top, ".ninit_done (ninit_done)", ".ninit_done (fabric_reset_requested)")
-    top = replace_once(
-        top,
-        ".reset_reset_n                             (top_reset_n),",
-        ".reset_reset_n                             (top_reset_n),\n"
-        ".h2f_reset_reset                           (hps_reset),",
-    )
+        script = replace_once(
+            script,
+            "add_instance fes_scanout fes_de25_min_scanout 1.0",
+            "add_instance fes_scanout fes_de25_model3_standard 1.0",
+        )
+        script = replace_once(
+            script,
+            "add_connection periph_clk.out_clk fes_scanout.clk_sys",
+            "add_connection periph_clk.out_clk fes_scanout.clk_sys\n"
+            "add_connection periph_rst_in.out_reset fes_scanout.system_reset\n"
+            "add_connection pb_cpu_0.m0 fes_scanout.computer\n"
+            f"set_connection_parameter_value pb_cpu_0.m0/fes_scanout.computer baseAddress {COMPUTER_OFFSET:#x}\n"
+            "add_instance fes_machine_clk altera_clock_bridge 19.2.0\n"
+            f"set_instance_parameter_value fes_machine_clk EXPLICIT_CLOCK_RATE {MACHINE_HZ}\n"
+            "add_interface fes_scanout_machine_clk clock sink\n"
+            "set_interface_property fes_scanout_machine_clk EXPORT_OF fes_machine_clk.in_clk\n"
+            "add_connection fes_machine_clk.out_clk fes_scanout.machine_clk",
+        )
+        loader_tcl = (HERE / "loader-integrate.tcl").read_text()
+        periph_exports = (
+            "add_interface fes_scanout_audio conduit end\n"
+            "set_interface_property fes_scanout_audio EXPORT_OF fes_scanout.audio\n"
+            "add_interface fes_m3_sidecar conduit end\n"
+            "set_interface_property fes_m3_sidecar EXPORT_OF fes_scanout.m3_sidecar\n"
+            "add_connection fes_scanout_system_reset.out_reset fes_scanout.machine_reset\n"
+            "add_connection pb_cpu_0.m0 fes_scanout.window\n"
+            f"set_connection_parameter_value pb_cpu_0.m0/fes_scanout.window baseAddress {win_off:#x}\n"
+            "add_instance fes_win_cdc mm_ccb 19.4.1\n"
+            f"foreach {{name value}} [list {win_bridge} ADDRESS_UNITS SYMBOLS] {{\n"
+            "    set_instance_parameter_value fes_win_cdc $name $value\n}\n"
+            "add_connection fes_machine_clk.out_clk fes_win_cdc.s0_clk\n"
+            "add_connection periph_clk.out_clk fes_win_cdc.m0_clk\n"
+            "add_connection fes_scanout_system_reset.out_reset fes_win_cdc.s0_reset\n"
+            "add_connection fes_scanout_system_reset.out_reset fes_win_cdc.m0_reset\n"
+            "add_connection fes_scanout.win fes_win_cdc.s0\n"
+            "set_connection_parameter_value fes_scanout.win/fes_win_cdc.s0 baseAddress 0\n"
+            "add_interface fes_win_mem avalon start\n"
+            "set_interface_property fes_win_mem EXPORT_OF fes_win_cdc.m0\n"
+            + loader_tcl + "\n"
+        )
+        script = replace_once(
+            script,
+            "add_interface fes_scanout_mem avalon start\n",
+            periph_exports + "add_interface fes_scanout_mem avalon start\n",
+        )
+        top_anchor = (
+            "add_interface fes_scanout_video conduit end\n"
+            "set_interface_property fes_scanout_video EXPORT_OF subsys_periph.fes_scanout_video\n"
+        )
+        top_exports = (
+            "add_interface fes_scanout_audio conduit end\n"
+            "set_interface_property fes_scanout_audio EXPORT_OF subsys_periph.fes_scanout_audio\n"
+            "add_interface fes_m3_sidecar conduit end\n"
+            "set_interface_property fes_m3_sidecar EXPORT_OF subsys_periph.fes_m3_sidecar\n"
+            "add_interface fes_m3_loader avalon start\n"
+            "set_interface_property fes_m3_loader EXPORT_OF subsys_periph.fes_m3_loader\n"
+            "add_connection subsys_periph.fes_win_mem subsys_hps.f2sdram_adapter_axi4_sub\n"
+            "set_connection_parameter_value subsys_periph.fes_win_mem/subsys_hps.f2sdram_adapter_axi4_sub baseAddress 0x0\n"
+            "set_domain_assignment {$system} qsys_mm.maxAdditionalLatency 0\n"
+            "add_instance fes_scanout_machine_clock altera_clock_bridge 19.2.0\n"
+            f"set_instance_parameter_value fes_scanout_machine_clock EXPLICIT_CLOCK_RATE {MACHINE_HZ}\n"
+            "add_connection fes_scanout_machine_clock.out_clk subsys_periph.fes_scanout_machine_clk\n"
+            "add_interface fes_scanout_machine_clk clock sink\n"
+            "set_interface_property fes_scanout_machine_clk EXPORT_OF fes_scanout_machine_clock.in_clk\n"
+        )
+        script = replace_once(script, top_anchor, top_anchor + top_exports)
+        script_path.write_text(script)
 
-    pre_soc = """wire [15:0]  standard_audio_sample;
+        # 5. Patch golden_top.v with ENABLE_LPDDR4B, machine_pll, audio, window reset,
+        #    soc_inst conduits, and later (after qsys generate) u_m3_emif + u_model3
+        top_path = project / "golden_top.v"
+        top = top_path.read_text()
+        top = replace_once(top, "//`define ENABLE_LPDDR4B", "`define ENABLE_LPDDR4B")
+        for pin in ("HDMI_MCLK", "HDMI_SCLK", "HDMI_LRCLK", "HDMI_I2S"):
+            top = replace_once(top, f".{pin}({pin})", f".{pin}()")
+        top = replace_once(
+            top,
+            "wire                   top_reset_n;\n",
+            "wire                   top_reset_n;\n"
+            "wire                   hps_reset;\n"
+            "wire                   fabric_reset_requested = ninit_done | hps_reset;\n",
+        )
+        top = replace_once(top, ".ninit_done (ninit_done)", ".ninit_done (fabric_reset_requested)")
+        top = replace_once(
+            top,
+            ".reset_reset_n                             (top_reset_n),",
+            ".reset_reset_n                             (top_reset_n),\n"
+            ".h2f_reset_reset                           (hps_reset),",
+        )
+
+        pre_soc = """wire [15:0]  standard_audio_sample;
 wire         standard_exec_reset;
 wire         machine_clk, machine_audio_clk, machine_pll_locked;
 wire         m3_cap_rst, m3_cap_write, m3_cap_waitrequest;
@@ -737,63 +776,64 @@ qsys_top soc_inst (
     .fes_m3_loader_writeresponsevalid    (m3_ldr_writeresponsevalid),
     .fes_m3_loader_response              (m3_ldr_response),
     .fes_m3_loader_waitrequest           (m3_ldr_waitrequest),"""
-    top = replace_once(top, "qsys_top soc_inst (", pre_soc)
-    top_path.write_text(top)
+        top = replace_once(top, "qsys_top soc_inst (", pre_soc)
+        top_path.write_text(top)
 
-    # 6. Update golden_top.qsf
-    qsf_path = project / "golden_top.qsf"
-    qsf = qsf_path.read_text()
-    qsf = replace_once(qsf, "set_global_assignment -name SEED 1\n", f"set_global_assignment -name SEED {args.seed}\n")
-    extra_qsf = "\n# Model 3 Option 2 managed shell sources\n"
-    extra_qsf += "set_global_assignment -name IP_FILE fes_mailbox/machine_pll.ip\n"
-    extra_qsf += "set_global_assignment -name VERILOG_FILE fes_mailbox/fes_de25_machine_audio.v\n"
-    extra_qsf += "set_global_assignment -name VERILOG_FILE fes_mailbox/fes_audio_output.v\n"
-    extra_qsf += "set_global_assignment -name VERILOG_FILE fes_mailbox/fes_audio_i2s.v\n"
-    extra_qsf += "set_global_assignment -name QSYS_FILE model3/model3_emif_b.qsys\n"
-    extra_qsf += "set_global_assignment -name SYSTEMVERILOG_FILE model3/axil_driver_calibration.sv\n"
-    for sv in m3_sv_files:
-        extra_qsf += f"set_global_assignment -name SYSTEMVERILOG_FILE {sv}\n"
-    extra_qsf += "set_global_assignment -name SEARCH_PATH model3\n"
-    extra_qsf += "set_global_assignment -name SDC_FILE model3/model3-managed.sdc\n"
-    extra_qsf += f'set_global_assignment -name OPTIMIZATION_MODE "{OPTIMIZATION_MODE}"\n'
-    extra_qsf += "set_global_assignment -name VERILOG_MACRO QUARTUS=1\n"
-    qsf_path.write_text(qsf + extra_qsf)
+        # 6. Update golden_top.qsf
+        qsf_path = project / "golden_top.qsf"
+        qsf = qsf_path.read_text()
+        qsf = replace_once(qsf, "set_global_assignment -name SEED 1\n", f"set_global_assignment -name SEED {args.seed}\n")
+        extra_qsf = "\n# Model 3 Option 2 managed shell sources\n"
+        extra_qsf += "set_global_assignment -name IP_FILE fes_mailbox/machine_pll.ip\n"
+        extra_qsf += "set_global_assignment -name VERILOG_FILE fes_mailbox/fes_de25_machine_audio.v\n"
+        extra_qsf += "set_global_assignment -name VERILOG_FILE fes_mailbox/fes_audio_output.v\n"
+        extra_qsf += "set_global_assignment -name VERILOG_FILE fes_mailbox/fes_audio_i2s.v\n"
+        extra_qsf += "set_global_assignment -name QSYS_FILE model3/model3_emif_b.qsys\n"
+        extra_qsf += "set_global_assignment -name IP_FILE model3/ip/EMIF_Qsys/EMIF_Qsys_emif_ddr4a_0.ip\n"
+        extra_qsf += "set_global_assignment -name IP_FILE model3/ip/EMIF_Qsys/EMIF_Qsys_reset_in.ip\n"
+        extra_qsf += "set_global_assignment -name SYSTEMVERILOG_FILE model3/axil_driver_calibration.sv\n"
+        for sv in m3_sv_files:
+            extra_qsf += f"set_global_assignment -name SYSTEMVERILOG_FILE {sv}\n"
+        extra_qsf += "set_global_assignment -name SEARCH_PATH model3\n"
+        extra_qsf += "set_global_assignment -name SDC_FILE model3/model3-managed.sdc\n"
+        extra_qsf += f'set_global_assignment -name OPTIMIZATION_MODE "{OPTIMIZATION_MODE}"\n'
+        extra_qsf += "set_global_assignment -name VERILOG_MACRO QUARTUS=1\n"
+        qsf_path.write_text(qsf + extra_qsf)
 
-    # 7. Authenticate Quartus Pro tools and generate EMIF + GHRD Qsys systems
-    tool_exe, version = hps.BOARD_BUILD.locate_quartus(args.quartus_root)
-    qbin = args.quartus_root / "bin"
-    qsys_script = args.quartus_root.parent / "qsys/bin/qsys-script"
-    qsys_gen = args.quartus_root.parent / "qsys/bin/qsys-generate"
-    quartus_ipgen = qbin / "quartus_ipgenerate"
-    quartus_sh = qbin / "quartus_sh"
+        # 7. Authenticate Quartus Pro tools and generate EMIF + GHRD Qsys systems
+        tool_exe, version = hps.BOARD_BUILD.locate_quartus(str(args.quartus_root))
+        qsys_script = args.quartus_root.parent / "qsys/bin/qsys-script"
+        qsys_gen = args.quartus_root.parent / "qsys/bin/qsys-generate"
 
-    print(f"+ qsys-script model3/prepare-emif.tcl", flush=True)
-    hps.run_logged([str(qsys_script), "--quartus-project=golden_top", f"--script={m3_proj / 'prepare-emif.tcl'}"],
-                   project, output / "emif-prepare.log")
-    print(f"+ qsys-generate model3/model3_emif_b.qsys --synthesis=VERILOG", flush=True)
-    hps.run_logged([str(qsys_gen), str(m3_proj / "model3_emif_b.qsys"),
-                    "--synthesis=VERILOG", f"--output-directory={m3_proj / 'model3_emif_b'}"],
-                   project, output / "emif-generate.log")
+        print(f"+ qsys-script model3/prepare-emif.tcl", flush=True)
+        hps.run_logged([str(qsys_script), "--quartus-project=golden_top", f"--script={m3_proj / 'prepare-emif.tcl'}"],
+                       project, output / "emif-prepare.log")
+        print(f"+ qsys-generate model3/model3_emif_b.qsys --synthesis=VERILOG", flush=True)
+        hps.run_logged([str(qsys_gen), str(m3_proj / "model3_emif_b.qsys"),
+                        "--synthesis=VERILOG", f"--output-directory={m3_proj / 'model3_emif_b'}"],
+                       project, output / "emif-generate.log")
 
-    emif_inst_file = m3_proj / "model3_emif_b/model3_emif_b_inst.v"
-    if not emif_inst_file.is_file():
-        emif_inst_file = m3_proj / "model3_emif_b/synth/model3_emif_b.v"
-    emif_ports = parse_ports((m3_proj / "model3_emif_b/synth/model3_emif_b.v").read_text())
+        emif_ports = parse_ports((m3_proj / "model3_emif_b/synth/model3_emif_b.v").read_text())
 
-    # Append Model 3 sidecar instantiation to golden_top.v now that we have exact emif ports
-    sidecar = build_sidecar_sv(emif_ports, lpddr_map)
-    top_path.write_text(replace_once(top_path.read_text(), "\nendmodule", sidecar + "\nendmodule"))
+        # Append Model 3 sidecar instantiation to golden_top.v now that we have exact emif ports
+        sidecar = build_sidecar_sv(emif_ports, lpddr_map)
+        top_path.write_text(replace_once(top_path.read_text(), "\nendmodule", sidecar + "\nendmodule"))
 
-    print("+ scanout/combined Qsys generation", flush=True)
-    combined.generate(shell_out / "combined", hps, display, tool_exe, version)
+        print("+ scanout/combined Qsys generation", flush=True)
+        combined.generate(shell_out / "combined", hps, display, tool_exe, version)
 
-    if args.stage_only:
-        print(f"STAGED: {project}", flush=True)
-        return
+        if args.stage_only:
+            print(f"STAGED: {project}", flush=True)
+            return
 
-    print("+ quartus_ipgenerate golden_top", flush=True)
-    hps.run_logged([str(quartus_ipgen), "--generate_project_ip_files", "--synthesis=verilog", "golden_top"],
-                   project, output / "ipgenerate.log")
+    # Repair generated reset timing (same-clock reset controllers) once before compile.
+    if not (directory / "reset-timing.json").is_file():
+        extra_sdcs = tuple(
+            path.relative_to(project).as_posix()
+            for path in sorted((project / "model3").rglob("altera_reset_controller.sdc"))
+        )
+        print(f"+ write_vendor_reset_timing (extra_reset_sdcs={extra_sdcs})", flush=True)
+        scanout.write_vendor_reset_timing(directory, extra_reset_sdcs=extra_sdcs)
 
     print("+ quartus_sh --flow compile golden_top", flush=True)
     hps.run_logged([str(quartus_sh), "--flow", "compile", "golden_top"],
@@ -814,21 +854,30 @@ qsys_top soc_inst (
     if not rbf.is_file():
         raise FileNotFoundError(f"Expected RBF missing: {rbf}")
 
-    # Export .fcore package (content-addressed zip containing manifest.toml + core.rbf)
+    # Export deterministic ustar .fcore package matching FES export_core_package.py
     pkg_dir = output / "packages"
     pkg_dir.mkdir(parents=True, exist_ok=True)
     payload_copy = output / "core.rbf"
     shutil.copyfile(rbf, payload_copy)
+    payload_bytes = payload_copy.read_bytes()
     manifest_bytes = make_manifest(build_id, m3_rev, fes_rev, payload_copy,
                                    f"Quartus Prime {version}", core_pkg.encode_manifest)
     (output / "manifest.toml").write_bytes(manifest_bytes)
-    fcore_path = pkg_dir / f"{sha256_file(payload_copy)}.fcore"
-    with ZipFile(fcore_path, "w") as zf:
-        zf.writestr("manifest.toml", manifest_bytes)
-        zf.write(payload_copy, "core.rbf")
+    package_id = core_pkg.package_identity(manifest_bytes, payload_bytes, format_version=2)
+    fcore_path = pkg_dir / f"{package_id}.fcore"
+    fcore_path.write_bytes(_fcore_tar_bytes(core_pkg._ustar_header, manifest_bytes, payload_bytes))
+    validate_dir = pkg_dir / package_id
+    if validate_dir.exists():
+        shutil.rmtree(validate_dir)
+    validate_dir.mkdir(parents=True)
+    (validate_dir / "manifest.toml").write_bytes(manifest_bytes)
+    (validate_dir / "core.rbf").write_bytes(payload_bytes)
+    parsed_pkg = core_pkg.read_package(validate_dir)
+    assert parsed_pkg.package_id == package_id
     fcore_sha = sha256_file(fcore_path)
     summary = {
         "core_id": "fes.model3",
+        "package_id": package_id,
         "build_id": build_id,
         "m3_rev": m3_rev,
         "fes_rev": fes_rev,
