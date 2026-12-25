@@ -280,6 +280,12 @@ static void build_synthetic_boot(SysMem& m) {
     s_emit(0xC0000000u | (19u * 4u)); s_emit(0x00002400u); s_emit(0x98000400u);             // copy tri -> poly_ram[0x100]
     s_emit(0x98080000u); s_emit(0xD00DCAFEu);                                               // INT -> triggers PPC ext IRQ
 
+    // 3b. Second SCRIPTS program at Main RAM 0x3100 for D-cache <-> DMA coherency test
+    SysMem::put_be32(m.main_ram, 0x20100u, 0xAAAA5555u);
+    sp = 0x3100u;
+    s_emit(0xC0000004u); s_emit(0x00020000u); s_emit(0x00020100u); // copy 4 bytes 0x20000 -> 0x20100
+    s_emit(0x98080000u); s_emit(0xD00D0002u);                      // INT (polled before EE=1)
+
     // 4. External interrupt handler at 0xFFF0_0500 (fixed_crom offset 0x700500)
     Asm isr(0xFFF00500u);
     // Save r3, r4, r5 in scratch Backup RAM 0xF00C_0100..0xF00C_010C
@@ -464,6 +470,36 @@ static void build_synthetic_boot(SysMem& m) {
     p.stw(3, 0x68, 20);
     // Ping-pong flip line reg 0x08 = 260 (0x104 -> bswap32 = 0x04010000)
     p.li32(3, 0x04010000u); p.stw(3, 0x08, 20);
+
+    // Step G.5: D-cache (W=0, M=1) <-> 53C810 DMA coherency test (no dcbf/dcbst!)
+    p.li32(3, 0x000000FEu); p.mtspr(536, 3); // DBAT0U: 0x0000_0000 (8 MiB, Vs=1)
+    p.li32(3, 0x0000001Au); p.mtspr(537, 3); // DBAT0L: W=0, I=0, M=1, G=1, RW
+    p.li32(3, 0xC00000FEu); p.mtspr(538, 3); // DBAT1U: 0xC000_0000 (8 MiB, Vs=1)
+    p.li32(3, 0xC000002Au); p.mtspr(539, 3); // DBAT1L: W=0, I=1, M=0, G=1, RW
+    p.li32(3, 0xF0001FFEu); p.mtspr(540, 3); // DBAT2U: 0xF000_0000 (256 MiB, Vs=1)
+    p.li32(3, 0xF000002Au); p.mtspr(541, 3); // DBAT2L: W=0, I=1, M=0, G=1, RW
+    p.li32(3, 0x00004400u); p.mtspr(1008, 3); // HID0: DCE | DCFI
+    p.li32(3, 0x00004000u); p.mtspr(1008, 3); // HID0: DCE
+    p.mfmsr(3); p.ori(3, 3, 0x0010u); p.mtmsr(3); p.sync(); // MSR.DR=1
+    p.li32(27, 0x00020000u);
+    p.lwz(4, 0x100, 27);            // pre-cache stale 0xAAAA5555 at 0x0002_0100
+    p.li32(3, 0x13572468u);
+    p.stw(3, 0, 27);                // cached write to 0x0002_0000 (no dcbf/dcbst)
+    p.li32(22, 0xC0000000u);
+    p.li(3, 0x00); p.stb(3, 0x2C, 22); // DSP = 0x0000_3100
+    p.li(3, 0x31); p.stb(3, 0x2D, 22);
+    p.li(3, 0x00); p.stb(3, 0x2E, 22);
+    p.li(3, 0x00); p.stb(3, 0x2F, 22);
+    p.label("wait_coh_dma");
+    p.lbz(5, 0x14, 22);             // poll ISTAT.DIP
+    p.andi_(5, 5, 0x01);
+    p.beq("wait_coh_dma");
+    p.lbz(5, 0x0C, 22);             // read DSTAT to clear DIP/SIR
+    p.lwz(4, 0x100, 27);            // must see DMA-updated 0x13572468 via snoop_inv!
+    p.stw(4, 0x1C, 31);
+    p.mfmsr(3); p.li32(5, 0xFFFFFFEFu);
+    p.emit((31u << 26) | (3u << 21) | (3u << 16) | (5u << 11) | (28u << 1)); // and r3, r3, r5 (DR=0)
+    p.mtmsr(3); p.li(3, 0); p.mtspr(1008, 3); p.sync(); // HID0=0
 
     // Step H: Enable PPC external interrupts (MSR.EE=1) and launch NCR 53C810A SCRIPTS DMA
     p.mfmsr(3);
@@ -890,6 +926,8 @@ int main(int argc, char** argv) {
     chk("crom_bank1_switch", bank1 == 0xBA01C0DEu, bank1);
     chk("io_5649_eeprom_93c46", eep3 == 0x5AA5u, eep3);
     chk("midi_usart_tx_0x90", !midi_rx.empty() && midi_rx[0] == 0x90u, midi_rx.empty() ? 0 : midi_rx[0]);
+    uint32_t dcoh  = SysMem::get_be32(m.backup_ram, 0x1C);
+    chk("dma_dcache_coherent", dcoh == 0x13572468u, dcoh);
     chk("scsi_dma_irq_serviced", sirq >= 1 && dstat == 0x84u, (sirq << 8) | dstat);
     chk("vbl_irq_serviced", virq >= 1, virq);
     chk("tex_vrom_port_green", m.tex_ram[0] == 0x83E0u, m.tex_ram[0]);
@@ -911,12 +949,21 @@ int main(int argc, char** argv) {
     uint32_t p_fg = px_at(176, 176);
     uint32_t p_3d = px_at(248, 192);
     uint32_t p_bg = px_at(10, 10);
-    bool fg_ok = ((p_fg >> 16) & 0xFF) >= 240 && ((p_fg >> 8) & 0xFF) == 0 && (p_fg & 0xFF) >= 240;
-    bool r3_ok = ((p_3d >> 16) & 0xFF) >= 220 && ((p_3d >> 8) & 0xFF) <= 30 && (p_3d & 0xFF) <= 30;
-    bool bg_ok = ((p_bg >> 16) & 0xFF) == 0 && ((p_bg >> 8) & 0xFF) == 0 && (p_bg & 0xFF) >= 120;
+    // Vertical orientation check on upright red triangle (-2.5,-2.0),(2.5,-2.0),(0,+2.0) at z=-4:
+    //   (160, 100) is near the narrow top apex -> must be dark-blue Tilegen BG
+    //   (160, 280) is near the wide bottom base -> must be 3D red triangle
+    uint32_t p_top = px_at(160, 100);
+    uint32_t p_bot = px_at(160, 280);
+    bool fg_ok  = ((p_fg  >> 16) & 0xFF) >= 240 && ((p_fg  >> 8) & 0xFF) == 0 && (p_fg  & 0xFF) >= 240;
+    bool r3_ok  = ((p_3d  >> 16) & 0xFF) >= 220 && ((p_3d  >> 8) & 0xFF) <= 30 && (p_3d  & 0xFF) <= 30;
+    bool bg_ok  = ((p_bg  >> 16) & 0xFF) == 0   && ((p_bg  >> 8) & 0xFF) == 0 && (p_bg  & 0xFF) >= 120;
+    bool top_ok = ((p_top >> 16) & 0xFF) == 0   && ((p_top >> 8) & 0xFF) == 0 && (p_top & 0xFF) >= 120;
+    bool bot_ok = ((p_bot >> 16) & 0xFF) >= 220 && ((p_bot >> 8) & 0xFF) <= 30 && (p_bot & 0xFF) <= 30;
     chk("comp_2d_fg_above_3d", fg_ok, p_fg);
     chk("comp_3d_red_triangle", r3_ok, p_3d);
     chk("comp_2d_bg_below_3d", bg_ok, p_bg);
+    chk("comp_3d_upright_top_bg", top_ok, p_top);
+    chk("comp_3d_upright_bot_red", bot_ok, p_bot);
     chk("vid_frame_384x496_complete",
         m.frames_captured >= 1 && last_frame_px == uint32_t(SCREEN_W * SCREEN_H) &&
         last_frame_complete_rows == SCREEN_H, last_frame_px);

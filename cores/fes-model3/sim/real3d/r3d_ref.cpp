@@ -1314,22 +1314,86 @@ void RefRenderer::rasterize_tri(const TriState& tri, const ViewportState& vp) {
         return r;
     };
 
-    MeshVert in_v[3] = { tri.v[0], tri.v[1], tri.v[2] };
-    MeshVert out_v[4];
-    int n_out = 0;
-    for (int i = 0; i < 3; i++) {
-        const MeshVert& cur = in_v[i];
-        const MeshVert& prv = in_v[(i + 2) % 3];
-        bool cur_in = (cur.clip.w >= NEAR_PLANE);
-        bool prv_in = (prv.clip.w >= NEAR_PLANE);
-        if (cur_in != prv_in) {
-            float t = (NEAR_PLANE - prv.clip.w) / (cur.clip.w - prv.clip.w);
-            out_v[n_out++] = lerp_v(prv, cur, t);
+    // 5-plane Sutherland-Hodgman frustum clipping:
+    //   0: cw >= NEAR_PLANE
+    //   1: cx >= -cw
+    //   2: cx <=  cw
+    //   3: cy >= -cw
+    //   4: cy <=  cw
+    auto plane_dist = [](const MeshVert& v, int plane) -> float {
+        switch (plane) {
+            case 0:  return v.clip.w - NEAR_PLANE;
+            case 1:  return v.clip.x + v.clip.w;
+            case 2:  return v.clip.w - v.clip.x;
+            case 3:  return v.clip.y + v.clip.w;
+            default: return v.clip.w - v.clip.y;
         }
-        if (cur_in) out_v[n_out++] = cur;
+    };
+    auto in_plane = [](const MeshVert& v, int plane) -> bool {
+        switch (plane) {
+            case 0:  return v.clip.w >= NEAR_PLANE;
+            case 1:  return v.clip.x >= -v.clip.w;
+            case 2:  return v.clip.x <=  v.clip.w;
+            case 3:  return v.clip.y >= -v.clip.w;
+            default: return v.clip.y <=  v.clip.w;
+        }
+    };
+
+    // Trivial reject checks (matches r3d_geom.sv ST_TRI_SETUP)
+    bool any_near = false;
+    bool all_pos_w = true;
+    for (int k = 0; k < 3; k++) {
+        if (in_plane(tri.v[k], 0)) any_near = true;
+        if (tri.v[k].clip.w < 0.0f) all_pos_w = false;
     }
-    if (n_out < 3) return;
-    if (n_out == 4) stats.tris_clipped++;
+    if (!any_near) return;
+    if (all_pos_w) {
+        for (int p = 1; p < 5; p++) {
+            if (!in_plane(tri.v[0], p) && !in_plane(tri.v[1], p) && !in_plane(tri.v[2], p))
+                return;
+        }
+    }
+
+    MeshVert buf[2][8];
+    int bank = 0;
+    int n_in = 3;
+    for (int k = 0; k < 3; k++) buf[0][k] = tri.v[k];
+
+    bool all_in = true;
+    for (int k = 0; k < 3 && all_in; k++)
+        for (int p = 0; p < 5 && all_in; p++)
+            if (!in_plane(tri.v[k], p)) all_in = false;
+
+    if (!all_in) {
+        for (int p = 0; p < 5; p++) {
+            int nxt = 1 - bank;
+            int n_out = 0;
+            for (int i = 0; i < n_in; i++) {
+                const MeshVert& cur = buf[bank][i];
+                const MeshVert& prv = buf[bank][(i + n_in - 1) % n_in];
+                bool cur_in = in_plane(cur, p);
+                bool prv_in = in_plane(prv, p);
+                if (cur_in != prv_in && n_out < 8) {
+                    float dp = plane_dist(prv, p);
+                    float dc = plane_dist(cur, p);
+                    float denom = dp - dc;
+                    float t = (std::fabs(denom) == 0.0f) ? 0.0f : (dp / denom);
+                    if (t < 0.0f) t = 0.0f;
+                    if (t > 1.0f) t = 1.0f;
+                    MeshVert iv = lerp_v(prv, cur, t);
+                    if (p == 0) iv.clip.w = NEAR_PLANE;
+                    buf[nxt][n_out++] = iv;
+                }
+                if (cur_in && n_out < 8) buf[nxt][n_out++] = cur;
+            }
+            bank = nxt;
+            n_in = n_out;
+            if (n_in < 3) return;
+        }
+        if (n_in > 3) stats.tris_clipped++;
+    }
+    MeshVert* out_v = buf[bank];
+    int n_out = n_in;
 
     auto draw_one = [&](const MeshVert& v0, const MeshVert& v1, const MeshVert& v2) {
         if (v0.face_dot > 0.0f && v1.face_dot > 0.0f && v2.face_dot > 0.0f) return;
@@ -1453,8 +1517,8 @@ void RefRenderer::rasterize_tri(const TriState& tri, const ViewportState& vp) {
         }
     };
 
-    draw_one(out_v[0], out_v[1], out_v[2]);
-    if (n_out == 4) draw_one(out_v[0], out_v[2], out_v[3]);
+    for (int k = 0; k + 2 < n_out; k++)
+        draw_one(out_v[0], out_v[k + 1], out_v[k + 2]);
 }
 
 void RefRenderer::process_los(int pri) {

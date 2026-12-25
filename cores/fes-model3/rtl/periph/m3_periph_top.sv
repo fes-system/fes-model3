@@ -121,7 +121,8 @@ module m3_periph_top #(
     input  logic [7:0]  sys_reg_wdata,
     output logic [7:0]  sys_reg_rdata,
     output logic [3:0]  crom_bank,
-    output logic        ppc_int_n
+    output logic        ppc_int_n,
+    output logic [7:0]  dbg_led
 );
 
     logic       tg_irq_ack_valid, irq_vblank_end, irq_vbl;
@@ -287,7 +288,8 @@ module m3_periph_top #(
         .scsi_irq         (scsi_irq),
         .tg_irq_ack_valid (tg_irq_ack_valid),
         .tg_irq_ack_mask  (tg_irq_ack_mask),
-        .ppc_int_n        (ppc_int_n)
+        .ppc_int_n        (ppc_int_n),
+        .dbg_led          (dbg_led)
     );
 
 endmodule

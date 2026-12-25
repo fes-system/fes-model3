@@ -205,9 +205,11 @@ module r3d_raster
         fb_idx = prod[17:0];
     endfunction
 
-    // Integer floor of FP32 screen coordinate (clamped to int16 range)
+    // Integer floor of FP32 screen coordinate (saturated to signed 12-bit [-2048, +2047])
     function automatic logic signed [11:0] f32_floor_px(input logic signed [31:0] q8);
-        f32_floor_px = q8[19:8];
+        if (q8 >= 32'sd524032)       f32_floor_px = 12'sd2047;
+        else if (q8 <= -32'sd524288) f32_floor_px = -12'sd2048;
+        else                         f32_floor_px = q8[19:8];
     endfunction
 
     // Fixed-point 8-bit channel conversion from FP32 [0..1]
@@ -398,6 +400,8 @@ module r3d_raster
         endcase
     endfunction
 
+    logic frame_has_trans;
+
     always_ff @(posedge clk) begin
         if (rst) begin
             state           <= ST_IDLE;
@@ -438,6 +442,7 @@ module r3d_raster
             fog_amb_r <= 8'd0; fog_amb_g <= 8'd0; fog_amb_b <= 8'd0;
             fog_a_r <= 8'd0; fog_inva <= 8'd0;
             res_is_mix <= 1'b0;
+            frame_has_trans <= 1'b0;
             ov_fr <= 8'd0; ov_fg <= 8'd0; ov_fb <= 8'd0; ov_fa <= 8'd0;
             ov_br <= 8'd0; ov_bg <= 8'd0; ov_bb <= 8'd0; ov_ba <= 8'd0;
             ov_b_wt <= 8'd0; ov_a8 <= 8'd0;
@@ -447,6 +452,7 @@ module r3d_raster
             ts_req_valid <= 1'b0;
             if (!EXT_FPU || state != ST_FPU_WAIT || fpu_gnt) fpu_start <= 1'b0;
             if (vp_load) vp <= vp_in;
+            if (fb_wr_req && fb_wr_rgba_we && fb_wr_mark) frame_has_trans <= 1'b1;
 
             unique case (state)
                 ST_IDLE: begin
@@ -457,6 +463,7 @@ module r3d_raster
                     fb_wr_res_we  <= 1'b0;
                     if (cmd_clear_ds || cmd_clear_fb) begin
                         if (cmd_clear_fb) begin
+                            frame_has_trans <= 1'b0;
                             for (int i = 0; i < 4; i++) los_val[i] <= 32'd0;
                         end
                         clr_addr  <= 18'd0;
@@ -602,10 +609,10 @@ module r3d_raster
                             bmxx = (fx0 > fx1) ? ((fx0 > fx2) ? fx0 : fx2) : ((fx1 > fx2) ? fx1 : fx2);
                             bmny = (fy0 < fy1) ? ((fy0 < fy2) ? fy0 : fy2) : ((fy1 < fy2) ? fy1 : fy2);
                             bmxy = (fy0 > fy1) ? ((fy0 > fy2) ? fy0 : fy2) : ((fy1 > fy2) ? fy1 : fy2);
-                            vmnx = $signed({2'b00, vp.vp_x[9:0]});
-                            vmxx = $signed({2'b00, vp.vp_x[9:0]} + {2'b00, vp.vp_w[9:0]}) - 12'sd1;
-                            vmny = $signed({2'b00, vp.vp_y[9:0]});
-                            vmxy = $signed({2'b00, vp.vp_y[9:0]} + {2'b00, vp.vp_h[9:0]}) - 12'sd1;
+                            vmnx = $signed(vp.vp_x[11:0]);
+                            vmxx = $signed(vp.vp_x[11:0]) + $signed({1'b0, vp.vp_w[10:0]}) - 12'sd1;
+                            vmny = $signed(vp.vp_y[11:0]);
+                            vmxy = $signed(vp.vp_y[11:0]) + $signed({1'b0, vp.vp_h[10:0]}) - 12'sd1;
                             if (vmnx < 12'sd0) vmnx = 12'sd0;
                             if (vmxx > 12'sd495) vmxx = 12'sd495;
                             if (vmny < 12'sd0) vmny = 12'sd0;
@@ -1230,10 +1237,14 @@ module r3d_raster
                         res_cb <= fb_rd_rgba[15:8];
                         res_ca <= fb_rd_rgba[7:0];
                         res_tp <= fb_rd_mark;
-                        // Fast skip when no neighbour could matter? No, read 4 neighbours cleanly.
-                        res_nbr <= 3'd1;
-                        if (cur_x > 10'd0) call_fb_rd(fb_idx(cur_x - 10'd1, cur_y), ST_RES_RD);
-                        else state <= ST_RES_RD;
+                        if (!frame_has_trans) begin
+                            // Skip 4-neighbour reads across fully opaque frames (saves ~762k AXI reads).
+                            state <= ST_RES_AVG;
+                        end else begin
+                            res_nbr <= 3'd1;
+                            if (cur_x > 10'd0) call_fb_rd(fb_idx(cur_x - 10'd1, cur_y), ST_RES_RD);
+                            else state <= ST_RES_RD;
+                        end
                     end else begin
                         logic valid_n;
                         logic [1:0] k;

@@ -192,6 +192,8 @@ int main(int argc, char **argv) {
     dut.i_rdata = 0;
     dut.d_ack = 0;
     dut.d_rdata = 0;
+    dut.snoop_inv_en = 0;
+    dut.snoop_inv_set = 0;
 
     for (int i = 0; i < 6; i++) tick(&dut);
     dut.rst = 0;

@@ -145,7 +145,13 @@ module model3_sys #(
     output logic [31:0] dbg_tc_misses,
     output logic        dbg_ppc_int_n,
     output logic        dbg_r3d_busy,
-    output logic        dbg_scsi_busy
+    output logic        dbg_scsi_busy,
+    output logic [7:0]  dbg_led,
+    output logic [31:0] dbg_srr0,
+    output logic [31:0] dbg_srr1,
+    output logic [31:0] dbg_dar,
+    output logic [31:0] dbg_dsisr,
+    output logic [31:0] dbg_lr
 );
 
     // -------------------------------------------------------------------------
@@ -305,10 +311,11 @@ module model3_sys #(
     // PPC 603e CPU
     // -------------------------------------------------------------------------
     ppc603e #(
-        .PVR_VAL (PVR_VAL),
-        .CI_EN   (CI_EN),
-        .CI_BASE (CI_BASE),
-        .CI_MASK (CI_MASK)
+        .PVR_VAL     (PVR_VAL),
+        .CI_EN       (CI_EN),
+        .CI_BASE     (CI_BASE),
+        .CI_MASK     (CI_MASK),
+        .COHERENT_WT (1'b1)
     ) u_cpu (
         .clk         (clk),
         .rst         (rst),
@@ -327,8 +334,10 @@ module model3_sys #(
         .d_addr      (ppc_d_addr),
         .d_be        (ppc_d_be),
         .d_wdata     (ppc_d_wdata),
-        .d_ack       (ppc_d_ack),
-        .d_rdata     (ppc_d_rdata),
+        .d_ack         (ppc_d_ack),
+        .d_rdata       (ppc_d_rdata),
+        .snoop_inv_en  (scsi_dma_ack && scsi_dma_we && (scsi_dma_addr[31:23] == 9'd0)),
+        .snoop_inv_set (scsi_dma_addr[11:5]),
         .dbg_retire  (dbg_retire),
         .dbg_pc      (dbg_pc),
         .dbg_inst    (dbg_inst),
@@ -336,8 +345,13 @@ module model3_sys #(
         .dbg_ic_hit  (),
         .dbg_ic_miss (),
         .dbg_dc_hit  (),
-        .dbg_dc_miss ()
+        .dbg_dc_miss (),
         /* verilator lint_on PINCONNECTEMPTY */
+        .dbg_srr0    (dbg_srr0),
+        .dbg_srr1    (dbg_srr1),
+        .dbg_dar     (dbg_dar),
+        .dbg_dsisr   (dbg_dsisr),
+        .dbg_lr      (dbg_lr)
     );
 
     // -------------------------------------------------------------------------
@@ -505,7 +519,8 @@ module model3_sys #(
         .sys_reg_wdata       (sys_reg_wdata),
         .sys_reg_rdata       (sys_reg_rdata),
         .crom_bank           (crom_bank),
-        .ppc_int_n           (ppc_int_n)
+        .ppc_int_n           (ppc_int_n),
+        .dbg_led             (dbg_led)
     );
 
     // Track VBL rising edge inside Tilegen (active line 383 = tg_in_active && tg_active_y == 383)
@@ -904,7 +919,8 @@ module model3_sys #(
                     if ((vid_frame_pend || frame_trig) && !tg_line_busy) begin
                         vid_frame_pend <= 1'b0;
                         scan_y         <= 9'd0;
-                        row_base       <= 18'd0;
+                        // r3d_top stores fb_res OpenGL bottom-up (row 0 = bottom, row 383 = top).
+                        row_base       <= 18'd189968; // 383 * 496
                         tg_line_start  <= 1'b1;
                         tg_line_y      <= 9'd0;
                         vid_state      <= VID_WAIT_TG;
@@ -942,7 +958,7 @@ module model3_sys #(
                             vid_state <= VID_IDLE;
                         end else begin
                             scan_y        <= scan_y + 9'd1;
-                            row_base      <= row_base + 18'd496;
+                            row_base      <= row_base - 18'd496;
                             tg_line_start <= 1'b1;
                             tg_line_y     <= scan_y + 9'd1;
                             vid_state     <= VID_WAIT_TG;
