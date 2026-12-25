@@ -267,57 +267,25 @@ module m3_53c810 (
             mv_word <= 1'b0;
             reset_core_regs();
         end else begin
-            // CPU register read side effects
-            if (reg_req && !reg_we) begin
-                if (reg_addr == 7'h0C) begin
-                    // Reading DSTAT clears DIP and latched status bits (keeps DFE=1)
-                    dstat    <= 8'h80;
-                    istat[0] <= 1'b0;
-                end else if (reg_addr == 7'h1A) begin
-                    istat[5] <= 1'b0; // CTEST2 read clears SIGP
-                end
-            end
-
-            // CPU register writes
-            if (reg_req && reg_we) begin
-                if (reg_addr == 7'h14) begin
-                    if (reg_wdata[6]) begin
-                        reset_core_regs();
-                        istat <= 8'h40; // hold SRST until cleared
-                        state <= ST_IDLE;
-                        dma_req <= 1'b0;
-                    end else begin
-                        istat[6] <= 1'b0;
-                        istat[5] <= reg_wdata[5];
-                    end
-                end else if (reg_addr == 7'h3B) begin
-                    dcntl <= reg_wdata & ~8'h04; // STD self-clears
-                    if ((reg_wdata & 8'h14) == 8'h14) begin
-                        // VF3 quirk: single-step executes one instruction even if halted
-                        halt        <= 1'b0;
-                        idle        <= 1'b0;
-                        single_step <= 1'b1;
-                        if (state == ST_IDLE) state <= ST_FETCH_W0;
-                    end else if ((reg_wdata & 8'h14) == 8'h04) begin
-                        halt        <= 1'b0;
-                        idle        <= 1'b0;
-                        single_step <= 1'b0;
-                        if (state == ST_IDLE) state <= ST_FETCH_W0;
-                    end
-                end else begin
-                    write_reg_byte(reg_addr, reg_wdata);
-                    if (reg_addr == 7'h2F) begin
-                        // Auto-start on DSP[31:24] write if DMODE.MAN == 0 (ignores SSM)
-                        halt <= 1'b0;
-                        if (!dmode[0]) begin
-                            idle        <= 1'b0;
-                            single_step <= 1'b0;
-                            if (state == ST_IDLE) state <= ST_FETCH_W0;
-                        end
-                    end
-                end
+            if (reg_req && reg_we && reg_addr == 7'h14 && reg_wdata[6]) begin
+                // ISTAT.SRST has top priority and preempts the SCRIPTS FSM
+                reset_core_regs();
+                istat   <= 8'h40; // hold SRST until cleared
+                state   <= ST_IDLE;
+                dma_req <= 1'b0;
             end else begin
-                // SCRIPTS execution FSM (runs whenever not preempted by SRST)
+                // CPU register read side effects
+                if (reg_req && !reg_we) begin
+                    if (reg_addr == 7'h0C) begin
+                        // Reading DSTAT clears DIP and latched status bits (keeps DFE=1)
+                        dstat    <= 8'h80;
+                        istat[0] <= 1'b0;
+                    end else if (reg_addr == 7'h1A) begin
+                        istat[5] <= 1'b0; // CTEST2 read clears SIGP
+                    end
+                end
+
+                // SCRIPTS execution FSM (runs concurrently with non-SRST CPU accesses)
                 unique case (state)
                     ST_IDLE: begin
                         dma_req <= 1'b0;
@@ -388,39 +356,28 @@ module m3_53c810 (
                         end else if (dcmd[7:3] == 5'b01101 || dcmd[7:3] == 5'b01110 || dcmd[7:3] == 5'b01111) begin
                             // Register Move / Read-Modify-Write
                             logic [6:0] ridx;
-                            logic [7:0] rval, opb, res8;
+                            logic [7:0] rval, opa, opb, res8;
                             logic [8:0] sum9;
                             logic       ncarry;
                             ridx   = dbc[22:16];
                             rval   = read_reg_byte(ridx);
+                            opa    = (dcmd[4:3] == 2'b01) ? sfbr : rval;
                             opb    = (dcmd[4:3] == 2'b11 && dbc[23]) ? sfbr : dbc[15:8];
                             ncarry = carry;
+                            sum9   = 9'd0;
                             case (dcmd[2:0])
-                                3'd0: res8 = (dcmd[4:3] == 2'b10) ? rval : opb; // MOV
-                                3'd1: begin res8 = {rval[6:0], carry}; ncarry = rval[7]; end // SHL
-                                3'd2: res8 = rval | opb; // OR
-                                3'd3: res8 = rval ^ opb; // XOR
-                                3'd4: res8 = rval & opb; // AND
-                                3'd5: begin res8 = {carry, rval[7:1]}; ncarry = rval[0]; end // SHR
-                                3'd6: begin sum9 = {1'b0, rval} + {1'b0, opb}; res8 = sum9[7:0]; ncarry = sum9[8]; end // ADD
-                                default: begin sum9 = {1'b0, rval} + {1'b0, opb} + {8'd0, carry}; res8 = sum9[7:0]; ncarry = sum9[8]; end // ADC
+                                3'd0: res8 = (dcmd[4:3] == 2'b11) ? opb : opa; // MOV
+                                3'd1: begin res8 = {opa[6:0], carry}; ncarry = opa[7]; end // SHL
+                                3'd2: res8 = opa | opb; // OR
+                                3'd3: res8 = opa ^ opb; // XOR
+                                3'd4: res8 = opa & opb; // AND
+                                3'd5: begin res8 = {carry, opa[7:1]}; ncarry = opa[0]; end // SHR
+                                3'd6: begin sum9 = {1'b0, opa} + {1'b0, opb}; res8 = sum9[7:0]; ncarry = sum9[8]; end // ADD
+                                default: begin sum9 = {1'b0, opa} + {1'b0, opb} + {8'd0, carry}; res8 = sum9[7:0]; ncarry = sum9[8]; end // ADC
                             endcase
                             carry <= ncarry;
-                            if (dcmd[4:3] == 2'b01) begin
-                                // SFBR -> reg
-                                write_reg_byte(ridx, sfbr);
-                            end else if (dcmd[4:3] == 2'b10) begin
-                                // reg -> SFBR (with ALU op against opb)
-                                case (dcmd[2:0])
-                                    3'd0: sfbr <= rval;
-                                    3'd1: sfbr <= {rval[6:0], carry};
-                                    3'd2: sfbr <= rval | opb;
-                                    3'd3: sfbr <= rval ^ opb;
-                                    3'd4: sfbr <= rval & opb;
-                                    3'd5: sfbr <= {carry, rval[7:1]};
-                                    3'd6: sfbr <= res8;
-                                    default: sfbr <= res8;
-                                endcase
+                            if (dcmd[4:3] == 2'b10) begin
+                                sfbr <= res8;
                             end else begin
                                 write_reg_byte(ridx, res8);
                             end
@@ -513,6 +470,45 @@ module m3_53c810 (
 
                     default: state <= ST_IDLE;
                 endcase
+
+                // Non-SRST CPU register writes
+                if (reg_req && reg_we) begin
+                    if (reg_addr == 7'h14) begin
+                        istat[6] <= 1'b0;
+                        istat[5] <= reg_wdata[5];
+                    end else if (reg_addr == 7'h3B) begin
+                        dcntl <= reg_wdata & ~8'h04; // STD self-clears
+                        if ((reg_wdata & 8'h14) == 8'h14) begin
+                            // VF3 quirk: single-step executes one instruction even if halted
+                            if (state == ST_IDLE) begin
+                                halt        <= 1'b0;
+                                idle        <= 1'b0;
+                                single_step <= 1'b1;
+                                state       <= ST_FETCH_W0;
+                            end
+                        end else if ((reg_wdata & 8'h14) == 8'h04) begin
+                            if (state == ST_IDLE) begin
+                                halt        <= 1'b0;
+                                idle        <= 1'b0;
+                                single_step <= 1'b0;
+                                state       <= ST_FETCH_W0;
+                            end
+                        end
+                    end else begin
+                        write_reg_byte(reg_addr, reg_wdata);
+                        if (reg_addr == 7'h2F) begin
+                            // Auto-start on DSP[31:24] write if DMODE.MAN == 0 (ignores SSM)
+                            if (state == ST_IDLE) begin
+                                halt <= 1'b0;
+                                if (!dmode[0]) begin
+                                    idle        <= 1'b0;
+                                    single_step <= 1'b0;
+                                    state       <= ST_FETCH_W0;
+                                end
+                            end
+                        end
+                    end
+                end
             end
         end
     end

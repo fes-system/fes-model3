@@ -32,7 +32,7 @@ module m3_usart_8251 #(
 
     logic        in_mode;
     logic [7:0]  mode_reg, cmd_reg;
-    logic        tx_rdy, rx_rdy;
+    logic        rx_rdy;
     logic [7:0]  rx_buf;
     logic [15:0] tx_cnt;
 
@@ -43,6 +43,7 @@ module m3_usart_8251 #(
 
     wire tx_en    = cmd_reg[0];
     wire rx_en    = cmd_reg[2];
+    wire tx_rdy   = (tx_cnt == 16'd0) && (fifo_cnt < 5'd16);
     wire tx_empty = (tx_cnt == 16'd0) && (fifo_cnt == 5'd0);
 
     assign midi_tx_valid = (fifo_cnt != 5'd0);
@@ -65,7 +66,6 @@ module m3_usart_8251 #(
             in_mode  <= 1'b1;
             mode_reg <= 8'd0;
             cmd_reg  <= 8'd0;
-            tx_rdy   <= 1'b1;
             rx_rdy   <= 1'b0;
             rx_buf   <= 8'd0;
             tx_cnt   <= 16'd0;
@@ -78,7 +78,6 @@ module m3_usart_8251 #(
             if (tx_cnt > 16'd0) begin
                 if (tx_cnt == 16'd1) begin
                     tx_cnt <= 16'd0;
-                    tx_rdy <= 1'b1;
                 end else begin
                     tx_cnt <= tx_cnt - 16'd1;
                 end
@@ -109,9 +108,7 @@ module m3_usart_8251 #(
             // CPU register writes
             if (reg_req && reg_we) begin
                 if (!reg_addr) begin
-                    tx_rdy <= 1'b0;
                     tx_cnt <= (TX_CYCLES > 0) ? 16'(TX_CYCLES) : 16'd0;
-                    if (TX_CYCLES <= 0) tx_rdy <= 1'b1;
                 end else begin
                     if (in_mode) begin
                         mode_reg <= reg_wdata;
@@ -120,7 +117,6 @@ module m3_usart_8251 #(
                         // Internal reset returns state machine to Mode byte
                         in_mode  <= 1'b1;
                         cmd_reg  <= 8'd0;
-                        tx_rdy   <= 1'b1;
                         rx_rdy   <= 1'b0;
                         tx_cnt   <= 16'd0;
                         fifo_rd  <= 4'd0;

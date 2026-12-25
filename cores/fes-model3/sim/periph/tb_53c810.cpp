@@ -152,6 +152,66 @@ int main(int argc, char** argv) {
     rwr(t, 0x14, 0x00);
     chk("istat_srst_released", rrd(t, 0x14) == 0x00 && rrd(t, 0x0C) == 0x80 && rrd(t, 0x39) == 0x00);
 
+    // 5. Regression: SFBR -> reg applies ALU op (0x6A341000 ORs SFBR with 0x10; 0x68350000 MOVs SFBR)
+    std::fill(mem.begin(), mem.end(), 0);
+    pc = 0x300;
+    put_le32(mem, pc + 0, 0x78340100u); put_le32(mem, pc + 4, 0); pc += 8; // SCRATCHA[0] = 0x01
+    put_le32(mem, pc + 0, 0x70340000u); put_le32(mem, pc + 4, 0); pc += 8; // SFBR = SCRATCHA[0] (0x01)
+    put_le32(mem, pc + 0, 0x6A341000u); put_le32(mem, pc + 4, 0); pc += 8; // SCRATCHA[0] = SFBR | 0x10 = 0x11
+    put_le32(mem, pc + 0, 0x68350000u); put_le32(mem, pc + 4, 0); pc += 8; // SCRATCHA[1] = SFBR = 0x01
+    put_le32(mem, pc + 0, 0x98080000u); put_le32(mem, pc + 4, 0x5FB4u);    // INT
+    wr_le32_reg(t, 0x2C, 0x300u);
+    serve_dma(t, mem, 500);
+    chk("sfbr_to_reg_alu", rrd(t, 0x34) == 0x11 && rrd(t, 0x35) == 0x01);
+
+    // 6. Regression: concurrent non-SRST CPU register write on exact same cycle as 1-cycle dma_ack
+    std::fill(mem.begin(), mem.end(), 0);
+    for (int i = 0; i < 16; i++) mem[0xA00 + i] = uint8_t(0x50 + i);
+    pc = 0x400;
+    put_le32(mem, pc + 0, 0xC0000010u); put_le32(mem, pc + 4, 0xA00u); put_le32(mem, pc + 8, 0xB00u); pc += 12;
+    put_le32(mem, pc + 0, 0x98080000u); put_le32(mem, pc + 4, 0xACEDu);
+    rwr(t, 0x14, 0x40); rwr(t, 0x14, 0x00); // clean reset
+    wr_le32_reg(t, 0x2C, 0x400u);
+    int dma_writes = 0;
+    int concurrent_acks = 0;
+    int ack_idx = 0;
+    for (int c = 0; c < 1000 && t->busy; c++) {
+        t->dma_ack = 0;
+        t->reg_req = 0;
+        t->reg_we = 0;
+        if (t->dma_req) {
+            uint32_t base = t->dma_addr << 2;
+            uint32_t be = t->dma_be;
+            if (t->dma_we) {
+                dma_writes++;
+                if (be & 8) mem[base + 0] = (t->dma_wdata >> 24) & 0xFF;
+                if (be & 4) mem[base + 1] = (t->dma_wdata >> 16) & 0xFF;
+                if (be & 2) mem[base + 2] = (t->dma_wdata >> 8)  & 0xFF;
+                if (be & 1) mem[base + 3] = (t->dma_wdata)       & 0xFF;
+            } else {
+                uint32_t w = (uint32_t(mem[base + 0]) << 24) | (uint32_t(mem[base + 1]) << 16) |
+                             (uint32_t(mem[base + 2]) << 8)  | uint32_t(mem[base + 3]);
+                t->dma_rdata = w;
+            }
+            t->dma_ack = 1;
+            // Drive a concurrent non-SRST CPU write to SCRATCHB[0] on every dma_ack cycle
+            t->reg_req = 1;
+            t->reg_we = 1;
+            t->reg_addr = 0x5C;
+            t->reg_wdata = uint8_t(0x80 + (ack_idx & 0x7F));
+            ack_idx++;
+            concurrent_acks++;
+        }
+        tick(t);
+    }
+    t->reg_req = 0; t->reg_we = 0; t->dma_ack = 0;
+    bool conc_mem_ok = true;
+    for (int i = 0; i < 16; i++) if (mem[0xB00 + i] != uint8_t(0x50 + i)) conc_mem_ok = false;
+    uint8_t exp_sb = uint8_t(0x80 + ((ack_idx - 1) & 0x7F));
+    chk("dma_ack_with_cpu_write",
+        !t->busy && conc_mem_ok && dma_writes == 4 && concurrent_acks > 0 &&
+        rd_le32_reg(t, 0x30) == 0xACEDu && rrd(t, 0x5C) == exp_sb);
+
     delete t;
     std::printf("%s: m3_53c810 (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;

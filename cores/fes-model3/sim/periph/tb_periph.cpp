@@ -236,6 +236,20 @@ int main(int argc, char** argv) {
     }
     chk("sys_usart_tg_irq", bank_ok && irq_up && irq_dn && irq_back && pend_v == 0x0D && pend_clr == 0x00);
 
+    // 6. Regression: USART TxRDY stays clear when TX FIFO is full, even after TX_CYCLES expires
+    sys_wr(t, 5, 0x40); // re-enable USART IRQ bit 6
+    t->midi_tx_ready = 0;
+    for (int i = 0; i < 16; i++) usart_wr(t, 0, uint8_t(0xB0 + i));
+    for (int i = 0; i < 21125; i++) tick(t); // wait past TX_CYCLES while FIFO remains full
+    bool full_blk = ((usart_rd(t, 1) & 0x01) == 0) && (t->ppc_int_n == 1) &&
+                    t->midi_tx_valid && (t->midi_tx_data == 0xB0);
+    t->midi_tx_ready = 1;
+    tick(t); // pop 1 byte (fifo_cnt: 16 -> 15)
+    t->midi_tx_ready = 0;
+    bool drained_ok = ((usart_rd(t, 1) & 0x01) == 1) && (t->ppc_int_n == 0) &&
+                      t->midi_tx_valid && (t->midi_tx_data == 0xB1);
+    chk("usart_fifo_full_txrdy", full_blk && drained_ok);
+
     delete t;
     std::printf("%s: m3_periph_top (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;
