@@ -1,0 +1,929 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Clean-room Sega Model 3 Step 1.0 Mainboard System Core (Milestone M3b).
+// Integrates:
+//   - ppc603e       (66 MHz PowerPC 603e integer + FP64 FPU + MMU + L1$)
+//   - r3d_top       (Real3D Mercury Step 1.0 renderer)
+//   - m3_periph_top (Tilegen, 53C810A, MPC105, JTAG, 315-5649/93C46, RTC, USART, sys regs)
+//   - m3_r3d_host   (Real3D host status/LOS/FIFO/upload/frame coordinator)
+//   - m3_bus        (rotating arbiter, 64->32->8 splitter, BE<->LE bridge)
+
+module model3_sys #(
+    parameter int          CYCLES_PER_LINE = 2706,
+    parameter int          CYCLES_PER_SEC  = 66_000_000,
+    parameter int          USART_TX_CYCLES = 21120,
+    parameter logic [31:0] PVR_VAL         = 32'h0007_1202,
+    parameter logic        CI_EN           = 1'b0,
+    parameter logic [31:0] CI_BASE         = 32'h0000_0000,
+    parameter logic [31:0] CI_MASK         = 32'h0000_0000
+) (
+    input  logic        clk,
+    input  logic        rst,
+
+    // Board / player active-low inputs & outputs
+    input  logic [7:0]  in_sys_b0,
+    input  logic [7:0]  in_sys_b1,
+    input  logic [7:0]  in_p1,
+    input  logic [7:0]  in_p2,
+    input  logic [7:0]  in_dsw,
+    output logic [7:0]  out_port_e,
+    output logic [7:0]  out_port_f,
+
+    // 93C46 host EEPROM preload/readback
+    input  logic        eep_host_en,
+    input  logic        eep_host_we,
+    input  logic [5:0]  eep_host_addr,
+    input  logic [15:0] eep_host_wdata,
+    output logic [15:0] eep_host_rdata,
+
+    // Sound-board MIDI stream
+    output logic        midi_tx_valid,
+    output logic [7:0]  midi_tx_data,
+    input  logic        midi_tx_ready,
+    input  logic        midi_rx_valid,
+    input  logic [7:0]  midi_rx_data,
+
+    // Fast 64-bit BE system memory port
+    // Regions: 0=Main RAM (8 MiB), 1=Fixed CROM (8 MiB),
+    //          2=Banked CROM (16x8 MiB), 3=Backup RAM (128 KiB)
+    output logic        sys_mem_req,
+    output logic        sys_mem_we,
+    output logic [1:0]  sys_mem_region,
+    output logic [23:0] sys_mem_addr,
+    output logic [7:0]  sys_mem_be,
+    output logic [63:0] sys_mem_wdata,
+    input  logic        sys_mem_ack,
+    input  logic [63:0] sys_mem_rdata,
+
+    // Arbitrated 32-bit LE Real3D memory port
+    // Regions: 0=cull_lo, 1=cull_hi, 2=poly_ram, 3=vrom, 4=tex_fifo
+    output logic        r3d_mem_req,
+    output logic        r3d_mem_we,
+    output logic [2:0]  r3d_mem_region,
+    output logic [22:0] r3d_mem_addr,
+    output logic [3:0]  r3d_mem_be,
+    output logic [31:0] r3d_mem_wdata,
+    input  logic        r3d_mem_ack,
+    input  logic [31:0] r3d_mem_rdata,
+
+    // Real3D Texture RAM (8 MiB) write & 128-bit refill read ports
+    output logic        tex_req,
+    output logic [21:0] tex_addr,
+    output logic [15:0] tex_wdata,
+    output logic [1:0]  tex_be,
+    input  logic        tex_ack,
+
+    output logic        tc_mem_req,
+    output logic [18:0] tc_mem_addr,
+    input  logic        tc_mem_ack,
+    input  logic [127:0] tc_mem_rdata,
+
+    // Real3D Framebuffer read/write ports (496x384 = 190,464 pixels)
+    output logic        fb_rd_req,
+    output logic [17:0] fb_rd_addr,
+    input  logic        fb_rd_ack,
+    input  logic [31:0] fb_rd_rgba,
+    input  logic        fb_rd_mark,
+    input  logic [31:0] fb_rd_depth,
+    input  logic [7:0]  fb_rd_stencil,
+
+    output logic        fb_wr_req,
+    output logic [17:0] fb_wr_addr,
+    output logic        fb_wr_rgba_we,
+    output logic [31:0] fb_wr_rgba,
+    output logic        fb_wr_mark,
+    output logic        fb_wr_ds_we,
+    output logic [31:0] fb_wr_depth,
+    output logic [7:0]  fb_wr_stencil,
+    output logic        fb_wr_res_we,
+    output logic [31:0] fb_wr_res_rgba,
+    input  logic        fb_wr_ack,
+
+    // Dedicated scanout read port for resolved 3D framebuffer
+    output logic        fb_scan_req,
+    output logic [17:0] fb_scan_addr,
+    input  logic        fb_scan_ack,
+    input  logic [31:0] fb_scan_rgba,
+
+    // Arbitrated Tilegen VRAM (1 MiB, 32-bit LE) & Palette RAM (128 KiB, 32-bit LE)
+    output logic        tg_vram_req,
+    output logic        tg_vram_we,
+    output logic [17:0] tg_vram_addr,
+    output logic [3:0]  tg_vram_be,
+    output logic [31:0] tg_vram_wdata,
+    input  logic        tg_vram_ack,
+    input  logic [31:0] tg_vram_rdata,
+
+    output logic        tg_pal_req,
+    output logic        tg_pal_we,
+    output logic [14:0] tg_pal_addr,
+    output logic [3:0]  tg_pal_be,
+    output logic [31:0] tg_pal_wdata,
+    input  logic        tg_pal_ack,
+    input  logic [31:0] tg_pal_rdata,
+
+    // Composited video output (496x384 RGB888)
+    output logic        vid_de,
+    output logic [8:0]  vid_x,
+    output logic [8:0]  vid_y,
+    output logic [23:0] vid_rgb,
+    output logic        vid_hsync,
+    output logic        vid_vsync,
+    output logic        vid_frame_done,
+
+    // Debug / telemetry
+    output logic        checkstop,
+    output logic        dbg_retire,
+    output logic [31:0] dbg_pc,
+    output logic [31:0] dbg_inst,
+    output logic [31:0] dbg_nodes_visited,
+    output logic [31:0] dbg_nodes_culled,
+    output logic [31:0] dbg_tris_out,
+    output logic [31:0] dbg_px_tested,
+    output logic [31:0] dbg_px_passed_z,
+    output logic [31:0] dbg_px_shaded,
+    output logic [31:0] dbg_tc_hits,
+    output logic [31:0] dbg_tc_misses,
+    output logic        dbg_ppc_int_n,
+    output logic        dbg_r3d_busy,
+    output logic        dbg_scsi_busy
+);
+
+    // -------------------------------------------------------------------------
+    // Timebase / RTC / Tilegen line tick dividers
+    // -------------------------------------------------------------------------
+    logic [1:0]  tb_div;
+    logic        tb_tick;
+    logic [26:0] rtc_div;
+    logic        rtc_tick_1hz;
+    logic [15:0] line_div;
+    logic        tg_line_tick, tg_line_tick_d;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            tb_div         <= 2'd0;
+            tb_tick        <= 1'b0;
+            rtc_div        <= 27'd0;
+            rtc_tick_1hz   <= 1'b0;
+            line_div       <= 16'd0;
+            tg_line_tick   <= 1'b0;
+            tg_line_tick_d <= 1'b0;
+        end else begin
+            tb_div  <= tb_div + 2'd1;
+            tb_tick <= (tb_div == 2'd3);
+
+            if (rtc_div + 27'd1 >= 27'(CYCLES_PER_SEC)) begin
+                rtc_div      <= 27'd0;
+                rtc_tick_1hz <= 1'b1;
+            end else begin
+                rtc_div      <= rtc_div + 27'd1;
+                rtc_tick_1hz <= 1'b0;
+            end
+
+            if (line_div + 16'd1 >= 16'(CYCLES_PER_LINE)) begin
+                line_div     <= 16'd0;
+                tg_line_tick <= 1'b1;
+            end else begin
+                line_div     <= line_div + 16'd1;
+                tg_line_tick <= 1'b0;
+            end
+            tg_line_tick_d <= tg_line_tick;
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Internal interconnects
+    // -------------------------------------------------------------------------
+    logic        ppc_int_n;
+    logic        ppc_i_req, ppc_i_ack;
+    logic [31:2] ppc_i_addr;
+    logic [31:0] ppc_i_rdata;
+    logic        ppc_d_req, ppc_d_we, ppc_d_ack;
+    logic [31:3] ppc_d_addr;
+    logic [7:0]  ppc_d_be;
+    logic [63:0] ppc_d_wdata, ppc_d_rdata;
+
+    logic        scsi_dma_req, scsi_dma_we, scsi_dma_ack;
+    logic [31:2] scsi_dma_addr;
+    logic [3:0]  scsi_dma_be;
+    logic [31:0] scsi_dma_wdata, scsi_dma_rdata;
+    logic        scsi_reg_req, scsi_reg_we;
+    logic [6:0]  scsi_reg_addr;
+    logic [7:0]  scsi_reg_wdata, scsi_reg_rdata;
+
+    logic [3:0]  crom_bank;
+    logic        block_culling, sun_clamp_en;
+    logic [56:0] upd_mem_cfg;
+    logic [15:0] r3d_cmd, scsi_cmd;
+    logic [31:0] r3d_bar0, scsi_bar0, scsi_bar1;
+
+    logic        pci_addr_we, pci_data_req, pci_data_we, pci_data_ack, pci_dir_we;
+    logic [31:0] pci_addr_wdata, pci_data_wdata, pci_data_rdata;
+    logic [3:0]  pci_data_be;
+    logic [7:0]  pci_dir_addr, pci_dir_wdata;
+
+    logic        io_reg_req, io_reg_we;
+    logic [3:0]  io_reg_addr;
+    logic [7:0]  io_reg_wdata, io_reg_rdata;
+
+    logic        rtc_reg_we;
+    logic [3:0]  rtc_reg_addr, rtc_reg_wdata, rtc_reg_rdata;
+    logic [31:0] rtc_word_rdata;
+
+    logic        usart_reg_req, usart_reg_we, usart_reg_addr;
+    logic [7:0]  usart_reg_wdata, usart_reg_rdata;
+
+    logic        sys_reg_req, sys_reg_we;
+    logic [3:0]  sys_reg_addr;
+    logic [7:0]  sys_reg_wdata, sys_reg_rdata;
+
+    logic        tg_reg_req, tg_reg_we;
+    logic [4:0]  tg_reg_addr;
+    logic [31:0] tg_reg_wdata, tg_reg_rdata;
+    logic        tg_draw_frame_pulse, tg_in_active, tg_vblank, tg_ping_pong_flip;
+    logic [8:0]  tg_active_y;
+    logic        tg_line_start, tg_line_busy, tg_line_done;
+    logic [8:0]  tg_line_y;
+
+    logic        tg_vram_rd_req, tg_vram_rd_ack;
+    logic [17:0] tg_vram_rd_addr;
+    logic [31:0] tg_vram_rd_rdata;
+    logic        tg_vram_bus_req, tg_vram_bus_we, tg_vram_bus_ack;
+    logic [17:0] tg_vram_bus_addr;
+    logic [3:0]  tg_vram_bus_be;
+    logic [31:0] tg_vram_bus_wdata, tg_vram_bus_rdata;
+
+    logic        tg_pal_rd_req, tg_pal_rd_ack;
+    logic [14:0] tg_pal_rd_addr;
+    logic [15:0] tg_pal_rd_rdata;
+    logic        tg_pal_bus_req, tg_pal_bus_we, tg_pal_bus_ack;
+    logic [14:0] tg_pal_bus_addr;
+    logic [3:0]  tg_pal_bus_be;
+    logic [31:0] tg_pal_bus_wdata, tg_pal_bus_rdata;
+
+    logic        comp_re;
+    logic [8:0]  comp_x;
+    logic [31:0] comp_r3d_rgba;
+    logic [23:0] comp_rgb;
+
+    logic [3:0]  r3d_stat_addr;
+    logic [31:0] r3d_stat_rdata;
+    logic        r3d_cmd_flush, r3d_tex_port_we, r3d_tex_port_full;
+    logic [23:0] r3d_tex_port_wdata;
+    logic        r3d_tex_fifo_req, r3d_tex_fifo_ack;
+    logic [31:0] r3d_tex_fifo_wdata;
+    logic        r3d_cfg_we;
+    logic [1:0]  r3d_cfg_addr;
+    logic [31:0] r3d_cfg_wdata;
+    logic [31:0] cfg_pp_size, cfg_flags, cfg_pp_upd_size;
+
+    logic        r3d_bus_req, r3d_bus_we, r3d_bus_ack;
+    logic [1:0]  r3d_bus_region;
+    logic [19:0] r3d_bus_addr;
+    logic [3:0]  r3d_bus_be;
+    logic [31:0] r3d_bus_wdata, r3d_bus_rdata;
+
+    logic        host_fifo_req, host_fifo_we, host_fifo_ack;
+    logic [17:0] host_fifo_addr;
+    logic [31:0] host_fifo_wdata, host_fifo_rdata;
+
+    logic        geom_mem_req, geom_mem_ack;
+    logic [1:0]  geom_mem_region;
+    logic [22:0] geom_mem_addr;
+    logic [31:0] geom_mem_rdata;
+
+    logic        txup_vrom_req, txup_vrom_ack;
+    logic [23:0] txup_vrom_addr_o;
+    logic [31:0] txup_vrom_rdata;
+
+    logic        txup_start, txup_busy, txup_done, txup_src_fifo;
+    logic [23:0] txup_vrom_addr;
+    logic        r3d_frame_start, r3d_frame_busy, r3d_frame_done;
+    logic [31:0] los_val [0:3];
+
+    assign dbg_ppc_int_n = ppc_int_n;
+    assign dbg_r3d_busy  = r3d_frame_busy || txup_busy;
+
+    // -------------------------------------------------------------------------
+    // PPC 603e CPU
+    // -------------------------------------------------------------------------
+    ppc603e #(
+        .PVR_VAL (PVR_VAL),
+        .CI_EN   (CI_EN),
+        .CI_BASE (CI_BASE),
+        .CI_MASK (CI_MASK)
+    ) u_cpu (
+        .clk         (clk),
+        .rst         (rst),
+        .int_n       (ppc_int_n),
+        .smi_n       (1'b1),
+        .mcp_n       (1'b1),
+        .sreset_n    (1'b1),
+        .tb_tick     (tb_tick),
+        .checkstop   (checkstop),
+        .i_req       (ppc_i_req),
+        .i_addr      (ppc_i_addr),
+        .i_ack       (ppc_i_ack),
+        .i_rdata     (ppc_i_rdata),
+        .d_req       (ppc_d_req),
+        .d_we        (ppc_d_we),
+        .d_addr      (ppc_d_addr),
+        .d_be        (ppc_d_be),
+        .d_wdata     (ppc_d_wdata),
+        .d_ack       (ppc_d_ack),
+        .d_rdata     (ppc_d_rdata),
+        .dbg_retire  (dbg_retire),
+        .dbg_pc      (dbg_pc),
+        .dbg_inst    (dbg_inst),
+        /* verilator lint_off PINCONNECTEMPTY */
+        .dbg_ic_hit  (),
+        .dbg_ic_miss (),
+        .dbg_dc_hit  (),
+        .dbg_dc_miss ()
+        /* verilator lint_on PINCONNECTEMPTY */
+    );
+
+    // -------------------------------------------------------------------------
+    // Real3D Mercury renderer
+    // -------------------------------------------------------------------------
+    r3d_top u_r3d (
+        .clk               (clk),
+        .rst               (rst),
+        .txup_start        (txup_start),
+        .txup_vrom_addr    (txup_vrom_addr),
+        .txup_busy         (txup_busy),
+        .txup_done         (txup_done),
+        .frame_start       (r3d_frame_start),
+        .sun_clamp         (sun_clamp_en),
+        .frame_busy        (r3d_frame_busy),
+        .frame_done        (r3d_frame_done),
+        .los_val           (los_val),
+        .geom_mem_req      (geom_mem_req),
+        .geom_mem_region   (geom_mem_region),
+        .geom_mem_addr     (geom_mem_addr),
+        .geom_mem_ack      (geom_mem_ack),
+        .geom_mem_rdata    (geom_mem_rdata),
+        .txup_vrom_req     (txup_vrom_req),
+        .txup_vrom_addr_o  (txup_vrom_addr_o),
+        .txup_vrom_ack     (txup_vrom_ack),
+        .txup_vrom_rdata   (txup_vrom_rdata),
+        .tex_req           (tex_req),
+        .tex_addr          (tex_addr),
+        .tex_wdata         (tex_wdata),
+        .tex_be            (tex_be),
+        .tex_ack           (tex_ack),
+        .tc_mem_req        (tc_mem_req),
+        .tc_mem_addr       (tc_mem_addr),
+        .tc_mem_ack        (tc_mem_ack),
+        .tc_mem_rdata      (tc_mem_rdata),
+        .fb_rd_req         (fb_rd_req),
+        .fb_rd_addr        (fb_rd_addr),
+        .fb_rd_ack         (fb_rd_ack),
+        .fb_rd_rgba        (fb_rd_rgba),
+        .fb_rd_mark        (fb_rd_mark),
+        .fb_rd_depth       (fb_rd_depth),
+        .fb_rd_stencil     (fb_rd_stencil),
+        .fb_wr_req         (fb_wr_req),
+        .fb_wr_addr        (fb_wr_addr),
+        .fb_wr_rgba_we     (fb_wr_rgba_we),
+        .fb_wr_rgba        (fb_wr_rgba),
+        .fb_wr_mark        (fb_wr_mark),
+        .fb_wr_ds_we       (fb_wr_ds_we),
+        .fb_wr_depth       (fb_wr_depth),
+        .fb_wr_stencil     (fb_wr_stencil),
+        .fb_wr_res_we      (fb_wr_res_we),
+        .fb_wr_res_rgba    (fb_wr_res_rgba),
+        .fb_wr_ack         (fb_wr_ack),
+        .dbg_nodes_visited (dbg_nodes_visited),
+        .dbg_nodes_culled  (dbg_nodes_culled),
+        .dbg_tris_out      (dbg_tris_out),
+        .dbg_px_tested     (dbg_px_tested),
+        .dbg_px_passed_z   (dbg_px_passed_z),
+        .dbg_px_shaded     (dbg_px_shaded),
+        .dbg_tc_hits       (dbg_tc_hits),
+        .dbg_tc_misses     (dbg_tc_misses)
+    );
+
+    // -------------------------------------------------------------------------
+    // Mainboard peripherals (M3a)
+    // -------------------------------------------------------------------------
+    m3_periph_top #(.USART_TX_CYCLES(USART_TX_CYCLES)) u_periph (
+        .clk                 (clk),
+        .rst                 (rst),
+        .tg_reg_req          (tg_reg_req),
+        .tg_reg_we           (tg_reg_we),
+        .tg_reg_addr         (tg_reg_addr),
+        .tg_reg_wdata        (tg_reg_wdata),
+        .tg_reg_rdata        (tg_reg_rdata),
+        .tg_draw_frame_pulse (tg_draw_frame_pulse),
+        .tg_line_tick        (tg_line_tick),
+        .tg_active_y         (tg_active_y),
+        .tg_in_active        (tg_in_active),
+        .tg_vblank           (tg_vblank),
+        .tg_ping_pong_flip   (tg_ping_pong_flip),
+        .tg_line_start       (tg_line_start),
+        .tg_line_y           (tg_line_y),
+        .tg_line_busy        (tg_line_busy),
+        .tg_line_done        (tg_line_done),
+        .tg_vram_req         (tg_vram_rd_req),
+        .tg_vram_addr        (tg_vram_rd_addr),
+        .tg_vram_ack         (tg_vram_rd_ack),
+        .tg_vram_rdata       (tg_vram_rd_rdata),
+        .tg_pal_req          (tg_pal_rd_req),
+        .tg_pal_addr         (tg_pal_rd_addr),
+        .tg_pal_ack          (tg_pal_rd_ack),
+        .tg_pal_rdata        (tg_pal_rd_rdata),
+        .comp_re             (comp_re),
+        .comp_x              (comp_x),
+        .r3d_rgba            (comp_r3d_rgba),
+        .comp_rgb            (comp_rgb),
+        .scsi_reg_req        (scsi_reg_req),
+        .scsi_reg_we         (scsi_reg_we),
+        .scsi_reg_addr       (scsi_reg_addr),
+        .scsi_reg_wdata      (scsi_reg_wdata),
+        .scsi_reg_rdata      (scsi_reg_rdata),
+        .scsi_dma_req        (scsi_dma_req),
+        .scsi_dma_we         (scsi_dma_we),
+        .scsi_dma_addr       (scsi_dma_addr),
+        .scsi_dma_be         (scsi_dma_be),
+        .scsi_dma_wdata      (scsi_dma_wdata),
+        .scsi_dma_ack        (scsi_dma_ack),
+        .scsi_dma_rdata      (scsi_dma_rdata),
+        .scsi_busy           (dbg_scsi_busy),
+        .pci_addr_we         (pci_addr_we),
+        .pci_addr_wdata      (pci_addr_wdata),
+        .pci_data_req        (pci_data_req),
+        .pci_data_we         (pci_data_we),
+        .pci_data_be         (pci_data_be),
+        .pci_data_wdata      (pci_data_wdata),
+        .pci_data_ack        (pci_data_ack),
+        .pci_data_rdata      (pci_data_rdata),
+        .pci_dir_we          (pci_dir_we),
+        .pci_dir_addr        (pci_dir_addr),
+        .pci_dir_wdata       (pci_dir_wdata),
+        .r3d_cmd             (r3d_cmd),
+        .r3d_bar0            (r3d_bar0),
+        .scsi_cmd            (scsi_cmd),
+        .scsi_bar0           (scsi_bar0),
+        .scsi_bar1           (scsi_bar1),
+        .block_culling       (block_culling),
+        .sun_clamp_en        (sun_clamp_en),
+        .upd_mem_cfg         (upd_mem_cfg),
+        .io_reg_req          (io_reg_req),
+        .io_reg_we           (io_reg_we),
+        .io_reg_addr         (io_reg_addr),
+        .io_reg_wdata        (io_reg_wdata),
+        .io_reg_rdata        (io_reg_rdata),
+        .in_sys_b0           (in_sys_b0),
+        .in_sys_b1           (in_sys_b1),
+        .in_p1               (in_p1),
+        .in_p2               (in_p2),
+        .in_dsw              (in_dsw),
+        .out_port_e          (out_port_e),
+        .out_port_f          (out_port_f),
+        .eep_host_en         (eep_host_en),
+        .eep_host_we         (eep_host_we),
+        .eep_host_addr       (eep_host_addr),
+        .eep_host_wdata      (eep_host_wdata),
+        .eep_host_rdata      (eep_host_rdata),
+        .rtc_tick_1hz        (rtc_tick_1hz),
+        .rtc_reg_we          (rtc_reg_we),
+        .rtc_reg_addr        (rtc_reg_addr),
+        .rtc_reg_wdata       (rtc_reg_wdata),
+        .rtc_reg_rdata       (rtc_reg_rdata),
+        .rtc_word_rdata      (rtc_word_rdata),
+        .usart_reg_req       (usart_reg_req),
+        .usart_reg_we        (usart_reg_we),
+        .usart_reg_addr      (usart_reg_addr),
+        .usart_reg_wdata     (usart_reg_wdata),
+        .usart_reg_rdata     (usart_reg_rdata),
+        .midi_tx_valid       (midi_tx_valid),
+        .midi_tx_data        (midi_tx_data),
+        .midi_tx_ready       (midi_tx_ready),
+        .midi_rx_valid       (midi_rx_valid),
+        .midi_rx_data        (midi_rx_data),
+        .sys_reg_req         (sys_reg_req),
+        .sys_reg_we          (sys_reg_we),
+        .sys_reg_addr        (sys_reg_addr),
+        .sys_reg_wdata       (sys_reg_wdata),
+        .sys_reg_rdata       (sys_reg_rdata),
+        .crom_bank           (crom_bank),
+        .ppc_int_n           (ppc_int_n)
+    );
+
+    // Track VBL rising edge inside Tilegen (active line 383 = tg_in_active && tg_active_y == 383)
+    logic tg_vbl_prev, tg_vbl_pulse;
+    wire  tg_vbl_now = tg_in_active && (tg_active_y == 9'd383);
+    assign tg_vbl_pulse = tg_vbl_now && !tg_vbl_prev;
+
+    always_ff @(posedge clk) begin
+        if (rst) tg_vbl_prev <= 1'b0;
+        else     tg_vbl_prev <= tg_vbl_now;
+    end
+
+    // -------------------------------------------------------------------------
+    // Real3D Host coordinator
+    // -------------------------------------------------------------------------
+    m3_r3d_host u_r3d_host (
+        .clk                 (clk),
+        .rst                 (rst),
+        .stat_addr           (r3d_stat_addr),
+        .stat_rdata          (r3d_stat_rdata),
+        .cmd_flush_pulse     (r3d_cmd_flush),
+        .tex_port_we         (r3d_tex_port_we),
+        .tex_port_wdata      (r3d_tex_port_wdata),
+        .tex_port_full       (r3d_tex_port_full),
+        .tex_fifo_req        (r3d_tex_fifo_req),
+        .tex_fifo_wdata      (r3d_tex_fifo_wdata),
+        .tex_fifo_ack        (r3d_tex_fifo_ack),
+        .cfg_we              (r3d_cfg_we),
+        .cfg_addr            (r3d_cfg_addr),
+        .cfg_wdata           (r3d_cfg_wdata),
+        .fifo_mem_req        (host_fifo_req),
+        .fifo_mem_we         (host_fifo_we),
+        .fifo_mem_addr       (host_fifo_addr),
+        .fifo_mem_wdata      (host_fifo_wdata),
+        .fifo_mem_ack        (host_fifo_ack),
+        .fifo_mem_rdata      (host_fifo_rdata),
+        .tg_ping_pong_flip   (tg_ping_pong_flip),
+        .tg_draw_frame_pulse (tg_draw_frame_pulse),
+        .tg_vbl              (tg_vbl_pulse),
+        .block_culling       (block_culling),
+        .txup_start          (txup_start),
+        .txup_vrom_addr      (txup_vrom_addr),
+        .txup_src_fifo       (txup_src_fifo),
+        .txup_busy           (txup_busy),
+        .txup_done           (txup_done),
+        .r3d_frame_start     (r3d_frame_start),
+        .r3d_frame_busy      (r3d_frame_busy),
+        .los_val             (los_val),
+        .cfg_pp_size         (cfg_pp_size),
+        .cfg_flags           (cfg_flags),
+        .cfg_pp_upd_size     (cfg_pp_upd_size)
+    );
+
+    // -------------------------------------------------------------------------
+    // System Bus Fabric
+    // -------------------------------------------------------------------------
+    m3_bus u_bus (
+        .clk                (clk),
+        .rst                (rst),
+        .d_req              (ppc_d_req),
+        .d_we               (ppc_d_we),
+        .d_addr             (ppc_d_addr),
+        .d_be               (ppc_d_be),
+        .d_wdata            (ppc_d_wdata),
+        .d_ack              (ppc_d_ack),
+        .d_rdata            (ppc_d_rdata),
+        .i_req              (ppc_i_req),
+        .i_addr             (ppc_i_addr),
+        .i_ack              (ppc_i_ack),
+        .i_rdata            (ppc_i_rdata),
+        .scsi_dma_req       (scsi_dma_req),
+        .scsi_dma_we        (scsi_dma_we),
+        .scsi_dma_addr      (scsi_dma_addr),
+        .scsi_dma_be        (scsi_dma_be),
+        .scsi_dma_wdata     (scsi_dma_wdata),
+        .scsi_dma_ack       (scsi_dma_ack),
+        .scsi_dma_rdata     (scsi_dma_rdata),
+        .crom_bank          (crom_bank),
+        .sys_mem_req        (sys_mem_req),
+        .sys_mem_we         (sys_mem_we),
+        .sys_mem_region     (sys_mem_region),
+        .sys_mem_addr       (sys_mem_addr),
+        .sys_mem_be         (sys_mem_be),
+        .sys_mem_wdata      (sys_mem_wdata),
+        .sys_mem_ack        (sys_mem_ack),
+        .sys_mem_rdata      (sys_mem_rdata),
+        .r3d_bus_req        (r3d_bus_req),
+        .r3d_bus_we         (r3d_bus_we),
+        .r3d_bus_region     (r3d_bus_region),
+        .r3d_bus_addr       (r3d_bus_addr),
+        .r3d_bus_be         (r3d_bus_be),
+        .r3d_bus_wdata      (r3d_bus_wdata),
+        .r3d_bus_ack        (r3d_bus_ack),
+        .r3d_bus_rdata      (r3d_bus_rdata),
+        .r3d_stat_addr      (r3d_stat_addr),
+        .r3d_stat_rdata     (r3d_stat_rdata),
+        .r3d_cmd_flush      (r3d_cmd_flush),
+        .r3d_tex_port_we    (r3d_tex_port_we),
+        .r3d_tex_port_wdata (r3d_tex_port_wdata),
+        .r3d_tex_port_full  (r3d_tex_port_full),
+        .r3d_tex_fifo_req   (r3d_tex_fifo_req),
+        .r3d_tex_fifo_wdata (r3d_tex_fifo_wdata),
+        .r3d_tex_fifo_ack   (r3d_tex_fifo_ack),
+        .r3d_cfg_we         (r3d_cfg_we),
+        .r3d_cfg_addr       (r3d_cfg_addr),
+        .r3d_cfg_wdata      (r3d_cfg_wdata),
+        .tg_vram_bus_req    (tg_vram_bus_req),
+        .tg_vram_bus_we     (tg_vram_bus_we),
+        .tg_vram_bus_addr   (tg_vram_bus_addr),
+        .tg_vram_bus_be     (tg_vram_bus_be),
+        .tg_vram_bus_wdata  (tg_vram_bus_wdata),
+        .tg_vram_bus_ack    (tg_vram_bus_ack),
+        .tg_vram_bus_rdata  (tg_vram_bus_rdata),
+        .tg_pal_bus_req     (tg_pal_bus_req),
+        .tg_pal_bus_we      (tg_pal_bus_we),
+        .tg_pal_bus_addr    (tg_pal_bus_addr),
+        .tg_pal_bus_be      (tg_pal_bus_be),
+        .tg_pal_bus_wdata   (tg_pal_bus_wdata),
+        .tg_pal_bus_ack     (tg_pal_bus_ack),
+        .tg_pal_bus_rdata   (tg_pal_bus_rdata),
+        .tg_reg_req         (tg_reg_req),
+        .tg_reg_we          (tg_reg_we),
+        .tg_reg_addr        (tg_reg_addr),
+        .tg_reg_wdata       (tg_reg_wdata),
+        .tg_reg_rdata       (tg_reg_rdata),
+        .scsi_reg_req       (scsi_reg_req),
+        .scsi_reg_we        (scsi_reg_we),
+        .scsi_reg_addr      (scsi_reg_addr),
+        .scsi_reg_wdata     (scsi_reg_wdata),
+        .scsi_reg_rdata     (scsi_reg_rdata),
+        .pci_addr_we        (pci_addr_we),
+        .pci_addr_wdata     (pci_addr_wdata),
+        .pci_data_req       (pci_data_req),
+        .pci_data_we        (pci_data_we),
+        .pci_data_be        (pci_data_be),
+        .pci_data_wdata     (pci_data_wdata),
+        .pci_data_ack       (pci_data_ack),
+        .pci_data_rdata     (pci_data_rdata),
+        .pci_dir_we         (pci_dir_we),
+        .pci_dir_addr       (pci_dir_addr),
+        .pci_dir_wdata      (pci_dir_wdata),
+        .io_reg_req         (io_reg_req),
+        .io_reg_we          (io_reg_we),
+        .io_reg_addr        (io_reg_addr),
+        .io_reg_wdata       (io_reg_wdata),
+        .io_reg_rdata       (io_reg_rdata),
+        .rtc_reg_we         (rtc_reg_we),
+        .rtc_reg_addr       (rtc_reg_addr),
+        .rtc_reg_wdata      (rtc_reg_wdata),
+        .rtc_word_rdata     (rtc_word_rdata),
+        .usart_reg_req      (usart_reg_req),
+        .usart_reg_we       (usart_reg_we),
+        .usart_reg_addr     (usart_reg_addr),
+        .usart_reg_wdata    (usart_reg_wdata),
+        .usart_reg_rdata    (usart_reg_rdata),
+        .sys_reg_req        (sys_reg_req),
+        .sys_reg_we         (sys_reg_we),
+        .sys_reg_addr       (sys_reg_addr),
+        .sys_reg_wdata      (sys_reg_wdata),
+        .sys_reg_rdata      (sys_reg_rdata)
+    );
+
+    // -------------------------------------------------------------------------
+    // Arbiters: r3d_mem (4 clients), tg_vram (2 clients), tg_pal (2 clients)
+    // -------------------------------------------------------------------------
+    logic       rm_busy;
+    logic [1:0] rm_owner; // 0=bus, 1=host_fifo, 2=geom, 3=txup
+    logic [1:0] rm_rr;
+
+    assign r3d_bus_ack    = rm_busy && (rm_owner == 2'd0) && r3d_mem_ack;
+    assign host_fifo_ack  = rm_busy && (rm_owner == 2'd1) && r3d_mem_ack;
+    assign geom_mem_ack   = rm_busy && (rm_owner == 2'd2) && r3d_mem_ack;
+    assign txup_vrom_ack  = rm_busy && (rm_owner == 2'd3) && r3d_mem_ack;
+    assign r3d_bus_rdata  = r3d_mem_rdata;
+    assign host_fifo_rdata= r3d_mem_rdata;
+    assign geom_mem_rdata = r3d_mem_rdata;
+    assign txup_vrom_rdata= r3d_mem_rdata;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            rm_busy        <= 1'b0;
+            rm_owner       <= 2'd0;
+            rm_rr          <= 2'd0;
+            r3d_mem_req    <= 1'b0;
+            r3d_mem_we     <= 1'b0;
+            r3d_mem_region <= 3'd0;
+            r3d_mem_addr   <= 23'd0;
+            r3d_mem_be     <= 4'd0;
+            r3d_mem_wdata  <= 32'd0;
+        end else if (rm_busy) begin
+            if (r3d_mem_ack) begin
+                rm_busy     <= 1'b0;
+                r3d_mem_req <= 1'b0;
+                r3d_mem_we  <= 1'b0;
+            end
+        end else begin
+            logic       found;
+            logic [1:0] sel;
+            logic [3:0] rvec;
+            found = 1'b0;
+            sel   = 2'd0;
+            rvec  = {txup_vrom_req, geom_mem_req, host_fifo_req, r3d_bus_req};
+            for (int k = 0; k < 4; k++) begin
+                logic [1:0] c;
+                c = rm_rr + 2'(k);
+                if (!found && rvec[c]) begin
+                    found = 1'b1;
+                    sel   = c;
+                end
+            end
+            if (found) begin
+                rm_busy     <= 1'b1;
+                rm_owner    <= sel;
+                rm_rr       <= sel + 2'd1;
+                r3d_mem_req <= 1'b1;
+                case (sel)
+                    2'd0: begin
+                        r3d_mem_we     <= r3d_bus_we;
+                        r3d_mem_region <= {1'b0, r3d_bus_region};
+                        r3d_mem_addr   <= {3'd0, r3d_bus_addr};
+                        r3d_mem_be     <= r3d_bus_be;
+                        r3d_mem_wdata  <= r3d_bus_wdata;
+                    end
+                    2'd1: begin
+                        r3d_mem_we     <= host_fifo_we;
+                        r3d_mem_region <= 3'd4; // tex_fifo
+                        r3d_mem_addr   <= {5'd0, host_fifo_addr};
+                        r3d_mem_be     <= 4'hF;
+                        r3d_mem_wdata  <= host_fifo_wdata;
+                    end
+                    2'd2: begin
+                        r3d_mem_we     <= 1'b0;
+                        r3d_mem_region <= {1'b0, geom_mem_region};
+                        r3d_mem_addr   <= geom_mem_addr;
+                        r3d_mem_be     <= 4'hF;
+                        r3d_mem_wdata  <= 32'd0;
+                    end
+                    default: begin
+                        r3d_mem_we     <= 1'b0;
+                        r3d_mem_region <= txup_src_fifo ? 3'd4 : 3'd3;
+                        r3d_mem_addr   <= txup_vrom_addr_o[22:0];
+                        r3d_mem_be     <= 4'hF;
+                        r3d_mem_wdata  <= 32'd0;
+                    end
+                endcase
+            end
+        end
+    end
+
+    // Tilegen VRAM arbiter (0=tilegen read, 1=bus R/W)
+    logic tv_busy, tv_owner, tv_rr;
+    assign tg_vram_rd_ack    = tv_busy && !tv_owner && tg_vram_ack;
+    assign tg_vram_bus_ack   = tv_busy &&  tv_owner && tg_vram_ack;
+    assign tg_vram_rd_rdata  = tg_vram_rdata;
+    assign tg_vram_bus_rdata = tg_vram_rdata;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            tv_busy       <= 1'b0;
+            tv_owner      <= 1'b0;
+            tv_rr         <= 1'b0;
+            tg_vram_req   <= 1'b0;
+            tg_vram_we    <= 1'b0;
+            tg_vram_addr  <= 18'd0;
+            tg_vram_be    <= 4'd0;
+            tg_vram_wdata <= 32'd0;
+        end else if (tv_busy) begin
+            if (tg_vram_ack) begin
+                tv_busy     <= 1'b0;
+                tg_vram_req <= 1'b0;
+                tg_vram_we  <= 1'b0;
+            end
+        end else if (tg_vram_rd_req || tg_vram_bus_req) begin
+            logic pick_bus;
+            pick_bus = tg_vram_bus_req && (!tg_vram_rd_req || tv_rr);
+            tv_busy  <= 1'b1;
+            tv_owner <= pick_bus;
+            tv_rr    <= ~pick_bus;
+            tg_vram_req   <= 1'b1;
+            tg_vram_we    <= pick_bus ? tg_vram_bus_we    : 1'b0;
+            tg_vram_addr  <= pick_bus ? tg_vram_bus_addr  : tg_vram_rd_addr;
+            tg_vram_be    <= pick_bus ? tg_vram_bus_be    : 4'hF;
+            tg_vram_wdata <= pick_bus ? tg_vram_bus_wdata : 32'd0;
+        end
+    end
+
+    // Tilegen Palette arbiter (0=tilegen read, 1=bus R/W)
+    logic tp_busy, tp_owner, tp_rr;
+    assign tg_pal_rd_ack    = tp_busy && !tp_owner && tg_pal_ack;
+    assign tg_pal_bus_ack   = tp_busy &&  tp_owner && tg_pal_ack;
+    assign tg_pal_rd_rdata  = tg_pal_rdata[15:0];
+    assign tg_pal_bus_rdata = tg_pal_rdata;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            tp_busy      <= 1'b0;
+            tp_owner     <= 1'b0;
+            tp_rr        <= 1'b0;
+            tg_pal_req   <= 1'b0;
+            tg_pal_we    <= 1'b0;
+            tg_pal_addr  <= 15'd0;
+            tg_pal_be    <= 4'd0;
+            tg_pal_wdata <= 32'd0;
+        end else if (tp_busy) begin
+            if (tg_pal_ack) begin
+                tp_busy    <= 1'b0;
+                tg_pal_req <= 1'b0;
+                tg_pal_we  <= 1'b0;
+            end
+        end else if (tg_pal_rd_req || tg_pal_bus_req) begin
+            logic pick_bus;
+            pick_bus = tg_pal_bus_req && (!tg_pal_rd_req || tp_rr);
+            tp_busy  <= 1'b1;
+            tp_owner <= pick_bus;
+            tp_rr    <= ~pick_bus;
+            tg_pal_req   <= 1'b1;
+            tg_pal_we    <= pick_bus ? tg_pal_bus_we    : 1'b0;
+            tg_pal_addr  <= pick_bus ? tg_pal_bus_addr  : tg_pal_rd_addr;
+            tg_pal_be    <= pick_bus ? tg_pal_bus_be    : 4'hF;
+            tg_pal_wdata <= pick_bus ? tg_pal_bus_wdata : 32'd0;
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Scanline compositor & video timing output (zero multiplier row_base)
+    // -------------------------------------------------------------------------
+    logic        scan_active;
+    logic        line_pend;
+    logic [8:0]  line_pend_y;
+    logic [8:0]  scan_x, scan_y;
+    logic [17:0] row_base;
+    logic        comp_re_d1, comp_re_d2;
+    logic [8:0]  comp_x_d1, comp_x_d2;
+    logic [8:0]  scan_y_d1, scan_y_d2;
+
+    assign vid_de         = comp_re_d2;
+    assign vid_x          = comp_x_d2;
+    assign vid_y          = scan_y_d2;
+    assign vid_rgb        = comp_rgb;
+    assign vid_hsync      = tg_line_tick;
+    assign vid_vsync      = tg_vblank;
+    assign vid_frame_done = comp_re_d2 && (comp_x_d2 == 9'd495) && (scan_y_d2 == 9'd383);
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            tg_line_start <= 1'b0;
+            tg_line_y     <= 9'd0;
+            scan_active   <= 1'b0;
+            line_pend     <= 1'b0;
+            line_pend_y   <= 9'd0;
+            scan_x        <= 9'd0;
+            scan_y        <= 9'd0;
+            row_base      <= 18'd0;
+            fb_scan_req   <= 1'b0;
+            fb_scan_addr  <= 18'd0;
+            comp_re       <= 1'b0;
+            comp_x        <= 9'd0;
+            comp_r3d_rgba <= 32'd0;
+            comp_re_d1    <= 1'b0;
+            comp_re_d2    <= 1'b0;
+            comp_x_d1     <= 9'd0;
+            comp_x_d2     <= 9'd0;
+            scan_y_d1     <= 9'd0;
+            scan_y_d2     <= 9'd0;
+        end else begin
+            tg_line_start <= 1'b0;
+            comp_re       <= 1'b0;
+
+            // 2-cycle pipeline matching m3_tilegen M20K + compositor latency
+            comp_re_d1 <= comp_re;
+            comp_re_d2 <= comp_re_d1;
+            comp_x_d1  <= comp_x;
+            comp_x_d2  <= comp_x_d1;
+            scan_y_d1  <= scan_y;
+            scan_y_d2  <= scan_y_d1;
+
+            // Latch active scanline trigger so back-to-back lines (incl. line 383) are never dropped
+            if (tg_line_tick_d && tg_in_active) begin
+                line_pend   <= 1'b1;
+                line_pend_y <= tg_active_y;
+            end
+
+            // Trigger Tilegen line render when both tilegen and compositor are idle
+            if (!tg_line_busy && !scan_active && !tg_line_start &&
+                (line_pend || (tg_line_tick_d && tg_in_active))) begin
+                logic [8:0] ny;
+                ny            = line_pend ? line_pend_y : tg_active_y;
+                line_pend     <= 1'b0;
+                tg_line_start <= 1'b1;
+                tg_line_y     <= ny;
+                scan_y        <= ny;
+                if (ny == 9'd0)
+                    row_base <= 18'd0;
+                else
+                    row_base <= row_base + 18'd496;
+            end
+
+            // After Tilegen finishes line buffer, scan out 496 composited pixels
+            if (tg_line_done && !scan_active) begin
+                scan_active  <= 1'b1;
+                scan_x       <= 9'd0;
+                fb_scan_req  <= 1'b1;
+                fb_scan_addr <= row_base;
+            end else if (scan_active && fb_scan_ack) begin
+                comp_re       <= 1'b1;
+                comp_x        <= scan_x;
+                comp_r3d_rgba <= fb_scan_rgba;
+                if (scan_x == 9'd495) begin
+                    scan_active <= 1'b0;
+                    fb_scan_req <= 1'b0;
+                end else begin
+                    scan_x       <= scan_x + 9'd1;
+                    fb_scan_addr <= row_base + {9'd0, scan_x + 9'd1};
+                end
+            end
+        end
+    end
+
+endmodule
