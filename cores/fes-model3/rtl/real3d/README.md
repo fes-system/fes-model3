@@ -1,0 +1,46 @@
+# Sega Model 3 Step 1.0 Real3D Renderer RTL
+
+Clean-room SystemVerilog implementation of the Sega Model 3 Step 1.0 Real3D
+rendering pipeline (geometry, culling, lighting, texturing, immediate-mode
+reverse-Z rasterisation, fog, LOS capture, and 4-neighbour checkerboard
+translucency resolve).
+
+All RTL in this directory is original and licensed under
+`GPL-3.0-or-later`. Supermodel and MAME were used only as behavioural
+references; no source code or ROM data is copied or included.
+
+## Modules
+
+| Module | Purpose |
+| --- | --- |
+| `r3d_pkg.sv` | Shared Step 1.0 types (`r3d_vp_t`, `r3d_tri_t`, `r3d_fp32_op_t`), constants, and ProFloat-16 conversion helper. |
+| `r3d_sdpram.sv` | Simple dual-port registered-read RAM primitive (infers Agilex 5 M20K). |
+| `r3d_fp32.sv` | Area-folded, 2-stage pipelined IEEE-754 FP32 multi-op ALU (shared ADD/SUB, single 24×24 MUL, Newton-Raphson `RCP`/`RSQRT`, LUT `LOG2`, `ITOF`/`FTOI`/`PF16`/`CMP`). |
+| `r3d_tex_upload.sv` | VROM-to-`tex_ram` texture uploader and de-swizzler (8 MiB `tex_ram` byte-enabled writes). |
+| `r3d_geom.sv` | Viewport traversal, frustum culling, LOD selection, matrix/traversal stacks, T&L, flat/smooth lighting, and near-plane Sutherland-Hodgman clipper. |
+| `r3d_tex_cache.sv` | 16 KiB 2-way set-associative M20K texture cache (64 sets × 2 ways × 8 × 16-bit texels, M20K tag pair RAM, LRU replacement). |
+| `r3d_tex_sample.sv` | All 12 Step 1.0 texture formats, repeat/clamp/mirror wrapping, bilinear/trilinear/micro-texturing, pixel dilation, contour alpha discard, inverted RGB, and `transEdge`. |
+| `r3d_raster.sv` | Immediate-mode Q12.8 top-left edge rasteriser, reverse-Z test, perspective-correct interpolation, spotlight/specular/lighting, per-pixel fog, ambient fog rect, LOS capture, and pipelined 4-neighbour scanout resolve. |
+| `r3d_top.sv` | Top-level Real3D core integrating uploader, geometry, texture cache, sampler, rasteriser, and a single shared `r3d_fp32` ALU (arbitrated between `u_geom` and `u_rast`). |
+
+## Simulation
+
+Focused Verilator testbenches and the C++ golden reference live in
+`cores/fes-model3/sim/real3d`:
+
+```sh
+cd cores/fes-model3/sim/real3d
+make test
+```
+
+Targets:
+- `ref`: C++ golden software reference across 10 synthetic Step 1.0 scenes (`496×384 @ 57.52 Hz`).
+- `lint`: `verilator --lint-only -Wall` across all top modules (0 warnings).
+- `test-fp32`: 100k vectors per op (`ADD`/`SUB`/`MUL`/`ITOF` `max_ulp=0`).
+- `test-tex-upload`: 9 bit-exact upload cases across the full 8 MiB `tex_ram`.
+- `test-geom`: 10 synthetic scenes vs golden reference (`ClippedTriRef`).
+- `test-tex-sample`: 22 cases covering all 12 formats, wrapping, mip/micro, invert, contour, and dilation.
+- `test-top`: end-to-end `r3d_top` across all 10 scenes (`bad_px <= 0.5%`, `los=OK`).
+
+Out-of-context Agilex 5 fit results live in
+[`cores/fes-model3/fit/real3d/RESULTS.md`](../../fit/real3d/RESULTS.md).
