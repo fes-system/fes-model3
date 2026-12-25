@@ -1332,6 +1332,7 @@ void RefRenderer::rasterize_tri(const TriState& tri, const ViewportState& vp) {
     if (n_out == 4) stats.tris_clipped++;
 
     auto draw_one = [&](const MeshVert& v0, const MeshVert& v1, const MeshVert& v2) {
+        if (v0.face_dot > 0.0f && v1.face_dot > 0.0f && v2.face_dot > 0.0f) return;
         float iw0 = 1.0f / v0.clip.w, iw1 = 1.0f / v1.clip.w, iw2 = 1.0f / v2.clip.w;
         float sx0 = float(vp.vp_x) + (v0.clip.x * iw0 * 0.5f + 0.5f) * float(vp.vp_w);
         float sy0 = float(vp.vp_y) + (v0.clip.y * iw0 * 0.5f + 0.5f) * float(vp.vp_h);
@@ -1339,6 +1340,39 @@ void RefRenderer::rasterize_tri(const TriState& tri, const ViewportState& vp) {
         float sy1 = float(vp.vp_y) + (v1.clip.y * iw1 * 0.5f + 0.5f) * float(vp.vp_h);
         float sx2 = float(vp.vp_x) + (v2.clip.x * iw2 * 0.5f + 0.5f) * float(vp.vp_w);
         float sy2 = float(vp.vp_y) + (v2.clip.y * iw2 * 0.5f + 0.5f) * float(vp.vp_h);
+
+        if (capture_clipped_tris) {
+            ClippedTriRef ct{};
+            const MeshVert* mv[3] = { &v0, &v1, &v2 };
+            float sx[3] = { sx0, sx1, sx2 };
+            float sy[3] = { sy0, sy1, sy2 };
+            float iw[3] = { iw0, iw1, iw2 };
+            for (int i = 0; i < 3; i++) {
+                ct.v[i].sx       = sx[i];
+                ct.v[i].sy       = sy[i];
+                ct.v[i].inv_w    = iw[i];
+                ct.v[i].u        = mv[i]->u;
+                ct.v[i].v        = mv[i]->v;
+                ct.v[i].view_z   = mv[i]->view_pos.z;
+                ct.v[i].face_dot = mv[i]->face_dot;
+                ct.v[i].lod_base = mv[i]->lod_base;
+                if (tri.fixed_shading) {
+                    ct.v[i].shade = mv[i]->fixed_shade;
+                } else {
+                    const Vec3& n = mv[i]->view_norm;
+                    ct.v[i].shade = vp.sun_dir.x * n.x + vp.sun_dir.y * n.y + vp.sun_dir.z * n.z;
+                }
+            }
+            ct.r = uint8_t(std::lround(clamp01(tri.color_r) * 255.0f));
+            ct.g = uint8_t(std::lround(clamp01(tri.color_g) * 255.0f));
+            ct.b = uint8_t(std::lround(clamp01(tri.color_b) * 255.0f));
+            ct.col_a = tri.color_a;
+            ct.high_pri = tri.high_priority;
+            ct.layered = tri.layered;
+            ct.textured = tri.textured;
+            ct.tex_fmt = tri.tex_fmt;
+            captured_tris.push_back(ct);
+        }
 
         float area = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0);
         if (area == 0.0f) return;
@@ -1454,6 +1488,7 @@ void RefRenderer::render_frame(bool sun_clamp, bool block_culling) {
         return;
     }
 
+    captured_tris.clear();
     render_viewport(0x800000u, sun_clamp);
     draw_ambient_fog();
     draw_scroll_fog();

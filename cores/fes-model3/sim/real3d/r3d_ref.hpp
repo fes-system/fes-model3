@@ -90,6 +90,17 @@ public:
     std::vector<uint32_t> resolved_rgba; // final scanout RGBA8
     std::array<float, 4>  los_val{};     // 4 priority layers
 
+    // Optional clipped-triangle capture hook for geometry RTL verification
+    struct ClippedTriRef {
+        struct V { float sx, sy, inv_w, u, v, shade, view_z, face_dot, lod_base; } v[3];
+        uint8_t r, g, b;
+        float col_a;
+        bool high_pri, layered, textured;
+        int tex_fmt;
+    };
+    bool capture_clipped_tris = false;
+    std::vector<ClippedTriRef> captured_tris;
+
     RefStats stats;
 
     // Helpers for test assertions and diagnostics.

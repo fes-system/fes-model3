@@ -9,14 +9,16 @@ JOBS      ?= $(shell nproc)
 
 CXXFLAGS := -O2 -std=c++17 -Wall -Wextra -Werror
 VFLAGS   := -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -I$(RTL)
-SRCS     := $(addprefix $(RTL)/, r3d_pkg.sv r3d_sdpram.sv r3d_fp32.sv)
+SRCS     := $(addprefix $(RTL)/, r3d_pkg.sv r3d_sdpram.sv r3d_fp32.sv r3d_tex_upload.sv r3d_geom.sv)
 
 REF_BIN  := $(BUILD)/r3d_ref
 FP32_SIM := $(BUILD)/fp32/Vr3d_fp32
+TXUP_SIM := $(BUILD)/tex_upload/Vr3d_tex_upload
+GEOM_SIM := $(BUILD)/geom/Vr3d_geom
 
-.PHONY: test ref lint test-fp32 clean
+.PHONY: test ref lint test-fp32 test-tex-upload test-geom clean
 
-test: ref lint test-fp32
+test: ref lint test-fp32 test-tex-upload test-geom
 
 $(REF_BIN): r3d_ref.hpp r3d_ref.cpp scenes.hpp scenes.cpp ref_main.cpp
 	@mkdir -p $(BUILD)
@@ -27,6 +29,8 @@ ref: $(REF_BIN)
 
 lint:
 	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_fp32 $(SRCS)
+	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_tex_upload $(SRCS)
+	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_geom $(SRCS)
 
 $(FP32_SIM): $(SRCS) $(RTL)/r3d_fp32_luts.svh tb_fp32.cpp
 	@mkdir -p $(BUILD)
@@ -36,6 +40,24 @@ $(FP32_SIM): $(SRCS) $(RTL)/r3d_fp32_luts.svh tb_fp32.cpp
 
 test-fp32: $(FP32_SIM)
 	./$(FP32_SIM)
+
+$(TXUP_SIM): $(RTL)/r3d_tex_upload.sv tb_tex_upload.cpp r3d_ref.hpp r3d_ref.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --x-assign fast --x-initial fast \
+		--no-timing $(VFLAGS) --top-module r3d_tex_upload -CFLAGS "-O2 -std=c++17 -I$(CURDIR)" \
+		--Mdir $(BUILD)/tex_upload $(RTL)/r3d_tex_upload.sv $(abspath tb_tex_upload.cpp) $(abspath r3d_ref.cpp) > $(BUILD)/txup.log || { tail -40 $(BUILD)/txup.log; exit 1; }
+
+test-tex-upload: $(TXUP_SIM)
+	./$(TXUP_SIM)
+
+$(GEOM_SIM): $(SRCS) $(RTL)/r3d_fp32_luts.svh tb_geom.cpp r3d_ref.hpp r3d_ref.cpp scenes.hpp scenes.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --x-assign fast --x-initial fast \
+		--no-timing $(VFLAGS) --top-module r3d_geom -CFLAGS "-O2 -std=c++17 -I$(CURDIR)" \
+		--Mdir $(BUILD)/geom $(SRCS) $(abspath tb_geom.cpp) $(abspath r3d_ref.cpp) $(abspath scenes.cpp) > $(BUILD)/geom.log || { tail -40 $(BUILD)/geom.log; exit 1; }
+
+test-geom: $(GEOM_SIM)
+	./$(GEOM_SIM)
 
 clean:
 	rm -rf $(BUILD)
