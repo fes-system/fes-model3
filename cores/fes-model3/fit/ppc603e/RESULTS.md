@@ -16,7 +16,8 @@ Gates: `u_cpu` ≤ **9,000 ALMs**; all published corners pass at **66.67 MHz** (
 | Phase 3 (MMU + FPU/LSU/pipe opt) | `bc4073f` | 100.0 | **7,967.4** | 6,986 | 17 | 3 | 8,169.8 | +1.157 | +0.005 | +4.468 | 113.08 | **PASS** |
 | Phase 4 (caches, FF valid/dirty) | `ef0e8ab` | 100.0 | **12,555.8** | 9,129 | 43 | 3 | 12,771.2 | +0.745 | +0.000 | +4.467 | 108.05 | **PASS timing / FAIL area gate** |
 | Phase 4 (caches, M20K meta) | `70b4a07` | 100.0 | **8,592.5** | 7,158 | 43 | 3 | 8,806.7 | +0.889 | +0.005 | +4.468 | 109.76 | **PASS** |
-| Phase 4 (Codex P2 fixes — final) | `856f39f` | 100.0 | **8,616.1** | 7,159 | 43 | 3 | 8,833.4 | +0.700 | +0.004 | +4.468 | 107.53 | **PASS** |
+| Phase 4 (Codex R1 P2 fixes) | `856f39f` | 100.0 | **8,616.1** | 7,159 | 43 | 3 | 8,833.4 | +0.700 | +0.004 | +4.468 | 107.53 | **PASS** |
+| Phase 4 (Codex R2 P2 fix — final) | `4b6ec11` | 100.0 | **8,617.0** | 7,162 | 43 | 3 | 8,833.9 | +1.156 | +0.009 | +4.468 | 113.07 | **PASS** |
 
 ## Phase 2 (FPU, unoptimised) per-entity breakdown
 
@@ -116,7 +117,7 @@ dedicated logic registers in `u_cpu` and `6,256` at top).
 - `u_except`: **4.3 ALMs** (`7` ALUTs).
 - `u_fpr`: **0.0 ALMs** (`6` M20K).
 
-## Phase 4 (Codex P2 fixes — final) per-entity breakdown
+## Phase 4 (Codex R1 P2 fixes) per-entity breakdown
 
 Two review fixes (preserving `cur_neg_all` on exact cancellation in `fnm*`, and
 tracking translated physical word addresses in `lwarx`/`stwcx.` reservations on
@@ -150,6 +151,41 @@ dedicated logic registers in `u_cpu` and `6,256` at top).
 - `u_dtlb`: **110.5 ALMs** (`205` ALUTs, `104` dedicated regs, `4` M20K).
 - `u_ibat`: **60.5 ALMs** (`104` ALUTs).
 - `u_rf`: **36.2 ALMs** (`47` ALUTs, `67` dedicated regs, `3` M20K).
+- `u_except`: **4.7 ALMs** (`7` ALUTs).
+- `u_fpr`: **0.0 ALMs** (`6` M20K).
+
+## Phase 4 (Codex R2 P2 fix — final) per-entity breakdown
+
+Waiting for any pending `wr_msr` before translating instruction fetches (covers
+`IR` 1→0 and `PR` transitions cleanly) changed `u_cpu` by `+0.9 ALMs` and `3`
+registers while lifting min restricted Fmax to **113.07 MHz** (`+1.156 ns`
+setup, `+0.009 ns` hold, `+4.468 ns` min pulse, `43/358` M20K = `304,832` bits,
+`3/188` DSP; **383.0 ALMs** headroom under the 9,000-ALM gate):
+
+| Corner | Fmax (MHz) | Restricted Fmax (MHz) | Setup (ns) | Hold (ns) | Min Pulse (ns) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Slow fix4 100C Model | 126.37 | 126.37 | +2.087 | +0.015 | +4.479 |
+| Slow fix4 0C Model | 113.37 | 113.37 | +1.179 | +0.140 | +4.468 |
+| Slow fix4a 0C Model | 113.07 | 113.07 | +1.156 | +0.067 | +4.469 |
+| Fast fix4 0C Model | 202.88 | 202.88 | +5.071 | +0.009 | +4.597 |
+
+Note: `u_cpu` registers are reported as `7,162` in `fit-result.json` (`5,952`
+dedicated logic registers in `u_cpu` and `6,256` at top).
+
+- `u_cpu` self: **2,251.4 ALMs** (`3,291` ALUTs, `1,389` dedicated regs).
+- `u_fpu`: **2,172.6 ALMs** (`1,912.4` self, `3,611` ALUTs, `1,405` dedicated regs; `u_mul` `158.4`, `u_div` `91.8`, `u_rsqrte` `10.0`, `1` DSP).
+- `u_lsu`: **1,429.0 ALMs** (`1,370.3` self, `2,232` ALUTs, `544` dedicated regs; `u_dbat` `58.7`).
+- `u_spr`: **734.8 ALMs** (`670` ALUTs, `1,849` dedicated regs).
+- `u_rot`: **405.6 ALMs** (`689` ALUTs).
+- `u_dcache`: **402.8 ALMs** (`641` ALUTs, `225` dedicated regs, `13` M20K).
+- `u_alu`: **264.9 ALMs** (`442` ALUTs).
+- `u_muldiv`: **223.4 ALMs** (`439` ALUTs, `178` dedicated regs, `2` DSP).
+- `u_decode`: **193.4 ALMs** (`365` ALUTs).
+- `u_itlb`: **174.8 ALMs** (`229` ALUTs, `104` dedicated regs, `4` M20K).
+- `u_icache`: **148.2 ALMs** (`274` ALUTs, `87` dedicated regs, `13` M20K).
+- `u_dtlb`: **110.8 ALMs** (`205` ALUTs, `104` dedicated regs, `4` M20K).
+- `u_ibat`: **61.6 ALMs** (`104` ALUTs).
+- `u_rf`: **38.9 ALMs** (`47` ALUTs, `67` dedicated regs, `3` M20K).
 - `u_except`: **4.7 ALMs** (`7` ALUTs).
 - `u_fpr`: **0.0 ALMs** (`6` M20K).
 

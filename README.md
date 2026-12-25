@@ -8,7 +8,7 @@ Team Battle, Get Bass / Sega Bass Fishing). Later steppings follow.
 
 Design study and a complete standalone PowerPC 603e core (integer, IEEE FP64 FPU,
 MMU, 16 KiB 4-way I/D caches, and MPC603EUM exceptions) closed with an
-out-of-context Quartus Pro 26.3 Agilex 5 fit (`8,616.1` ALMs, `107.53` MHz min
+out-of-context Quartus Pro 26.3 Agilex 5 fit (`8,617.0` ALMs, `113.07` MHz min
 restricted Fmax). No full-system bitstream yet.
 
 | Directory | Contents |
