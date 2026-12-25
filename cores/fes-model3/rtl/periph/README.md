@@ -1,0 +1,34 @@
+# Sega Model 3 Step 1.0 Mainboard Peripherals RTL (M3a)
+
+Clean-room SystemVerilog implementations of the Sega Model 3 Step 1.0 mainboard
+peripherals (excluding the PowerPC 603e core, Real3D renderer, and sound board).
+
+All RTL and testbenches are original and licensed under `GPL-3.0-or-later`.
+Supermodel and MAME were used only as behavioural references; no code or ROM
+data is copied or included.
+
+## Modules
+
+| Module | Purpose |
+| --- | --- |
+| `m3_sdpram.sv` | Simple dual-port registered-read RAM primitive (Agilex 5 M20K). |
+| `m3_tilegen.sv` | 4-layer 4bpp/8bpp Tilegen, line scroll, screen-space stencil mask (incl. mask-switch quirk), Pair A/B color offsets, 424-line raster timer, and 2D/3D straight-alpha compositor (`2× 512×25` M20K line buffers). |
+| `m3_53c810.sv` | NCR 53C810A initiator-mode SCRIPTS DMA (`MEMORY MOVE`, `JUMP`/`CALL`/`RETURN`, `INT`/`INTFLY`, `RMW`/register moves, `ISTAT.SRST`, `DSTAT` clear-on-read, and the Step 1.0 `vf3` write-`DSP`-then-`DCNTL=0x14` single-step quirk). |
+| `m3_mpc105.sv` | Motorola MPC105 PCI bridge (Address Map B, Dev 0 MPC105 in 1 M20K, Dev 13 Real3D Mercury `0x16C311DB`, Dev 14 NCR 53C810A `0x00011000`, direct `0xF8FFF000` writes). |
+| `m3_jtag.sv` | IEEE 1149.1 TAP FSM and 10-device Step 1.0 daisy chain (`Jupiter`, `Mercury`, `Venus`, `Earth0`, `3D-RAM 0..3`, `Mars00`, `Mars01`), modewords (`block_culling`, `sun_clamp_en`), and Mercury 57-bit `IR=0x09` config register. |
+| `m3_io_5649.sv` | Sega `315-5649` I/O controller + built-in `93C46` 64×16 serial EEPROM (1 M20K + 64-bit written mask, host preload/readback port). |
+| `m3_rtc_72421.sv` | Epson RTC-72421 BCD clock with leap-year rollover and `0x03` battery-OK byte `+1`. |
+| `m3_usart_8251.sv` | NEC uPD71051 / Intel 8251 MIDI USART with `TxRDY` hold-clear timer (IRQ `0x40`) and 16-byte TX FIFO. |
+| `m3_sys_regs.sv` | Mainboard system registers (`0x08` active-low CROM bank, `0x0C`/`0x10` JTAG TAP, `0x14`/`0x18` IRQ mask/pending/W1C + Tilegen ack, `0x1C` status) and unmasked `scsi_irq -> ppc_int_n` OR. |
+| `m3_periph_top.sv` | Out-of-context integration wrapper instantiating all 8 peripherals. |
+
+## Simulation
+
+```sh
+cd cores/fes-model3/sim/periph
+make test
+```
+
+Targets: `lint` (all 10 modules, `-Wall`, 0 warnings), `test-tilegen`, `test-53c810`, `test-periph`.
+Out-of-context Agilex 5 fit results live in
+[`cores/fes-model3/fit/periph/RESULTS.md`](../../fit/periph/RESULTS.md).
