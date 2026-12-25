@@ -1,0 +1,930 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// End-to-end Verilator verification for Sega Model 3 Step 1.0 model3_sys:
+//   - Default mode: clean-room synthetic PPC 603e boot ROM exercising
+//       * MPC105 PCI config probe (Dev 0, 13, 14) + BAR1 + direct 0xF8FFF080 write
+//       * JTAG TAP bit-bang Step 1.0 IDCODE read & modeword write
+//       * 315-5649 I/O + 93C46 EEPROM write/read, RTC-72421 battery check (0x03)
+//       * CROM bank switch (bank 1 @ 0xFF000000), Backup RAM, MIDI USART TX
+//       * NCR 53C810A SCRIPTS DMA copying Real3D scene from Main RAM + external IRQ
+//       * Real3D VROM texture port (0x90000000) & CPU Texture FIFO (0x94000000)
+//       * Tilegen 2D foreground (above 3D) & background (below 3D) + compositor
+//       * VBL IRQ servicing, LOS register read, and final 0xCAFEBABE marker
+//   - Optional local-only ROM-zip mode: --vf3-zip <path> [--cycles N] [--ppm <out.ppm>]
+//     (never invoked by default `make test`; no ROM data or hardcoded paths).
+
+#include "Vmodel3_sys.h"
+#include "verilated.h"
+
+#include <zlib.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+static constexpr int SCREEN_W = 496;
+static constexpr int SCREEN_H = 384;
+
+// -----------------------------------------------------------------------------
+// Clean-room minimal PowerPC 603e instruction encoders
+// -----------------------------------------------------------------------------
+struct Asm {
+    std::vector<uint32_t> words;
+    std::map<std::string, uint32_t> labels;
+    struct Fixup { uint32_t idx; std::string lbl; bool link; bool cond; uint32_t bo, bi; };
+    std::vector<Fixup> fixups;
+    uint32_t base_pc;
+
+    explicit Asm(uint32_t base = 0) : base_pc(base) {}
+    uint32_t pc() const { return base_pc + uint32_t(words.size() * 4); }
+    void emit(uint32_t insn) { words.push_back(insn); }
+    void label(const std::string& n) { labels[n] = pc(); }
+
+    void addi(int rt, int ra, int16_t si) { emit((14u << 26) | (uint32_t(rt) << 21) | (uint32_t(ra) << 16) | uint16_t(si)); }
+    void addis(int rt, int ra, int16_t si) { emit((15u << 26) | (uint32_t(rt) << 21) | (uint32_t(ra) << 16) | uint16_t(si)); }
+    void ori(int ra, int rs, uint16_t ui) { emit((24u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | ui); }
+    void oris(int ra, int rs, uint16_t ui) { emit((25u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | ui); }
+    void andi_(int ra, int rs, uint16_t ui) { emit((28u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | ui); }
+    void li(int rt, int16_t v) { addi(rt, 0, v); }
+    void lis(int rt, uint16_t hi) { addis(rt, 0, int16_t(hi)); }
+    void li32(int rt, uint32_t v) {
+        lis(rt, uint16_t(v >> 16));
+        if (v & 0xFFFFu) ori(rt, rt, uint16_t(v & 0xFFFFu));
+    }
+    void lwz(int rt, int16_t d, int ra) { emit((32u << 26) | (uint32_t(rt) << 21) | (uint32_t(ra) << 16) | uint16_t(d)); }
+    void stw(int rs, int16_t d, int ra) { emit((36u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | uint16_t(d)); }
+    void lbz(int rt, int16_t d, int ra) { emit((34u << 26) | (uint32_t(rt) << 21) | (uint32_t(ra) << 16) | uint16_t(d)); }
+    void stb(int rs, int16_t d, int ra) { emit((38u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | uint16_t(d)); }
+    void cmpwi(int bf, int ra, int16_t si) { emit((11u << 26) | (uint32_t(bf) << 23) | (uint32_t(ra) << 16) | uint16_t(si)); }
+    void cmplw(int bf, int ra, int rb) { emit((31u << 26) | (uint32_t(bf) << 23) | (uint32_t(ra) << 16) | (uint32_t(rb) << 11) | (32u << 1)); }
+    void or_(int ra, int rs, int rb) { emit((31u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | (uint32_t(rb) << 11) | (444u << 1)); }
+    void srwi(int ra, int rs, int n) { emit((21u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | (uint32_t((32 - n) & 31) << 11) | (uint32_t(n) << 6) | (31u << 1)); }
+    void rlwinm(int ra, int rs, int sh, int mb, int me) {
+        emit((21u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | (uint32_t(sh) << 11) | (uint32_t(mb) << 6) | (uint32_t(me) << 1));
+    }
+    void mfmsr(int rt) { emit((31u << 26) | (uint32_t(rt) << 21) | (83u << 1)); }
+    void mtmsr(int rs) { emit((31u << 26) | (uint32_t(rs) << 21) | (146u << 1)); }
+    void rfi() { emit((19u << 26) | (50u << 1)); }
+    void sync() { emit((31u << 26) | (598u << 1)); }
+    void eieio() { emit((31u << 26) | (854u << 1)); }
+    void nop() { ori(0, 0, 0); }
+    void blr() { emit((19u << 26) | (20u << 21) | (16u << 1)); }
+    void b(const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, false, false, 0, 0}); emit(0); }
+    void bl(const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, true, false, 0, 0}); emit(0); }
+    void beq(const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, false, true, 12, 2}); emit(0); }
+    void bne(const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, false, true, 4, 2}); emit(0); }
+    void bdz(const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, false, true, 18, 0}); emit(0); }
+    void bdnz(const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, false, true, 16, 0}); emit(0); }
+    void mtctr(int rs) { emit((31u << 26) | (uint32_t(rs) << 21) | (9u << 16) | (467u << 1)); }
+    void mfspr(int rt, int spr) {
+        uint32_t sprf = uint32_t(((spr & 0x1F) << 5) | ((spr >> 5) & 0x1F));
+        emit((31u << 26) | (uint32_t(rt) << 21) | (sprf << 11) | (339u << 1));
+    }
+    void mtspr(int spr, int rs) {
+        uint32_t sprf = uint32_t(((spr & 0x1F) << 5) | ((spr >> 5) & 0x1F));
+        emit((31u << 26) | (uint32_t(rs) << 21) | (sprf << 11) | (467u << 1));
+    }
+    void resolve() {
+        for (const auto& f : fixups) {
+            auto it = labels.find(f.lbl);
+            if (it == labels.end()) {
+                std::fprintf(stderr, "Missing label: %s\n", f.lbl.c_str());
+                std::exit(2);
+            }
+            int32_t cur = int32_t(base_pc + f.idx * 4);
+            int32_t dst = int32_t(it->second);
+            int32_t off = dst - cur;
+            if (!f.cond) {
+                words[f.idx] = (18u << 26) | (uint32_t(off) & 0x03FFFFFCu) | (f.link ? 1u : 0u);
+            } else {
+                words[f.idx] = (16u << 26) | (f.bo << 21) | (f.bi << 16) | (uint32_t(off) & 0xFFFCu) | (f.link ? 1u : 0u);
+            }
+        }
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Backing memories for model3_sys
+// -----------------------------------------------------------------------------
+struct SysMem {
+    std::vector<uint8_t> main_ram;     // 8 MiB BE
+    std::vector<uint8_t> fixed_crom;   // 8 MiB BE (0xFF800000..0xFFFFFFFF)
+    std::vector<uint8_t> banked_crom;  // 128 MiB BE (16 x 8 MiB)
+    std::vector<uint8_t> backup_ram;   // 128 KiB BE
+
+    std::vector<uint32_t> cull_lo;     // 4 MiB LE (1M words)
+    std::vector<uint32_t> cull_hi;     // 1 MiB LE (256K words)
+    std::vector<uint32_t> poly_ram;    // 4 MiB LE (1M words)
+    std::vector<uint32_t> vrom;        // 32 MiB LE (8M words)
+    std::vector<uint32_t> tex_fifo;    // 1 MiB LE (256K words)
+    std::vector<uint16_t> tex_ram;     // 8 MiB (4M u16)
+
+    std::vector<uint32_t> fb_rgba, fb_res, fb_depth;
+    std::vector<uint8_t>  fb_mark, fb_stencil;
+
+    std::vector<uint32_t> tg_vram;     // 1 MiB LE (256K words)
+    std::vector<uint32_t> tg_pal;      // 128 KiB LE (32K words)
+
+    std::vector<uint8_t>  vid_frame;   // 496*384*3 RGB888
+    uint32_t frames_captured = 0;
+
+    void init() {
+        main_ram.assign(8u * 1024 * 1024, 0);
+        fixed_crom.assign(8u * 1024 * 1024, 0);
+        banked_crom.assign(128u * 1024 * 1024, 0);
+        backup_ram.assign(128u * 1024, 0);
+        cull_lo.assign(1u << 20, 0);
+        cull_hi.assign(1u << 18, 0);
+        poly_ram.assign(1u << 20, 0);
+        vrom.assign(1u << 23, 0);
+        tex_fifo.assign(1u << 18, 0);
+        tex_ram.assign(4u << 20, 0);
+        fb_rgba.assign(SCREEN_W * SCREEN_H, 0);
+        fb_res.assign(SCREEN_W * SCREEN_H, 0);
+        fb_depth.assign(SCREEN_W * SCREEN_H, 0);
+        fb_mark.assign(SCREEN_W * SCREEN_H, 0);
+        fb_stencil.assign(SCREEN_W * SCREEN_H, 0);
+        tg_vram.assign(1u << 18, 0);
+        tg_pal.assign(1u << 15, 0);
+        vid_frame.assign(SCREEN_W * SCREEN_H * 3, 0);
+    }
+
+    static void put_be32(std::vector<uint8_t>& buf, uint32_t off, uint32_t v) {
+        buf[off + 0] = uint8_t(v >> 24);
+        buf[off + 1] = uint8_t(v >> 16);
+        buf[off + 2] = uint8_t(v >> 8);
+        buf[off + 3] = uint8_t(v);
+    }
+    static uint32_t get_be32(const std::vector<uint8_t>& buf, uint32_t off) {
+        return (uint32_t(buf[off + 0]) << 24) | (uint32_t(buf[off + 1]) << 16) |
+               (uint32_t(buf[off + 2]) << 8)  | uint32_t(buf[off + 3]);
+    }
+    static void put_le32_in_be(std::vector<uint8_t>& buf, uint32_t off, uint32_t v) {
+        buf[off + 0] = uint8_t(v & 0xFF);
+        buf[off + 1] = uint8_t((v >> 8) & 0xFF);
+        buf[off + 2] = uint8_t((v >> 16) & 0xFF);
+        buf[off + 3] = uint8_t((v >> 24) & 0xFF);
+    }
+    static uint32_t apply_be32(uint32_t old_v, uint32_t new_v, uint8_t be) {
+        uint32_t m = 0;
+        if (be & 1) m |= 0x000000FFu;
+        if (be & 2) m |= 0x0000FF00u;
+        if (be & 4) m |= 0x00FF0000u;
+        if (be & 8) m |= 0xFF000000u;
+        return (old_v & ~m) | (new_v & m);
+    }
+    static uint32_t f2b(float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; }
+    static uint16_t f32_to_pf16(float f) {
+        if (f <= 0.0f) return 0x8000u;
+        uint32_t b = f2b(f);
+        int e = std::clamp(int((b >> 23) & 0xFFu) - 127, -32, 31);
+        uint32_t pe = (e >= 0) ? uint32_t(e) : uint32_t(e + 64);
+        return uint16_t((pe << 10) | ((b >> 13) & 0x3FFu));
+    }
+    static uint32_t pack_vcoord_n(float v, int8_t n) {
+        return uint32_t(int32_t(std::lround(v * 128.0f)) << 8) | uint8_t(n);
+    }
+    static uint32_t pack_fnorm(float f) {
+        return uint32_t(int32_t(std::lround(std::clamp(f, -1.0f, 1.0f) * 4194304.0f)) << 8);
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Build clean-room synthetic PPC 603e boot ROM + DMA scene + VROM textures
+// -----------------------------------------------------------------------------
+static void build_synthetic_boot(SysMem& m) {
+    // Magic words for CROM bank test
+    SysMem::put_be32(m.banked_crom, 0x00000000u, 0xBA000000u); // Bank 0
+    SysMem::put_be32(m.banked_crom, 0x00800000u, 0xBA01C0DEu); // Bank 1
+
+    // 1. Place a 32x32 16-bit solid GREEN texture (ARGB1555: A=1,R=0,G=31,B=0 = 0x83E0)
+    //    at VROM word address 0x1000 (for 0x90000000 VROM texture port test).
+    //    Packet header word 0 = byte_size = 2 + (32*32*2) = 2050 -> num_words = (2 + 1025)/4 = 256... wait:
+    //    Formula: num_words = (2 + vrom[addr]/2)/4. Header is 2 words (len + hdr), 32x32 16b = 512 u32 words.
+    //    So total words = 514 -> vrom[addr] = (514*4 - 2)*2 = 4108!
+    auto write_tex_pkt = [&](std::vector<uint32_t>& dst, uint32_t off, uint16_t texel, int tx, int ty) {
+        uint32_t hdr = (uint32_t(tx / 32) & 0x3Fu) | ((uint32_t(ty / 32) & 0x1Fu) << 7) |
+                       (0u << 14) /*32*/ | (0u << 17) /*32*/ |
+                       (1u << 21) | (1u << 22) | (1u << 23) /*16-bit*/ | (1u << 24) /*no mips*/;
+        dst[off + 0] = 514u * 8u; // 4112 -> (2 + 4112/2)/4 = 514 words (2 hdr + 512 data)
+        dst[off + 1] = hdr;
+        uint32_t pair = uint32_t(texel) | (uint32_t(texel) << 16);
+        for (int i = 0; i < 512; i++) dst[off + 2 + i] = pair;
+    };
+    write_tex_pkt(m.vrom, 0x1000, 0x83E0u /*green*/, 0, 0);
+
+    // 2. Stage Real3D scene (viewport + cull node + bright RED flat triangle) in Main RAM
+    //    so NCR 53C810A SCRIPTS DMA copies them into cull_hi/cull_lo/poly_ram!
+    std::vector<uint32_t> vp(0x26, 0);
+    vp[0x00] = 0; // pri=0
+    vp[0x01] = 0x01000000u; // next=end
+    vp[0x02] = 0x00000100u; // child=cull_lo[0x100]
+    vp[0x03] = SysMem::f2b(1.0f);
+    vp[0x04] = SysMem::f2b(1.0f); vp[0x05] = 0; vp[0x06] = 0; vp[0x07] = SysMem::f2b(1.0f);
+    float cv = 0.5f, cw = 1.0f / (2.0f * 0.7741935f);
+    vp[0x08] = SysMem::f2b(cv); vp[0x09] = SysMem::f2b(cw);
+    vp[0x0A] = SysMem::f2b(0.5f); vp[0x0B] = SysMem::f2b(0.5f);
+    float s = 0.70710678f;
+    vp[0x0C] = SysMem::f2b(s); vp[0x0D] = SysMem::f2b(-s);
+    vp[0x0E] = SysMem::f2b(s); vp[0x0F] = SysMem::f2b(s);
+    vp[0x10] = SysMem::f2b(s); vp[0x11] = SysMem::f2b(s);
+    vp[0x12] = SysMem::f2b(s); vp[0x13] = SysMem::f2b(-s);
+    vp[0x14] = uint32_t(SCREEN_W * 4) | (uint32_t(SCREEN_H * 4) << 16);
+    vp[0x16] = 0x1000; vp[0x17] = 0x2000;
+    vp[0x1C] = (uint32_t(248 * 16)) | (uint32_t(192 * 16) << 16); // LOS sample at screen center
+    vp[0x21] = SysMem::f2b(1e-6f);
+    vp[0x24] = (0x40u << 8); // ambient 0.25
+    vp[0x25] = (0xFFu << 16);
+    for (size_t i = 0; i < vp.size(); i++) SysMem::put_le32_in_be(m.main_ram, 0x2000u + uint32_t(i * 4), vp[i]);
+
+    // Cull node (8 words) -> poly_ram[0x100] (bit 24 selects poly_ram vs cull_lo)
+    uint32_t cn[8] = {};
+    cn[0] = 2u | 0x10u; // model node, use_translate=true at (0,0,0)
+    cn[1] = 0x7Fu << 12;
+    cn[5] = 0x01000100u; // poly_ram word 0x100
+    cn[6] = 0x01000000u; // no sibling
+    cn[7] = uint32_t(SysMem::f32_to_pf16(100.0f)) | (uint32_t(SysMem::f32_to_pf16(100.0f)) << 16);
+    for (int i = 0; i < 8; i++) SysMem::put_le32_in_be(m.main_ram, 0x2200u + uint32_t(i * 4), cn[i]);
+
+    // 12-word Real3D base matrix (inverts the Z,X,Y fix-up so model coords == view coords)
+    // DMA to cull_lo[0x1000] (0x8C00_4000, matching vp[0x16]=0x1000)
+    float id_mat[12] = { 0,0,0, 0,0,-1, 1,0,0, 0,-1,0 };
+    for (int i = 0; i < 12; i++) SysMem::put_le32_in_be(m.main_ram, 0x2600u + uint32_t(i * 4), SysMem::f2b(id_mat[i]));
+
+    // Bright RED opaque triangle covering center of screen (z=-4)
+    uint32_t poly[19] = {};
+    poly[0] = (32u << 26); // tri
+    poly[1] = SysMem::pack_fnorm(0.0f) | 0x40u /*uv_scale_1*/ | 0x10u /*double_sided*/ | 0x04u /*last*/ | 0x02u /*rgb*/;
+    poly[2] = SysMem::pack_fnorm(0.0f);
+    poly[3] = SysMem::pack_fnorm(1.0f);
+    poly[4] = (240u << 24) | (16u << 16) | (16u << 8); // bright red (240,16,16)
+    poly[5] = 0x1000u << 8;
+    poly[6] = 0x00800000u /*opaque*/ | 0x00010000u /*unlit*/ | (16u << 11);
+    poly[7] = SysMem::pack_vcoord_n(-2.5f, 0); poly[8] = SysMem::pack_vcoord_n(-2.0f, 0); poly[9]  = SysMem::pack_vcoord_n(-4.0f, 127); poly[10] = 0;
+    poly[11] = SysMem::pack_vcoord_n( 2.5f, 0); poly[12] = SysMem::pack_vcoord_n(-2.0f, 0); poly[13] = SysMem::pack_vcoord_n(-4.0f, 127); poly[14] = 0;
+    poly[15] = SysMem::pack_vcoord_n( 0.0f, 0); poly[16] = SysMem::pack_vcoord_n( 2.0f, 0); poly[17] = SysMem::pack_vcoord_n(-4.0f, 127); poly[18] = 0;
+    for (int i = 0; i < 19; i++) SysMem::put_le32_in_be(m.main_ram, 0x2400u + uint32_t(i * 4), poly[i]);
+
+    // 3. NCR 53C810A SCRIPTS program at Main RAM 0x3000 (LE32 words)
+    uint32_t sp = 0x3000u;
+    auto s_emit = [&](uint32_t w) { SysMem::put_le32_in_be(m.main_ram, sp, w); sp += 4; };
+    s_emit(0xC0000000u | uint32_t(vp.size() * 4)); s_emit(0x00002000u); s_emit(0x8E000000u); // copy viewport -> cull_hi[0]
+    s_emit(0xC0000020u); s_emit(0x00002200u); s_emit(0x8C000400u);                          // copy cull node -> cull_lo[0x100]
+    s_emit(0xC0000030u); s_emit(0x00002600u); s_emit(0x8C004000u);                          // copy identity mat -> cull_lo[0x1000]
+    s_emit(0xC0000000u | (19u * 4u)); s_emit(0x00002400u); s_emit(0x98000400u);             // copy tri -> poly_ram[0x100]
+    s_emit(0x98080000u); s_emit(0xD00DCAFEu);                                               // INT -> triggers PPC ext IRQ
+
+    // 4. External interrupt handler at 0xFFF0_0500 (fixed_crom offset 0x700500)
+    Asm isr(0xFFF00500u);
+    // Save r3, r4, r5 in scratch Backup RAM 0xF00C_0100..0xF00C_010C
+    isr.li32(3, 0xF00C0100u);
+    isr.stw(4, 0, 3);
+    isr.stw(5, 4, 3);
+    isr.stw(6, 8, 3);
+    // Check 53C810 ISTAT (0xC000_0014): if DIP (bit 0), read DSTAT (0xC000_000C) and increment scsi_irq_cnt at 0xF00C_0010
+    isr.li32(4, 0xC0000000u);
+    isr.lbz(5, 0x14, 4);
+    isr.andi_(5, 5, 0x01);
+    isr.beq("chk_vbl");
+    isr.lbz(5, 0x0C, 4); // clear-on-read DSTAT -> clears SCSI IRQ
+    isr.lwz(6, 0x10 - 0x100, 3);
+    isr.addi(6, 6, 1);
+    isr.stw(6, 0x10 - 0x100, 3);
+    isr.stw(5, 0x14 - 0x100, 3); // save DSTAT
+    isr.label("chk_vbl");
+    // Check board IRQ pending (0xF010_0018): if bit 1 (0x02), W1C ack and increment vbl_irq_cnt at 0xF00C_0018
+    isr.li32(4, 0xF0100000u);
+    isr.lbz(5, 0x18, 4);
+    isr.andi_(5, 5, 0x02);
+    isr.beq("isr_done");
+    isr.li(5, 0x02);
+    isr.stb(5, 0x18, 4);
+    isr.lwz(6, 0x18 - 0x100, 3);
+    isr.addi(6, 6, 1);
+    isr.stw(6, 0x18 - 0x100, 3);
+    isr.label("isr_done");
+    isr.lwz(4, 0, 3);
+    isr.lwz(5, 4, 3);
+    isr.lwz(6, 8, 3);
+    isr.rfi();
+    isr.resolve();
+    for (size_t i = 0; i < isr.words.size(); i++)
+        SysMem::put_be32(m.fixed_crom, 0x700500u + uint32_t(i * 4), isr.words[i]);
+
+    // 5. Reset trampoline at 0xFFF0_0100 -> jump to main boot program at 0xFFF0_1000
+    //    (keeps 0xFFF0_0500 external interrupt handler completely clear of main code!)
+    Asm tramp(0xFFF00100u);
+    tramp.emit((18u << 26) | ((0xFFF01000u - 0xFFF00100u) & 0x03FFFFFCu));
+    SysMem::put_be32(m.fixed_crom, 0x700100u, tramp.words[0]);
+
+    // 6. Main boot program at 0xFFF0_1000 (fixed_crom offset 0x701000)
+    Asm p(0xFFF01000u);
+    // Clear status area in Backup RAM 0xF00C_0000..0xF00C_003F
+    p.li32(31, 0xF00C0000u);
+    p.li(3, 0);
+    for (int off = 0; off < 0x40; off += 4) p.stw(3, int16_t(off), 31);
+
+    // Step A: MPC105 PCI probe (Dev 0, 13, 14) + BAR1 write + direct 0xF8FFF080 write
+    p.li32(10, 0xF0800CF8u);
+    p.li32(11, 0xF0C00CF8u);
+    // Read Dev 0 reg 0 -> expect 0x57100100 (BE bytes of LE 0x00011057)
+    p.li32(3, 0x00000080u); // bswap32(0x80000000)
+    p.stw(3, 0, 10); p.eieio();
+    p.lwz(4, 0, 11);
+    p.stw(4, 0x20, 31);
+    // Read Dev 13 (Real3D Mercury) reg 0 -> expect bswap32(0x16C311DB) = 0xDB11C316
+    p.li32(3, 0x00680080u); // bswap32(0x80006800)
+    p.stw(3, 0, 10); p.eieio();
+    p.lwz(4, 0, 11);
+    p.stw(4, 0x24, 31);
+    // Read Dev 14 (53C810) reg 0 -> expect bswap32(0x00011000) = 0x00100100
+    p.li32(3, 0x00700080u); // bswap32(0x80007000)
+    p.stw(3, 0, 10); p.eieio();
+    p.lwz(4, 0, 11);
+    p.stw(4, 0x28, 31);
+    // Direct write to MPC105 reg 0x80..0x83 (0xF8FFF080) and read back via PCI CONFIG_DATA
+    p.li32(12, 0xF8FFF080u);
+    p.li32(3, 0x11223344u);
+    p.stw(3, 0, 12); p.eieio();
+    p.li32(3, 0x80000080u); // bswap32(0x80000080)
+    p.stw(3, 0, 10); p.eieio();
+    p.lwz(4, 0, 11);
+    p.stw(4, 0x2C, 31);
+
+    // Step B: JTAG TAP reset -> ShiftDR -> capture 196-bit IDCODEs (grab bits [3..34] = Mars01 0x116C6057)
+    p.li32(13, 0xF0100000u);
+    // Helper lambda to emit one jtag_clk(tms, tdi) returning TDO bit in r5
+    auto emit_jtag_clk = [&](int tms, int tdi) {
+        uint8_t base = 0x80u | (tms ? 0x04u : 0u) | (tdi ? 0x20u : 0u);
+        p.li(6, base);
+        p.stb(6, 0x0C, 13);
+        p.lbz(5, 0x10, 13);
+        p.srwi(5, 5, 5);
+        p.andi_(5, 5, 1);
+        p.li(6, base | 0x40u);
+        p.stb(6, 0x0C, 13);
+        p.li(6, base);
+        p.stb(6, 0x0C, 13);
+    };
+    for (int i = 0; i < 5; i++) emit_jtag_clk(1, 0); // Test-Logic-Reset
+    emit_jtag_clk(0, 0); emit_jtag_clk(1, 0); emit_jtag_clk(0, 0); emit_jtag_clk(0, 0); // Shift-DR
+    for (int i = 0; i < 3; i++) emit_jtag_clk(0, 0); // skip 3D-RAM 3,2,1 bypass bits
+    p.li(7, 0); // accumulate Mars01 IDCODE in r7
+    for (int b = 0; b < 32; b++) {
+        emit_jtag_clk(b == 31 ? 1 : 0, 0);
+        if (b > 0) p.rlwinm(5, 5, b, 31 - b, 31 - b);
+        p.or_(7, 7, 5);
+    }
+    p.stw(7, 0x30, 31);
+    emit_jtag_clk(1, 0); emit_jtag_clk(0, 0); // Update-DR -> RTI
+
+    // Step C: RTC-72421 battery check byte +1 == 0x03
+    p.li32(14, 0xF0140000u);
+    p.lbz(4, 1, 14);
+    p.stw(4, 0x34, 31);
+
+    // Step D: CROM bank switch -> bank 1 (write ~1 & 0xF = 0xFE to 0xF010_0008), read 0xFF00_0000
+    p.li(3, 0xFE);
+    p.stb(3, 0x08, 13);
+    p.eieio();
+    p.li32(15, 0xFF000000u);
+    p.lwz(4, 0, 15);
+    p.stw(4, 0x38, 31);
+
+    // Step E: 315-5649 + 93C46 EEPROM (EWEN -> WRITE addr 3 = 0x5AA5)
+    p.li32(16, 0xF0040000u);
+    auto emit_eep_clk = [&](int cs, int di) {
+        uint8_t base = 0x01u | (cs ? 0x40u : 0u) | (di ? 0x20u : 0u);
+        p.li(6, base); p.stb(6, 0, 16);
+        p.li(6, base | 0x80u); p.stb(6, 0, 16);
+        p.li(6, base); p.stb(6, 0, 16);
+    };
+    auto emit_eep_bits = [&](uint32_t bits, int n) {
+        for (int i = n - 1; i >= 0; i--) emit_eep_clk(1, (bits >> i) & 1);
+    };
+    emit_eep_bits(0x130u, 9); emit_eep_clk(0, 0); // EWEN
+    emit_eep_bits((0x5u << 22) | (3u << 16) | 0x5AA5u, 25); emit_eep_clk(0, 0);
+    emit_eep_clk(0, 0); emit_eep_clk(0, 0);
+
+    // Step F: MIDI USART init + transmit 0x90
+    p.li32(17, 0xF0080000u);
+    p.li(3, 0x4E); p.stb(3, 4, 17); // mode
+    p.li(3, 0x05); p.stb(3, 4, 17); // cmd: TxEN | RxEN
+    p.li(3, 0x90); p.stb(3, 0, 17); // TX byte
+
+    // Step G: Configure Tilegen
+    //   - Layer 0 (above 3D, 4bpp): solid MAGENTA (31,0,31 = 0x7C1F) at tile (x=160..191, y=160..191)
+    //   - Layer 2 (below 3D, 4bpp): solid DARK BLUE (0,0,16 = 0x4000) across entire screen
+    //   - Notice 4bpp name table word at 0xF10F8000 + lidx*0x2000 + row*128 + pair*4
+    //   - Palette 0 = transparent (0x8000); Pal 1 = dark blue (0x4000); Pal 2 = magenta (0x7C1F)
+    p.li32(18, 0xF1000000u); // Tilegen VRAM
+    p.li32(19, 0xF1100000u); // Tilegen Palette
+    p.li32(20, 0xF1180000u); // Tilegen Regs
+    // Pal[0] = 0x8000 (transp), Pal[1] = 0x4000 (dark blue), Pal[2] = 0x7C1F (magenta)
+    p.li32(3, 0x00800000u); p.stw(3, 0, 19); // bswap32(0x00008000)
+    p.li32(3, 0x00400000u); p.stw(3, 4, 19); // bswap32(0x00004000)
+    p.li32(3, 0x1F7C0000u); p.stw(3, 8, 19); // bswap32(0x00007C1F)
+    // Pattern 1 (4bpp tile idx 0, bank 1 -> pidx=1 -> offset pidx*32 = 0x20): all pixel 1 (0x11111111)
+    p.li32(3, 0x11111111u);
+    for (int i = 0; i < 8; i++) p.stw(3, int16_t(0x20 + i * 4), 18);
+    // Pattern 2 (4bpp tile idx 1, bank 0 -> pidx=2 -> offset 0x40): all pixel 2 (0x22222222)
+    p.li32(3, 0x22222222u);
+    for (int i = 0; i < 8; i++) p.stw(3, int16_t(0x40 + i * 4), 18);
+    // Stencil mask: all 1s (0xFFFFFFFF -> select primary layer 0 for Pair A, layer 2 for Pair B)
+    p.li32(21, 0xF10F7000u);
+    p.li32(3, 0xFFFFFFFFu);
+    p.li(4, 384); p.mtctr(4);
+    p.label("mask_loop");
+    p.stw(3, 0, 21); p.addi(21, 21, 4); p.bdnz("mask_loop");
+    // Layer 2 name table (0xF10F8000 + 2*0x2000 = 0xF10FC000): fill all 32*48=1536 pairs with tile 0x8000 (pidx=1)
+    p.li32(21, 0xF10FC000u);
+    p.li32(3, 0x00800080u); // bswap32(0x80008000)
+    p.li(4, 32 * 48); p.mtctr(4);
+    p.label("nt2_loop");
+    p.stw(3, 0, 21); p.addi(21, 21, 4); p.bdnz("nt2_loop");
+    // Layer 0 name table (0xF10F8000): fill rows 20..23 (y=160..191), pairs 10..11 (x=160..191) with tile 0x0001 (pidx=2)
+    p.li32(21, 0xF10F8000u);
+    p.li32(3, 0x01000100u); // bswap32(0x00010001)
+    for (int row = 20; row < 24; row++) {
+        for (int pair = 10; pair < 12; pair++) {
+            p.stw(3, int16_t(row * 128 + pair * 4), 21);
+        }
+    }
+    // Tilegen regs: 0x20 = (is4bit=0x5 << 12) | (above3d=0x1 << 8) = 0x5100 -> LE bswap32 = 0x00510000
+    p.li32(3, 0x00510000u); p.stw(3, 0x20, 20);
+    // Enable Layer 0 (0x60) & Layer 2 (0x68): bit 31 = 1 -> bswap32(0x80000000) = 0x00000080
+    p.li32(3, 0x00000080u);
+    p.stw(3, 0x60, 20);
+    p.stw(3, 0x68, 20);
+    // Ping-pong flip line reg 0x08 = 260 (0x104 -> bswap32 = 0x04010000)
+    p.li32(3, 0x04010000u); p.stw(3, 0x08, 20);
+
+    // Step H: Enable PPC external interrupts (MSR.EE=1) and launch NCR 53C810A SCRIPTS DMA
+    p.mfmsr(3);
+    p.ori(3, 3, 0x8000u); // EE=1
+    p.mtmsr(3);
+    p.sync();
+    p.li32(22, 0xC0000000u);
+    p.li(3, 0x04); p.stb(3, 0x39, 22); // DIEN.SIR = 1
+    p.li(3, 0x00); p.stb(3, 0x2C, 22); // DSP = 0x00003000 (auto-starts on byte 0x2F)
+    p.li(3, 0x30); p.stb(3, 0x2D, 22);
+    p.li(3, 0x00); p.stb(3, 0x2E, 22);
+    p.li(3, 0x00); p.stb(3, 0x2F, 22);
+    // Wait until scsi_irq_cnt (0xF00C_0010) >= 1
+    p.label("wait_scsi");
+    p.lwz(4, 0x10, 31);
+    p.cmpwi(0, 4, 0);
+    p.beq("wait_scsi");
+
+    // Step I: Upload green texture via VROM Texture Port (0x9000_0000)
+    p.li32(23, 0x90000000u);
+    p.li32(3, 0x00100000u); // bswap32(0x00001000)
+    p.stw(3, 0, 23);
+
+    // Step J: Upload yellow texture (0xFFE0) via CPU Texture FIFO (0x9400_0000) at (32, 0)
+    p.li32(24, 0x94000000u);
+    p.li32(3, 0x10100000u); p.stw(3, 0, 24); // bswap32(4112 = 0x1010)
+    uint32_t y_hdr = (1u & 0x3Fu) /*x=32*/ | (0u << 14) | (0u << 17) | (1u << 21) | (1u << 22) | (1u << 23) | (1u << 24);
+    uint32_t y_hdr_be = ((y_hdr & 0xFFu) << 24) | ((y_hdr & 0xFF00u) << 8) | ((y_hdr >> 8) & 0xFF00u) | (y_hdr >> 24);
+    p.li32(3, y_hdr_be); p.stw(3, 0, 24);
+    p.li32(3, 0xE0FFE0FFu); // bswap32(0xFFE0FFE0)
+    p.li(4, 512); p.mtctr(4);
+    p.label("fifo_loop");
+    p.stw(3, 0, 24); p.bdnz("fifo_loop");
+
+    // Step K: Enable VBL IRQ (0xF010_0014 = 0x02), trigger Tilegen DrawFrame + Real3D Flush
+    p.li(3, 0x02); p.stb(3, 0x14, 13);
+    p.li32(3, 0x01000000u); p.stw(3, 0x0C, 20); // Tilegen DrawFrame (0xF118_000C)
+    p.li32(25, 0x88000000u);
+    p.stw(3, 0, 25); // Real3D Flush (0x8800_0000)
+
+    // Wait for VBL IRQ (vbl_irq_cnt @ 0xF00C_0018 >= 1)
+    p.label("wait_vbl");
+    p.lwz(4, 0x18, 31);
+    p.cmpwi(0, 4, 0);
+    p.beq("wait_vbl");
+
+    // Wait for Real3D done (bit 23 of LE status = bit 15 of BE word at 0x8400_0000)
+    p.li32(26, 0x84000000u);
+    p.label("wait_r3d");
+    p.lwz(4, 0, 26);
+    p.andi_(5, 4, 0x8000u);
+    p.beq("wait_r3d");
+    // Read LOS[0] (0x8400_0014)
+    p.lwz(4, 0x14, 26);
+    p.stw(4, 0x3C, 31);
+
+    // Final PASS sentinel!
+    p.li32(3, 0xCAFEBABEu);
+    p.stw(3, 0x00, 31);
+    p.label("halt");
+    p.b("halt");
+    p.resolve();
+
+    for (size_t i = 0; i < p.words.size(); i++)
+        SysMem::put_be32(m.fixed_crom, 0x701000u + uint32_t(i * 4), p.words[i]);
+}
+
+// -----------------------------------------------------------------------------
+// Optional local-only VF3 ZIP loader (uses zlib inflate)
+// -----------------------------------------------------------------------------
+static bool zip_extract_file(const std::string& zip_path, const std::string& member, std::vector<uint8_t>& out) {
+    FILE* f = std::fopen(zip_path.c_str(), "rb");
+    if (!f) return false;
+    std::fseek(f, 0, SEEK_END);
+    long sz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (std::fread(buf.data(), 1, buf.size(), f) != buf.size()) { std::fclose(f); return false; }
+    std::fclose(f);
+
+    auto u16 = [&](size_t o) { return uint16_t(buf[o] | (buf[o + 1] << 8)); };
+    auto u32 = [&](size_t o) { return uint32_t(buf[o] | (buf[o + 1] << 8) | (buf[o + 2] << 16) | (buf[o + 3] << 24)); };
+
+    size_t pos = 0;
+    while (pos + 30 <= buf.size() && u32(pos) == 0x04034b50u) {
+        uint16_t meth = u16(pos + 8);
+        uint32_t csz  = u32(pos + 18);
+        uint32_t usz  = u32(pos + 22);
+        uint16_t nlen = u16(pos + 26);
+        uint16_t elen = u16(pos + 28);
+        std::string name(reinterpret_cast<const char*>(&buf[pos + 30]), nlen);
+        size_t data_off = pos + 30 + nlen + elen;
+        if (name == member) {
+            out.assign(usz, 0);
+            if (meth == 0) {
+                std::memcpy(out.data(), &buf[data_off], std::min(csz, usz));
+                return true;
+            } else if (meth == 8) {
+                z_stream zs{};
+                zs.next_in = const_cast<Bytef*>(&buf[data_off]);
+                zs.avail_in = csz;
+                zs.next_out = out.data();
+                zs.avail_out = usz;
+                if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
+                int rc = inflate(&zs, Z_FINISH);
+                inflateEnd(&zs);
+                return rc == Z_STREAM_END;
+            }
+            return false;
+        }
+        pos = data_off + csz;
+    }
+    return false;
+}
+
+static bool load_vf3_zip(const std::string& path, SysMem& m) {
+    auto load_interleave_be = [&](const char* files[4], std::vector<uint8_t>& dst, uint32_t base_off) {
+        for (int f = 0; f < 4; f++) {
+            std::vector<uint8_t> d;
+            if (!zip_extract_file(path, files[f], d)) {
+                std::fprintf(stderr, "Failed to extract %s from %s\n", files[f], path.c_str());
+                return false;
+            }
+            // stride=8, chunk_size=2, byte_swap=true -> each 16-bit chunk swapped into BE stream
+            for (size_t i = 0; i + 1 < d.size(); i += 2) {
+                uint32_t o = base_off + uint32_t((i / 2) * 8 + f * 2);
+                dst[o + 0] = d[i + 1];
+                dst[o + 1] = d[i + 0];
+            }
+        }
+        return true;
+    };
+    const char* crom_files[4] = {"epr-19230d.20", "epr-19229d.19", "epr-19228d.18", "epr-19227d.17"};
+    if (!load_interleave_be(crom_files, m.fixed_crom, 0x600000u)) return false;
+
+    const char* bank0[4] = {"mpr-19196.4", "mpr-19195.3", "mpr-19194.2", "mpr-19193.1"};
+    const char* bank1[4] = {"mpr-19200.8", "mpr-19199.7", "mpr-19198.6", "mpr-19197.5"};
+    const char* bank2[4] = {"mpr-19204.12", "mpr-19203.11", "mpr-19202.10", "mpr-19201.9"};
+    const char* bank3[4] = {"mpr-19208.16", "mpr-19207.15", "mpr-19206.14", "mpr-19205.13"};
+    if (!load_interleave_be(bank0, m.banked_crom, 0x0000000u)) return false;
+    if (!load_interleave_be(bank1, m.banked_crom, 0x1000000u)) return false;
+    if (!load_interleave_be(bank2, m.banked_crom, 0x2000000u)) return false;
+    if (!load_interleave_be(bank3, m.banked_crom, 0x3000000u)) return false;
+    // Mirror first 6 MiB of banked_crom below fixed CROM, and mirror 64 MiB banked_crom to upper half
+    std::memcpy(&m.fixed_crom[0], &m.banked_crom[0], 0x600000u);
+    std::memcpy(&m.banked_crom[0x4000000u], &m.banked_crom[0], 0x4000000u);
+
+    // Interleave 16 VROM chips (stride=32, chunk_size=2, LE32 words)
+    std::vector<uint8_t> vbytes(32u * 1024 * 1024, 0);
+    for (int f = 0; f < 16; f++) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "mpr-%d.%d", 19211 + f, 26 + f);
+        std::vector<uint8_t> d;
+        if (!zip_extract_file(path, name, d)) {
+            std::fprintf(stderr, "Failed to extract %s\n", name);
+            return false;
+        }
+        for (size_t i = 0; i + 1 < d.size(); i += 2) {
+            size_t o = (i / 2) * 32 + size_t(f) * 2;
+            vbytes[o + 0] = d[i + 0];
+            vbytes[o + 1] = d[i + 1];
+        }
+    }
+    for (size_t i = 0; i < m.vrom.size(); i++) {
+        m.vrom[i] = uint32_t(vbytes[i * 4 + 0]) | (uint32_t(vbytes[i * 4 + 1]) << 8) |
+                    (uint32_t(vbytes[i * 4 + 2]) << 16) | (uint32_t(vbytes[i * 4 + 3]) << 24);
+    }
+    std::printf("Loaded VF3 ROM set from %s (first insn @ 0xFFF00100 = 0x%08X)\n",
+                path.c_str(), SysMem::get_be32(m.fixed_crom, 0x700100u));
+    return true;
+}
+
+static void save_ppm(const std::string& path, const std::vector<uint8_t>& rgb) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return;
+    std::fprintf(f, "P6\n%d %d\n255\n", SCREEN_W, SCREEN_H);
+    std::fwrite(rgb.data(), 1, rgb.size(), f);
+    std::fclose(f);
+    std::printf("Saved PPM frame: %s\n", path.c_str());
+}
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    std::string vf3_zip;
+    std::string ppm_path;
+    uint64_t max_cycles = 16000000ull;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--vf3-zip" && i + 1 < argc) vf3_zip = argv[++i];
+        else if (a == "--cycles" && i + 1 < argc) max_cycles = std::strtoull(argv[++i], nullptr, 0);
+        else if (a == "--ppm" && i + 1 < argc) ppm_path = argv[++i];
+    }
+
+    SysMem m;
+    m.init();
+    bool vf3_mode = !vf3_zip.empty();
+    if (vf3_mode) {
+        if (!load_vf3_zip(vf3_zip, m)) return 2;
+    } else {
+        build_synthetic_boot(m);
+    }
+
+    auto* top = new Vmodel3_sys;
+    top->rst = 1;
+    top->in_sys_b0 = 0xFF; top->in_sys_b1 = 0xFF;
+    top->in_p1 = 0xFF; top->in_p2 = 0xFF; top->in_dsw = 0xFF;
+    top->eep_host_en = 0; top->eep_host_we = 0; top->eep_host_addr = 0; top->eep_host_wdata = 0;
+    top->midi_tx_ready = 1; top->midi_rx_valid = 0; top->midi_rx_data = 0;
+    top->sys_mem_ack = 0; top->r3d_mem_ack = 0; top->tex_ack = 0; top->tc_mem_ack = 0;
+    top->fb_rd_ack = 0; top->fb_wr_ack = 0; top->fb_scan_ack = 0;
+    top->tg_vram_ack = 0; top->tg_pal_ack = 0;
+
+    for (int i = 0; i < 6; i++) { top->clk = 0; top->eval(); top->clk = 1; top->eval(); }
+    top->rst = 0;
+
+    std::vector<uint8_t> midi_rx;
+    uint32_t last_pc = 0;
+    uint32_t max_vid_y = 0;
+    uint32_t frames_post_sentinel = 0;
+    uint64_t retired = 0;
+    uint64_t scsi_busy_cyc = 0;
+    uint64_t irq_low_cyc = 0;
+    uint32_t max_tris_out = 0;
+    uint32_t cur_frame_px = 0;
+    uint32_t last_frame_px = 0;
+    int      last_frame_complete_rows = 0;
+    std::array<uint32_t, SCREEN_H> cur_row_px{};
+    bool sentinel_hit = false;
+    bool r3d_seen = false;
+    uint64_t cyc = 0;
+
+    for (; cyc < max_cycles; cyc++) {
+        // Serve fast 64-bit BE sys_mem
+        top->sys_mem_ack = 0;
+        if (top->sys_mem_req) {
+            uint32_t reg = top->sys_mem_region;
+            uint32_t off = top->sys_mem_addr << 3;
+            std::vector<uint8_t>* buf = (reg == 0) ? &m.main_ram :
+                                        (reg == 1) ? &m.fixed_crom :
+                                        (reg == 2) ? &m.banked_crom : &m.backup_ram;
+            uint32_t mask = uint32_t(buf->size() - 1);
+            if (top->sys_mem_we && (reg == 0 || reg == 3)) {
+                uint8_t be = uint8_t(top->sys_mem_be);
+                uint64_t w = uint64_t(top->sys_mem_wdata);
+                for (int b = 0; b < 8; b++) {
+                    if ((be >> (7 - b)) & 1) (*buf)[(off + b) & mask] = uint8_t(w >> (56 - b * 8));
+                }
+            } else {
+                uint64_t r = 0;
+                for (int b = 0; b < 8; b++) r = (r << 8) | (*buf)[(off + b) & mask];
+                top->sys_mem_rdata = r;
+            }
+            top->sys_mem_ack = 1;
+        }
+
+        // Serve 32-bit LE r3d_mem (0=cull_lo, 1=cull_hi, 2=poly_ram, 3=vrom, 4=tex_fifo)
+        top->r3d_mem_ack = 0;
+        if (top->r3d_mem_req) {
+            uint32_t reg = top->r3d_mem_region;
+            uint32_t a = top->r3d_mem_addr;
+            std::vector<uint32_t>* buf = (reg == 0) ? &m.cull_lo :
+                                         (reg == 1) ? &m.cull_hi :
+                                         (reg == 2) ? &m.poly_ram :
+                                         (reg == 3) ? &m.vrom : &m.tex_fifo;
+            uint32_t idx = a & uint32_t(buf->size() - 1);
+            if (top->r3d_mem_we && reg != 3) {
+                (*buf)[idx] = SysMem::apply_be32((*buf)[idx], top->r3d_mem_wdata, uint8_t(top->r3d_mem_be));
+            } else {
+                top->r3d_mem_rdata = (*buf)[idx];
+            }
+            top->r3d_mem_ack = 1;
+        }
+
+        // Serve 16-bit tex_ram write port
+        top->tex_ack = 0;
+        if (top->tex_req) {
+            uint32_t idx = top->tex_addr & uint32_t(m.tex_ram.size() - 1);
+            uint16_t cur = m.tex_ram[idx];
+            uint16_t nv = top->tex_wdata;
+            if (top->tex_be & 1) cur = (cur & 0xFF00u) | (nv & 0x00FFu);
+            if (top->tex_be & 2) cur = (cur & 0x00FFu) | (nv & 0xFF00u);
+            m.tex_ram[idx] = cur;
+            top->tex_ack = 1;
+        }
+
+        // Serve 128-bit texture cache refill
+        top->tc_mem_ack = 0;
+        if (top->tc_mem_req) {
+            uint32_t base = top->tc_mem_addr * 8u;
+            for (int i = 0; i < 4; i++) {
+                top->tc_mem_rdata[i] = uint32_t(m.tex_ram[base + i * 2]) | (uint32_t(m.tex_ram[base + i * 2 + 1]) << 16);
+            }
+            top->tc_mem_ack = 1;
+        }
+
+        // Serve framebuffer R/W + scanout
+        top->fb_rd_ack = 0;
+        if (top->fb_rd_req && top->fb_rd_addr < uint32_t(SCREEN_W * SCREEN_H)) {
+            uint32_t a = top->fb_rd_addr;
+            top->fb_rd_rgba = m.fb_rgba[a]; top->fb_rd_mark = m.fb_mark[a];
+            top->fb_rd_depth = m.fb_depth[a]; top->fb_rd_stencil = m.fb_stencil[a];
+            top->fb_rd_ack = 1;
+        }
+        top->fb_wr_ack = 0;
+        if (top->fb_wr_req && top->fb_wr_addr < uint32_t(SCREEN_W * SCREEN_H)) {
+            uint32_t a = top->fb_wr_addr;
+            if (top->fb_wr_rgba_we) { m.fb_rgba[a] = top->fb_wr_rgba; m.fb_mark[a] = top->fb_wr_mark; }
+            if (top->fb_wr_ds_we)   { m.fb_depth[a] = top->fb_wr_depth; m.fb_stencil[a] = uint8_t(top->fb_wr_stencil); }
+            if (top->fb_wr_res_we)  { m.fb_res[a] = top->fb_wr_res_rgba; }
+            top->fb_wr_ack = 1;
+        }
+        top->fb_scan_ack = 0;
+        if (top->fb_scan_req && top->fb_scan_addr < uint32_t(SCREEN_W * SCREEN_H)) {
+            top->fb_scan_rgba = m.fb_res[top->fb_scan_addr];
+            top->fb_scan_ack = 1;
+        }
+
+        // Serve Tilegen VRAM & Palette
+        top->tg_vram_ack = 0;
+        if (top->tg_vram_req) {
+            uint32_t idx = top->tg_vram_addr & uint32_t(m.tg_vram.size() - 1);
+            if (top->tg_vram_we) m.tg_vram[idx] = SysMem::apply_be32(m.tg_vram[idx], top->tg_vram_wdata, uint8_t(top->tg_vram_be));
+            else top->tg_vram_rdata = m.tg_vram[idx];
+            top->tg_vram_ack = 1;
+        }
+        top->tg_pal_ack = 0;
+        if (top->tg_pal_req) {
+            uint32_t idx = top->tg_pal_addr & uint32_t(m.tg_pal.size() - 1);
+            if (top->tg_pal_we) m.tg_pal[idx] = SysMem::apply_be32(m.tg_pal[idx], top->tg_pal_wdata, uint8_t(top->tg_pal_be));
+            else top->tg_pal_rdata = m.tg_pal[idx];
+            top->tg_pal_ack = 1;
+        }
+
+        top->clk = 0; top->eval();
+        top->clk = 1; top->eval();
+
+        if (top->midi_tx_valid && top->midi_tx_ready) midi_rx.push_back(uint8_t(top->midi_tx_data));
+        if (top->dbg_retire) { retired++; last_pc = top->dbg_pc; }
+        if (top->dbg_r3d_busy) r3d_seen = true;
+        if (top->dbg_tris_out > max_tris_out) max_tris_out = top->dbg_tris_out;
+        if (top->dbg_scsi_busy) scsi_busy_cyc++;
+        if (!top->dbg_ppc_int_n) irq_low_cyc++;
+
+        if (top->vid_de && top->vid_x < SCREEN_W && top->vid_y < SCREEN_H) {
+            if (top->vid_y > max_vid_y) max_vid_y = top->vid_y;
+            cur_frame_px++;
+            cur_row_px[top->vid_y]++;
+            size_t p = (size_t(top->vid_y) * SCREEN_W + top->vid_x) * 3;
+            m.vid_frame[p + 0] = uint8_t((top->vid_rgb >> 16) & 0xFF);
+            m.vid_frame[p + 1] = uint8_t((top->vid_rgb >> 8)  & 0xFF);
+            m.vid_frame[p + 2] = uint8_t(top->vid_rgb & 0xFF);
+        }
+        if (top->vid_frame_done) {
+            m.frames_captured++;
+            last_frame_px = cur_frame_px;
+            int complete_rows = 0;
+            for (int y = 0; y < SCREEN_H; y++) {
+                if (cur_row_px[y] == uint32_t(SCREEN_W)) complete_rows++;
+            }
+            last_frame_complete_rows = complete_rows;
+            cur_frame_px = 0;
+            cur_row_px.fill(0);
+            if (vf3_mode) std::printf("  [cyc %llu] VF3 frame %u captured (tris=%u px=%u pc=0x%08X)\n",
+                                      (unsigned long long)cyc, m.frames_captured, top->dbg_tris_out, top->dbg_px_shaded, last_pc);
+        }
+        if (top->checkstop) {
+            std::printf("CHECKSTOP at cyc=%llu pc=0x%08X inst=0x%08X\n",
+                        (unsigned long long)cyc, last_pc, top->dbg_inst);
+            break;
+        }
+        if (vf3_mode && (cyc > 0) && (cyc % 1000000ull == 0)) {
+            std::printf("  [cyc %lluM] retired=%llu pc=0x%08X tris=%u px=%u midi=%zu int_n=%u\n",
+                        (unsigned long long)(cyc / 1000000ull), (unsigned long long)retired,
+                        last_pc, top->dbg_tris_out, top->dbg_px_shaded, midi_rx.size(), top->dbg_ppc_int_n);
+        }
+        if (!vf3_mode) {
+            if (SysMem::get_be32(m.backup_ram, 0x00) == 0xCAFEBABEu) sentinel_hit = true;
+            if (sentinel_hit && top->vid_frame_done) frames_post_sentinel++;
+            if (frames_post_sentinel >= 1) break;
+        }
+    }
+
+    if (!ppm_path.empty() && m.frames_captured > 0) save_ppm(ppm_path, m.vid_frame);
+
+    if (vf3_mode) {
+        std::printf("VF3 smoke done: cyc=%llu retired=%llu last_pc=0x%08X checkstop=%u frames=%u tris=%u px=%u midi=%zu\n",
+                    (unsigned long long)cyc, (unsigned long long)retired, last_pc,
+                    top->checkstop, m.frames_captured, top->dbg_tris_out, top->dbg_px_shaded, midi_rx.size());
+        delete top;
+        return top->checkstop ? 1 : 0;
+    }
+
+    // Read back EEPROM addr 3 via host port
+    top->eep_host_en = 1; top->eep_host_we = 0; top->eep_host_addr = 3;
+    top->clk = 0; top->eval(); top->clk = 1; top->eval();
+    uint16_t eep3 = top->eep_host_rdata;
+    top->eep_host_en = 0;
+
+    int fails = 0;
+    auto chk = [&](const char* name, bool ok, uint32_t got = 0) {
+        std::printf("  %-28s %s (got=0x%08X)\n", name, ok ? "PASS" : "FAIL", got);
+        if (!ok) fails++;
+    };
+
+    uint32_t pci0  = SysMem::get_be32(m.backup_ram, 0x20);
+    uint32_t pci13 = SysMem::get_be32(m.backup_ram, 0x24);
+    uint32_t pci14 = SysMem::get_be32(m.backup_ram, 0x28);
+    uint32_t pcid  = SysMem::get_be32(m.backup_ram, 0x2C);
+    uint32_t jtag  = SysMem::get_be32(m.backup_ram, 0x30);
+    uint32_t rtc   = SysMem::get_be32(m.backup_ram, 0x34);
+    uint32_t bank1 = SysMem::get_be32(m.backup_ram, 0x38);
+    uint32_t los0  = SysMem::get_be32(m.backup_ram, 0x3C);
+    uint32_t sirq  = SysMem::get_be32(m.backup_ram, 0x10);
+    uint32_t dstat = SysMem::get_be32(m.backup_ram, 0x14);
+    uint32_t virq  = SysMem::get_be32(m.backup_ram, 0x18);
+
+    chk("boot_sentinel_cafebabe", sentinel_hit && !top->checkstop, SysMem::get_be32(m.backup_ram, 0x00));
+    chk("mpc105_dev0_id", pci0 == 0x57100100u, pci0);
+    chk("mpc105_dev13_mercury", pci13 == 0xDB11C316u, pci13);
+    chk("mpc105_dev14_53c810", pci14 == 0x00100100u, pci14);
+    chk("mpc105_direct_write", pcid == 0x11223344u, pcid);
+    chk("jtag_mars01_idcode", jtag == 0x116C6057u, jtag);
+    chk("rtc_72421_battery_ok", rtc == 0x03u, rtc);
+    chk("crom_bank1_switch", bank1 == 0xBA01C0DEu, bank1);
+    chk("io_5649_eeprom_93c46", eep3 == 0x5AA5u, eep3);
+    chk("midi_usart_tx_0x90", !midi_rx.empty() && midi_rx[0] == 0x90u, midi_rx.empty() ? 0 : midi_rx[0]);
+    chk("scsi_dma_irq_serviced", sirq >= 1 && dstat == 0x84u, (sirq << 8) | dstat);
+    chk("vbl_irq_serviced", virq >= 1, virq);
+    chk("tex_vrom_port_green", m.tex_ram[0] == 0x83E0u, m.tex_ram[0]);
+    chk("tex_cpu_fifo_yellow", m.tex_ram[32] == 0xFFE0u, m.tex_ram[32]);
+    chk("r3d_render_stats", max_tris_out >= 1 && top->dbg_px_shaded > 1000 && r3d_seen, top->dbg_px_shaded);
+    uint32_t los0_le = ((los0 & 0xFFu) << 24) | ((los0 & 0xFF00u) << 8) | ((los0 >> 8) & 0xFF00u) | (los0 >> 24);
+    float los0_f = 0.0f;
+    std::memcpy(&los0_f, &los0_le, 4);
+    chk("r3d_los0_hit", los0_f > 0.20f && los0_f < 0.30f, los0_le);
+
+    // Sample composited frame:
+    //   - (176, 176): Layer 0 above-3D MAGENTA tile (0xFF, 0x00, 0xFF -> expanded 0xFF00FF or 0xF800F8)
+    //   - (248, 192): Unoccluded 3D bright RED triangle (240, 16, 16)
+    //   - (10,  10):  Layer 2 below-3D DARK BLUE tile (0, 0, 132)
+    auto px_at = [&](int x, int y) {
+        size_t o = (size_t(y) * SCREEN_W + x) * 3;
+        return (uint32_t(m.vid_frame[o + 0]) << 16) | (uint32_t(m.vid_frame[o + 1]) << 8) | m.vid_frame[o + 2];
+    };
+    uint32_t p_fg = px_at(176, 176);
+    uint32_t p_3d = px_at(248, 192);
+    uint32_t p_bg = px_at(10, 10);
+    bool fg_ok = ((p_fg >> 16) & 0xFF) >= 240 && ((p_fg >> 8) & 0xFF) == 0 && (p_fg & 0xFF) >= 240;
+    bool r3_ok = ((p_3d >> 16) & 0xFF) >= 220 && ((p_3d >> 8) & 0xFF) <= 30 && (p_3d & 0xFF) <= 30;
+    bool bg_ok = ((p_bg >> 16) & 0xFF) == 0 && ((p_bg >> 8) & 0xFF) == 0 && (p_bg & 0xFF) >= 120;
+    chk("comp_2d_fg_above_3d", fg_ok, p_fg);
+    chk("comp_3d_red_triangle", r3_ok, p_3d);
+    chk("comp_2d_bg_below_3d", bg_ok, p_bg);
+    chk("vid_frame_384x496_complete",
+        m.frames_captured >= 1 && last_frame_px == uint32_t(SCREEN_W * SCREEN_H) &&
+        last_frame_complete_rows == SCREEN_H, last_frame_px);
+
+    delete top;
+    std::printf("%s: model3_sys (cyc=%llu, retired=%llu, last_pc=0x%08X, scsi_busy=%llu, irq_low=%llu, max_y=%u, frames=%u, %d failures)\n",
+                fails ? "FAIL" : "PASS", (unsigned long long)cyc, (unsigned long long)retired,
+                last_pc, (unsigned long long)scsi_busy_cyc, (unsigned long long)irq_low_cyc,
+                max_vid_y, m.frames_captured, fails);
+    return fails ? 1 : 0;
+}
