@@ -2,8 +2,8 @@
 // 16 KiB, 4-way set-associative VIPT instruction cache for PowerPC 603e.
 //   - 128 sets x 4 ways x 32-byte lines (8 x 32-bit words per line)
 //   - Index from effective address [11:5]; physical tag [31:12]
-//   - 3-bit binary-tree PLRU replacement in M20K (ppc603e_sdpram)
-//   - Valid bits in FFs for single-cycle flash invalidation (HID0[ICFI])
+//   - {valid[3:0], plru[2:0]} metadata packed in one 128x7 M20K (ppc603e_sdpram)
+//     cleared by a 128-cycle background loop on reset or HID0[ICFI]
 //   - Supports HID0[ICE], HID0[ILOCK], WIMG I-bit, CI_* window, and icbi.
 //   - Combinational bypass in ST_IDLE when ICE=0 or I=1 (zero extra cycles).
 
@@ -63,19 +63,18 @@ module ppc603e_icache (
     logic [31:0] resp_data;
     logic        op_aborted;
 
-    logic [3:0]  valid [0:127];
+    // 128-cycle background clear state for reset and HID0[ICFI]
+    logic        inv_active;
+    logic [6:0]  inv_idx;
 
-    // Tag, data, and PLRU block RAMs
-    logic [6:0]  tag_raddr, plru_raddr;
+    // Tag, data, and metadata ({valid[3:0], plru[2:0]}) block RAMs
+    logic [6:0]  tag_raddr, meta_raddr, meta_waddr;
     logic [9:0]  data_raddr;
-    logic        ram_re;
+    logic        ram_re, meta_re, meta_we;
     logic [19:0] tag_q  [0:3];
     logic [31:0] data_q [0:3];
-    logic [2:0]  plru_q;
-
+    logic [6:0]  meta_q, meta_wdata;
     logic [3:0]  tag_we, data_we;
-    logic        plru_we;
-    logic [2:0]  plru_wdata;
 
     genvar w;
     generate
@@ -102,15 +101,20 @@ module ppc603e_icache (
         end
     endgenerate
 
-    ppc603e_sdpram #(.WIDTH(3), .DEPTH(128)) u_plru (
+    ppc603e_sdpram #(.WIDTH(7), .DEPTH(128)) u_meta (
         .clk   (clk),
-        .we    (plru_we),
-        .waddr (req_set),
-        .wdata (plru_wdata),
-        .re    (ram_re),
-        .raddr (plru_raddr),
-        .rdata (plru_q)
+        .we    (meta_we),
+        .waddr (meta_waddr),
+        .wdata (meta_wdata),
+        .re    (meta_re),
+        .raddr (meta_raddr),
+        .rdata (meta_q)
     );
+
+    logic [3:0] valid_q;
+    logic [2:0] plru_q;
+    assign valid_q = meta_q[6:3];
+    assign plru_q  = meta_q[2:0];
 
     // 3-bit PLRU helpers (MPC603EUM Fig. 3-5)
     function automatic logic [1:0] pick_victim(input logic [3:0] v, input logic [2:0] p);
@@ -145,23 +149,33 @@ module ppc603e_icache (
     logic [1:0] hit_way;
     always_comb begin
         for (int i = 0; i < 4; i++)
-            hit_vec[i] = valid[req_set][i] && (tag_q[i] == req_ptag);
+            hit_vec[i] = valid_q[i] && (tag_q[i] == req_ptag);
         any_hit = |hit_vec;
         hit_way = hit_vec[0] ? 2'd0 :
                   hit_vec[1] ? 2'd1 :
                   hit_vec[2] ? 2'd2 : 2'd3;
     end
 
+    logic [3:0] valid_fill_next, valid_icbi_next;
+    always_comb begin
+        valid_fill_next           = valid_q;
+        valid_fill_next[fill_way] = 1'b1;
+        valid_icbi_next           = valid_q;
+        valid_icbi_next[hit_way]  = 1'b0;
+    end
+
     // Combinational RAM/bus control
     always_comb begin
         ram_re     = 1'b0;
+        meta_re    = 1'b0;
         tag_raddr  = cpu_vaddr[11:5];
         data_raddr = cpu_vaddr[11:2];
-        plru_raddr = cpu_vaddr[11:5];
+        meta_raddr = cpu_vaddr[11:5];
         tag_we     = 4'd0;
         data_we    = 4'd0;
-        plru_we    = 1'b0;
-        plru_wdata = 3'd0;
+        meta_we    = 1'b0;
+        meta_waddr = req_set;
+        meta_wdata = meta_q;
 
         mem_req    = 1'b0;
         mem_addr   = cpu_paddr;
@@ -170,34 +184,42 @@ module ppc603e_icache (
         icbi_ack   = (state == ST_ICBI_DONE);
 
         if (state == ST_IDLE) begin
-            if (icbi_req) begin
-                ram_re    = 1'b1;
-                tag_raddr = icbi_vidx;
-            end else if (!bypass_now && cpu_req) begin
+            if (inv_active) begin
+                meta_we    = 1'b1;
+                meta_waddr = inv_idx;
+                meta_wdata = 7'd0;
+            end else if (!flash_inv && icbi_req) begin
                 ram_re     = 1'b1;
+                meta_re    = 1'b1;
+                tag_raddr  = icbi_vidx;
+                meta_raddr = icbi_vidx;
+            end else if (!flash_inv && !bypass_now && cpu_req) begin
+                ram_re     = 1'b1;
+                meta_re    = 1'b1;
                 tag_raddr  = cpu_vaddr[11:5];
                 data_raddr = cpu_vaddr[11:2];
-                plru_raddr = cpu_vaddr[11:5];
-            end else if (bypass_now) begin
+                meta_raddr = cpu_vaddr[11:5];
+            end
+            if (bypass_now) begin
                 mem_req   = cpu_req;
                 mem_addr  = cpu_paddr;
                 cpu_ack   = mem_ack;
                 cpu_rdata = mem_rdata;
             end
         end else if (state == ST_TAG) begin
-            if (any_hit && !op_aborted) begin
-                plru_we    = 1'b1;
-                plru_wdata = next_plru(plru_q, hit_way);
+            if (any_hit && !op_aborted && !flash_inv) begin
+                meta_we    = 1'b1;
+                meta_wdata = {valid_q, next_plru(plru_q, hit_way)};
             end
         end else if (state == ST_FILL) begin
             mem_req  = 1'b1;
             mem_addr = {req_ptag, req_set, fill_beat};
-            if (mem_ack && !op_aborted) begin
+            if (mem_ack && !op_aborted && !flash_inv) begin
                 data_we[fill_way] = 1'b1;
                 if (fill_beat == 3'd7) begin
                     tag_we[fill_way] = 1'b1;
-                    plru_we          = 1'b1;
-                    plru_wdata       = next_plru(plru_q, fill_way);
+                    meta_we          = 1'b1;
+                    meta_wdata       = {valid_fill_next, next_plru(plru_q, fill_way)};
                 end
             end
         end else if (state == ST_BYPASS) begin
@@ -206,6 +228,11 @@ module ppc603e_icache (
         end else if (state == ST_RESP) begin
             cpu_ack   = 1'b1;
             cpu_rdata = resp_data;
+        end else if (state == ST_ICBI_TAG) begin
+            if (any_hit && !op_aborted && !flash_inv) begin
+                meta_we    = 1'b1;
+                meta_wdata = {valid_icbi_next, plru_q};
+            end
         end
     end
 
@@ -219,17 +246,17 @@ module ppc603e_icache (
             fill_beat  <= 3'd0;
             resp_data  <= 32'd0;
             op_aborted <= 1'b0;
+            inv_active <= 1'b1;
+            inv_idx    <= 7'd0;
             stat_hit   <= 1'b0;
             stat_miss  <= 1'b0;
-            for (int s = 0; s < 128; s++)
-                valid[s] <= 4'd0;
         end else begin
             stat_hit  <= 1'b0;
             stat_miss <= 1'b0;
 
             if (flash_inv) begin
-                for (int s = 0; s < 128; s++)
-                    valid[s] <= 4'd0;
+                inv_active <= 1'b1;
+                inv_idx    <= 7'd0;
                 if (state != ST_IDLE && state != ST_RESP)
                     op_aborted <= 1'b1;
             end
@@ -237,11 +264,16 @@ module ppc603e_icache (
             unique case (state)
                 ST_IDLE: begin
                     op_aborted <= 1'b0;
-                    if (icbi_req) begin
+                    if (inv_active && !flash_inv) begin
+                        if (inv_idx == 7'd127)
+                            inv_active <= 1'b0;
+                        else
+                            inv_idx <= inv_idx + 7'd1;
+                    end else if (!flash_inv && icbi_req) begin
                         req_set  <= icbi_vidx;
                         req_ptag <= icbi_ptag;
                         state    <= ST_ICBI_TAG;
-                    end else if (!bypass_now && cpu_req) begin
+                    end else if (!flash_inv && !bypass_now && cpu_req) begin
                         req_set  <= cpu_vaddr[11:5];
                         req_word <= cpu_vaddr[4:2];
                         req_ptag <= cpu_paddr[31:12];
@@ -259,7 +291,7 @@ module ppc603e_icache (
                         if (ilock || op_aborted || flash_inv) begin
                             state <= ST_BYPASS;
                         end else begin
-                            fill_way  <= pick_victim(valid[req_set], plru_q);
+                            fill_way  <= pick_victim(valid_q, plru_q);
                             fill_beat <= 3'd0;
                             state     <= ST_FILL;
                         end
@@ -270,13 +302,10 @@ module ppc603e_icache (
                     if (mem_ack) begin
                         if (fill_beat == req_word)
                             resp_data <= mem_rdata;
-                        if (fill_beat == 3'd7) begin
-                            if (!op_aborted && !flash_inv)
-                                valid[req_set][fill_way] <= 1'b1;
+                        if (fill_beat == 3'd7)
                             state <= ST_RESP;
-                        end else begin
+                        else
                             fill_beat <= fill_beat + 3'd1;
-                        end
                     end
                 end
 
@@ -292,8 +321,6 @@ module ppc603e_icache (
                 end
 
                 ST_ICBI_TAG: begin
-                    if (any_hit)
-                        valid[req_set][hit_way] <= 1'b0;
                     state <= ST_ICBI_DONE;
                 end
 

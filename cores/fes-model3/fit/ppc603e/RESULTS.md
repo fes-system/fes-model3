@@ -14,6 +14,7 @@ Gates: `u_cpu` ≤ **9,000 ALMs**; all published corners pass at **66.67 MHz** (
 | Phase 2+3a (FPU opt, TGPR) | `f0fb76f` | 100.0 | **9,364.5** | 11,428 | 6 | 3 | 9,562.2 | +0.712 | +0.003 | +4.468 | 107.67 | **PASS timing / FAIL area gate** |
 | Phase 3 (MMU + GPR BRAM) | `1523313` | 100.0 | **8,801.9** | 9,945 | 17 | 3 | 9,006.6 | +0.232 | +0.000 | +4.467 | 102.38 | **PASS timing / FAIL area gate** |
 | Phase 3 (MMU + FPU/LSU/pipe opt) | `bc4073f` | 100.0 | **7,967.4** | 6,986 | 17 | 3 | 8,169.8 | +1.157 | +0.005 | +4.468 | 113.08 | **PASS** |
+| Phase 4 (caches, FF valid/dirty) | `ef0e8ab` | 100.0 | **12,555.8** | 9,129 | 43 | 3 | 12,771.2 | +0.745 | +0.000 | +4.467 | 108.05 | **PASS timing / FAIL area gate** |
 
 ## Phase 2 (FPU, unoptimised) per-entity breakdown
 
@@ -65,6 +66,16 @@ codes cut **834.5 ALMs** and **2,959 registers** while raising Fmax to **113.08 
 - `u_lsu`: **1,369.8 ALMs** (1,336.0 self, 2,205 ALUTs, 652 regs; `u_dbat` 33.9).
 - `u_spr`: **728.4 ALMs** (675 ALUTs, 2,140 regs).
 - `u_rot` 405.1, `u_alu` 272.3, `u_muldiv` 204.5, `u_decode` 177.9, `u_itlb` 135.9 (4 M20K), `u_dtlb` 104.1 (4 M20K), `u_ibat` 65.5, `u_rf` 38.0 (3 M20K), `u_fpr` 0.0 (6 M20K), `u_except` 4.2 ALMs.
+
+## Phase 4 (caches, FF valid/dirty) diagnostic note
+
+All 26 cache tag/data/PLRU RAMs inferred cleanly into M20K (`0.0 ALMs` each) and
+100 MHz timing closed (`108.05 MHz`, `+0.745 ns` setup, `43` M20K, `3` DSP), but the
+128×4 FF `valid`/`dirty` arrays caused Quartus Pro to duplicate write-enable decoders:
+`u_dcache` hit **3,650.4 ALMs** (7,124 synth ALUTs, 1,610 regs) and `u_icache` hit
+**793.6 ALMs** (1,120 synth ALUTs, 741 regs). Moving `{valid, dirty, plru}` into a
+single M20K `u_meta` RAM per cache with a 128-cycle background clear loop removes those
+decoders completely.
 
 ## Baseline vs Yosys estimate
 

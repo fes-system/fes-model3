@@ -2,8 +2,8 @@
 // 16 KiB, 4-way set-associative VIPT data cache for PowerPC 603e.
 //   - 128 sets x 4 ways x 32-byte lines (4 x 64-bit beats per line)
 //   - Index from effective address [11:5]; physical tag [31:12]
-//   - 3-bit binary-tree PLRU replacement in M20K (ppc603e_sdpram)
-//   - Valid and dirty bits in FFs for single-cycle flash invalidation (HID0[DCFI])
+//   - {valid[3:0], dirty[3:0], plru[2:0]} metadata packed in one 128x11 M20K
+//     (ppc603e_sdpram), cleared by a 128-cycle background loop on reset/DCFI
 //   - Write-back / write-allocate (W=0, I=0), write-through (W=1, no WA),
 //     uncached bypass (I=1 or CI_* window or DLOCK miss).
 //   - Supports dcbf (1), dcbst (2), dcbi (3), dcbz (4).
@@ -53,15 +53,15 @@ module ppc603e_dcache (
     localparam logic [2:0] CMO_DCBI  = 3'd3;
     localparam logic [2:0] CMO_DCBZ  = 3'd4;
 
-    typedef enum logic [3:0] {
-        ST_IDLE      = 4'd0,
-        ST_TAG       = 4'd1,
-        ST_WB_RD     = 4'd2,
-        ST_WB_WR     = 4'd3,
-        ST_FILL      = 4'd4,
-        ST_DCBZ_FILL = 4'd5,
-        ST_BYPASS    = 4'd6,
-        ST_RESP      = 4'd7
+    typedef enum logic [2:0] {
+        ST_IDLE      = 3'd0,
+        ST_TAG       = 3'd1,
+        ST_WB_RD     = 3'd2,
+        ST_WB_WR     = 3'd3,
+        ST_FILL      = 3'd4,
+        ST_DCBZ_FILL = 3'd5,
+        ST_BYPASS    = 3'd6,
+        ST_RESP      = 3'd7
     } state_t;
 
     state_t      state, wb_after;
@@ -79,22 +79,21 @@ module ppc603e_dcache (
     logic [63:0] resp_data;
     logic        op_aborted;
 
-    logic [3:0]  valid [0:127];
-    logic [3:0]  dirty [0:127];
+    // 128-cycle background clear state for reset and HID0[DCFI]
+    logic        inv_active;
+    logic [6:0]  inv_idx;
 
-    // Tag, data, and PLRU block RAMs
-    logic [6:0]  tag_raddr, plru_raddr;
+    // Tag, data, and metadata ({valid[3:0], dirty[3:0], plru[2:0]}) block RAMs
+    logic [6:0]  tag_raddr, meta_raddr, meta_waddr;
     logic [8:0]  data_raddr;
-    logic        ram_re;
+    logic        ram_re, meta_re, meta_we;
     logic [19:0] tag_q  [0:3];
     logic [63:0] data_q [0:3];
-    logic [2:0]  plru_q;
+    logic [10:0] meta_q, meta_wdata;
 
     logic [3:0]  tag_we, data_we;
     logic [8:0]  data_waddr;
     logic [63:0] data_wdata;
-    logic        plru_we;
-    logic [2:0]  plru_wdata;
 
     genvar w;
     generate
@@ -121,15 +120,21 @@ module ppc603e_dcache (
         end
     endgenerate
 
-    ppc603e_sdpram #(.WIDTH(3), .DEPTH(128)) u_plru (
+    ppc603e_sdpram #(.WIDTH(11), .DEPTH(128)) u_meta (
         .clk   (clk),
-        .we    (plru_we),
-        .waddr (req_set),
-        .wdata (plru_wdata),
-        .re    (ram_re),
-        .raddr (plru_raddr),
-        .rdata (plru_q)
+        .we    (meta_we),
+        .waddr (meta_waddr),
+        .wdata (meta_wdata),
+        .re    (meta_re),
+        .raddr (meta_raddr),
+        .rdata (meta_q)
     );
+
+    logic [3:0] valid_q, dirty_q;
+    logic [2:0] plru_q;
+    assign valid_q = meta_q[10:7];
+    assign dirty_q = meta_q[6:3];
+    assign plru_q  = meta_q[2:0];
 
     // Helpers
     function automatic logic [1:0] pick_victim(input logic [3:0] v, input logic [2:0] p);
@@ -173,26 +178,47 @@ module ppc603e_dcache (
     logic [1:0] hit_way, victim_way;
     always_comb begin
         for (int i = 0; i < 4; i++)
-            hit_vec[i] = valid[req_set][i] && (tag_q[i] == req_ptag);
+            hit_vec[i] = valid_q[i] && (tag_q[i] == req_ptag);
         any_hit    = |hit_vec;
         hit_way    = hit_vec[0] ? 2'd0 :
                      hit_vec[1] ? 2'd1 :
                      hit_vec[2] ? 2'd2 : 2'd3;
-        victim_way = pick_victim(valid[req_set], plru_q);
+        victim_way = pick_victim(valid_q, plru_q);
+    end
+
+    // Precomputed updated metadata vectors
+    logic [3:0] v_inv_hit, d_inv_hit, d_set_hit, v_wb_next, d_wb_next, v_fill_next, d_fill_next;
+    always_comb begin
+        v_inv_hit            = valid_q;
+        v_inv_hit[hit_way]   = 1'b0;
+        d_inv_hit            = dirty_q;
+        d_inv_hit[hit_way]   = 1'b0;
+        d_set_hit            = dirty_q;
+        d_set_hit[hit_way]   = 1'b1;
+        v_wb_next            = valid_q;
+        if (wb_inv) v_wb_next[wb_way] = 1'b0;
+        d_wb_next            = dirty_q;
+        d_wb_next[wb_way]    = 1'b0;
+        v_fill_next          = valid_q;
+        v_fill_next[fill_way] = 1'b1;
+        d_fill_next          = dirty_q;
+        d_fill_next[fill_way] = (state == ST_DCBZ_FILL) ? 1'b1 : req_we;
     end
 
     // Combinational RAM / external bus control
     always_comb begin
         ram_re     = 1'b0;
+        meta_re    = 1'b0;
         tag_raddr  = cpu_vaddr[11:5];
         data_raddr = cpu_vaddr[11:3];
-        plru_raddr = cpu_vaddr[11:5];
+        meta_raddr = cpu_vaddr[11:5];
         tag_we     = 4'd0;
         data_we    = 4'd0;
         data_waddr = {req_set, fill_beat};
         data_wdata = mem_rdata;
-        plru_we    = 1'b0;
-        plru_wdata = 3'd0;
+        meta_we    = 1'b0;
+        meta_waddr = req_set;
+        meta_wdata = meta_q;
 
         mem_req    = 1'b0;
         mem_we     = 1'b0;
@@ -202,28 +228,40 @@ module ppc603e_dcache (
 
         unique case (state)
             ST_IDLE: begin
-                if (bypass_now) begin
-                    mem_req   = cpu_req;
-                    mem_we    = cpu_we;
-                    mem_addr  = cpu_paddr;
-                    mem_be    = cpu_be;
-                    cpu_ack   = mem_ack;
-                end else if (cpu_req) begin
+                if (inv_active) begin
+                    meta_we    = 1'b1;
+                    meta_waddr = inv_idx;
+                    meta_wdata = 11'd0;
+                end else if (!flash_inv && !bypass_now && cpu_req) begin
                     ram_re     = 1'b1;
+                    meta_re    = 1'b1;
                     tag_raddr  = cpu_vaddr[11:5];
                     data_raddr = cpu_vaddr[11:3];
-                    plru_raddr = cpu_vaddr[11:5];
+                    meta_raddr = cpu_vaddr[11:5];
+                end
+                if (bypass_now) begin
+                    mem_req  = cpu_req;
+                    mem_we   = cpu_we;
+                    mem_addr = cpu_paddr;
+                    mem_be   = cpu_be;
+                    cpu_ack  = mem_ack;
                 end
             end
 
             ST_TAG: begin
-                if (req_cmo == CMO_NONE && any_hit && !op_aborted && !flash_inv) begin
-                    plru_we    = 1'b1;
-                    plru_wdata = next_plru(plru_q, hit_way);
-                    if (req_we) begin
-                        data_we[hit_way] = 1'b1;
-                        data_waddr       = {req_set, req_beat};
-                        data_wdata       = merge_be(data_q[hit_way], req_wdata, req_be);
+                if (!op_aborted && !flash_inv) begin
+                    if (req_cmo == CMO_NONE && any_hit) begin
+                        meta_we    = 1'b1;
+                        meta_wdata = {valid_q, (req_we && !req_w_bit) ? d_set_hit : dirty_q, next_plru(plru_q, hit_way)};
+                        if (req_we) begin
+                            data_we[hit_way] = 1'b1;
+                            data_waddr       = {req_set, req_beat};
+                            data_wdata       = merge_be(data_q[hit_way], req_wdata, req_be);
+                        end
+                    end else if ((req_cmo == CMO_DCBF && any_hit && !dirty_q[hit_way]) ||
+                                 (req_cmo == CMO_DCBI && any_hit)) begin
+                        meta_we    = 1'b1;
+                        meta_wdata = {v_inv_hit, d_inv_hit, plru_q};
                     end
                 end
             end
@@ -231,14 +269,17 @@ module ppc603e_dcache (
             ST_WB_RD: begin
                 ram_re     = 1'b1;
                 data_raddr = {req_set, wb_beat};
-                plru_raddr = req_set;
             end
 
             ST_WB_WR: begin
-                mem_req   = 1'b1;
-                mem_we    = 1'b1;
-                mem_addr  = {wb_tag, req_set, wb_beat};
-                mem_be    = 8'hFF;
+                mem_req  = 1'b1;
+                mem_we   = 1'b1;
+                mem_addr = {wb_tag, req_set, wb_beat};
+                mem_be   = 8'hFF;
+                if (mem_ack && wb_beat == 2'd3 && wb_after == ST_RESP && !op_aborted && !flash_inv) begin
+                    meta_we    = 1'b1;
+                    meta_wdata = {v_wb_next, d_wb_next, plru_q};
+                end
             end
 
             ST_FILL: begin
@@ -254,8 +295,8 @@ module ppc603e_dcache (
                                       : mem_rdata;
                     if (fill_beat == 2'd3) begin
                         tag_we[fill_way] = 1'b1;
-                        plru_we          = 1'b1;
-                        plru_wdata       = next_plru(plru_q, fill_way);
+                        meta_we          = 1'b1;
+                        meta_wdata       = {v_fill_next, d_fill_next, next_plru(plru_q, fill_way)};
                     end
                 end
             end
@@ -267,21 +308,21 @@ module ppc603e_dcache (
                     data_wdata        = 64'd0;
                     if (fill_beat == 2'd3) begin
                         tag_we[fill_way] = 1'b1;
-                        plru_we          = 1'b1;
-                        plru_wdata       = next_plru(plru_q, fill_way);
+                        meta_we          = 1'b1;
+                        meta_wdata       = {v_fill_next, d_fill_next, next_plru(plru_q, fill_way)};
                     end
                 end
             end
 
             ST_BYPASS: begin
-                mem_req   = 1'b1;
-                mem_we    = req_we;
-                mem_addr  = {req_ptag, req_set, req_beat};
-                mem_be    = req_be;
+                mem_req  = 1'b1;
+                mem_we   = req_we;
+                mem_addr = {req_ptag, req_set, req_beat};
+                mem_be   = req_be;
             end
 
             ST_RESP: begin
-                cpu_ack   = 1'b1;
+                cpu_ack = 1'b1;
             end
 
             default: ;
@@ -314,21 +355,17 @@ module ppc603e_dcache (
             wb_inv     <= 1'b0;
             resp_data  <= 64'd0;
             op_aborted <= 1'b0;
+            inv_active <= 1'b1;
+            inv_idx    <= 7'd0;
             stat_hit   <= 1'b0;
             stat_miss  <= 1'b0;
-            for (int s = 0; s < 128; s++) begin
-                valid[s] <= 4'd0;
-                dirty[s] <= 4'd0;
-            end
         end else begin
             stat_hit  <= 1'b0;
             stat_miss <= 1'b0;
 
             if (flash_inv) begin
-                for (int s = 0; s < 128; s++) begin
-                    valid[s] <= 4'd0;
-                    dirty[s] <= 4'd0;
-                end
+                inv_active <= 1'b1;
+                inv_idx    <= 7'd0;
                 if (state != ST_IDLE && state != ST_RESP)
                     op_aborted <= 1'b1;
             end
@@ -336,7 +373,12 @@ module ppc603e_dcache (
             unique case (state)
                 ST_IDLE: begin
                     op_aborted <= 1'b0;
-                    if (!bypass_now && cpu_req) begin
+                    if (inv_active && !flash_inv) begin
+                        if (inv_idx == 7'd127)
+                            inv_active <= 1'b0;
+                        else
+                            inv_idx <= inv_idx + 7'd1;
+                    end else if (!flash_inv && !bypass_now && cpu_req) begin
                         req_we    <= cpu_we;
                         req_w_bit <= cpu_wimg[3];
                         req_cmo   <= cpu_cmo;
@@ -355,7 +397,7 @@ module ppc603e_dcache (
                     end else begin
                         unique case (req_cmo)
                             CMO_DCBF: begin
-                                if (any_hit && dirty[req_set][hit_way]) begin
+                                if (any_hit && dirty_q[hit_way]) begin
                                     wb_way   <= hit_way;
                                     wb_tag   <= req_ptag;
                                     wb_beat  <= 2'd0;
@@ -363,16 +405,12 @@ module ppc603e_dcache (
                                     wb_after <= ST_RESP;
                                     state    <= ST_WB_RD;
                                 end else begin
-                                    if (any_hit) begin
-                                        valid[req_set][hit_way] <= 1'b0;
-                                        dirty[req_set][hit_way] <= 1'b0;
-                                    end
                                     state <= ST_RESP;
                                 end
                             end
 
                             CMO_DCBST: begin
-                                if (any_hit && dirty[req_set][hit_way]) begin
+                                if (any_hit && dirty_q[hit_way]) begin
                                     wb_way   <= hit_way;
                                     wb_tag   <= req_ptag;
                                     wb_beat  <= 2'd0;
@@ -385,10 +423,6 @@ module ppc603e_dcache (
                             end
 
                             CMO_DCBI: begin
-                                if (any_hit) begin
-                                    valid[req_set][hit_way] <= 1'b0;
-                                    dirty[req_set][hit_way] <= 1'b0;
-                                end
                                 state <= ST_RESP;
                             end
 
@@ -401,7 +435,7 @@ module ppc603e_dcache (
                                 end else begin
                                     stat_miss <= 1'b1;
                                     fill_way  <= victim_way;
-                                    if (valid[req_set][victim_way] && dirty[req_set][victim_way]) begin
+                                    if (valid_q[victim_way] && dirty_q[victim_way]) begin
                                         wb_way   <= victim_way;
                                         wb_tag   <= tag_q[victim_way];
                                         wb_beat  <= 2'd0;
@@ -418,12 +452,7 @@ module ppc603e_dcache (
                                 if (any_hit) begin
                                     stat_hit <= 1'b1;
                                     if (req_we) begin
-                                        if (req_w_bit) begin
-                                            state <= ST_BYPASS; // write-through updates line + bus
-                                        end else begin
-                                            dirty[req_set][hit_way] <= 1'b1;
-                                            state <= ST_RESP;
-                                        end
+                                        state <= req_w_bit ? ST_BYPASS : ST_RESP;
                                     end else begin
                                         resp_data <= data_q[hit_way];
                                         state     <= ST_RESP;
@@ -435,7 +464,7 @@ module ppc603e_dcache (
                                     end else begin
                                         fill_way  <= victim_way;
                                         fill_beat <= 2'd0;
-                                        if (valid[req_set][victim_way] && dirty[req_set][victim_way]) begin
+                                        if (valid_q[victim_way] && dirty_q[victim_way]) begin
                                             wb_way   <= victim_way;
                                             wb_tag   <= tag_q[victim_way];
                                             wb_beat  <= 2'd0;
@@ -459,11 +488,6 @@ module ppc603e_dcache (
                 ST_WB_WR: begin
                     if (mem_ack) begin
                         if (wb_beat == 2'd3) begin
-                            if (!op_aborted && !flash_inv) begin
-                                dirty[req_set][wb_way] <= 1'b0;
-                                if (wb_inv)
-                                    valid[req_set][wb_way] <= 1'b0;
-                            end
                             fill_beat <= 2'd0;
                             state     <= wb_after;
                         end else begin
@@ -477,28 +501,18 @@ module ppc603e_dcache (
                     if (mem_ack) begin
                         if (!req_we && fill_beat == req_beat)
                             resp_data <= mem_rdata;
-                        if (fill_beat == 2'd3) begin
-                            if (!op_aborted && !flash_inv) begin
-                                valid[req_set][fill_way] <= 1'b1;
-                                dirty[req_set][fill_way] <= req_we;
-                            end
+                        if (fill_beat == 2'd3)
                             state <= ST_RESP;
-                        end else begin
+                        else
                             fill_beat <= fill_beat + 2'd1;
-                        end
                     end
                 end
 
                 ST_DCBZ_FILL: begin
-                    if (fill_beat == 2'd3) begin
-                        if (!op_aborted && !flash_inv) begin
-                            valid[req_set][fill_way] <= 1'b1;
-                            dirty[req_set][fill_way] <= 1'b1;
-                        end
+                    if (fill_beat == 2'd3)
                         state <= ST_RESP;
-                    end else begin
+                    else
                         fill_beat <= fill_beat + 2'd1;
-                    end
                 end
 
                 ST_BYPASS: begin
