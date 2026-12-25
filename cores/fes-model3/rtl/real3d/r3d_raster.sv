@@ -319,8 +319,8 @@ module r3d_raster
         end
     endfunction
 
-    // Convert FP32 -> 48-bit signed Block-FP Q4.44 relative to shared biased exponent e_max
-    function automatic logic signed [47:0] f32_to_blk(
+    // Convert FP32 -> 40-bit signed Block-FP Q4.36 relative to shared biased exponent e_max
+    function automatic logic signed [39:0] f32_to_blk(
         input logic [31:0] x,
         input logic [9:0]  e_max
     );
@@ -328,54 +328,57 @@ module r3d_raster
         logic [7:0]  ex;
         logic [23:0] mant;
         logic signed [10:0] sh;
-        logic [47:0] mag;
+        logic [39:0] mag;
         sgn  = x[31];
         ex   = x[30:23];
         mant = {1'b1, x[22:0]};
         if (ex == 8'd0) begin
-            f32_to_blk = 48'sd0;
+            f32_to_blk = 40'sd0;
         end else begin
-            // bit 44 = 2^(e_max - 127); mant bit 23 = 2^(ex - 127) -> sh = ex - e_max + 21
-            sh = $signed({3'd0, ex}) - $signed({1'b0, e_max}) + 11'sd21;
-            if (sh >= 11'sd23)       mag = 48'h7FFF_FFFF_FFFF;
-            else if (sh >= 11'sd0)   mag = {24'd0, mant} << sh[4:0];
-            else if (sh > -11'sd24)  mag = {24'd0, mant} >> (-sh[4:0]);
-            else                     mag = 48'd0;
-            f32_to_blk = sgn ? (48'sd0 - $signed(mag)) : $signed(mag);
+            // bit 36 = 2^(e_max - 127); mant bit 23 = 2^(ex - 127) -> sh = ex - e_max + 13
+            sh = $signed({3'd0, ex}) - $signed({1'b0, e_max}) + 11'sd13;
+            if (sh >= 11'sd15)       mag = 40'h7F_FFFF_FFFF;
+            else if (sh >= 11'sd0)   mag = {16'd0, mant} << sh[3:0];
+            else if (sh > -11'sd24) begin
+                logic [10:0] rsh;
+                rsh = -sh;
+                mag = {16'd0, mant} >> rsh[4:0];
+            end else                 mag = 40'd0;
+            f32_to_blk = sgn ? (40'sd0 - $signed(mag)) : $signed(mag);
         end
     endfunction
 
-    function automatic logic [5:0] clz48(input logic [47:0] v);
+    function automatic logic [5:0] clz40(input logic [39:0] v);
         logic [5:0] c;
-        c = 6'd48;
-        for (int i = 0; i < 48; i++) begin
-            if (v[i]) c = 6'(47 - i);
+        c = 6'd40;
+        for (int i = 0; i < 40; i++) begin
+            if (v[i]) c = 6'(39 - i);
         end
-        clz48 = c;
+        clz40 = c;
     endfunction
 
-    // Convert 48-bit signed Block-FP Q4.44 (with biased exponent e_max) -> IEEE-754 FP32
+    // Convert 40-bit signed Block-FP Q4.36 (with biased exponent e_max) -> IEEE-754 FP32
     function automatic logic [31:0] blk_to_f32(
-        input logic signed [47:0] b,
+        input logic signed [39:0] b,
         input logic [9:0]         e_max
     );
         logic        sgn;
-        logic [47:0] mag, norm;
+        logic [39:0] mag, norm;
         logic [5:0]  lz;
         logic signed [10:0] e_out;
         logic        rnd_inc;
         logic [24:0] mant_inc;
-        if (b == 48'sd0) begin
+        if (b == 40'sd0) begin
             blk_to_f32 = 32'd0;
         end else begin
-            sgn = b[47];
-            mag = sgn ? (48'd0 - b) : b;
-            lz  = clz48(mag);
+            sgn  = b[39];
+            mag  = sgn ? (40'd0 - b) : b;
+            lz   = clz40(mag);
             norm = mag << lz;
-            // bit 44 (lz=3) corresponds to e_max
+            // bit 36 (lz=3) corresponds to e_max
             e_out    = $signed({1'b0, e_max}) + 11'sd3 - $signed({5'd0, lz});
-            rnd_inc  = norm[23] && (|norm[22:0] || norm[24]);
-            mant_inc = {1'b0, norm[47:24]} + {24'd0, rnd_inc};
+            rnd_inc  = norm[15] && (|norm[14:0] || norm[16]);
+            mant_inc = {1'b0, norm[39:16]} + {24'd0, rnd_inc};
             if (mant_inc[24]) begin
                 e_out    = e_out + 11'sd1;
                 mant_inc = mant_inc >> 1;
@@ -535,11 +538,10 @@ module r3d_raster
     // Attr indices: 0=iw, 1=u_iw, 2=v_iw, 3=lb_iw, 4=sh_iw, 5=vz_iw, 6=fd_iw
     r3d_vp_t  vp;
     r3d_tri_t tri_r;
-    logic [31:0] sx_f[0:2], sy_f[0:2], iw_f[0:2];
-    logic [31:0] attr_a0[0:6], attr_a1[0:6], attr_a2[0:6];
+    logic [31:0] cur_a0, cur_a1, cur_a2;
     logic signed [31:0] sx_q[0:2], sy_q[0:2];
     logic signed [47:0] e_row[0:2], e_cur[0:2], e_dx[0:2], e_dy[0:2];
-    logic signed [47:0] blk_row[0:6], blk_cur[0:6], blk_dx[0:6], blk_dy[0:6];
+    logic signed [39:0] blk_row[0:6], blk_cur[0:6], blk_dx[0:6], blk_dy[0:6];
     logic [9:0]  blk_exp[0:6];
     logic signed [23:0] sm_a0, sm_b0, sm_a1, sm_b1;
     logic signed [47:0] sm_p0, sm_p1;
@@ -607,10 +609,10 @@ module r3d_raster
     // Shared combinational conversion & Q7.12 multiply engines (ALM/DSP trim)
     // -------------------------------------------------------------------------
     // 1x shared blk_to_f32 (was 4x)
-    logic signed [47:0] blk_conv_val;
+    logic signed [39:0] blk_conv_val;
     logic [9:0]         blk_conv_exp;
     always_comb begin
-        blk_conv_val = 48'sd0;
+        blk_conv_val = 40'sd0;
         blk_conv_exp = 10'd0;
         case (state)
             ST_TRI_PX: begin
@@ -653,18 +655,18 @@ module r3d_raster
             default: blk_in_f = ps_dy_f;
         endcase
     end
-    wire signed [47:0] blk_in_res = f32_to_blk(blk_in_f, blk_exp[ps_idx]);
+    wire signed [39:0] blk_in_res = f32_to_blk(blk_in_f, blk_exp[ps_idx]);
 
     // 1x shared f32_to_q8 (was 6x)
     logic [31:0] q8_conv_in;
     always_comb begin
         case (step)
-            6'd53:   q8_conv_in = sx_f[0];
-            6'd54:   q8_conv_in = sy_f[0];
-            6'd55:   q8_conv_in = sx_f[1];
-            6'd56:   q8_conv_in = sy_f[1];
-            6'd57:   q8_conv_in = sx_f[2];
-            default: q8_conv_in = sy_f[2];
+            6'd53:   q8_conv_in = tri_r.v0.sx;
+            6'd54:   q8_conv_in = tri_r.v0.sy;
+            6'd55:   q8_conv_in = tri_r.v1.sx;
+            6'd56:   q8_conv_in = tri_r.v1.sy;
+            6'd57:   q8_conv_in = tri_r.v2.sx;
+            default: q8_conv_in = tri_r.v2.sy;
         endcase
     end
     wire signed [31:0] q8_conv_res = f32_to_q8(q8_conv_in);
@@ -773,33 +775,19 @@ module r3d_raster
         endcase
     endfunction
 
-    // Advance scan position helper (shared between ST_TRI_PX and ST_PX_ADV)
-    task automatic advance_pixel();
-        if (cur_x < max_x) begin
-            cur_x    <= cur_x + 10'd1;
-            e_cur[0] <= e_cur[0] + e_dx[0];
-            e_cur[1] <= e_cur[1] + e_dx[1];
-            e_cur[2] <= e_cur[2] + e_dx[2];
-            for (int k = 0; k < 7; k++) blk_cur[k] <= blk_cur[k] + blk_dx[k];
-            state <= ST_TRI_PX;
-        end else if (cur_y < max_y) begin
-            cur_x    <= min_x;
-            cur_y    <= cur_y + 10'd1;
-            e_row[0] <= e_row[0] + e_dy[0];
-            e_row[1] <= e_row[1] + e_dy[1];
-            e_row[2] <= e_row[2] + e_dy[2];
-            e_cur[0] <= e_row[0] + e_dy[0];
-            e_cur[1] <= e_row[1] + e_dy[1];
-            e_cur[2] <= e_row[2] + e_dy[2];
-            for (int k = 0; k < 7; k++) begin
-                blk_row[k] <= blk_row[k] + blk_dy[k];
-                blk_cur[k] <= blk_row[k] + blk_dy[k];
-            end
-            state <= ST_TRI_PX;
-        end else begin
-            state <= ST_IDLE;
+    // Single shared pixel-advance adder bank (was duplicated 7x via advance_pixel task)
+    wire adv_x_lt = (cur_x < max_x);
+    wire adv_y_lt = (cur_y < max_y);
+    wire signed [47:0] e_next[0:2];
+    wire signed [39:0] blk_next[0:6];
+    generate
+        for (genvar ej = 0; ej < 3; ej++) begin : g_e_add
+            assign e_next[ej] = (adv_x_lt ? e_cur[ej] : e_row[ej]) + (adv_x_lt ? e_dx[ej] : e_dy[ej]);
         end
-    endtask
+        for (genvar bk = 0; bk < 7; bk++) begin : g_blk_add
+            assign blk_next[bk] = (adv_x_lt ? blk_cur[bk] : blk_row[bk]) + (adv_x_lt ? blk_dx[bk] : blk_dy[bk]);
+        end
+    endgenerate
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -847,14 +835,13 @@ module r3d_raster
             for (int i = 0; i < 4; i++) los_val[i] <= 32'd0;
             vp    <= '0;
             tri_r <= '0;
+            cur_a0 <= 32'd0; cur_a1 <= 32'd0; cur_a2 <= 32'd0;
             for (int i = 0; i < 7; i++) begin
-                blk_row[i] <= 48'sd0; blk_cur[i] <= 48'sd0;
-                blk_dx[i]  <= 48'sd0; blk_dy[i]  <= 48'sd0;
+                blk_row[i] <= 40'sd0; blk_cur[i] <= 40'sd0;
+                blk_dx[i]  <= 40'sd0; blk_dy[i]  <= 40'sd0;
                 blk_exp[i] <= 10'd0;
-                attr_a0[i] <= 32'd0; attr_a1[i] <= 32'd0; attr_a2[i] <= 32'd0;
             end
             for (int i = 0; i < 3; i++) begin
-                sx_f[i] <= 32'd0; sy_f[i] <= 32'd0; iw_f[i] <= 32'd0;
                 sx_q[i] <= 32'sd0; sy_q[i] <= 32'sd0;
                 e_row[i] <= 48'sd0; e_cur[i] <= 48'sd0; e_dx[i] <= 48'sd0; e_dy[i] <= 48'sd0;
                 tl[i] <= 1'b0;
@@ -884,6 +871,8 @@ module r3d_raster
             ov_b_wt <= 8'd0; ov_a8 <= 8'd0;
             ov_r_num <= 17'd0; ov_g_num <= 17'd0; ov_b_num <= 17'd0; ov_inv_a8 <= 17'd0;
         end else begin
+            logic do_advance;
+            do_advance   = 1'b0;
             cmd_done     <= 1'b0;
             ts_req_valid <= 1'b0;
             rcp_start    <= 1'b0;
@@ -993,9 +982,6 @@ module r3d_raster
                             fog_cb_q       <= u8_to_q12(div255_16({1'b0, {8'd0, ve.fog_b} * {8'd0, ve.fog_ambient}}));
                             fog_int_q      <= $signed({7'd0, tri_in.fog_mod, 8'd0});
                             spec_gain_q    <= 20'sd0;
-                            sx_f[0] <= tri_in.v0.sx; sy_f[0] <= tri_in.v0.sy; iw_f[0] <= tri_in.v0.inv_w;
-                            sx_f[1] <= tri_in.v1.sx; sy_f[1] <= tri_in.v1.sy; iw_f[1] <= tri_in.v1.inv_w;
-                            sx_f[2] <= tri_in.v2.sx; sy_f[2] <= tri_in.v2.sy; iw_f[2] <= tri_in.v2.inv_w;
                             z_bias_f <= tri_in.layered ? R3D_LAYER_DEPTH_BIAS : F32_ONE;
                             step     <= 6'd53;
                             state    <= ST_TRI_SETUP;
@@ -1079,9 +1065,6 @@ module r3d_raster
                                 if (area_q16 < 48'sd0) begin
                                     sx_q[1] <= sx_q[2]; sx_q[2] <= sx_q[1];
                                     sy_q[1] <= sy_q[2]; sy_q[2] <= sy_q[1];
-                                    sx_f[1] <= sx_f[2]; sx_f[2] <= sx_f[1];
-                                    sy_f[1] <= sy_f[2]; sy_f[2] <= sy_f[1];
-                                    iw_f[1] <= iw_f[2]; iw_f[2] <= iw_f[1];
                                     tri_r.v1 <= tri_r.v2;
                                     tri_r.v2 <= tri_r.v1;
                                 end
@@ -1157,14 +1140,14 @@ module r3d_raster
                                 step   <= 6'd4;
                             end else begin
                                 step <= 6'd6;
-                                call_fpu(FP32_SUB, sx_f[1], sx_f[0], ST_TRI_SETUP);
+                                call_fpu(FP32_SUB, tri_r.v1.sx, tri_r.v0.sx, ST_TRI_SETUP);
                             end
                         end
                         // Compute inv_area, dz_scale, b1/b2 start, fx/fy derivatives
-                        6'd6:  begin acc <= fpu_res; step <= 6'd7; call_fpu(FP32_SUB, sy_f[2], sy_f[0], ST_TRI_SETUP); end
+                        6'd6:  begin acc <= fpu_res; step <= 6'd7; call_fpu(FP32_SUB, tri_r.v2.sy, tri_r.v0.sy, ST_TRI_SETUP); end
                         6'd7:  begin fy1_f <= fpu_res; step <= 6'd8; call_fpu(FP32_MUL, acc, fpu_res, ST_TRI_SETUP); end
-                        6'd8:  begin reg_a <= fpu_res; step <= 6'd9; call_fpu(FP32_SUB, sx_f[2], sx_f[0], ST_TRI_SETUP); end
-                        6'd9:  begin acc <= fpu_res; step <= 6'd10; call_fpu(FP32_SUB, sy_f[1], sy_f[0], ST_TRI_SETUP); end
+                        6'd8:  begin reg_a <= fpu_res; step <= 6'd9; call_fpu(FP32_SUB, tri_r.v2.sx, tri_r.v0.sx, ST_TRI_SETUP); end
+                        6'd9:  begin acc <= fpu_res; step <= 6'd10; call_fpu(FP32_SUB, tri_r.v1.sy, tri_r.v0.sy, ST_TRI_SETUP); end
                         6'd10: begin fy2_f <= fpu_res; step <= 6'd11; call_fpu(FP32_MUL, acc, fpu_res, ST_TRI_SETUP); end
                         6'd11: begin step <= 6'd12; call_fpu(FP32_SUB, reg_a, fpu_res, ST_TRI_SETUP); end
                         6'd12: begin step <= 6'd13; call_fpu(FP32_RCP, fpu_res, 32'd0, ST_TRI_SETUP); end
@@ -1183,14 +1166,14 @@ module r3d_raster
                         end
                         6'd15: begin
                             fx2_f <= fpu_res;
-                            step <= 6'd16; call_fpu(FP32_SUB, sx_f[0], sx_f[2], ST_TRI_SETUP);
+                            step <= 6'd16; call_fpu(FP32_SUB, tri_r.v0.sx, tri_r.v2.sx, ST_TRI_SETUP);
                         end
                         6'd16: begin
                             step <= 6'd17; call_fpu(FP32_MUL, fpu_res, inv_area_f, ST_TRI_SETUP);
                         end
                         6'd17: begin
                             fy1_f <= fpu_res;
-                            step <= 6'd18; call_fpu(FP32_SUB, sx_f[1], sx_f[0], ST_TRI_SETUP);
+                            step <= 6'd18; call_fpu(FP32_SUB, tri_r.v1.sx, tri_r.v0.sx, ST_TRI_SETUP);
                         end
                         6'd18: begin
                             step <= 6'd19; call_fpu(FP32_MUL, fpu_res, inv_area_f, ST_TRI_SETUP);
@@ -1219,7 +1202,8 @@ module r3d_raster
                                 step <= 6'd25;
                                 call_fpu(FP32_ITOF, {26'd0, tri_r.spec_val}, 32'd0, ST_TRI_SETUP);
                             end else begin
-                                step <= 6'd29;
+                                ps_idx <= 3'd0;
+                                step   <= 6'd40;
                             end
                         end
                         6'd25: begin step <= 6'd26; call_fpu(FP32_MUL, fpu_res, F32_INV63, ST_TRI_SETUP); end
@@ -1235,87 +1219,61 @@ module r3d_raster
                                 step <= 6'd28; call_fpu(FP32_MUL, fpu_res, sm, ST_TRI_SETUP);
                             end else begin
                                 spec_gain_q <= q12_conv_res;
-                                step        <= 6'd29;
+                                ps_idx      <= 3'd0;
+                                step        <= 6'd40;
                             end
                         end
                         6'd28: begin
                             spec_gain_q <= q12_conv_res;
-                            step        <= 6'd29;
+                            ps_idx      <= 3'd0;
+                            step        <= 6'd40;
                         end
-                        // Populate attr_a{0,1,2} (iw=0 always; others pre-multiplied by iw via fast mul pipe!)
-                        6'd29: begin
-                            attr_a0[0] <= iw_f[0]; attr_a1[0] <= iw_f[1]; attr_a2[0] <= iw_f[2];
-                            // Use 3 dedicated pipelined multipliers to pre-multiply attributes by inv_w!
-                            // Latency: m0_v<=1 at cycle N -> sampled N+1 -> s1 at N+2 -> m0_ov at N+2 -> sampled N+3.
-                            m0_v <= 1'b1; m0_a <= tri_r.v0.u; m0_b <= iw_f[0];
-                            m1_v <= 1'b1; m1_a <= tri_r.v1.u; m1_b <= iw_f[1];
-                            m2_v <= 1'b1; m2_a <= tri_r.v2.u; m2_b <= iw_f[2];
-                            step <= 6'd30;
-                        end
-                        6'd30: begin
-                            m0_v <= 1'b1; m0_a <= tri_r.v0.v; m0_b <= iw_f[0];
-                            m1_v <= 1'b1; m1_a <= tri_r.v1.v; m1_b <= iw_f[1];
-                            m2_v <= 1'b1; m2_a <= tri_r.v2.v; m2_b <= iw_f[2];
-                            step <= 6'd31;
-                        end
-                        6'd31: begin
-                            m0_v <= 1'b1; m0_a <= tri_r.v0.lod_base; m0_b <= iw_f[0];
-                            m1_v <= 1'b1; m1_a <= tri_r.v1.lod_base; m1_b <= iw_f[1];
-                            m2_v <= 1'b1; m2_a <= tri_r.v2.lod_base; m2_b <= iw_f[2];
-                            step <= 6'd32;
-                        end
-                        6'd32: begin
-                            attr_a0[1] <= m0_res; attr_a1[1] <= m1_res; attr_a2[1] <= m2_res;
-                            m0_v <= 1'b1; m0_a <= tri_r.v0.shade; m0_b <= iw_f[0];
-                            m1_v <= 1'b1; m1_a <= tri_r.v1.shade; m1_b <= iw_f[1];
-                            m2_v <= 1'b1; m2_a <= tri_r.v2.shade; m2_b <= iw_f[2];
-                            step <= 6'd33;
-                        end
-                        6'd33: begin
-                            attr_a0[2] <= m0_res; attr_a1[2] <= m1_res; attr_a2[2] <= m2_res;
-                            m0_v <= 1'b1; m0_a <= tri_r.v0.view_z; m0_b <= iw_f[0];
-                            m1_v <= 1'b1; m1_a <= tri_r.v1.view_z; m1_b <= iw_f[1];
-                            m2_v <= 1'b1; m2_a <= tri_r.v2.view_z; m2_b <= iw_f[2];
-                            step <= 6'd34;
-                        end
-                        6'd34: begin
-                            attr_a0[3] <= m0_res; attr_a1[3] <= m1_res; attr_a2[3] <= m2_res;
-                            m0_v <= 1'b1; m0_a <= tri_r.v0.face_dot; m0_b <= iw_f[0];
-                            m1_v <= 1'b1; m1_a <= tri_r.v1.face_dot; m1_b <= iw_f[1];
-                            m2_v <= 1'b1; m2_a <= tri_r.v2.face_dot; m2_b <= iw_f[2];
-                            step <= 6'd35;
-                        end
-                        6'd35: begin
-                            attr_a0[4] <= m0_res; attr_a1[4] <= m1_res; attr_a2[4] <= m2_res;
-                            step <= 6'd36;
-                        end
-                        6'd36: begin
-                            attr_a0[5] <= m0_res; attr_a1[5] <= m1_res; attr_a2[5] <= m2_res;
-                            step <= 6'd37;
-                        end
-                        6'd37: begin
-                            attr_a0[6] <= m0_res; attr_a1[6] <= m1_res; attr_a2[6] <= m2_res;
-                            ps_idx <= 3'd0;
-                            step   <= 6'd40;
+
+                        // On-demand attribute pre-multiply result capture (saves 672 FFs + 3x 7:1 muxes)
+                        6'd38: begin
+                            if (m0_ov) begin
+                                cur_a0 <= m0_res;
+                                cur_a1 <= m1_res;
+                                cur_a2 <= m2_res;
+                                step   <= 6'd41;
+                                call_fpu(FP32_SUB, m1_res, m0_res, ST_TRI_SETUP);
+                            end
                         end
 
                         // Plane stepper loop for ps_idx = 0..6 (only active attributes)
                         6'd40: begin
                             if (!attr_needed(ps_idx, tri_r.textured, tri_r.lighting, tri_need_vz, tri_need_fd)) begin
-                                blk_row[ps_idx] <= 48'sd0; blk_cur[ps_idx] <= 48'sd0;
-                                blk_dx[ps_idx]  <= 48'sd0; blk_dy[ps_idx]  <= 48'sd0;
+                                blk_row[ps_idx] <= 40'sd0; blk_cur[ps_idx] <= 40'sd0;
+                                blk_dx[ps_idx]  <= 40'sd0; blk_dy[ps_idx]  <= 40'sd0;
                                 blk_exp[ps_idx] <= 10'd0;
                                 if (ps_idx == 3'd6) state <= ST_TRI_PX;
                                 else ps_idx <= ps_idx + 3'd1;
+                            end else if (ps_idx == 3'd0) begin
+                                cur_a0 <= tri_r.v0.inv_w;
+                                cur_a1 <= tri_r.v1.inv_w;
+                                cur_a2 <= tri_r.v2.inv_w;
+                                step   <= 6'd41;
+                                call_fpu(FP32_SUB, tri_r.v1.inv_w, tri_r.v0.inv_w, ST_TRI_SETUP);
                             end else begin
-                                step <= 6'd41;
-                                call_fpu(FP32_SUB, attr_a1[ps_idx], attr_a0[ps_idx], ST_TRI_SETUP);
+                                logic [31:0] v0a, v1a, v2a;
+                                case (ps_idx)
+                                    3'd1: begin v0a = tri_r.v0.u;        v1a = tri_r.v1.u;        v2a = tri_r.v2.u;        end
+                                    3'd2: begin v0a = tri_r.v0.v;        v1a = tri_r.v1.v;        v2a = tri_r.v2.v;        end
+                                    3'd3: begin v0a = tri_r.v0.lod_base; v1a = tri_r.v1.lod_base; v2a = tri_r.v2.lod_base; end
+                                    3'd4: begin v0a = tri_r.v0.shade;    v1a = tri_r.v1.shade;    v2a = tri_r.v2.shade;    end
+                                    3'd5: begin v0a = tri_r.v0.view_z;   v1a = tri_r.v1.view_z;   v2a = tri_r.v2.view_z;   end
+                                    default: begin v0a = tri_r.v0.face_dot; v1a = tri_r.v1.face_dot; v2a = tri_r.v2.face_dot; end
+                                endcase
+                                m0_v <= 1'b1; m0_a <= v0a; m0_b <= tri_r.v0.inv_w;
+                                m1_v <= 1'b1; m1_a <= v1a; m1_b <= tri_r.v1.inv_w;
+                                m2_v <= 1'b1; m2_a <= v2a; m2_b <= tri_r.v2.inv_w;
+                                step <= 6'd38;
                             end
                         end
                         6'd41: begin
                             ps_d1 <= fpu_res;
                             step  <= 6'd42;
-                            call_fpu(FP32_SUB, attr_a2[ps_idx], attr_a0[ps_idx], ST_TRI_SETUP);
+                            call_fpu(FP32_SUB, cur_a2, cur_a0, ST_TRI_SETUP);
                         end
                         6'd42: begin
                             ps_d2 <= fpu_res;
@@ -1353,7 +1311,7 @@ module r3d_raster
                         end
                         6'd46: begin
                             step <= 6'd47;
-                            call_fpu(FP32_ADD, attr_a0[ps_idx], fpu_res, ST_TRI_SETUP);
+                            call_fpu(FP32_ADD, cur_a0, fpu_res, ST_TRI_SETUP);
                         end
                         6'd47: begin
                             ps_s_f <= fpu_res;
@@ -1414,8 +1372,8 @@ module r3d_raster
                     in2 = (e_cur[2] > 48'sd0) || ((e_cur[2] == 48'sd0) && tl[2]);
                     if (in0 && in1 && in2) begin
                         dbg_px_tested <= dbg_px_tested + 32'd1;
-                        if (blk_cur[0][47] || (blk_cur[0] == 48'sd0)) begin
-                            advance_pixel();
+                        if (blk_cur[0][39] || (blk_cur[0] == 40'sd0)) begin
+                            do_advance = 1'b1;
                         end else begin
                             // Convert inv_w to FP32 and launch fb_rd(need_rgba=0) simultaneously
                             px_iw_f         <= blk_conv_res;
@@ -1427,7 +1385,7 @@ module r3d_raster
                             state           <= ST_PX_ZPRE;
                         end
                     end else begin
-                        advance_pixel();
+                        do_advance = 1'b1;
                     end
                 end
 
@@ -1471,9 +1429,9 @@ module r3d_raster
                         logic        bf_rej;
                         d_cur  = m0_ov ? m0_res : px_depth;
                         d_norm = (d_cur[30:0] == 31'd0) ? 32'd0 : d_cur;
-                        bf_rej = tri_need_fd && !blk_cur[6][47] && (blk_cur[6] != 48'sd0);
+                        bf_rej = tri_need_fd && !blk_cur[6][39] && (blk_cur[6] != 40'sd0);
                         if (d_norm[31] || (d_norm < fb_rd_depth) || bf_rej) begin
-                            advance_pixel();
+                            do_advance = 1'b1;
                         end else begin
                             dbg_px_passed_z <= dbg_px_passed_z + 32'd1;
                             // Launch 3-cycle fast RCP AND convert remaining attributes during its latency
@@ -1636,7 +1594,7 @@ module r3d_raster
                     end
 
                     if (t_disc) begin
-                        advance_pixel();
+                        do_advance = 1'b1;
                     end else if (t_ok && f_ok && s_ok) begin
                         if (!sp_ok) begin
                             step  <= 6'd2;
@@ -1720,7 +1678,7 @@ module r3d_raster
                         ca = tri_ca_q;
                     end
                     if (ca < 20'sd128) begin // alpha < 1/32
-                        advance_pixel();
+                        do_advance = 1'b1;
                     end else begin
                         col_r_q <= cr; col_g_q <= cg; col_b_q <= cb; col_a_q <= ca;
                         base_l = mq4_res + amb_int_q;
@@ -1761,7 +1719,7 @@ module r3d_raster
                     logic transl;
                     transl = !col_a_q[19] && (col_a_q < 20'sd4092);
                     if (transl && ((cur_x[0] ^ cur_y[0]) != tri_r.trans_layer)) begin
-                        advance_pixel();
+                        do_advance = 1'b1;
                     end else begin
                         logic [7:0] ur, ug, ub, ua;
                         ur = q12_to_u8(col_r_q);
@@ -1784,7 +1742,7 @@ module r3d_raster
                 end
 
                 ST_PX_ADV: begin
-                    advance_pixel();
+                    do_advance = 1'b1;
                 end
 
                 // =============================================================
@@ -2116,6 +2074,29 @@ module r3d_raster
 
                 default: state <= ST_IDLE;
             endcase
+
+            if (do_advance) begin
+                if (adv_x_lt) begin
+                    cur_x <= cur_x + 10'd1;
+                    for (int ej = 0; ej < 3; ej++) e_cur[ej]   <= e_next[ej];
+                    for (int bk = 0; bk < 7; bk++) blk_cur[bk] <= blk_next[bk];
+                    state <= ST_TRI_PX;
+                end else if (adv_y_lt) begin
+                    cur_x <= min_x;
+                    cur_y <= cur_y + 10'd1;
+                    for (int ej = 0; ej < 3; ej++) begin
+                        e_row[ej] <= e_next[ej];
+                        e_cur[ej] <= e_next[ej];
+                    end
+                    for (int bk = 0; bk < 7; bk++) begin
+                        blk_row[bk] <= blk_next[bk];
+                        blk_cur[bk] <= blk_next[bk];
+                    end
+                    state <= ST_TRI_PX;
+                end else begin
+                    state <= ST_IDLE;
+                end
+            end
         end
     end
 

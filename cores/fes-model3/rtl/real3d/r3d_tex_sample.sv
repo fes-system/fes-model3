@@ -305,6 +305,76 @@ module r3d_tex_sample (
     wire [31:0] dec_t0      = decode_texel(r_fmt, tc_resp_texel);
     wire [31:0] dec_t1      = decode_texel(r_fmt, tc_resp_texel1);
 
+    // Single shared U/V calc_tex_loc pair across all 3 ST_SETUP branches (was 6x)
+    logic [3:0]         st_num_lvls, st_min_dim_log, st_lvl_i, st_lvl2;
+    logic signed [15:0] st_max_lod_q8, st_f_lvl;
+    logic [8:0]         st_frac_l;
+    logic [1:0]         loc_wu, loc_wv;
+    logic [3:0]         loc_lu, loc_lv;
+    logic signed [31:0] loc_qu, loc_qv;
+    logic [10:0]        loc_i0, loc_i1, loc_j0, loc_j1;
+    logic [8:0]         loc_fx, loc_fy;
+    logic [10:0]        st_cur_lx;
+    logic [9:0]         st_cur_ly;
+    logic               st_cur_page;
+
+    always_comb begin
+        logic [3:0] sc_sh_u, sc_sh_v, msh;
+        st_min_dim_log = {1'b0, (r_twc < r_thc) ? r_twc : r_thc} + 4'd5;
+        st_num_lvls    = (st_min_dim_log >= 4'd1) ? (st_min_dim_log - 4'd1) : 4'd0;
+        st_max_lod_q8  = {4'd0, st_num_lvls, 8'd0};
+        if (r_lod_q8 <= 16'sd0)             st_f_lvl = 16'sd0;
+        else if (r_lod_q8 >= st_max_lod_q8) st_f_lvl = st_max_lod_q8;
+        else                                st_f_lvl = r_lod_q8;
+        st_lvl_i  = st_f_lvl[11:8];
+        st_frac_l = {1'b0, st_f_lvl[7:0]};
+        st_lvl2   = i_level + 4'd1;
+
+        case (r_mml)
+            2'd0:    msh = 4'd1;
+            2'd1:    msh = 4'd2;
+            2'd2:    msh = 4'd4;
+            default: msh = 4'd8;
+        endcase
+        sc_sh_u = {1'b0, r_twc} + msh;
+        sc_sh_v = {1'b0, r_thc} + msh;
+
+        if (!pass) begin
+            loc_wu      = r_wu;
+            loc_wv      = r_wv;
+            loc_lu      = (({1'b0, r_twc} + 4'd5) > st_lvl_i) ? (({1'b0, r_twc} + 4'd5) - st_lvl_i) : 4'd0;
+            loc_lv      = (({1'b0, r_thc} + 4'd5) > st_lvl_i) ? (({1'b0, r_thc} + 4'd5) - st_lvl_i) : 4'd0;
+            loc_qu      = r_uq;
+            loc_qv      = r_vq;
+            st_cur_page = r_page;
+            st_cur_lx   = mip_x_base(st_lvl_i) + (r_tx >> st_lvl_i);
+            st_cur_ly   = mip_y_base(st_lvl_i) + (r_ty >> st_lvl_i);
+        end else if (!second_is_micro) begin
+            loc_wu      = r_wu;
+            loc_wv      = r_wv;
+            loc_lu      = (({1'b0, r_twc} + 4'd5) > st_lvl2) ? (({1'b0, r_twc} + 4'd5) - st_lvl2) : 4'd0;
+            loc_lv      = (({1'b0, r_thc} + 4'd5) > st_lvl2) ? (({1'b0, r_thc} + 4'd5) - st_lvl2) : 4'd0;
+            loc_qu      = r_uq;
+            loc_qv      = r_vq;
+            st_cur_page = r_page;
+            st_cur_lx   = mip_x_base(st_lvl2) + (r_tx >> st_lvl2);
+            st_cur_ly   = mip_y_base(st_lvl2) + (r_ty >> st_lvl2);
+        end else begin
+            loc_wu      = 2'd0;
+            loc_wv      = 2'd0;
+            loc_lu      = 4'd7;
+            loc_lv      = 4'd7;
+            loc_qu      = (sc_sh_u >= 4'd2) ? (r_uq <<< (sc_sh_u - 4'd2)) : (r_uq >>> (4'd2 - sc_sh_u));
+            loc_qv      = (sc_sh_v >= 4'd2) ? (r_vq <<< (sc_sh_v - 4'd2)) : (r_vq >>> (4'd2 - sc_sh_v));
+            st_cur_page = ~r_page;
+            st_cur_lx   = r_mid[1] ? 11'd128 : 11'd0;
+            st_cur_ly   = {1'b0, r_mid[2], r_mid[0], 7'd0};
+        end
+
+        calc_tex_loc(loc_wu, loc_lu, loc_qu, loc_i0, loc_i1, loc_fx);
+        calc_tex_loc(loc_wv, loc_lv, loc_qv, loc_j0, loc_j1, loc_fy);
+    end
+
     // Single shared RGBA linear interpolator across all ST_BILIN steps
     logic [31:0] lerp_c0, lerp_c1;
     logic [8:0]  lerp_t;
@@ -416,27 +486,11 @@ module r3d_tex_sample (
 
                 ST_SETUP: begin
                     if (!pass) begin
-                        logic [3:0] num_lvls, min_dim_log, lvl_i;
-                        logic signed [15:0] max_lod_q8, f_lvl;
-                        logic [8:0] frac_l;
-                        logic [3:0] lw_log, lh_log;
-                        logic [10:0] ti0, ti1, tj0, tj1;
-                        logic [8:0]  tfx, tfy;
-
-                        min_dim_log = {1'b0, (r_twc < r_thc) ? r_twc : r_thc} + 4'd5;
-                        num_lvls    = (min_dim_log >= 4'd1) ? (min_dim_log - 4'd1) : 4'd0;
-                        max_lod_q8  = {4'd0, num_lvls, 8'd0};
-                        if (r_lod_q8 <= 16'sd0)          f_lvl = 16'sd0;
-                        else if (r_lod_q8 >= max_lod_q8) f_lvl = max_lod_q8;
-                        else                             f_lvl = r_lod_q8;
-
-                        lvl_i  = f_lvl[11:8];
-                        frac_l = {1'b0, f_lvl[7:0]};
-                        i_level <= lvl_i;
-                        if (frac_l != 9'd0) begin
+                        i_level <= st_lvl_i;
+                        if (st_frac_l != 9'd0) begin
                             do_second       <= 1'b1;
                             second_is_micro <= 1'b0;
-                            blend_t         <= frac_l;
+                            blend_t         <= st_frac_l;
                         end else if (r_micro && r_lod_q8[15]) begin
                             logic [15:0] neg_lod, scaled;
                             neg_lod = 16'd0 - r_lod_q8;
@@ -450,59 +504,14 @@ module r3d_tex_sample (
                             second_is_micro <= 1'b0;
                             blend_t         <= 9'd0;
                         end
-
-                        lw_log = (({1'b0, r_twc} + 4'd5) > lvl_i) ? (({1'b0, r_twc} + 4'd5) - lvl_i) : 4'd0;
-                        lh_log = (({1'b0, r_thc} + 4'd5) > lvl_i) ? (({1'b0, r_thc} + 4'd5) - lvl_i) : 4'd0;
-                        calc_tex_loc(r_wu, lw_log, r_uq, ti0, ti1, tfx);
-                        calc_tex_loc(r_wv, lh_log, r_vq, tj0, tj1, tfy);
-                        cur_page <= r_page;
-                        cur_lx   <= mip_x_base(lvl_i) + (r_tx >> lvl_i);
-                        cur_ly   <= mip_y_base(lvl_i) + (r_ty >> lvl_i);
-                        cur_i0   <= ti0; cur_i1 <= ti1; cur_fx <= tfx;
-                        cur_j0   <= tj0; cur_j1 <= tj1; cur_fy <= tfy;
-                    end else if (!second_is_micro) begin
-                        logic [3:0] lvl2, lw_log, lh_log;
-                        logic [10:0] ti0, ti1, tj0, tj1;
-                        logic [8:0]  tfx, tfy;
-                        lvl2   = i_level + 4'd1;
-                        lw_log = (({1'b0, r_twc} + 4'd5) > lvl2) ? (({1'b0, r_twc} + 4'd5) - lvl2) : 4'd0;
-                        lh_log = (({1'b0, r_thc} + 4'd5) > lvl2) ? (({1'b0, r_thc} + 4'd5) - lvl2) : 4'd0;
-                        calc_tex_loc(r_wu, lw_log, r_uq, ti0, ti1, tfx);
-                        calc_tex_loc(r_wv, lh_log, r_vq, tj0, tj1, tfy);
-                        cur_page <= r_page;
-                        cur_lx   <= mip_x_base(lvl2) + (r_tx >> lvl2);
-                        cur_ly   <= mip_y_base(lvl2) + (r_ty >> lvl2);
-                        cur_i0   <= ti0; cur_i1 <= ti1; cur_fx <= tfx;
-                        cur_j0   <= tj0; cur_j1 <= tj1; cur_fy <= tfy;
-                    end else begin
-                        // Microtexture on page ^ 1, 128x128 (log_sz = 7)
-                        logic [3:0] sc_sh_u, sc_sh_v;
-                        logic [3:0] msh;
-                        logic signed [31:0] mu, mv;
-                        logic [10:0] ti0, ti1, tj0, tj1;
-                        logic [8:0]  tfx, tfy;
-                        // SCALE_IDX: {2,4,16,256} -> shifts {1,2,4,8}; tex_w/128 -> twc-2
-                        case (r_mml)
-                            2'd0: msh = 4'd1;
-                            2'd1: msh = 4'd2;
-                            2'd2: msh = 4'd4;
-                            default: msh = 4'd8;
-                        endcase
-                        // Total shift relative to u_q16: (twc + msh - 2)
-                        sc_sh_u = {1'b0, r_twc} + msh;
-                        sc_sh_v = {1'b0, r_thc} + msh;
-                        mu = (sc_sh_u >= 4'd2) ? (r_uq <<< (sc_sh_u - 4'd2)) : (r_uq >>> (4'd2 - sc_sh_u));
-                        mv = (sc_sh_v >= 4'd2) ? (r_vq <<< (sc_sh_v - 4'd2)) : (r_vq >>> (4'd2 - sc_sh_v));
-                        calc_tex_loc(2'd0, 4'd7, mu, ti0, ti1, tfx);
-                        calc_tex_loc(2'd0, 4'd7, mv, tj0, tj1, tfy);
-                        cur_page <= ~r_page;
-                        cur_lx   <= r_mid[1] ? 11'd128 : 11'd0;
-                        cur_ly   <= {1'b0, r_mid[2], r_mid[0], 7'd0};
-                        cur_i0   <= ti0; cur_i1 <= ti1; cur_fx <= tfx;
-                        cur_j0   <= tj0; cur_j1 <= tj1; cur_fy <= tfy;
                     end
-                    tap_idx <= 2'd0;
-                    state   <= ST_REQ_TAP;
+                    cur_page <= st_cur_page;
+                    cur_lx   <= st_cur_lx;
+                    cur_ly   <= st_cur_ly;
+                    cur_i0   <= loc_i0; cur_i1 <= loc_i1; cur_fx <= loc_fx;
+                    cur_j0   <= loc_j0; cur_j1 <= loc_j1; cur_fy <= loc_fy;
+                    tap_idx  <= 2'd0;
+                    state    <= ST_REQ_TAP;
                 end
 
                 ST_REQ_TAP: begin
