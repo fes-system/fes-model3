@@ -376,18 +376,29 @@ SESSION_JSON="$(curl --noproxy '*' -fsS "http://$API/api/v1/session")"
 printf '%s\n' "$SESSION_JSON" > "$RUN_DIR/out/session-live.json"
 SESSION_STATE="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("state",""))' "$SESSION_JSON")"
 SESSION_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("id",""))' "$SESSION_JSON")"
-log "Session state=$SESSION_STATE id=$SESSION_ID"
+CORE_GEN="$(python3 -c 'import json,sys; print((json.loads(sys.argv[1]).get("core_package") or {}).get("generation", 1))' "$SESSION_JSON")"
+log "Session state=$SESSION_STATE id=$SESSION_ID core_gen=$CORE_GEN"
 [[ "$SESSION_STATE" = "active" ]] || { log "ERROR: session did not become active"; exit 1; }
 
-# Start shared CPU-HDMI worker if not already streaming raw frames
-if ! curl --noproxy '*' -fsS --max-time 10 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/probe-raw.png" 2>/dev/null; then
+# Check shared CPU-HDMI worker status; start it if not already running
+log "Checking CPU-HDMI worker via POST /api/v1/session/cpu-hdmi (core_gen=$CORE_GEN)"
+curl --noproxy '*' -sS --max-time 30 -X POST \
+  -H 'Content-Type: application/json' \
+  -H "X-FogCast-Session-ID: $SESSION_ID" \
+  -H "X-FogCast-Target-ID: $TARGET_ID" \
+  -H "X-FogCast-Package-ID: $PKG_ID" \
+  -H "X-FogCast-Core-Generation: $CORE_GEN" \
+  -d '{"action":"status"}' \
+  "http://$API/api/v1/session/cpu-hdmi" > "$RUN_DIR/out/cpu-hdmi-start.json" 2>&1 || true
+
+if ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); raise SystemExit(0 if d.get("state")=="running" else 1)' "$RUN_DIR/out/cpu-hdmi-start.json" 2>/dev/null; then
   log "Starting CPU-HDMI worker via POST /api/v1/session/cpu-hdmi"
   curl --noproxy '*' -sS --max-time 30 -X POST \
     -H 'Content-Type: application/json' \
     -H "X-FogCast-Session-ID: $SESSION_ID" \
     -H "X-FogCast-Target-ID: $TARGET_ID" \
-    -H "X-FogCast-Game-ID: $GAME_ID" \
     -H "X-FogCast-Package-ID: $PKG_ID" \
+    -H "X-FogCast-Core-Generation: $CORE_GEN" \
     -d '{"action":"start","mode":"stripe","scale":"bilinear"}' \
     "http://$API/api/v1/session/cpu-hdmi" > "$RUN_DIR/out/cpu-hdmi-start.json" 2>&1 || true
   sleep 2
@@ -474,24 +485,42 @@ if [[ -n "$VF3_DIR" && -f "$VF3_DIR/fixed_crom.bin" && -f "$VF3_DIR/vrom.bin" &&
 
   kssh_cmd '/tmp/m3_kit_loader run' | tee "$RUN_DIR/out/testB-run.txt"
 
-  kssh_cmd '/tmp/m3_kit_loader watch 12' | tee "$RUN_DIR/out/testB-watch-12s.txt"
-  kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-12s.txt"
-  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-12s.png" || true
+  for t in 15 30 45 60 75; do
+    log "VF3 attract checkpoint t=${t}s"
+    kssh_cmd '/tmp/m3_kit_loader watch 15' | tee "$RUN_DIR/out/testB-watch-${t}s.txt"
+    kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-${t}s.txt"
+    curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-${t}s.png" || true
+    if [[ "$t" = 60 || "$t" = 75 ]]; then
+      curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=display&format=png" -o "$RUN_DIR/frames/vf3-display-${t}s.png" || true
+    fi
+  done
 
-  kssh_cmd '/tmp/m3_kit_loader watch 6' | tee "$RUN_DIR/out/testB-watch-18s.txt"
-  kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-18s.txt"
-  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-18s.png" || true
+  log "VF3 input injection: 2x coin1 (Credit 0/2 -> 1 credit)"
+  kssh_cmd '/tmp/m3_kit_loader pulse coin1 250 && sleep 0.5 && /tmp/m3_kit_loader pulse coin1 250' | tee "$RUN_DIR/out/testB-input-coin.txt"
+  kssh_cmd '/tmp/m3_kit_loader watch 3' | tee "$RUN_DIR/out/testB-watch-coin.txt"
+  kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-coin.txt"
+  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-coin.png" || true
 
-  kssh_cmd '/tmp/m3_kit_loader watch 6' | tee "$RUN_DIR/out/testB-watch-24s.txt"
-  kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-24s.txt"
-  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-24s.png" || true
+  log "VF3 input injection: start1"
+  kssh_cmd '/tmp/m3_kit_loader pulse start1 250' | tee "$RUN_DIR/out/testB-input-start.txt"
+  kssh_cmd '/tmp/m3_kit_loader watch 10' | tee "$RUN_DIR/out/testB-watch-start.txt"
+  kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-start.txt"
+  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-start.png" || true
+  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=display&format=png" -o "$RUN_DIR/frames/vf3-display-start.png" || true
 
-  kssh_cmd '/tmp/m3_kit_loader watch 6' | tee "$RUN_DIR/out/testB-watch-30s.txt"
-  kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-30s.txt"
-  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-30s.png" || true
-  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=display&format=png" -o "$RUN_DIR/frames/vf3-display-30s.png" || true
+  log "VF3 input injection: p1_p + start1 (character select -> gameplay)"
+  kssh_cmd '/tmp/m3_kit_loader pulse p1_p 250 && sleep 1 && /tmp/m3_kit_loader pulse start1 250' | tee "$RUN_DIR/out/testB-input-game1.txt"
+  kssh_cmd '/tmp/m3_kit_loader watch 12' | tee "$RUN_DIR/out/testB-watch-game1.txt"
+  kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-game1.txt"
+  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-game1.png" || true
 
-  log "Dumping VF3 Bank B diagnostic words at t=30s"
+  log "VF3 gameplay checkpoint 2"
+  kssh_cmd '/tmp/m3_kit_loader watch 12' | tee "$RUN_DIR/out/testB-watch-game2.txt"
+  kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-game2.txt"
+  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-game2.png" || true
+  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=display&format=png" -o "$RUN_DIR/frames/vf3-display-game2.png" || true
+
+  log "Dumping VF3 Bank B diagnostic words at end of Test B"
   kssh_cmd 'for a in 0x014F8000 0x01500000 0x02400000 0x02400004 0x02000400; do /tmp/m3_kit_loader read32 "$a"; done' | tee "$RUN_DIR/out/testB-diag-words.txt" || true
 fi
 
@@ -500,8 +529,8 @@ curl --noproxy '*' -sS --max-time 15 -X POST \
   -H 'Content-Type: application/json' \
   -H "X-FogCast-Session-ID: $SESSION_ID" \
   -H "X-FogCast-Target-ID: $TARGET_ID" \
-  -H "X-FogCast-Game-ID: $GAME_ID" \
   -H "X-FogCast-Package-ID: $PKG_ID" \
+  -H "X-FogCast-Core-Generation: $CORE_GEN" \
   -d '{"action":"status"}' \
   "http://$API/api/v1/session/cpu-hdmi" > "$RUN_DIR/out/cpu-hdmi-status.json" 2>&1 || true
 

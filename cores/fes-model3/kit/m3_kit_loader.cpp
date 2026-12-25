@@ -54,9 +54,11 @@ constexpr uint32_t kRegDbgInst  = kRegBase + 0x1C;
 constexpr uint32_t kRegRetire   = kRegBase + 0x20;
 constexpr uint32_t kRegPxShaded = kRegBase + 0x24;
 constexpr uint32_t kRegTrisOut  = kRegBase + 0x28;
-constexpr uint32_t kRegTcHits   = kRegBase + 0x2C;
-constexpr uint32_t kRegTcMisses = kRegBase + 0x30;
-constexpr uint32_t kRegCapDrop  = kRegBase + 0x48;
+constexpr uint32_t kRegTcHits    = kRegBase + 0x2C;
+constexpr uint32_t kRegTcMisses  = kRegBase + 0x30;
+constexpr uint32_t kRegInputSysP1 = kRegBase + 0x34;
+constexpr uint32_t kRegInputSysB1 = kRegBase + 0x38;
+constexpr uint32_t kRegCapDrop   = kRegBase + 0x48;
 
 constexpr uint32_t kCmdRun      = 0x52554E21u; // "RUN!"
 constexpr uint32_t kCmdStop     = 0x53544F50u; // "STOP"
@@ -366,6 +368,8 @@ int cmd_diag(M3Bridge& b) {
     p.li32(18, 0xF1000000u);
     p.li32(19, 0xF1100000u);
     p.li32(20, 0xF1180000u);
+    // Program pp_line=260 immediately so reset pp_line=0 does not fire early on Bank B latency
+    p.li32(3, 0x04010000u); p.stw(3, 0x08, 20);
     p.li32(3, 0x00800000u); p.stw(3, 0, 19);
     p.li32(3, 0x00400000u); p.stw(3, 4, 19);
     p.li32(3, 0x1F7C0000u); p.stw(3, 8, 19);
@@ -381,7 +385,6 @@ int cmd_diag(M3Bridge& b) {
             p.stw(3, int16_t(row * 128 + pair * 4), 21);
     p.li32(3, 0x00510000u); p.stw(3, 0x20, 20);
     p.li32(3, 0x00000080u); p.stw(3, 0x60, 20); p.stw(3, 0x68, 20);
-    p.li32(3, 0x04010000u); p.stw(3, 0x08, 20);
     p.mfmsr(3); p.ori(3, 3, 0x8000u); p.mtmsr(3); p.sync();
     p.li32(22, 0xC0000000u);
     p.li(3, 0x04); p.stb(3, 0x39, 22);
@@ -400,7 +403,10 @@ int cmd_diag(M3Bridge& b) {
     p.li32(3, y_hdr_be); p.stw(3, 0, 24);
     p.li32(3, 0xE0FFE0FFu); p.li(4, 512); p.mtctr(4);
     p.label("fifo_loop"); p.stw(3, 0, 24); p.bdnz("fifo_loop");
+    // Sync to VBL (clears pp_flipped with ~275 lines before pp_line=260), then draw_frame + flush
     p.li(3, 0x02); p.stb(3, 0x14, 13);
+    p.label("wait_vbl0"); p.lwz(4, 0x18, 31); p.cmpwi(0, 4, 0); p.beq("wait_vbl0");
+    p.li(3, 0); p.stw(3, 0x18, 31);
     p.li32(3, 0x01000000u); p.stw(3, 0x0C, 20);
     p.li32(25, 0x88000000u); p.stw(3, 0, 25);
     p.label("wait_vbl"); p.lwz(4, 0x18, 31); p.cmpwi(0, 4, 0); p.beq("wait_vbl");
@@ -413,11 +419,18 @@ int cmd_diag(M3Bridge& b) {
     p.resolve();
     for (size_t i = 0; i < p.words.size(); ++i) b.stage_be32(kFixedCrom, 0x701000u + uint32_t(i * 4), p.words[i]);
 
-    // Release guest execution
+    // Release guest execution and poll sentinel up to 3000ms
     b.write32(kRegCmd, kCmdRun);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    uint32_t sent = 0;
+    for (int i = 0; i < 30; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        sent = b.read32(0x01000000u);
+        if (sent == 0xBEBAFECAu || sent == 0xCAFEBABEu) break;
+    }
+    // Wait long enough for at least 2 post-render FVC1 frames to commit
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
     print_probe(b);
-    uint32_t sent = b.read32(0x01000000u);
+    sent = b.read32(0x01000000u);
     std::printf("SENTINEL=0x%08X (exp 0xBEBAFECA LE or 0xCAFEBABE BE)\n", sent);
     std::printf("DIAG_BRAM scsi_cnt=0x%08X dstat=0x%08X vbl_cnt=0x%08X los0=0x%08X\n",
                 b.read32(0x01000010u), b.read32(0x01000014u),
@@ -437,7 +450,7 @@ int cmd_diag(M3Bridge& b) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <probe|clear|run|stop|diag|watch <s*>|read32 <addr>|write32 <addr> <val>|load <off> <file>>\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <probe|clear|run|stop|diag|watch <s>|input <sys_p1_hex> [sys_b1_hex]|pulse <button> [ms]|read32 <addr>|write32 <addr> <val>|load <off> <file>>\n", argv[0]);
         return 2;
     }
     M3Bridge b;
@@ -471,6 +484,38 @@ int main(int argc, char** argv) {
         return cmd_load(b, off, argv[3]);
     } else if (cmd == "diag") {
         return cmd_diag(b);
+    } else if (cmd == "input" && (argc == 3 || argc == 4)) {
+        uint32_t sys_p1 = uint32_t(std::strtoul(argv[2], nullptr, 0));
+        b.write32(kRegInputSysP1, sys_p1);
+        if (argc == 4) {
+            uint32_t sys_b1 = uint32_t(std::strtoul(argv[3], nullptr, 0));
+            b.write32(kRegInputSysB1, sys_b1);
+            std::printf("INPUT sys_p1=0x%08X sys_b1=0x%08X\n", sys_p1, sys_b1);
+        } else {
+            std::printf("INPUT sys_p1=0x%08X\n", sys_p1);
+        }
+        return 0;
+    } else if (cmd == "pulse" && (argc == 3 || argc == 4)) {
+        std::string btn = argv[2];
+        int ms = (argc == 4) ? std::atoi(argv[3]) : 250;
+        if (ms < 1) ms = 1;
+        static const std::map<std::string, int> kBtnBits = {
+            {"coin1", 0}, {"coin2", 1}, {"test", 2}, {"service", 3},
+            {"start1", 4}, {"start2", 5},
+            {"p1_p", 8}, {"p1_k", 9}, {"p1_g", 10}, {"p1_e", 11},
+            {"p1_d", 12}, {"p1_u", 13}, {"p1_r", 14}, {"p1_l", 15},
+        };
+        auto it = kBtnBits.find(btn);
+        if (it == kBtnBits.end()) {
+            std::fprintf(stderr, "unknown button: %s\n", btn.c_str());
+            return 2;
+        }
+        uint32_t mask = ~(1u << uint32_t(it->second));
+        b.write32(kRegInputSysP1, mask);
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        b.write32(kRegInputSysP1, 0xFFFFFFFFu);
+        std::printf("PULSE %s %dms OK\n", btn.c_str(), ms);
+        return 0;
     } else if (cmd == "watch" && argc == 3) {
         int secs = std::atoi(argv[2]);
         for (int i = 0; i < secs * 4; ++i) {
