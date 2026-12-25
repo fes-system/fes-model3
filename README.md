@@ -6,13 +6,17 @@ It is not a fork or a port.
 Step 1.0 comes first (the PowerPC 603e board: Virtua Fighter 3, Virtua Fighter 3
 Team Battle, Get Bass / Sega Bass Fishing). Later steppings follow.
 
-Design study and a PowerPC 603e integer core in simulation. No bitstream.
+Design study and a complete standalone PowerPC 603e core (integer, IEEE FP64 FPU,
+MMU, 16 KiB 4-way I/D caches, and MPC603EUM exceptions) closed with an
+out-of-context Quartus Pro 26.3 Agilex 5 fit (`8,592.5` ALMs, `109.76` MHz min
+restricted Fmax). No full-system bitstream yet.
 
 | Directory | Contents |
 | --- | --- |
 | `cores/fes-model3/docs` | The design study |
-| `cores/fes-model3/rtl/ppc603e` | Standalone PowerPC 603e integer core |
+| `cores/fes-model3/rtl/ppc603e` | Standalone PowerPC 603e core |
 | `cores/fes-model3/sim/ppc603e` | Simulations for the PowerPC 603e core |
+| `cores/fes-model3/fit/ppc603e` | Out-of-context Quartus Pro 26.3 fit flow and results |
 
 This is a native core family repository. Its layout, its `fes/core.toml`
 contract and how fes builds it are described in

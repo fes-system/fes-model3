@@ -383,6 +383,22 @@ _start:
     cmpwi 3, 0x0700
     bne  fail_9
 
+    /* Test 10: HID0[DCFI] discards dirty line without writing back */
+    LI32 10, ARENA + 0x540
+    LI32 11, CI_ALIAS + 0x540
+    LI32 4, 0x13579BDF
+    stw  4, 0(10)            /* dirty in D-cache */
+    LI32 5, 0x2468ACE0
+    stw  5, 0(11)            /* overwrite RAM directly via CI alias */
+    lwz  3, 0(10)            /* still hits dirty line */
+    cmpw 3, 4
+    bne  fail_10
+    SET_HID0 (HID0_ICE | HID0_DCE | HID0_DCFI)
+    SET_HID0 (HID0_ICE | HID0_DCE)
+    lwz  3, 0(10)            /* must miss and reload RAM value */
+    cmpw 3, 5
+    bne  fail_10
+
     /* Success! */
     LI32 3, MAILBOX
     LI32 4, 0x600DCAFE
@@ -398,3 +414,4 @@ fail_6: FAIL 0xC006
 fail_7: FAIL 0xC007
 fail_8: FAIL 0xC008
 fail_9: FAIL 0xC009
+fail_10: FAIL 0xC00A

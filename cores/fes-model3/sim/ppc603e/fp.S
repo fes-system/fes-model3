@@ -175,8 +175,13 @@ _start:
     mtfsfi 7, 3                 # RM: 1.5 -> 1, -1.5 -> -2
     fctiw 14, 5; stfiwx 14, 0, 3; lwz 4, 0xA0(21); cmpwi 4, 1; bne fail_4
     fctiw 14, 6; stfiwx 14, 0, 3; lwz 4, 0xA0(21); cmpwi 4, -2; bne fail_4
-    # fctiwz always RZ even under RM
+    # fctiwz always RZ even under RM (test both +1.5 -> 1 and -1.5 -> -1)
     fctiwz 14, 5; stfiwx 14, 0, 3; lwz 4, 0xA0(21); cmpwi 4, 1; bne fail_4
+    fctiwz 14, 6; stfiwx 14, 0, 3; lwz 4, 0xA0(21); cmpwi 4, -1; bne fail_4
+    # Exact cancellation under RM gives -0.0 (IEEE 754 §6.3)
+    fsub 15, 1, 1; stfd 15, 0xA8(21)
+    lwz 4, 0xA8(21); LI32 5, 0x80000000; cmpw 4, 5; bne fail_4
+    lwz 4, 0xAC(21); cmpwi 4, 0; bne fail_4
     # Saturation: +inf -> 0x7FFFFFFF (RTL-only: QEMU 5.0 returns 0x80000000), -inf -> 0x80000000, NaN -> 0x80000000
     LI32 4, PLAT_FLAG; lwz 4, 0(4); cmpwi 4, 0; bne 4f
     fctiw 14, 10; stfiwx 14, 0, 3; lwz 4, 0xA0(21); LI32 5, 0x7FFFFFFF; cmpw 4, 5; bne fail_4
@@ -286,6 +291,16 @@ _start:
     stfd 19, 0xE0(21)
     lwz 3, 0xE0(21); LI32 4, 0x235CB409; cmpw 3, 4; bne fail_8ue
     lwz 3, 0xE4(21); LI32 4, 0x54C56AA8; cmpw 3, 4; bne fail_8ue
+
+    # UE (26) exact tiny subnormal * 1.0 (inexact=0, tiny before rounding, UE=1 -> UX=1, 0x0700)
+    LI32 3, 0x00080000; stw 3, 0xE8(21); stw 0, 0xEC(21)
+    lfd  18, 0xE8(21)
+    mtfsf 0xFF, 0; mtfsb1 26; stw 0, 0(20); stw 0, 8(20)
+    fmul 19, 18, 1
+    lwz 3, 0(20); cmpwi 3, 0x0700; bne fail_8ue
+    lwz 3, 8(20); LI32 4, 0x00100000; and. 3, 3, 4; beq fail_8ue
+    mffs 16; stfd 16, 0xE0(21); lwz 3, 0xE4(21)
+    LI32 4, 0x08000000; and. 3, 3, 4; beq fail_8ue
 
     # ZE (27): fdiv f19, f1, f3 (1.0 / 0.0 -> ZX, frD unchanged = 1.0)
     mtfsf 0xFF, 0; mtfsb1 27; fmr 19, 1; stw 0, 0(20); stw 0, 8(20)

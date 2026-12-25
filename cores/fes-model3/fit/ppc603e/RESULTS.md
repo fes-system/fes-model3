@@ -15,6 +15,7 @@ Gates: `u_cpu` ≤ **9,000 ALMs**; all published corners pass at **66.67 MHz** (
 | Phase 3 (MMU + GPR BRAM) | `1523313` | 100.0 | **8,801.9** | 9,945 | 17 | 3 | 9,006.6 | +0.232 | +0.000 | +4.467 | 102.38 | **PASS timing / FAIL area gate** |
 | Phase 3 (MMU + FPU/LSU/pipe opt) | `bc4073f` | 100.0 | **7,967.4** | 6,986 | 17 | 3 | 8,169.8 | +1.157 | +0.005 | +4.468 | 113.08 | **PASS** |
 | Phase 4 (caches, FF valid/dirty) | `ef0e8ab` | 100.0 | **12,555.8** | 9,129 | 43 | 3 | 12,771.2 | +0.745 | +0.000 | +4.467 | 108.05 | **PASS timing / FAIL area gate** |
+| Phase 4 (caches, M20K meta — final) | `70b4a07` | 100.0 | **8,592.5** | 7,158 | 43 | 3 | 8,806.7 | +0.889 | +0.005 | +4.468 | 109.76 | **PASS** |
 
 ## Phase 2 (FPU, unoptimised) per-entity breakdown
 
@@ -76,6 +77,43 @@ All 26 cache tag/data/PLRU RAMs inferred cleanly into M20K (`0.0 ALMs` each) and
 **793.6 ALMs** (1,120 synth ALUTs, 741 regs). Moving `{valid, dirty, plru}` into a
 single M20K `u_meta` RAM per cache with a 128-cycle background clear loop removes those
 decoders completely.
+
+## Phase 4 (caches, M20K meta — final) per-entity breakdown
+
+Packing `{valid, (dirty), plru}` into a single M20K `u_meta` RAM per cache
+(`128×7` I-cache, `128×11` D-cache) with a 128-cycle background clear loop on
+reset/`ICFI`/`DCFI` eliminated the FF write-enable decoders, cutting **3,963.3 ALMs**
+and **1,971 registers** while raising Fmax to **109.76 MHz** (`+0.889 ns` setup,
+`+0.005 ns` hold, `+4.468 ns` min pulse, `43/358` M20K = `304,832` bits, `3/188` DSP;
+**407.5 ALMs** headroom under the 9,000-ALM final gate):
+
+| Corner | Fmax (MHz) | Restricted Fmax (MHz) | Setup (ns) | Hold (ns) | Min Pulse (ns) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Slow fix4 100C Model | 123.15 | 123.15 | +1.880 | +0.005 | +4.479 |
+| Slow fix4 0C Model | 109.81 | 109.81 | +0.893 | +0.106 | +4.468 |
+| Slow fix4a 0C Model | 109.76 | 109.76 | +0.889 | +0.047 | +4.469 |
+| Fast fix4 0C Model | 196.70 | 196.70 | +4.916 | +0.005 | +4.597 |
+
+Note: `u_cpu` registers are reported as `7,158` in `fit-result.json` (total including
+packed/replicated registers across the hierarchy; Fitter's entity table reports `5,952`
+dedicated logic registers in `u_cpu` and `6,256` at top).
+
+- `u_cpu` self: **2,249.2 ALMs** (`3,296` ALUTs, `1,388` dedicated regs).
+- `u_fpu`: **2,166.6 ALMs** (`1,900.1` self, `3,609` ALUTs, `1,405` dedicated regs; `u_mul` `165.2`, `u_div` `91.3`, `u_rsqrte` `10.0`, `1` DSP).
+- `u_lsu`: **1,427.2 ALMs** (`1,393.0` self, `2,281` ALUTs, `544` dedicated regs; `u_dbat` `34.2`).
+- `u_spr`: **743.5 ALMs** (`671` ALUTs, `1,849` dedicated regs).
+- `u_dcache`: **404.3 ALMs** (down −3,246.1 from `3,650.4`; `643` ALUTs, `225` dedicated regs, `13` M20K).
+- `u_rot`: **400.3 ALMs** (`669` ALUTs).
+- `u_alu`: **260.4 ALMs** (`442` ALUTs).
+- `u_muldiv`: **213.5 ALMs** (`439` ALUTs, `178` dedicated regs, `2` DSP).
+- `u_decode`: **186.7 ALMs** (`364` ALUTs).
+- `u_itlb`: **178.2 ALMs** (`229` ALUTs, `104` dedicated regs, `4` M20K).
+- `u_icache`: **148.2 ALMs** (down −645.4 from `793.6`; `274` ALUTs, `88` dedicated regs, `13` M20K).
+- `u_dtlb`: **112.9 ALMs** (`205` ALUTs, `104` dedicated regs, `4` M20K).
+- `u_ibat`: **61.6 ALMs** (`104` ALUTs).
+- `u_rf`: **35.5 ALMs** (`47` ALUTs, `67` dedicated regs, `3` M20K).
+- `u_except`: **4.3 ALMs** (`7` ALUTs).
+- `u_fpr`: **0.0 ALMs** (`6` M20K).
 
 ## Baseline vs Yosys estimate
 

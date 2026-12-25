@@ -34,6 +34,7 @@
 .set MSR_IR,     0x00000020
 .set MSR_DR,     0x00000010
 .set MSR_ME,     0x00001000
+.set MSR_PR,     0x00004000
 
 .set SPR_SDR1,   25
 .set SPR_DMISS,  976
@@ -113,6 +114,16 @@
     addi  4, 4, 4
     mtsrr0 4
     END_EXC
+
+.org 0xC00
+    # sc returns to supervisor mode for PR=1 BAT test recovery
+    mtspr 272, 3
+    mfsrr1 3
+    LI32  4, MSR_PR
+    andc  3, 3, 4
+    mtsrr1 3
+    mfspr 3, 272
+    rfi
 
 .org 0x1000
     # ITLB miss handler (uses TGPR r0..r3 only!)
@@ -251,8 +262,8 @@ _start:
     LI32 3, HTAB_BASE
     mtspr SPR_SDR1, 3
 
-    # Identity IBAT0 covering 0x0000_0000..0x0FFF_FFFF (256 MiB, WIMG=0001, RX, Vs=1)
-    LI32 3, 0x00001FFE; mtspr 528, 3
+    # Identity IBAT0 covering 0x0000_0000..0x0FFF_FFFF (256 MiB, WIMG=0001, RX, Vs=1, Vp=1)
+    LI32 3, 0x00001FFF; mtspr 528, 3
     LI32 3, 0x0000000A; mtspr 529, 3
     # IBAT1 covering 0xF000_0000..0xFFFF_FFFF (vectors)
     LI32 3, 0xF0001FFE; mtspr 530, 3
@@ -261,8 +272,8 @@ _start:
     LI32 3, 0x50000002; mtspr 532, 3
     LI32 3, 0x0084000A; mtspr 533, 3
 
-    # DBAT0: 0x0000_0000..0x0FFF_FFFF identity (256 MiB, WIMG=0011, RW, Vs=1)
-    LI32 3, 0x00001FFE; mtspr 536, 3
+    # DBAT0: 0x0000_0000..0x0FFF_FFFF identity (256 MiB, WIMG=0011, RW, Vs=1, Vp=1)
+    LI32 3, 0x00001FFF; mtspr 536, 3
     LI32 3, 0x0000001A; mtspr 537, 3
     # DBAT1: 0x4000_0000 -> PA 0x0080_0000 (128 KiB, WIMG=0011, RW, Vs=1)
     LI32 3, 0x40000002; mtspr 538, 3
@@ -285,8 +296,10 @@ _start:
     # Segment registers:
     # SR2 (0x2000_xxxx): T=0, Ks=0, Kp=1, N=0, VSID=0x000123
     LI32 3, 0x20000123; mtsr 2, 3
-    # SR3 (0x3000_xxxx): T=0, Ks=1, Kp=1, N=0, VSID=0x000456 (KEY=1 in supervisor for PP=00 test!)
+    # SR3 (0x3000_xxxx): T=0, Ks=1, Kp=1, N=0, VSID=0x000456 (KEY=1 in supervisor for PP=00/01 tests!)
     LI32 3, 0x60000456; mtsr 3, 3
+    # SR4 (0x4000_xxxx): T=0, Ks=0, Kp=0, N=0, VSID=0x000004 (used when PR=1 misses DBAT1)
+    LI32 3, 0x00000004; mtsr 4, 3
     # SR5 (0x5000_xxxx): T=0, Ks=0, Kp=0, N=0, VSID=0x000005 (used for T-bit boundary test)
     LI32 3, 0x00000005; mtsr 5, 3
     # SR6 (0x6000_xxxx): T=1 (direct-store)
@@ -325,6 +338,34 @@ _start:
     LI32 3, (HTAB_BASE + 0x1400)
     LI32 4, 0x80022B00; stw 4, 0(3)
     LI32 4, 0x00822198; stw 4, 4(3)
+
+    # 5) EA 0x2002_4000 -> PA 0x0082_3000 (same set 4, VSID=0x123, API=0, diff PIH=1!)
+    #    H = 0x123 ^ 0x0024 = 0x107 -> off = 0x107 << 6 = 0x41C0
+    #    DCMP = 0x8000_9180; RPA = 0x0082_319A (R=1, C=1, WIMG=0011, PP=10)
+    LI32 3, (HTAB_BASE + 0x41C0)
+    LI32 4, 0x80009180; stw 4, 0(3)
+    LI32 4, 0x0082319A; stw 4, 4(3)
+
+    # 6) EA 0x3000_7000 -> PA 0x0082_4000 (KEY=1, PP=01 -> read-only!)
+    #    VSID=0x456, EA[27:12]=0x0007 -> H = 0x451 -> H&0x3FF = 0x051 -> off = 0x1440
+    #    DCMP = 0x8002_2B00; RPA = 0x0082_4199 (R=1, C=1, WIMG=0011, PP=01)
+    LI32 3, (HTAB_BASE + 0x1440)
+    LI32 4, 0x80022B00; stw 4, 0(3)
+    LI32 4, 0x00824199; stw 4, 4(3)
+
+    # 7) EA 0x2000_9000 -> PA 0x0083_0000 (ITLB guarded test, WIMG=0011 G=1, PP=10)
+    #    H = 0x123 ^ 0x0009 = 0x12A -> off = 0x12A << 6 = 0x4A80
+    #    ICMP = 0x8000_9180; RPA = 0x0083_019A (R=1, C=1, WIMG=0011, PP=10)
+    LI32 3, (HTAB_BASE + 0x4A80)
+    LI32 4, 0x80009180; stw 4, 0(3)
+    LI32 4, 0x0083019A; stw 4, 4(3)
+
+    # 8) EA 0x4000_0000 -> PA 0x0085_0000 (PR=1 DBAT1 bypass test, WIMG=0011, PP=10)
+    #    VSID=0x004, EA[27:12]=0x0000 -> H = 0x004 -> off = 0x0100
+    #    DCMP = 0x8000_0200; RPA = 0x0085_019A (R=1, C=1, WIMG=0011, PP=10)
+    LI32 3, (HTAB_BASE + 0x0100)
+    LI32 4, 0x80000200; stw 4, 0(3)
+    LI32 4, 0x0085019A; stw 4, 4(3)
 
     # Enable FP=1, IR=1, DR=1, ME=1, IP=1
     li   3, (MSR_FP | MSR_ME | MSR_IP | MSR_IR | MSR_DR)
@@ -394,11 +435,29 @@ _start:
     # S/L bit (0x0001_0000) must be 0 on load miss
     lwz  4, (TLB_SRR1 - EXC_CODE)(20); andis. 4, 4, 0x0001; bne fail_4
 
-    # ---- Test 5: ITLB miss via page table (0x2000_8000 -> 0x0083_0000) ----
+    # ---- Test 4b: Same set (4), same VSID+API, different PIH (0x2002_4000 vs 0x2000_4000) ----
+    LI32 5, 0x00823000
+    LI32 6, 0x33445566
+    stw  6, 0(5)
+    LI32 10, 0x20024000
+    lwz  7, 0(10)
+    cmpw 7, 6
+    bne  fail_4
+
+    # ---- Test 5: ITLB miss via page table (0x2000_8000 -> 0x0083_0000) + TGPR check ----
     li   15, 0
     LI32 3, 0x20008000
     mtlr 3
+    li   0, 0x555
+    li   1, 0x666
+    li   2, 0x777
+    li   3, 0x888
     blrl
+    cmpwi 0, 0x555; bne fail_5
+    cmpwi 1, 0x666; bne fail_5
+    cmpwi 2, 0x777; bne fail_5
+    cmpwi 3, 0x888; bne fail_5
+    li   0, 0
     LI32 4, 0x7711
     cmpw 15, 4
     bne  fail_5
@@ -433,6 +492,20 @@ _start:
     lwz  4, 0(20); cmpwi 4, 0x0300; bne fail_7
     lwz  4, 16(20); LI32 5, 0x0A000000; cmpw 4, 5; bne fail_7
 
+    # ---- Test 7b: PP=01 with KEY=1 -> read OK, store raises DSI 0x0300 ----
+    LI32 5, 0x00824000
+    LI32 6, 0x5A5A3C3C
+    stw  6, 0(5)
+    LI32 10, 0x30007000
+    stw  0, 0(20)
+    lwz  7, 0(10)
+    cmpw 7, 6; bne fail_7
+    lwz  4, 0(20); cmpwi 4, 0x1100; bne fail_7  # cold DTLB load miss, no DSI
+    stw  0, 0(20)
+    stw  6, 0(10)
+    lwz  4, 0(20); cmpwi 4, 0x0300; bne fail_7
+    lwz  4, 16(20); LI32 5, 0x0A000000; cmpw 4, 5; bne fail_7
+
     # ---- Test 8: Direct-store segment (T=1) ----
     LI32 10, 0x60000010
     stw  0, 0(20)
@@ -458,6 +531,14 @@ _start:
     # ---- Test 9: Fetch from N=1 segment -> ISI (0x0400) SRR1[3] ----
     stw  0, 0(20)
     LI32 3, 0x70000000
+    mtlr 3
+    blrl                        # 0x0400 handler returns to LR (next inst)
+    lwz  4, 0(20); cmpwi 4, 0x0400; bne fail_9
+    lwz  4, 8(20); andis. 4, 4, 0x1000; beq fail_9
+
+    # ---- Test 9b: Fetch from G=1 page -> ISI (0x0400) SRR1[3] ----
+    stw  0, 0(20)
+    LI32 3, 0x20009000
     mtlr 3
     blrl                        # 0x0400 handler returns to LR (next inst)
     lwz  4, 0(20); cmpwi 4, 0x0400; bne fail_9
@@ -499,6 +580,22 @@ _start:
     lwz  4, 0(20); cmpwi 4, 0x0600; bne fail_11
     lwz  4, 12(20); cmpw 4, 10; bne fail_11
 
+    # ---- Test 12: PR=1 must NOT match DBAT1 (Vs=1, Vp=0); falls through to PTE (PA 0x0085_0000) ----
+    LI32 5, 0x00800000
+    LI32 6, 0x1111AAAA
+    stw  6, 0(5)
+    LI32 5, 0x00850000
+    LI32 6, 0x2222BBBB
+    stw  6, 0(5)
+    LI32 10, 0x40000000
+    LI32 3, (MSR_FP | MSR_ME | MSR_IP | MSR_IR | MSR_DR | MSR_PR)
+    mtmsr 3
+    isync
+    lwz  7, 0(10)
+    sc
+    cmpw 7, 6
+    bne  fail_12
+
     # PASS! (turn off translation cleanly and report mailbox)
     li   3, (MSR_IP | MSR_ME)
     mtmsr 3
@@ -519,3 +616,4 @@ fail_8:  FAIL 0xB008
 fail_9:  FAIL 0xB009
 fail_10: FAIL 0xB00A
 fail_11: FAIL 0xB00B
+fail_12: FAIL 0xB00C
