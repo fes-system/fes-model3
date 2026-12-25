@@ -7,9 +7,11 @@
 //   0x04 (RW) : ADDR          = {3'b0, cursor[28:0]} (bit 28: 0=Bank B, 1=M3L1 regs)
 //   0x08 (RW) : DATA          = 32-bit R/W at cursor; auto-increments cursor+=4 when !cursor[28]
 //   0x0C (RW) : DATA_NOINC    = 32-bit R/W at cursor without auto-increment
-//   0x10 (R)  : BRIDGE_STATUS = {27'd0, exec_hold, busy, grant_valid_mon, memory_ready_mon, running_mon}
+//   0x10 (R)  : BRIDGE_STATUS = {26'd0, timed_out, exec_hold, busy, grant_valid_mon, memory_ready_mon, running_mon}
 
-module m3_hps_loader_bridge (
+module m3_hps_loader_bridge #(
+    parameter int TIMEOUT_CYCLES = 65535
+) (
     input  logic        clk,
     input  logic        rst,
 
@@ -42,7 +44,8 @@ module m3_hps_loader_bridge (
     input  logic [31:0] host_readdata
 );
 
-    localparam logic [31:0] BRIDGE_ID = 32'h4D33_4831; // "M3H1"
+    localparam logic [31:0] BRIDGE_ID   = 32'h4D33_4831; // "M3H1"
+    localparam logic [31:0] TIMEOUT_VAL = 32'hDEAD_BAAD;
 
     typedef enum logic [1:0] {
         ST_IDLE    = 2'd0,
@@ -56,6 +59,8 @@ module m3_hps_loader_bridge (
     logic        auto_inc;
     logic [31:0] wr_data_lat;
     logic [3:0]  wr_be_lat;
+    logic [15:0] to_cnt;
+    logic        timed_out;
 
     wire [3:0] reg_idx    = avs_address[5:2];
     wire       is_data    = (reg_idx == 4'h2) || (reg_idx == 4'h3);
@@ -81,10 +86,13 @@ module m3_hps_loader_bridge (
             auto_inc     <= 1'b0;
             wr_data_lat  <= 32'd0;
             wr_be_lat    <= 4'hF;
+            to_cnt       <= 16'd0;
+            timed_out    <= 1'b0;
             avs_readdata <= 32'd0;
         end else begin
             unique case (state)
                 ST_IDLE: begin
+                    to_cnt <= 16'd0;
                     if (avs_write) begin
                         if (is_data) begin
                             wr_data_lat <= avs_writedata;
@@ -93,7 +101,8 @@ module m3_hps_loader_bridge (
                             state       <= ST_WR_WAIT;
                         end else begin
                             if (reg_idx == 4'h1) begin
-                                cursor <= {avs_writedata[28:2], 2'b00};
+                                cursor    <= {avs_writedata[28:2], 2'b00};
+                                timed_out <= 1'b0;
                             end
                             avs_writeresponsevalid <= 1'b1;
                         end
@@ -105,7 +114,7 @@ module m3_hps_loader_bridge (
                             unique case (reg_idx)
                                 4'h0:    avs_readdata <= BRIDGE_ID;
                                 4'h1:    avs_readdata <= {3'd0, cursor};
-                                4'h4:    avs_readdata <= {27'd0, exec_hold, busy, grant_valid_mon, memory_ready_mon, running_mon};
+                                4'h4:    avs_readdata <= {26'd0, timed_out, exec_hold, busy, grant_valid_mon, memory_ready_mon, running_mon};
                                 default: avs_readdata <= 32'd0;
                             endcase
                             avs_readdatavalid <= 1'b1;
@@ -116,23 +125,50 @@ module m3_hps_loader_bridge (
                 ST_WR_WAIT: begin
                     if (!host_waitrequest) begin
                         if (auto_inc) cursor <= cursor + 29'd4;
+                        to_cnt                 <= 16'd0;
                         avs_writeresponsevalid <= 1'b1;
-                        state <= ST_IDLE;
+                        state                  <= ST_IDLE;
+                    end else if (to_cnt >= 16'(TIMEOUT_CYCLES)) begin
+                        // Complete HPS bus write on timeout so a stuck Bank B cannot wedge the ARM bridge.
+                        timed_out              <= 1'b1;
+                        to_cnt                 <= 16'd0;
+                        avs_writeresponsevalid <= 1'b1;
+                        state                  <= ST_IDLE;
+                    end else begin
+                        to_cnt <= to_cnt + 16'd1;
                     end
                 end
 
                 ST_RD_REQ: begin
                     if (!host_waitrequest) begin
-                        state <= ST_RD_WAIT;
+                        to_cnt <= 16'd0;
+                        state  <= ST_RD_WAIT;
+                    end else if (to_cnt >= 16'(TIMEOUT_CYCLES)) begin
+                        timed_out         <= 1'b1;
+                        to_cnt            <= 16'd0;
+                        avs_readdata      <= TIMEOUT_VAL;
+                        avs_readdatavalid <= 1'b1;
+                        state             <= ST_IDLE;
+                    end else begin
+                        to_cnt <= to_cnt + 16'd1;
                     end
                 end
 
                 ST_RD_WAIT: begin
                     if (host_readdatavalid) begin
-                        avs_readdata <= host_readdata;
+                        avs_readdata      <= host_readdata;
                         if (auto_inc) cursor <= cursor + 29'd4;
+                        to_cnt            <= 16'd0;
                         avs_readdatavalid <= 1'b1;
-                        state <= ST_IDLE;
+                        state             <= ST_IDLE;
+                    end else if (to_cnt >= 16'(TIMEOUT_CYCLES)) begin
+                        timed_out         <= 1'b1;
+                        to_cnt            <= 16'd0;
+                        avs_readdata      <= TIMEOUT_VAL;
+                        avs_readdatavalid <= 1'b1;
+                        state             <= ST_IDLE;
+                    end else begin
+                        to_cnt <= to_cnt + 16'd1;
                     end
                 end
 

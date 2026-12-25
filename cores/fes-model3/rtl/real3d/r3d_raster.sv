@@ -7,7 +7,9 @@
 module r3d_raster
     import r3d_pkg::*;
 #(
-    parameter bit EXT_FPU = 1'b0
+    parameter bit EXT_FPU             = 1'b0,
+    parameter bit FAST_CLEAR          = 1'b0,
+    parameter bit SKIP_OPAQUE_RESOLVE = 1'b0
 ) (
     input  logic         clk,
     input  logic         rst,
@@ -80,12 +82,19 @@ module r3d_raster
 
     // Framebuffer read port (496x384 = 190,464 pixels)
     output logic        fb_rd_req,
+    output logic        fb_rd_need_rgba,
     output logic [17:0] fb_rd_addr,
     input  logic        fb_rd_ack,
     input  logic [31:0] fb_rd_rgba,
     input  logic        fb_rd_mark,
     input  logic [31:0] fb_rd_depth,
     input  logic [7:0]  fb_rd_stencil,
+
+    // Optional bulk clear command port (used when FAST_CLEAR=1)
+    output logic        fb_clr_req,
+    output logic        fb_clr_is_fb,
+    input  logic        fb_clr_ack,
+    output logic        frame_has_trans_o,
 
     // Framebuffer write port
     output logic        fb_wr_req,
@@ -262,7 +271,8 @@ module r3d_raster
         ST_RES_DONE   = 5'd22,
         ST_RES_OVER1  = 5'd23,
         ST_RES_OVER2  = 5'd24,
-        ST_RES_OVER3  = 5'd25
+        ST_RES_OVER3  = 5'd25,
+        ST_CLEAR_BULK = 5'd26
     } state_t;
 
     state_t state, fpu_ret, rd_ret, wr_ret;
@@ -282,11 +292,16 @@ module r3d_raster
         state     <= ST_FPU_WAIT;
     endtask
 
-    task automatic call_fb_rd(input logic [17:0] addr_i, input state_t ret_i);
-        fb_rd_req  <= 1'b1;
-        fb_rd_addr <= addr_i;
-        rd_ret     <= ret_i;
-        state      <= ST_FB_RD_WAIT;
+    task automatic call_fb_rd(
+        input logic [17:0] addr_i,
+        input state_t      ret_i,
+        input logic        need_rgba_i
+    );
+        fb_rd_req       <= 1'b1;
+        fb_rd_addr      <= addr_i;
+        fb_rd_need_rgba <= need_rgba_i;
+        rd_ret          <= ret_i;
+        state           <= ST_FB_RD_WAIT;
     endtask
 
     // Latched viewport & triangle
@@ -401,6 +416,7 @@ module r3d_raster
     endfunction
 
     logic frame_has_trans;
+    assign frame_has_trans_o = frame_has_trans;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -415,7 +431,10 @@ module r3d_raster
             cmd_done        <= 1'b0;
             ts_req_valid    <= 1'b0;
             fb_rd_req       <= 1'b0;
+            fb_rd_need_rgba <= 1'b0;
             fb_rd_addr      <= 18'd0;
+            fb_clr_req      <= 1'b0;
+            fb_clr_is_fb    <= 1'b0;
             fb_wr_req       <= 1'b0;
             fb_wr_addr      <= 18'd0;
             fb_wr_rgba_we   <= 1'b0;
@@ -466,10 +485,16 @@ module r3d_raster
                             frame_has_trans <= 1'b0;
                             for (int i = 0; i < 4; i++) los_val[i] <= 32'd0;
                         end
-                        clr_addr  <= 18'd0;
-                        clr_end   <= 18'd190464;
-                        clr_is_fb <= cmd_clear_fb;
-                        state     <= ST_CLEAR_LOOP;
+                        if (FAST_CLEAR) begin
+                            fb_clr_req   <= 1'b1;
+                            fb_clr_is_fb <= cmd_clear_fb;
+                            state        <= ST_CLEAR_BULK;
+                        end else begin
+                            clr_addr  <= 18'd0;
+                            clr_end   <= 18'd190464;
+                            clr_is_fb <= cmd_clear_fb;
+                            state     <= ST_CLEAR_LOOP;
+                        end
                     end else if (cmd_fog_rect) begin
                         r3d_vp_t ve;
                         ve = vp_load ? vp_in : vp;
@@ -489,15 +514,19 @@ module r3d_raster
                             lx = (ve.los_x >= 16'd496) ? 10'd495 : ve.los_x[9:0];
                             ly = (ve.los_y == 16'd0)   ? 10'd383 :
                                  (ve.los_y >= 16'd384) ? 10'd0   : (10'd384 - ve.los_y[9:0]);
-                            call_fb_rd(fb_idx(lx, ly), ST_LOS_RD);
+                            call_fb_rd(fb_idx(lx, ly), ST_LOS_RD, 1'b0);
                         end else begin
                             cmd_done <= 1'b1;
                         end
                     end else if (cmd_resolve) begin
-                        cur_x   <= 10'd0;
-                        cur_y   <= 10'd0;
-                        res_nbr <= 3'd0;
-                        state   <= ST_RES_LOOP;
+                        if (SKIP_OPAQUE_RESOLVE && !frame_has_trans) begin
+                            cmd_done <= 1'b1;
+                        end else begin
+                            cur_x   <= 10'd0;
+                            cur_y   <= 10'd0;
+                            res_nbr <= 3'd0;
+                            state   <= ST_RES_LOOP;
+                        end
                     end else if (tri_valid) begin
                         tri_r    <= tri_in;
                         sx_f[0]  <= tri_in.v0.sx;    sy_f[0] <= tri_in.v0.sy;    iw_f[0] <= tri_in.v0.inv_w;
@@ -531,6 +560,14 @@ module r3d_raster
                         fb_wr_ds_we   <= 1'b0;
                         fb_wr_res_we  <= 1'b0;
                         state         <= wr_ret;
+                    end
+                end
+
+                ST_CLEAR_BULK: begin
+                    if (fb_clr_ack) begin
+                        fb_clr_req <= 1'b0;
+                        cmd_done   <= 1'b1;
+                        state      <= ST_IDLE;
                     end
                 end
 
@@ -789,25 +826,24 @@ module r3d_raster
                         6'd11: begin step <= 6'd12; call_fpu(FP32_MUL, fpu_res, z_bias_f, ST_PX_BARY); end
                         6'd12: begin
                             px_depth <= fpu_res;
-                            call_fb_rd(fb_idx(cur_x, cur_y), ST_PX_ZCHK);
+                            call_fb_rd(fb_idx(cur_x, cur_y), ST_PX_ZCHK, 1'b0);
                         end
                         default: state <= ST_TRI_PX;
                     endcase
                 end
 
                 ST_PX_ZCHK: begin
-                    if (step == 6'd12) begin
-                        step <= 6'd13;
-                        call_fpu(FP32_CMP, px_depth, fb_rd_depth, ST_PX_ZCHK);
+                    // Both px_depth and fb_rd_depth are non-negative IEEE-754 floats;
+                    // normalize -0.0 to +0.0 so unsigned compare matches FP32_CMP.
+                    logic [31:0] px_depth_norm;
+                    px_depth_norm = (px_depth[30:0] == 31'd0) ? 32'd0 : px_depth;
+                    if (px_depth_norm[31] || (px_depth_norm < fb_rd_depth)) begin
+                        step  <= 6'd63;
+                        state <= ST_PX_WRITE;
                     end else begin
-                        if (fpu_cmp[0]) begin // depth < depth_buf -> fail reverse-Z
-                            step  <= 6'd63;
-                            state <= ST_PX_WRITE;
-                        end else begin
-                            dbg_px_passed_z <= dbg_px_passed_z + 32'd1;
-                            step <= 6'd0;
-                            call_fpu(FP32_RCP, px_iw, 32'd0, ST_PX_INTERP);
-                        end
+                        dbg_px_passed_z <= dbg_px_passed_z + 32'd1;
+                        step <= 6'd0;
+                        call_fpu(FP32_RCP, px_iw, 32'd0, ST_PX_INTERP);
                     end
                 end
 
@@ -932,6 +968,9 @@ module r3d_raster
                         6'd1: begin
                             if (fpu_cmp[0]) begin
                                 step <= 6'd63; state <= ST_PX_WRITE;
+                            end else if (vp.spot_extent[30:23] == 8'd0 || vp.spot_col == 3'b000) begin
+                                sp_lobe <= F32_ZERO;
+                                step    <= 6'd24;
                             end else begin
                                 // Spotlight ellipse dx, dy
                                 step <= 6'd2; call_fpu(FP32_ITOF, {22'd0, cur_x}, 32'd0, ST_PX_SHADE);
@@ -1168,7 +1207,7 @@ module r3d_raster
 
                 ST_FOG_LOOP: begin
                     if (step == 6'd0) begin
-                        call_fb_rd(fb_idx(cur_x, cur_y), ST_FOG_LOOP);
+                        call_fb_rd(fb_idx(cur_x, cur_y), ST_FOG_LOOP, 1'b1);
                         step <= 6'd1;
                     end else if (step == 6'd1) begin
                         logic [7:0] out_r8, out_g8, out_b8, out_a8;
@@ -1223,7 +1262,7 @@ module r3d_raster
                 // 4-neighbour checkerboard translucency scanout resolve
                 // =============================================================
                 ST_RES_LOOP: begin
-                    call_fb_rd(fb_idx(cur_x, cur_y), ST_RES_RD);
+                    call_fb_rd(fb_idx(cur_x, cur_y), ST_RES_RD, 1'b1);
                     res_nbr <= 3'd0;
                     res_tr  <= 11'd0; res_tg <= 11'd0; res_tb <= 11'd0; res_ta <= 11'd0;
                     res_or  <= 11'd0; res_og <= 11'd0; res_ob <= 11'd0; res_oa <= 11'd0;
@@ -1242,7 +1281,7 @@ module r3d_raster
                             state <= ST_RES_AVG;
                         end else begin
                             res_nbr <= 3'd1;
-                            if (cur_x > 10'd0) call_fb_rd(fb_idx(cur_x - 10'd1, cur_y), ST_RES_RD);
+                            if (cur_x > 10'd0) call_fb_rd(fb_idx(cur_x - 10'd1, cur_y), ST_RES_RD, 1'b1);
                             else state <= ST_RES_RD;
                         end
                     end else begin
@@ -1277,9 +1316,9 @@ module r3d_raster
                             nk = res_nbr[1:0];
                             res_nbr <= res_nbr + 3'd1;
                             case (nk)
-                                2'd1: if (cur_x < 10'd495) call_fb_rd(fb_idx(cur_x + 10'd1, cur_y), ST_RES_RD);
-                                2'd2: if (cur_y > 10'd0)   call_fb_rd(fb_idx(cur_x, cur_y - 10'd1), ST_RES_RD);
-                                2'd3: if (cur_y < 10'd383) call_fb_rd(fb_idx(cur_x, cur_y + 10'd1), ST_RES_RD);
+                                2'd1: if (cur_x < 10'd495) call_fb_rd(fb_idx(cur_x + 10'd1, cur_y), ST_RES_RD, 1'b1);
+                                2'd2: if (cur_y > 10'd0)   call_fb_rd(fb_idx(cur_x, cur_y - 10'd1), ST_RES_RD, 1'b1);
+                                2'd3: if (cur_y < 10'd383) call_fb_rd(fb_idx(cur_x, cur_y + 10'd1), ST_RES_RD, 1'b1);
                                 default: ;
                             endcase
                         end

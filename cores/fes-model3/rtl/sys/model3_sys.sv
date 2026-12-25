@@ -12,9 +12,12 @@ module model3_sys #(
     parameter int          CYCLES_PER_SEC  = 66_000_000,
     parameter int          USART_TX_CYCLES = 21120,
     parameter logic [31:0] PVR_VAL         = 32'h0007_1202,
-    parameter logic        CI_EN           = 1'b0,
-    parameter logic [31:0] CI_BASE         = 32'h0000_0000,
-    parameter logic [31:0] CI_MASK         = 32'h0000_0000
+    parameter logic        CI_EN               = 1'b0,
+    parameter logic [31:0] CI_BASE             = 32'h0000_0000,
+    parameter logic [31:0] CI_MASK             = 32'h0000_0000,
+    parameter bit          FAST_CLEAR          = 1'b0,
+    parameter bit          SKIP_OPAQUE_RESOLVE = 1'b0,
+    parameter bit          ONCHIP_TG_PAL       = 1'b0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -79,12 +82,22 @@ module model3_sys #(
 
     // Real3D Framebuffer read/write ports (496x384 = 190,464 pixels)
     output logic        fb_rd_req,
+    output logic        fb_rd_need_rgba,
     output logic [17:0] fb_rd_addr,
     input  logic        fb_rd_ack,
     input  logic [31:0] fb_rd_rgba,
     input  logic        fb_rd_mark,
     input  logic [31:0] fb_rd_depth,
     input  logic [7:0]  fb_rd_stencil,
+
+    // Real3D bulk clear & frame sync ports
+    output logic        fb_clr_req,
+    output logic        fb_clr_is_fb,
+    input  logic        fb_clr_ack,
+    output logic        fb_frame_start,
+    output logic        fb_frame_done,
+    output logic        fb_frame_had_trans,
+    output logic        fb_scan_sof,
 
     output logic        fb_wr_req,
     output logic [17:0] fb_wr_addr,
@@ -120,6 +133,12 @@ module model3_sys #(
     output logic [31:0] tg_pal_wdata,
     input  logic        tg_pal_ack,
     input  logic [31:0] tg_pal_rdata,
+
+    // Optional snoop write port to keep ONCHIP_TG_PAL coherent with loader writes/clears
+    input  logic        tg_pal_snoop_we,
+    input  logic [14:0] tg_pal_snoop_addr,
+    input  logic [1:0]  tg_pal_snoop_be,
+    input  logic [15:0] tg_pal_snoop_wdata,
 
     // Composited video output (496x384 RGB888)
     output logic        vid_de,
@@ -357,7 +376,13 @@ module model3_sys #(
     // -------------------------------------------------------------------------
     // Real3D Mercury renderer
     // -------------------------------------------------------------------------
-    r3d_top u_r3d (
+    assign fb_frame_start = r3d_frame_start;
+    assign fb_frame_done  = r3d_frame_done;
+
+    r3d_top #(
+        .FAST_CLEAR          (FAST_CLEAR),
+        .SKIP_OPAQUE_RESOLVE (SKIP_OPAQUE_RESOLVE)
+    ) u_r3d (
         .clk               (clk),
         .rst               (rst),
         .txup_start        (txup_start),
@@ -388,12 +413,17 @@ module model3_sys #(
         .tc_mem_ack        (tc_mem_ack),
         .tc_mem_rdata      (tc_mem_rdata),
         .fb_rd_req         (fb_rd_req),
+        .fb_rd_need_rgba   (fb_rd_need_rgba),
         .fb_rd_addr        (fb_rd_addr),
         .fb_rd_ack         (fb_rd_ack),
         .fb_rd_rgba        (fb_rd_rgba),
         .fb_rd_mark        (fb_rd_mark),
         .fb_rd_depth       (fb_rd_depth),
         .fb_rd_stencil     (fb_rd_stencil),
+        .fb_clr_req        (fb_clr_req),
+        .fb_clr_is_fb      (fb_clr_is_fb),
+        .fb_clr_ack        (fb_clr_ack),
+        .frame_had_trans   (fb_frame_had_trans),
         .fb_wr_req         (fb_wr_req),
         .fb_wr_addr        (fb_wr_addr),
         .fb_wr_rgba_we     (fb_wr_rgba_we),
@@ -807,42 +837,90 @@ module model3_sys #(
         end
     end
 
-    // Tilegen Palette arbiter (0=tilegen read, 1=bus R/W)
-    logic tp_busy, tp_owner, tp_rr;
-    assign tg_pal_rd_ack    = tp_busy && !tp_owner && tg_pal_ack;
-    assign tg_pal_bus_ack   = tp_busy &&  tp_owner && tg_pal_ack;
-    assign tg_pal_rd_rdata  = tg_pal_rdata[15:0];
-    assign tg_pal_bus_rdata = tg_pal_rdata;
+    // Tilegen Palette: either on-chip 32Kx16 M20K shadow (0 DDR reads for
+    // scanline rendering) or external shared arbiter (when ONCHIP_TG_PAL=0).
+    generate
+        if (ONCHIP_TG_PAL) begin : g_onchip_pal
+            logic [7:0] pal_lo_q, pal_hi_q;
+            logic       pal_rd_ack_r;
+            wire        pal_wr_fire   = tg_pal_bus_req && tg_pal_bus_we && tg_pal_ack;
+            wire        pal_rd_en     = tg_pal_rd_req && !pal_rd_ack_r;
+            wire        pal_ram_we_lo = tg_pal_snoop_we ? tg_pal_snoop_be[0] : (pal_wr_fire && tg_pal_bus_be[0]);
+            wire        pal_ram_we_hi = tg_pal_snoop_we ? tg_pal_snoop_be[1] : (pal_wr_fire && tg_pal_bus_be[1]);
+            wire [14:0] pal_ram_waddr = tg_pal_snoop_we ? tg_pal_snoop_addr  : tg_pal_bus_addr;
+            wire [15:0] pal_ram_wdata = tg_pal_snoop_we ? tg_pal_snoop_wdata : tg_pal_bus_wdata[15:0];
 
-    always_ff @(posedge clk) begin
-        if (rst) begin
-            tp_busy      <= 1'b0;
-            tp_owner     <= 1'b0;
-            tp_rr        <= 1'b0;
-            tg_pal_req   <= 1'b0;
-            tg_pal_we    <= 1'b0;
-            tg_pal_addr  <= 15'd0;
-            tg_pal_be    <= 4'd0;
-            tg_pal_wdata <= 32'd0;
-        end else if (tp_busy) begin
-            if (tg_pal_ack) begin
-                tp_busy    <= 1'b0;
-                tg_pal_req <= 1'b0;
-                tg_pal_we  <= 1'b0;
+            m3_sdpram #(.WIDTH(8), .DEPTH(32768)) u_tg_pal_lo (
+                .clk   (clk),
+                .we    (pal_ram_we_lo),
+                .waddr (pal_ram_waddr),
+                .wdata (pal_ram_wdata[7:0]),
+                .re    (pal_rd_en),
+                .raddr (tg_pal_rd_addr),
+                .rdata (pal_lo_q)
+            );
+            m3_sdpram #(.WIDTH(8), .DEPTH(32768)) u_tg_pal_hi (
+                .clk   (clk),
+                .we    (pal_ram_we_hi),
+                .waddr (pal_ram_waddr),
+                .wdata (pal_ram_wdata[15:8]),
+                .re    (pal_rd_en),
+                .raddr (tg_pal_rd_addr),
+                .rdata (pal_hi_q)
+            );
+
+            always_ff @(posedge clk) begin
+                if (rst) pal_rd_ack_r <= 1'b0;
+                else     pal_rd_ack_r <= pal_rd_en;
             end
-        end else if (tg_pal_rd_req || tg_pal_bus_req) begin
-            logic pick_bus;
-            pick_bus = tg_pal_bus_req && (!tg_pal_rd_req || tp_rr);
-            tp_busy  <= 1'b1;
-            tp_owner <= pick_bus;
-            tp_rr    <= ~pick_bus;
-            tg_pal_req   <= 1'b1;
-            tg_pal_we    <= pick_bus ? tg_pal_bus_we    : 1'b0;
-            tg_pal_addr  <= pick_bus ? tg_pal_bus_addr  : tg_pal_rd_addr;
-            tg_pal_be    <= pick_bus ? tg_pal_bus_be    : 4'hF;
-            tg_pal_wdata <= pick_bus ? tg_pal_bus_wdata : 32'd0;
+
+            assign tg_pal_rd_ack    = pal_rd_ack_r;
+            assign tg_pal_rd_rdata  = {pal_hi_q, pal_lo_q};
+            assign tg_pal_req       = tg_pal_bus_req;
+            assign tg_pal_we        = tg_pal_bus_we;
+            assign tg_pal_addr      = tg_pal_bus_addr;
+            assign tg_pal_be        = tg_pal_bus_be;
+            assign tg_pal_wdata     = tg_pal_bus_wdata;
+            assign tg_pal_bus_ack   = tg_pal_ack;
+            assign tg_pal_bus_rdata = tg_pal_rdata;
+        end else begin : g_ext_pal
+            logic tp_busy, tp_owner, tp_rr;
+            assign tg_pal_rd_ack    = tp_busy && !tp_owner && tg_pal_ack;
+            assign tg_pal_bus_ack   = tp_busy &&  tp_owner && tg_pal_ack;
+            assign tg_pal_rd_rdata  = tg_pal_rdata[15:0];
+            assign tg_pal_bus_rdata = tg_pal_rdata;
+
+            always_ff @(posedge clk) begin
+                if (rst) begin
+                    tp_busy      <= 1'b0;
+                    tp_owner     <= 1'b0;
+                    tp_rr        <= 1'b0;
+                    tg_pal_req   <= 1'b0;
+                    tg_pal_we    <= 1'b0;
+                    tg_pal_addr  <= 15'd0;
+                    tg_pal_be    <= 4'd0;
+                    tg_pal_wdata <= 32'd0;
+                end else if (tp_busy) begin
+                    if (tg_pal_ack) begin
+                        tp_busy    <= 1'b0;
+                        tg_pal_req <= 1'b0;
+                        tg_pal_we  <= 1'b0;
+                    end
+                end else if (tg_pal_rd_req || tg_pal_bus_req) begin
+                    logic pick_bus;
+                    pick_bus = tg_pal_bus_req && (!tg_pal_rd_req || tp_rr);
+                    tp_busy  <= 1'b1;
+                    tp_owner <= pick_bus;
+                    tp_rr    <= ~pick_bus;
+                    tg_pal_req   <= 1'b1;
+                    tg_pal_we    <= pick_bus ? tg_pal_bus_we    : 1'b0;
+                    tg_pal_addr  <= pick_bus ? tg_pal_bus_addr  : tg_pal_rd_addr;
+                    tg_pal_be    <= pick_bus ? tg_pal_bus_be    : 4'hF;
+                    tg_pal_wdata <= pick_bus ? tg_pal_bus_wdata : 32'd0;
+                end
+            end
         end
-    end
+    endgenerate
 
     // -------------------------------------------------------------------------
     // Complete-frame sequential scanline compositor (0..383 x 0..495, zero drop)
@@ -875,6 +953,7 @@ module model3_sys #(
     assign vid_hsync      = (vid_state == VID_WAIT_TG) && tg_line_done;
     assign vid_vsync      = (vid_state == VID_IDLE);
     assign vid_frame_done = comp_re_d2 && (comp_x_d2 == 9'd495) && (scan_y_d2 == 9'd383);
+    assign fb_scan_sof    = (vid_state == VID_IDLE) && (vid_frame_pend || frame_trig) && !tg_line_busy;
 
     always_ff @(posedge clk) begin
         if (rst) begin

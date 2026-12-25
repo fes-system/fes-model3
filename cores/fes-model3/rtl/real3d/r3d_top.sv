@@ -9,7 +9,10 @@
 
 module r3d_top
     import r3d_pkg::*;
-(
+#(
+    parameter bit FAST_CLEAR          = 1'b0,
+    parameter bit SKIP_OPAQUE_RESOLVE = 1'b0
+) (
     input  logic         clk,
     input  logic         rst,
 
@@ -54,12 +57,18 @@ module r3d_top
 
     // Framebuffer read/write ports (496x384 = 190,464 pixels)
     output logic         fb_rd_req,
+    output logic         fb_rd_need_rgba,
     output logic [17:0]  fb_rd_addr,
     input  logic         fb_rd_ack,
     input  logic [31:0]  fb_rd_rgba,
     input  logic         fb_rd_mark,
     input  logic [31:0]  fb_rd_depth,
     input  logic [7:0]   fb_rd_stencil,
+
+    output logic         fb_clr_req,
+    output logic         fb_clr_is_fb,
+    input  logic         fb_clr_ack,
+    output logic         frame_had_trans,
 
     output logic         fb_wr_req,
     output logic [17:0]  fb_wr_addr,
@@ -243,7 +252,8 @@ module r3d_top
     r3d_tex_cache u_tcache (
         .clk        (clk),
         .rst        (rst),
-        .flush      (txup_done || frame_start),
+        // Keep texture cache warm across frames; only flush after texture uploads.
+        .flush      (txup_done),
         .req_valid  (tc_req_valid),
         .req_page   (tc_req_page),
         .req_x      (tc_req_x),
@@ -306,7 +316,11 @@ module r3d_top
     logic [1:0]  r_los_pri;
     logic [7:0]  r_fr, r_fg, r_fb, r_fa, r_fatt, r_famb;
 
-    r3d_raster #(.EXT_FPU(1'b1)) u_rast (
+    r3d_raster #(
+        .EXT_FPU             (1'b1),
+        .FAST_CLEAR          (FAST_CLEAR),
+        .SKIP_OPAQUE_RESOLVE (SKIP_OPAQUE_RESOLVE)
+    ) u_rast (
         .clk              (clk),
         .rst              (rst),
         .ext_fpu_req      (r_fpu_req),
@@ -364,12 +378,17 @@ module r3d_top
         .ts_out_a         (ts_out_a),
         .ts_out_discard   (ts_out_discard),
         .fb_rd_req        (fb_rd_req),
+        .fb_rd_need_rgba  (fb_rd_need_rgba),
         .fb_rd_addr       (fb_rd_addr),
         .fb_rd_ack        (fb_rd_ack),
         .fb_rd_rgba       (fb_rd_rgba),
         .fb_rd_mark       (fb_rd_mark),
         .fb_rd_depth      (fb_rd_depth),
         .fb_rd_stencil    (fb_rd_stencil),
+        .fb_clr_req       (fb_clr_req),
+        .fb_clr_is_fb     (fb_clr_is_fb),
+        .fb_clr_ack       (fb_clr_ack),
+        .frame_has_trans_o(frame_had_trans),
         .fb_wr_req        (fb_wr_req),
         .fb_wr_addr       (fb_wr_addr),
         .fb_wr_rgba_we    (fb_wr_rgba_we),
