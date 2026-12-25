@@ -207,27 +207,23 @@ twi_pc:
     cmpwi 3, 0x0800
     bne  fail_7
 
-    # Test 8: FP opcode with MSR[FP]=1 hits 0x0700 illegal (FPU not in this PR)
+    # Test 8: FP opcode with MSR[FP]=1 now executes cleanly (no 0x0700 illegal)
     mfmsr 3
     ori  3, 3, MSR_FP
     mtmsr 3
     isync
     stw  0, 0(20)
-    .long 0xFC20102A
+    .long 0xFC20102A            # fadd f1, f0, f2
     lwz  3, 0(20)
-    cmpwi 3, 0x0700
+    cmpwi 3, 0
     bne  fail_8
-    lwz  3, 8(20)
-    LI32 4, 0x00080000
-    and. 5, 3, 4
-    beq  fail_8b
     mfmsr 3
     LI32 4, ~MSR_FP
     and  3, 3, 4
     mtmsr 3
     isync
 
-    # Test 9: Misaligned lmw hits 0x0600 with DAR == ea and DSISR metadata
+    # Test 9: Misaligned lmw hits 0x0600 with DAR == ea + 4 (MPC603EUM §4.5.6.2) and DSISR metadata
     LI32 7, SCRATCH + 2
     stw  0, 0(20)
     stw  0, 24(20)
@@ -236,14 +232,15 @@ twi_pc:
     cmpwi 3, 0x0600
     bne  fail_9
     lwz  3, 12(20)
-    cmpw 3, 7
+    addi 4, 7, 4
+    cmpw 3, 4
     bne  fail_9b
     lwz  3, 24(20)
     LI32 4, 0x00001F87
     cmpw 3, 4
     bne  fail_9c
 
-    # Test 10: Misaligned stmw hits 0x0600 with DAR == ea and DSISR metadata
+    # Test 10: Misaligned stmw hits 0x0600 with DAR == ea + 4 and DSISR metadata
     LI32 7, SCRATCH + 1
     stw  0, 0(20)
     stw  0, 24(20)
@@ -252,14 +249,15 @@ twi_pc:
     cmpwi 3, 0x0600
     bne  fail_10
     lwz  3, 12(20)
-    cmpw 3, 7
+    addi 4, 7, 4
+    cmpw 3, 4
     bne  fail_10b
     lwz  3, 24(20)
     LI32 4, 0x00005F87
     cmpw 3, 4
     bne  fail_10c
 
-    # Test 10d: Misaligned lwarx and stwcx. hit 0x0600 with X-form DSISR metadata
+    # Test 10d: Misaligned lwarx and stwcx. hit 0x0600 with DAR == ea + 4 and X-form DSISR metadata
     LI32 7, SCRATCH + 2
     stw  0, 0(20)
     stw  0, 24(20)
@@ -268,7 +266,8 @@ twi_pc:
     cmpwi 3, 0x0600
     bne  fail_10d
     lwz  3, 12(20)
-    cmpw 3, 7
+    addi 4, 7, 4
+    cmpw 3, 4
     bne  fail_10d
     lwz  3, 24(20)
     LI32 4, 0x00000120
@@ -283,14 +282,15 @@ twi_pc:
     cmpwi 3, 0x0600
     bne  fail_10e
     lwz  3, 12(20)
-    cmpw 3, 7
+    addi 4, 7, 4
+    cmpw 3, 4
     bne  fail_10e
     lwz  3, 24(20)
     LI32 4, 0x00010940
     cmpw 3, 4
     bne  fail_10e
 
-    # Test 11: dcbz clears 32-byte aligned line even with unaligned EA inside line
+    # Test 11: dcbz raises alignment 0x0600 when DCE=0; with DCE=1 clears 32-byte line
     LI32 7, SCRATCH + 0x40
     LI32 8, 0xDEADBEEF
     li   9, 8
@@ -298,7 +298,28 @@ twi_pc:
 11: stw  8, 0(7)
     addi 7, 7, 4
     bdnz 11b
+    # With DCE=0, dcbz must raise 0x0600 (alignment) and leave memory untouched.
+    stw  0, 0(20)
     LI32 7, SCRATCH + 0x4D
+    dcbz 0, 7
+    lwz  3, 0(20)
+    cmpwi 3, 0x0600
+    bne  fail_11
+    LI32 7, SCRATCH + 0x40
+    lwz  8, 0(7)
+    LI32 9, 0xDEADBEEF
+    cmpw 8, 9
+    bne  fail_11
+    LI32 7, SCRATCH + 0x4D
+    # Flash-invalidate and enable DCE (HID0[DCE]=0x4000, HID0[DCFI]=0x0400)
+    LI32 3, 0x4400
+    mtspr 1008, 3
+    sync
+    isync
+    LI32 3, 0x4000
+    mtspr 1008, 3
+    sync
+    isync
     dcbz 0, 7
     LI32 7, SCRATCH + 0x40
     li   9, 8
@@ -308,6 +329,14 @@ twi_pc:
     bne  fail_11
     addi 7, 7, 4
     bdnz 12b
+    # Flush the dirty zeroed line and disable DCE so later tests run uncached.
+    LI32 7, SCRATCH + 0x40
+    dcbf 0, 7
+    sync
+    li   3, 0
+    mtspr 1008, 3
+    sync
+    isync
 
     # Test 11a: back-to-back producer -> store data and producer -> load base forwarding
     LI32 7, SCRATCH + 0x20

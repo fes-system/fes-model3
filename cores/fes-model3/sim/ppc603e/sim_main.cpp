@@ -110,23 +110,28 @@ int main(int argc, char **argv) {
     bool opt_waits = false;
     bool opt_irq = false;
     bool opt_tb = false;
+    bool opt_stats = false;
     uint32_t opt_trace = 0;
     uint32_t seed = 1;
     uint64_t max_cycles = 20000000ULL;
     uint32_t expect_val = 0x600DCAFEu;
     bool has_expect = false;
+    bool expect_checkstop = false;
 
     for (int i = 3; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--waits") opt_waits = true;
         else if (a == "--irq") opt_irq = true;
         else if (a == "--tb") opt_tb = true;
+        else if (a == "--stats") opt_stats = true;
         else if (a == "--trace" && i + 1 < argc) opt_trace = uint32_t(std::stoul(argv[++i]));
         else if (a == "--seed" && i + 1 < argc) seed = uint32_t(std::stoul(argv[++i]));
         else if (a == "--max" && i + 1 < argc) max_cycles = std::stoull(argv[++i]);
         else if (a == "--expect" && i + 1 < argc) {
             expect_val = uint32_t(std::stoul(argv[++i], nullptr, 0));
             has_expect = true;
+        } else if (a == "--expect-checkstop") {
+            expect_checkstop = true;
         } else if (out_path.empty()) out_path = a;
     }
 
@@ -155,7 +160,8 @@ int main(int argc, char **argv) {
         mem.write_blob(ARENA_BASE, &img[p], al); p += al;
         mem.write_blob(0x082Cu, &img[p], tl); p += tl;
         mem.ensure(0x00000000, 0x10000);
-        mem.ensure(OUT_BASE, ntests * out_stride);
+        uint32_t out_base = (out_stride == 264u) ? 0x01000000u : OUT_BASE;
+        mem.ensure(out_base, ntests * out_stride);
         mem.ensure(MAILBOX, 0x1000);
     } else {
         // Simple segment bundle: magic 'FESB', nsegs, then (addr, len, bytes...)
@@ -178,6 +184,9 @@ int main(int argc, char **argv) {
     Vppc603e dut;
     dut.rst = 1;
     dut.int_n = 1;
+    dut.smi_n = 1;
+    dut.mcp_n = 1;
+    dut.sreset_n = 1;
     dut.tb_tick = 0;
     dut.i_ack = 0;
     dut.i_rdata = 0;
@@ -192,8 +201,13 @@ int main(int argc, char **argv) {
     bool i_armed = false, d_armed = false;
     bool done = false;
     bool ext_irq_line = false;
+    bool smi_irq_line = false;
+    int  mcp_pulse = 0;
+    int  sreset_pulse = 0;
+    bool hit_checkstop = false;
     uint32_t tb_div = 0;
     uint64_t retired = 0;
+    uint64_t ic_hits = 0, ic_misses = 0, dc_hits = 0, dc_misses = 0;
     uint32_t mb_val = 0, mb_detail = 0;
 
     uint64_t cyc = 0;
@@ -211,6 +225,11 @@ int main(int argc, char **argv) {
             ext_irq_line = true;
         }
         dut.int_n = ext_irq_line ? 0 : 1;
+        dut.smi_n = smi_irq_line ? 0 : 1;
+        if (mcp_pulse > 0) { dut.mcp_n = 0; mcp_pulse--; }
+        else { dut.mcp_n = 1; }
+        if (sreset_pulse > 0) { dut.sreset_n = 0; sreset_pulse--; }
+        else { dut.sreset_n = 1; }
 
         // Instruction bus handshake (hold request until ack)
         dut.i_ack = 0;
@@ -254,6 +273,10 @@ int main(int argc, char **argv) {
                             uint32_t cmd = uint32_t(wdata & 0xFFFFFFFFu);
                             if (cmd == 0) ext_irq_line = false;
                             else if (cmd == 1) ext_irq_line = true;
+                            else if (cmd == 2) smi_irq_line = false;
+                            else if (cmd == 3) smi_irq_line = true;
+                            else if (cmd == 4) mcp_pulse = 2;
+                            else if (cmd == 5) sreset_pulse = 2;
                             mb_detail = cmd;
                         }
                     } else if (addr == MAILBOX + 8) {
@@ -272,6 +295,14 @@ int main(int argc, char **argv) {
         }
 
         tick(&dut);
+        if (dut.dbg_ic_hit)  ic_hits++;
+        if (dut.dbg_ic_miss) ic_misses++;
+        if (dut.dbg_dc_hit)  dc_hits++;
+        if (dut.dbg_dc_miss) dc_misses++;
+        if (dut.checkstop) {
+            hit_checkstop = true;
+            done = true;
+        }
         if (dut.dbg_retire) {
             if (retired < opt_trace) {
                 std::printf("  [%4llu] pc=0x%08x inst=0x%08x\n",
@@ -297,11 +328,27 @@ int main(int argc, char **argv) {
         if (!out_path.empty()) {
             std::ofstream f(out_path, std::ios::binary);
             std::vector<uint8_t> buf(ntests * out_stride);
-            for (size_t i = 0; i < buf.size(); i++) buf[i] = mem.read8(OUT_BASE + uint32_t(i));
+            uint32_t out_base = (out_stride == 264u) ? 0x01000000u : OUT_BASE;
+            for (size_t i = 0; i < buf.size(); i++) buf[i] = mem.read8(out_base + uint32_t(i));
             f.write(reinterpret_cast<const char *>(buf.data()), buf.size());
         }
         std::cout << "ran " << ntests << " tests in " << cyc << " cycles (" << retired << " retired)\n";
         return 0;
+    }
+
+    if (expect_checkstop) {
+        if (!hit_checkstop) {
+            std::cerr << "FAIL (" << mode << "): checkstop did not assert (mb=0x"
+                      << std::hex << mb_val << " detail=0x" << mb_detail << std::dec << ")\n";
+            return 1;
+        }
+        std::cout << "PASS (" << mode << "): checkstop in " << cyc << " cycles (" << retired << " retired)\n";
+        return 0;
+    }
+
+    if (hit_checkstop) {
+        std::cerr << "FAIL (" << mode << "): unexpected checkstop at cycle " << cyc << "\n";
+        return 1;
     }
 
     if (has_expect) {
@@ -312,6 +359,15 @@ int main(int argc, char **argv) {
         }
         std::cout << "PASS (" << mode << "): 0x" << std::hex << mb_val << std::dec
                   << " in " << cyc << " cycles (" << retired << " retired)\n";
+        if (opt_stats) {
+            uint64_t itot = ic_hits + ic_misses;
+            uint64_t dtot = dc_hits + dc_misses;
+            std::printf("  cache stats: I hit=%llu miss=%llu (%.1f%%)  D hit=%llu miss=%llu (%.1f%%)\n",
+                        (unsigned long long)ic_hits, (unsigned long long)ic_misses,
+                        itot ? 100.0 * ic_hits / itot : 0.0,
+                        (unsigned long long)dc_hits, (unsigned long long)dc_misses,
+                        dtot ? 100.0 * dc_hits / dtot : 0.0);
+        }
         return 0;
     }
 
@@ -321,5 +377,14 @@ int main(int argc, char **argv) {
         return 1;
     }
     std::cout << "PASS (" << mode << "): " << cyc << " cycles (" << retired << " retired)\n";
+    if (opt_stats) {
+        uint64_t itot = ic_hits + ic_misses;
+        uint64_t dtot = dc_hits + dc_misses;
+        std::printf("  cache stats: I hit=%llu miss=%llu (%.1f%%)  D hit=%llu miss=%llu (%.1f%%)\n",
+                    (unsigned long long)ic_hits, (unsigned long long)ic_misses,
+                    itot ? 100.0 * ic_hits / itot : 0.0,
+                    (unsigned long long)dc_hits, (unsigned long long)dc_misses,
+                    dtot ? 100.0 * dc_hits / dtot : 0.0);
+    }
     return 0;
 }
