@@ -31,6 +31,7 @@ struct LoaderTB {
         top.rst = 1;
         top.memory_reset = 0;
         top.memory_ready = 1;
+        top.guest_hold = 0;
         top.axi_fault = 0;
         top.axi_idle = 1;
         top.host_address = 0;
@@ -202,6 +203,20 @@ int main(int argc, char** argv) {
     uint32_t st_done = tb.read_reg(kRegClrStatus);
     tb.check("clr_status_done", st_done == 0x4D334302u, st_done, 0x4D334302u);
     tb.check("clr_beats_exact_16", tb.clear_beats == 16u, tb.clear_beats, 16u);
+
+    // Verify guest_hold clears running, blocks RUN!, keeps loader accessible, and does not auto-resume
+    tb.write_reg(kRegCmd, kCmdRun);
+    tb.check("running_before_guest_hold", tb.top.running == 1, tb.top.running, 1);
+    tb.top.guest_hold = 1;
+    tb.tick();
+    tb.check("guest_hold_clears_running", tb.top.running == 0, tb.top.running, 0);
+    tb.write_reg(kRegCmd, kCmdRun);
+    tb.check("run_blocked_during_guest_hold", tb.top.running == 0, tb.top.running, 0);
+    uint32_t id_during_hold = tb.read_reg(kRegBase + 0x00u);
+    tb.check("loader_accessible_in_guest_hold", id_during_hold == 0x4D334C31u, id_during_hold, 0x4D334C31u);
+    tb.top.guest_hold = 0;
+    tb.tick();
+    tb.check("no_auto_resume_after_guest_hold", tb.top.running == 0, tb.top.running, 0);
 
     // Verify axi_fault releases host_waitrequest on CLR! and RUN! without deadlock
     tb.top.axi_idle = 0;

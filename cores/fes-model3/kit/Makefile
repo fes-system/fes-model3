@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-CXX     ?= aarch64-linux-g++
+ifeq ($(origin CXX),default)
+CXX := aarch64-linux-g++
+endif
 LDFLAGS ?= -static
 
 all: m3_kit_loader

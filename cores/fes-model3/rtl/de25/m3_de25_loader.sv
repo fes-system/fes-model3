@@ -36,6 +36,7 @@ module m3_de25_loader #(
     input  logic        rst,
     input  logic        memory_reset,
     input  logic        memory_ready,
+    input  logic        guest_hold,
     input  logic        axi_fault,
     input  logic        axi_idle,
 
@@ -155,7 +156,7 @@ module m3_de25_loader #(
     assign ldr_wdata      = clear_active ? 32'd0 : host_writedata;
 
     wire launch_eligible = launch_cmd && !running && !memory_reset && memory_ready &&
-                           !axi_fault && (clear_status != CLR_FAILED);
+                           !guest_hold && !axi_fault && (clear_status != CLR_FAILED);
     wire clear_eligible  = clear_cmd && !running && !memory_reset && memory_ready && !axi_fault;
 
     assign host_waitrequest = rst || (clear_active ? mem_allowed :
@@ -247,9 +248,9 @@ module m3_de25_loader #(
                 retire_cnt <= retire_cnt + 32'd1;
             end
 
-            if (memory_reset || !memory_ready || (stop_cmd && !host_waitrequest)) begin
+            if (memory_reset || !memory_ready || guest_hold || (stop_cmd && !host_waitrequest)) begin
                 running <= 1'b0;
-            end else if (launch_cmd && !host_waitrequest && !axi_fault &&
+            end else if (launch_cmd && !host_waitrequest && !axi_fault && !guest_hold &&
                          !clear_active && (clear_status != CLR_FAILED)) begin
                 running <= 1'b1;
             end

@@ -388,6 +388,7 @@ def build_sidecar_sv(emif_ports: dict[str, tuple[str, str]], lpddr_map: dict[str
         "        .beacon_valid       (m3_beacon_valid),",
         "        .beacon_word        (m3_beacon_word),",
         "        .cap_rst            (m3_cap_rst),",
+        "        .guest_hold         (m3_exec_hold),",
         "        .ext_sys_b0         (m3_ext_sys_b0),",
         "        .ext_sys_b1         (m3_ext_sys_b1),",
         "        .ext_p1             (m3_ext_p1),",

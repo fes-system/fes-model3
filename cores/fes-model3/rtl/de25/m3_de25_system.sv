@@ -72,6 +72,9 @@ module m3_de25_system #(
     // Optional capture-window reset (from fes_de25_hps_window_capture p0_reset)
     input  logic         cap_rst,
 
+    // Optional managed-shell execution hold/reset (keeps loader accessible)
+    input  logic         guest_hold,
+
     // Optional external active-low board inputs (ANDed with loader registers)
     input  logic [7:0]   ext_sys_b0,
     input  logic [7:0]   ext_sys_b1,
@@ -86,7 +89,7 @@ module m3_de25_system #(
     output logic         checkstop
 );
 
-    wire guest_rst = rst || memory_reset || !memory_ready || !running;
+    wire guest_rst = rst || memory_reset || !memory_ready || !running || guest_hold;
     wire axi_idle;
 
     // Monotonic 64-bit timestamp clock for FVC1 frame trailers
@@ -413,6 +416,7 @@ module m3_de25_system #(
         .rst               (rst),
         .memory_reset      (memory_reset),
         .memory_ready      (memory_ready),
+        .guest_hold        (guest_hold),
         .axi_fault         (axi_fault),
         .axi_idle          (axi_idle),
         .host_address      (host_address),
