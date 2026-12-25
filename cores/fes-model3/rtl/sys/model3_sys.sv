@@ -134,6 +134,12 @@ module model3_sys #(
     input  logic        tg_pal_ack,
     input  logic [31:0] tg_pal_rdata,
 
+    // Optional snoop write port to keep ONCHIP_TG_PAL coherent with loader writes/clears
+    input  logic        tg_pal_snoop_we,
+    input  logic [14:0] tg_pal_snoop_addr,
+    input  logic [1:0]  tg_pal_snoop_be,
+    input  logic [15:0] tg_pal_snoop_wdata,
+
     // Composited video output (496x384 RGB888)
     output logic        vid_de,
     output logic [8:0]  vid_x,
@@ -837,23 +843,27 @@ module model3_sys #(
         if (ONCHIP_TG_PAL) begin : g_onchip_pal
             logic [7:0] pal_lo_q, pal_hi_q;
             logic       pal_rd_ack_r;
-            wire        pal_wr_fire = tg_pal_bus_req && tg_pal_bus_we && tg_pal_ack;
-            wire        pal_rd_en   = tg_pal_rd_req && !pal_rd_ack_r;
+            wire        pal_wr_fire   = tg_pal_bus_req && tg_pal_bus_we && tg_pal_ack;
+            wire        pal_rd_en     = tg_pal_rd_req && !pal_rd_ack_r;
+            wire        pal_ram_we_lo = tg_pal_snoop_we ? tg_pal_snoop_be[0] : (pal_wr_fire && tg_pal_bus_be[0]);
+            wire        pal_ram_we_hi = tg_pal_snoop_we ? tg_pal_snoop_be[1] : (pal_wr_fire && tg_pal_bus_be[1]);
+            wire [14:0] pal_ram_waddr = tg_pal_snoop_we ? tg_pal_snoop_addr  : tg_pal_bus_addr;
+            wire [15:0] pal_ram_wdata = tg_pal_snoop_we ? tg_pal_snoop_wdata : tg_pal_bus_wdata[15:0];
 
             m3_sdpram #(.WIDTH(8), .DEPTH(32768)) u_tg_pal_lo (
                 .clk   (clk),
-                .we    (pal_wr_fire && tg_pal_bus_be[0]),
-                .waddr (tg_pal_bus_addr),
-                .wdata (tg_pal_bus_wdata[7:0]),
+                .we    (pal_ram_we_lo),
+                .waddr (pal_ram_waddr),
+                .wdata (pal_ram_wdata[7:0]),
                 .re    (pal_rd_en),
                 .raddr (tg_pal_rd_addr),
                 .rdata (pal_lo_q)
             );
             m3_sdpram #(.WIDTH(8), .DEPTH(32768)) u_tg_pal_hi (
                 .clk   (clk),
-                .we    (pal_wr_fire && tg_pal_bus_be[1]),
-                .waddr (tg_pal_bus_addr),
-                .wdata (tg_pal_bus_wdata[15:8]),
+                .we    (pal_ram_we_hi),
+                .waddr (pal_ram_waddr),
+                .wdata (pal_ram_wdata[15:8]),
                 .re    (pal_rd_en),
                 .raddr (tg_pal_rd_addr),
                 .rdata (pal_hi_q)

@@ -710,6 +710,7 @@ int main(int argc, char** argv) {
     top->midi_tx_ready = 1; top->midi_rx_valid = 0; top->midi_rx_data = 0;
     top->sys_mem_ack = 0; top->r3d_mem_ack = 0; top->tex_ack = 0; top->tc_mem_ack = 0;
     top->fb_rd_ack = 0; top->fb_wr_ack = 0; top->fb_scan_ack = 0; top->fb_clr_ack = 0;
+    top->tg_pal_snoop_we = 0; top->tg_pal_snoop_addr = 0; top->tg_pal_snoop_be = 0; top->tg_pal_snoop_wdata = 0;
     top->tg_vram_ack = 0; top->tg_pal_ack = 0;
 
     for (int i = 0; i < 6; i++) { top->clk = 0; top->eval(); top->clk = 1; top->eval(); }

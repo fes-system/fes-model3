@@ -54,7 +54,7 @@ ALL_SRCS := $(PPC_SRCS) $(R3D_SRCS) $(PERIPH_SRCS) $(SYS_SRCS) $(DE25_SRCS)
 INC_FLAGS := -I$(PPC_DIR) -I$(R3D_DIR) -I$(PERIPH_DIR) -I$(SYS_DIR) -I$(DE25_DIR)
 LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM $(INC_FLAGS)
 
-.PHONY: all lint test test-fvc1 test-loader test-hps-bridge test-de25 clean
+.PHONY: all lint test test-fvc1 test-loader test-hps-bridge test-bankb-axi test-de25 clean
 
 all: test
 
@@ -91,6 +91,15 @@ test-hps-bridge:
 		|| { tail -40 $(BUILD)/hps_bridge.log; exit 1; }
 	./$(BUILD)/hps_bridge/Vm3_hps_loader_bridge
 
+test-bankb-axi:
+	@mkdir -p $(BUILD)/bankb_axi
+	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
+		$(LINT_FLAGS) --top-module m3_bankb_axi \
+		-CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/bankb_axi $(DE25_DIR)/m3_bankb_axi.sv $(CURDIR)/tb_m3_bankb_axi.cpp > $(BUILD)/bankb_axi.log \
+		|| { tail -40 $(BUILD)/bankb_axi.log; exit 1; }
+	./$(BUILD)/bankb_axi/Vm3_bankb_axi
+
 test-de25:
 	@mkdir -p $(BUILD)/de25
 	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
@@ -102,7 +111,7 @@ test-de25:
 		|| { tail -40 $(BUILD)/de25.log; exit 1; }
 	./$(BUILD)/de25/Vm3_de25_system
 
-test: lint test-fvc1 test-loader test-hps-bridge test-de25
+test: lint test-fvc1 test-loader test-hps-bridge test-bankb-axi test-de25
 
 clean:
 	rm -rf $(BUILD)

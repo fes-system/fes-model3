@@ -132,6 +132,7 @@ struct AxiBankB {
     int      r_delay   = 0;
 
     uint64_t aw_cnt = 0, ar_cnt = 0, w_beats = 0, r_beats = 0;
+    uint64_t clr_fb_bursts = 0, clr_ds_bursts = 0;
 
     AxiBankB() : mem(BANKB_SIZE, 0) {}
 
@@ -203,8 +204,13 @@ struct AxiBankB {
             b_delays.erase(b_delays.begin());
         }
         if (aw_hs) {
-            aw_q.push_back({aw_a & (BANKB_SIZE - 32u), aw_l});
+            uint32_t masked = aw_a & (BANKB_SIZE - 32u);
+            aw_q.push_back({masked, aw_l});
             aw_cnt++;
+            if (aw_l == 15u) {
+                if (masked >= 0x01C00000u && masked < 0x02000000u) clr_fb_bursts++;
+                if (masked >= 0x01800000u && masked < 0x01A00000u) clr_ds_bursts++;
+            }
         }
         if (w_hs) {
             WBeat wb{};
@@ -998,6 +1004,9 @@ int main(int argc, char** argv) {
     chk("fvc1_2d_fg_above_3d", is_mag(p_fg), p_fg);
     chk("fvc1_3d_red_triangle", is_red(p_3d), p_3d);
     chk("fvc1_2d_bg_below_3d", is_blu(p_bg), p_bg);
+    chk("fast_clear_exact_once",
+        sim.axi.clr_fb_bursts == 1488u && sim.axi.clr_ds_bursts == 2976u,
+        uint32_t((sim.axi.clr_fb_bursts << 16) | (sim.axi.clr_ds_bursts & 0xFFFFu)));
 
     // 8b. Verify guest_hold halts running guest while keeping loader accessible
     top->guest_hold = 1;

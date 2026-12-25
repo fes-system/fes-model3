@@ -155,6 +155,11 @@ module m3_de25_system #(
     wire [3:0]  tg_pal_be;
     wire [31:0] tg_pal_wdata, tg_pal_rdata;
 
+    wire        tg_pal_snoop_we;
+    wire [14:0] tg_pal_snoop_addr;
+    wire [1:0]  tg_pal_snoop_be;
+    wire [15:0] tg_pal_snoop_wdata;
+
     // Composited video & FVC1 capture wires
     wire        vid_de, vid_hsync, vid_vsync, vid_frame_done;
     wire [8:0]  vid_x, vid_y;
@@ -277,6 +282,10 @@ module m3_de25_system #(
         .tg_pal_wdata      (tg_pal_wdata),
         .tg_pal_ack        (tg_pal_ack),
         .tg_pal_rdata      (tg_pal_rdata),
+        .tg_pal_snoop_we   (tg_pal_snoop_we),
+        .tg_pal_snoop_addr (tg_pal_snoop_addr),
+        .tg_pal_snoop_be   (tg_pal_snoop_be),
+        .tg_pal_snoop_wdata(tg_pal_snoop_wdata),
         .vid_de            (vid_de),
         .vid_x             (vid_x),
         .vid_y             (vid_y),
@@ -383,6 +392,10 @@ module m3_de25_system #(
         .tg_pal_wdata   (tg_pal_wdata),
         .tg_pal_ack     (tg_pal_ack),
         .tg_pal_rdata   (tg_pal_rdata),
+        .tg_pal_snoop_we   (tg_pal_snoop_we),
+        .tg_pal_snoop_addr (tg_pal_snoop_addr),
+        .tg_pal_snoop_be   (tg_pal_snoop_be),
+        .tg_pal_snoop_wdata(tg_pal_snoop_wdata),
         .ldr_req        (ldr_req),
         .ldr_we         (ldr_we),
         .ldr_clear_beat (ldr_clear_beat),

@@ -117,6 +117,12 @@ module m3_bankb_axi (
     output logic         tg_pal_ack,
     output logic [31:0]  tg_pal_rdata,
 
+    // Snoop writes into on-chip Tilegen Palette shadow RAM for loader writes/clears
+    output logic         tg_pal_snoop_we,
+    output logic [14:0]  tg_pal_snoop_addr,
+    output logic [1:0]   tg_pal_snoop_be,
+    output logic [15:0]  tg_pal_snoop_wdata,
+
     // Host Avalon-MM loader port (32-bit word or 32-byte zero-clear beat)
     input  logic         ldr_req,
     input  logic         ldr_we,
@@ -404,9 +410,13 @@ module m3_bankb_axi (
     logic        clr_is_fb_r;
     logic        clr_pending;
 
-    // Loader read/write serialization flag
-    logic ldr_wr_inflight;
-    logic ldr_rd_inflight;
+    // Loader read/write serialization flag & palette clear snoop state
+    logic        ldr_wr_inflight;
+    logic        ldr_rd_inflight;
+    logic        pal_clr_active;
+    logic [11:0] pal_clr_base;
+    logic [2:0]  pal_clr_idx;
+    logic        ldr_wr_b_pend;
 
     assign axi_idle = (rd_state == RD_IDLE) &&
                       (wr_state == WR_IDLE) &&
@@ -417,7 +427,9 @@ module m3_bankb_axi (
                       !fb_clr_req &&
                       !clr_pending &&
                       !ldr_wr_inflight &&
-                      !ldr_rd_inflight;
+                      !ldr_rd_inflight &&
+                      !pal_clr_active &&
+                      !ldr_wr_b_pend;
 
     // Masked request signals
     wire req_sys_rd = sys_mem_req && !sys_mem_we && !sys_mem_ack;
@@ -674,9 +686,10 @@ module m3_bankb_axi (
         fb_clr_ack  <= 1'b0;
         fb_scan_ack <= 1'b0;
         tg_vram_ack <= 1'b0;
-        tg_pal_ack  <= 1'b0;
-        ldr_started <= 1'b0;
-        ldr_ack     <= 1'b0;
+        tg_pal_ack      <= 1'b0;
+        tg_pal_snoop_we <= 1'b0;
+        ldr_started     <= 1'b0;
+        ldr_ack         <= 1'b0;
 
         if (rst) begin
             rd_state          <= RD_IDLE;
@@ -766,6 +779,13 @@ module m3_bankb_axi (
             clr_pending       <= 1'b0;
             ldr_wr_inflight   <= 1'b0;
             ldr_rd_inflight   <= 1'b0;
+            pal_clr_active    <= 1'b0;
+            pal_clr_base      <= 12'd0;
+            pal_clr_idx       <= 3'd0;
+            ldr_wr_b_pend     <= 1'b0;
+            tg_pal_snoop_addr <= 15'd0;
+            tg_pal_snoop_be   <= 2'b00;
+            tg_pal_snoop_wdata <= 16'd0;
         end else begin
             // Always accept B responses immediately
             axi_bready <= 1'b1;
@@ -783,6 +803,8 @@ module m3_bankb_axi (
                 logic       cnt_inc_cls, cnt_dec_cls;
                 logic [2:0] inc_cls, dec_cls;
                 logic [1:0] inc_slot, dec_slot;
+                logic       ldr_b_arrived;
+                logic       pal_clr_done;
 
                 wf_pop_l    = 1'b0;
                 b_hs        = axi_bvalid && axi_bready && (b_cnt != 6'd0);
@@ -799,13 +821,40 @@ module m3_bankb_axi (
                 dec_cls     = b_cls;
                 dec_slot    = b_slot;
 
+                ldr_b_arrived = b_hs && b_is_ldr && (b_cls == CLS_LDR);
+                pal_clr_done  = pal_clr_active && (pal_clr_idx == 3'd7);
+
                 if (b_hs) begin
                     if (axi_bresp != 2'b00) axi_fault <= 1'b1;
                     b_rd_ptr <= b_rd_ptr + 5'd1;
-                    if (b_is_ldr && (b_cls == CLS_LDR)) begin
+                end
+
+                // Sweep all 8 words of a 32-byte loader clear beat into the on-chip palette shadow.
+                if (pal_clr_active) begin
+                    tg_pal_snoop_we    <= 1'b1;
+                    tg_pal_snoop_addr  <= {pal_clr_base, pal_clr_idx};
+                    tg_pal_snoop_be    <= 2'b11;
+                    tg_pal_snoop_wdata <= 16'd0;
+                    if (pal_clr_idx == 3'd7) begin
+                        pal_clr_active <= 1'b0;
+                    end else begin
+                        pal_clr_idx <= pal_clr_idx + 3'd1;
+                    end
+                end
+
+                // Ensure ldr_ack waits for both AXI B and any active 8-word palette clear sweep.
+                if (ldr_b_arrived) begin
+                    if (!pal_clr_active || pal_clr_done) begin
                         ldr_ack         <= 1'b1;
                         ldr_wr_inflight <= 1'b0;
+                        ldr_wr_b_pend   <= 1'b0;
+                    end else begin
+                        ldr_wr_b_pend <= 1'b1;
                     end
+                end else if (ldr_wr_b_pend && pal_clr_done) begin
+                    ldr_ack         <= 1'b1;
+                    ldr_wr_inflight <= 1'b0;
+                    ldr_wr_b_pend   <= 1'b0;
                 end
 
                 // Reset guest caches/slots on guest_rst or !memory_ready
@@ -841,7 +890,7 @@ module m3_bankb_axi (
                         res_slot  <= r_s;
                         fbc_buf_v <= 1'b0;
                     end
-                    if (fb_clr_req && !clr_pending && (wr_state != WR_CLR_DRAIN) &&
+                    if (fb_clr_req && !fb_clr_ack && !clr_pending && (wr_state != WR_CLR_DRAIN) &&
                         (wr_state != WR_CLR_BURST) && (wr_state != WR_CLR_WAIT)) begin
                         clr_pending <= 1'b1;
                         clr_is_fb_r <= fb_clr_is_fb;
@@ -965,7 +1014,8 @@ module m3_bankb_axi (
                                          !fb_ds_pend && !ds_upd_active) begin
                                 wr_state <= WR_CLR_DRAIN;
                             end else if (req_ldr && ldr_we && (wf_cnt == 5'd0) && !wf_q_valid &&
-                                         (b_cnt == 6'd0) && (rd_state == RD_IDLE) && !fb_ds_pend && !ds_upd_active) begin
+                                         (b_cnt == 6'd0) && (rd_state == RD_IDLE) && !fb_ds_pend &&
+                                         !ds_upd_active && !pal_clr_active && !ldr_wr_b_pend) begin
                                 ldr_started     <= 1'b1;
                                 ldr_wr_inflight <= 1'b1;
                                 sys_buf_v       <= 1'b0;
@@ -984,6 +1034,18 @@ module m3_bankb_axi (
                                 axi_wlast       <= 1'b1;
                                 aw_done         <= 1'b0;
                                 w_done          <= 1'b0;
+                                if (ldr_addr[27:17] == 11'b0001_0101_000) begin
+                                    if (ldr_clear_beat) begin
+                                        pal_clr_active <= 1'b1;
+                                        pal_clr_base   <= ldr_addr[16:5];
+                                        pal_clr_idx    <= 3'd0;
+                                    end else begin
+                                        tg_pal_snoop_we    <= 1'b1;
+                                        tg_pal_snoop_addr  <= ldr_addr[16:2];
+                                        tg_pal_snoop_be    <= ldr_be[1:0];
+                                        tg_pal_snoop_wdata <= ldr_wdata[15:0];
+                                    end
+                                end
                                 if (ldr_clear_beat) begin
                                     axi_wdata <= 256'd0;
                                     axi_wstrb <= 32'hFFFF_FFFF;
@@ -1158,7 +1220,8 @@ module m3_bankb_axi (
 
                     if (memory_ready) begin
                         if (req_ldr && !ldr_we && (wf_cnt == 5'd0) && !wf_q_valid &&
-                            (b_cnt == 6'd0) && (wr_state == WR_IDLE) && !fb_ds_pend && !ds_upd_active) begin
+                            (b_cnt == 6'd0) && (wr_state == WR_IDLE) && !fb_ds_pend &&
+                            !ds_upd_active && !pal_clr_active && !ldr_wr_b_pend) begin
                             rd_client       <= RCL_LDR;
                             ldr_started     <= 1'b1;
                             ldr_rd_inflight <= 1'b1;

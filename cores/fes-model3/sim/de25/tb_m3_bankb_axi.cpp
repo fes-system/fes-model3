@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Focused unit test for m3_bankb_axi regressions (PR #10 Codex review):
+//   1. Duplicate bulk-clear guard: holding fb_clr_req high across the
+//      fb_clr_ack edge (matching r3d_raster.ST_CLEAR_BULK) executes exactly
+//      1,488 color FB bursts, and a back-to-back depth clear executes exactly
+//      2,976 depth/stencil bursts with zero duplicate bursts.
+//   2. On-chip Tilegen Palette snoop coherence:
+//      - Single-word loader write to 0x0150_0000..0x0151_FFFF pulses exactly
+//        one tg_pal_snoop_we with exact addr/be/wdata.
+//      - Loader write outside palette window emits zero snoops.
+//      - 32-byte loader clear beat to palette window under 1-cycle AXI B
+//        latency emits all 8 tg_pal_snoop_we pulses (words 0..7, be=3, data=0)
+//        and defers ldr_ack until the 8th pulse completes.
+
+#include "Vm3_bankb_axi.h"
+#include "verilated.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <vector>
+
+struct SnoopEv {
+    uint16_t addr;
+    uint8_t  be;
+    uint16_t wdata;
+};
+
+struct AwRec {
+    uint32_t addr;
+    uint32_t len;
+};
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    auto* top = new Vm3_bankb_axi;
+
+    int fails = 0;
+    auto chk = [&](const char* name, bool ok, uint32_t got) {
+        std::printf("  %-36s %s (got=0x%X)\n", name, ok ? "PASS" : "FAIL", got);
+        if (!ok) fails++;
+    };
+
+    // Zero all inputs
+    top->clk = 0;
+    top->rst = 1;
+    top->guest_rst = 1;
+    top->memory_ready = 1;
+    top->sys_mem_req = 0; top->sys_mem_we = 0; top->sys_mem_region = 0; top->sys_mem_addr = 0;
+    top->sys_mem_be = 0; top->sys_mem_wdata = 0;
+    top->r3d_mem_req = 0; top->r3d_mem_we = 0; top->r3d_mem_region = 0; top->r3d_mem_addr = 0;
+    top->r3d_mem_be = 0; top->r3d_mem_wdata = 0;
+    top->tex_req = 0; top->tex_addr = 0; top->tex_wdata = 0; top->tex_be = 0;
+    top->tc_mem_req = 0; top->tc_mem_addr = 0;
+    top->fb_rd_req = 0; top->fb_rd_need_rgba = 0; top->fb_rd_addr = 0;
+    top->fb_wr_req = 0; top->fb_wr_addr = 0; top->fb_wr_rgba_we = 0; top->fb_wr_rgba = 0;
+    top->fb_wr_mark = 0; top->fb_wr_ds_we = 0; top->fb_wr_depth = 0; top->fb_wr_stencil = 0;
+    top->fb_wr_res_we = 0; top->fb_wr_res_rgba = 0;
+    top->fb_clr_req = 0; top->fb_clr_is_fb = 0;
+    top->fb_frame_start = 0; top->fb_frame_done = 0; top->fb_frame_had_trans = 0; top->fb_scan_sof = 0;
+    top->fb_scan_req = 0; top->fb_scan_addr = 0;
+    top->tg_vram_req = 0; top->tg_vram_we = 0; top->tg_vram_addr = 0; top->tg_vram_be = 0; top->tg_vram_wdata = 0;
+    top->tg_pal_req = 0; top->tg_pal_we = 0; top->tg_pal_addr = 0; top->tg_pal_be = 0; top->tg_pal_wdata = 0;
+    top->ldr_req = 0; top->ldr_we = 0; top->ldr_clear_beat = 0; top->ldr_addr = 0;
+    top->ldr_be = 0; top->ldr_wdata = 0;
+    top->axi_awready = 1; top->axi_wready = 1; top->axi_bvalid = 0; top->axi_bresp = 0;
+    top->axi_arready = 1; top->axi_rvalid = 0; top->axi_rresp = 0; top->axi_rlast = 0;
+    for (int i = 0; i < 8; i++) top->axi_rdata[i] = 0;
+
+    std::deque<AwRec> aw_q;
+    std::deque<int>   b_q;
+    uint32_t w_beats_in_burst = 0;
+    uint32_t fb_clr_bursts = 0, ds_clr_bursts = 0;
+    std::vector<SnoopEv> snoops;
+    bool b_fast = false; // true: 1-cycle B latency
+
+    auto tick = [&]() {
+        bool aw_hs = top->axi_awvalid && top->axi_awready;
+        uint32_t aw_a = top->axi_awaddr;
+        uint32_t aw_l = top->axi_awlen;
+        bool w_hs  = top->axi_wvalid && top->axi_wready;
+        bool w_last = top->axi_wlast != 0;
+        bool b_hs  = top->axi_bvalid && top->axi_bready;
+
+        top->clk = 1;
+        top->eval();
+
+        if (b_hs && !b_q.empty()) b_q.pop_front();
+        if (aw_hs) {
+            aw_q.push_back({aw_a, aw_l});
+            if (aw_l == 15u) {
+                if (aw_a >= 0x01C00000u && aw_a < 0x02000000u) fb_clr_bursts++;
+                if (aw_a >= 0x01800000u && aw_a < 0x01A00000u) ds_clr_bursts++;
+            }
+        }
+        if (w_hs && !aw_q.empty()) {
+            w_beats_in_burst++;
+            if (w_last || w_beats_in_burst == aw_q.front().len + 1u) {
+                aw_q.pop_front();
+                w_beats_in_burst = 0;
+                b_q.push_back(b_fast ? 0 : 2);
+            }
+        }
+        for (auto& d : b_q) {
+            if (d > 0) d--;
+        }
+        if (top->tg_pal_snoop_we) {
+            snoops.push_back({uint16_t(top->tg_pal_snoop_addr), uint8_t(top->tg_pal_snoop_be),
+                              uint16_t(top->tg_pal_snoop_wdata)});
+        }
+
+        top->clk = 0;
+        top->axi_bvalid = (!b_q.empty() && b_q.front() == 0) ? 1 : 0;
+        top->eval();
+    };
+
+    for (int i = 0; i < 4; i++) tick();
+    top->rst = 0;
+    for (int i = 0; i < 2; i++) tick();
+
+    std::printf("m3_bankb_axi focused regression checks\n");
+
+    // Test 1: Single-word loader write to palette window (0x0150_0000 + 4*0x123)
+    b_fast = true;
+    snoops.clear();
+    const uint32_t pal_idx = 0x123u;
+    const uint32_t pal_byte = 0x01500000u + pal_idx * 4u;
+    top->ldr_req = 1;
+    top->ldr_we = 1;
+    top->ldr_clear_beat = 0;
+    top->ldr_addr = pal_byte >> 2;
+    top->ldr_be = 0x3u;
+    top->ldr_wdata = 0xABCD5678u;
+    bool got_ack = false;
+    for (int i = 0; i < 50 && !got_ack; i++) {
+        tick();
+        if (top->ldr_started) top->ldr_req = 0;
+        if (top->ldr_ack) got_ack = true;
+    }
+    top->ldr_req = 0;
+    chk("ldr_pal_word_ack", got_ack, got_ack ? 1u : 0u);
+    chk("ldr_pal_word_snoop_exact",
+        snoops.size() == 1u && snoops[0].addr == pal_idx &&
+            snoops[0].be == 0x3u && snoops[0].wdata == 0x5678u,
+        uint32_t(snoops.size()));
+
+    // Test 2: Loader write outside palette window emits zero snoops
+    snoops.clear();
+    top->ldr_req = 1;
+    top->ldr_we = 1;
+    top->ldr_clear_beat = 0;
+    top->ldr_addr = 0x01400010u >> 2; // Tilegen VRAM, not palette
+    top->ldr_be = 0xFu;
+    top->ldr_wdata = 0x11223344u;
+    got_ack = false;
+    for (int i = 0; i < 50 && !got_ack; i++) {
+        tick();
+        if (top->ldr_started) top->ldr_req = 0;
+        if (top->ldr_ack) got_ack = true;
+    }
+    top->ldr_req = 0;
+    chk("ldr_non_pal_zero_snoops", got_ack && snoops.empty(), uint32_t(snoops.size()));
+
+    // Test 3: 32-byte loader clear beat to palette window with 1-cycle AXI B latency
+    // Must emit all 8 snoop writes for words {base, 0..7} BEFORE asserting ldr_ack.
+    b_fast = true;
+    snoops.clear();
+    const uint32_t clr_base_word = 0x200u; // byte offset 0x800 in 0x0150_0000
+    const uint32_t clr_byte = 0x01500000u + clr_base_word * 4u;
+    top->ldr_req = 1;
+    top->ldr_we = 1;
+    top->ldr_clear_beat = 1;
+    top->ldr_addr = clr_byte >> 2;
+    top->ldr_be = 0xFu;
+    top->ldr_wdata = 0xFFFFFFFFu;
+    size_t snoops_at_ack = 0;
+    got_ack = false;
+    for (int i = 0; i < 50 && !got_ack; i++) {
+        tick();
+        if (top->ldr_started) top->ldr_req = 0;
+        if (top->ldr_ack) {
+            got_ack = true;
+            snoops_at_ack = snoops.size();
+        }
+    }
+    // Wait a few extra cycles to ensure no spurious 9th snoop
+    for (int i = 0; i < 10; i++) tick();
+    bool sweep_ok = got_ack && snoops_at_ack == 8u && snoops.size() == 8u;
+    for (uint16_t k = 0; k < 8u && sweep_ok; k++) {
+        sweep_ok = (snoops[k].addr == uint16_t(clr_base_word + k)) &&
+                   (snoops[k].be == 0x3u) && (snoops[k].wdata == 0u);
+    }
+    chk("ldr_pal_clear_8_before_ack", sweep_ok, uint32_t((snoops_at_ack << 8) | snoops.size()));
+
+    // Test 4: Back-to-back bulk clear with r3d_raster-style 1-cycle req deassertion after ack
+    top->guest_rst = 0;
+    b_fast = false;
+    fb_clr_bursts = 0;
+    ds_clr_bursts = 0;
+    top->fb_clr_req = 1;
+    top->fb_clr_is_fb = 1;
+    bool fb_ack_seen = false;
+    for (int i = 0; i < 40000; i++) {
+        tick();
+        if (top->fb_clr_ack && !fb_ack_seen) {
+            fb_ack_seen = true;
+            // r3d_raster samples fb_clr_ack==1 on the NEXT posedge while fb_clr_req is still 1.
+            tick();
+            top->fb_clr_req = 0;
+            break;
+        }
+    }
+    // Let any buggy duplicate clear trigger and drain
+    for (int i = 0; i < 40000 && (i < 64 || !top->axi_idle); i++) tick();
+    chk("fb_clr_no_duplicate", fb_ack_seen && fb_clr_bursts == 1488u && ds_clr_bursts == 0u, fb_clr_bursts);
+
+    // Immediately issue depth/stencil clear and verify it runs all 2,976 bursts (not falsely acked)
+    top->fb_clr_req = 1;
+    top->fb_clr_is_fb = 0;
+    bool ds_ack_seen = false;
+    for (int i = 0; i < 80000; i++) {
+        tick();
+        if (top->fb_clr_ack && !ds_ack_seen) {
+            ds_ack_seen = true;
+            tick();
+            top->fb_clr_req = 0;
+            break;
+        }
+    }
+    for (int i = 0; i < 80000 && (i < 64 || !top->axi_idle); i++) tick();
+    chk("ds_clr_exact_2976", ds_ack_seen && ds_clr_bursts == 2976u && fb_clr_bursts == 1488u, ds_clr_bursts);
+
+    std::printf("%s: m3_bankb_axi (%d failures)\n", fails ? "FAIL" : "PASS", fails);
+    delete top;
+    return fails ? 1 : 0;
+}
