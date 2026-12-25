@@ -182,6 +182,18 @@ _start:
     fsub 15, 1, 1; stfd 15, 0xA8(21)
     lwz 4, 0xA8(21); LI32 5, 0x80000000; cmpw 4, 5; bne fail_4
     lwz 4, 0xAC(21); cmpwi 4, 0; bne fail_4
+    # fnmadd/fnmsub exact cancellation preserves outer negation
+    fneg 16, 1                  # f16 = -1.0
+    fnmadd 15, 1, 1, 16; stfd 15, 0xA8(21)  # RM: -(-0.0) = +0.0
+    lwz 4, 0xA8(21); cmpwi 4, 0; bne fail_4
+    lwz 4, 0xAC(21); cmpwi 4, 0; bne fail_4
+    mtfsfi 7, 0                 # RN
+    fnmadd 15, 1, 1, 16; stfd 15, 0xA8(21)  # RN: -(+0.0) = -0.0
+    lwz 4, 0xA8(21); LI32 5, 0x80000000; cmpw 4, 5; bne fail_4
+    lwz 4, 0xAC(21); cmpwi 4, 0; bne fail_4
+    fnmsub 15, 1, 1, 1; stfd 15, 0xA8(21)   # RN: -(+0.0) = -0.0
+    lwz 4, 0xA8(21); LI32 5, 0x80000000; cmpw 4, 5; bne fail_4
+    lwz 4, 0xAC(21); cmpwi 4, 0; bne fail_4
     # Saturation: +inf -> 0x7FFFFFFF (RTL-only: QEMU 5.0 returns 0x80000000), -inf -> 0x80000000, NaN -> 0x80000000
     LI32 4, PLAT_FLAG; lwz 4, 0(4); cmpwi 4, 0; bne 4f
     fctiw 14, 10; stfiwx 14, 0, 3; lwz 4, 0xA0(21); LI32 5, 0x7FFFFFFF; cmpw 4, 5; bne fail_4

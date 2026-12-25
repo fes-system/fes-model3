@@ -596,6 +596,38 @@ _start:
     cmpw 7, 6
     bne  fail_12
 
+    # ---- Test 13: lwarx/stwcx. reservation tracks physical address (DTLB & DBAT) ----
+    # a) DTLB remap between lwarx and stwcx. on same EA must fail
+    LI32 5, 0x00820000
+    LI32 6, 0xAAAABBBB
+    stw  6, 0(5)
+    LI32 5, 0x00825000
+    LI32 6, 0xCCCCDDDD
+    stw  6, 0(5)
+    LI32 10, 0x20004000
+    lwarx 7, 0, 10              # reserves PA 0x0082_0000
+    LI32 3, (HTAB_BASE + 0x49C4)
+    LI32 4, 0x0082519A          # remap 0x2000_4000 -> PA 0x0082_5000
+    stw  4, 0(3)
+    tlbie 10
+    isync
+    LI32 7, 0x99998888
+    stwcx. 7, 0, 10             # now PA 0x0082_5000 -> must FAIL (EQ=0)
+    beq  fail_13
+    lwz  8, 0(5)                # PA 0x0082_5000 must be unchanged
+    cmpw 8, 6
+    bne  fail_13
+    # b) DBAT alias: lwarx on 0x4000_0000 (PA 0x0080_0000), stwcx. on 0x0080_0000 -> must SUCCEED
+    LI32 10, 0x40000000
+    LI32 11, 0x00800000
+    lwarx 7, 0, 10
+    LI32 7, 0x55667788
+    stwcx. 7, 0, 11
+    bne  fail_13
+    lwz  8, 0(11)
+    cmpw 8, 7
+    bne  fail_13
+
     # PASS! (turn off translation cleanly and report mailbox)
     li   3, (MSR_IP | MSR_ME)
     mtmsr 3
@@ -617,3 +649,4 @@ fail_9:  FAIL 0xB009
 fail_10: FAIL 0xB00A
 fail_11: FAIL 0xB00B
 fail_12: FAIL 0xB00C
+fail_13: FAIL 0xB00D

@@ -610,11 +610,11 @@ module ppc603e_lsu
                             d_wimg_r <= dbat_wimg;
                             if (cur_op == LSU_LWARX && !rexlating) begin
                                 res_valid <= 1'b1;
-                                res_addr  <= cur_ea[31:2];
+                                res_addr  <= dbat_pa[31:2];
                                 state     <= xlate_ret;
                             end else if (cur_op == LSU_STWCX && !rexlating) begin
                                 res_valid <= 1'b0;
-                                if (res_valid && res_addr == cur_ea[31:2]) begin
+                                if (res_valid && res_addr == dbat_pa[31:2]) begin
                                     state <= xlate_ret;
                                 end else begin
                                     stwcx_ok <= 1'b0;
@@ -681,11 +681,11 @@ module ppc603e_lsu
                         d_wimg_r <= dtlb_wimg;
                         if (cur_op == LSU_LWARX && !rexlating) begin
                             res_valid <= 1'b1;
-                            res_addr  <= cur_ea[31:2];
+                            res_addr  <= {dtlb_rpn, cur_ea[11:2]};
                             state     <= xlate_ret;
                         end else if (cur_op == LSU_STWCX && !rexlating) begin
                             res_valid <= 1'b0;
-                            if (res_valid && res_addr == cur_ea[31:2]) begin
+                            if (res_valid && res_addr == {dtlb_rpn, cur_ea[11:2]}) begin
                                 state <= xlate_ret;
                             end else begin
                                 stwcx_ok <= 1'b0;

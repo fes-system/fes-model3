@@ -879,7 +879,7 @@ module ppc603e_fpu
                               {1'b0, al_sub ? ~acc_a : acc_a} +
                               {112'd0, (al_sub && !acc_sticky)};
                     if (al_sub && (add_sum[111:0] == 112'd0) && !acc_sticky) begin
-                        sign_a     <= (cur_fpscr[1:0] == 2'd3); // RM gives -0
+                        sign_a     <= (cur_fpscr[1:0] == 2'd3) ^ cur_neg_all; // RM gives -0; fnm* negates
                         acc_a      <= 112'd0;
                         acc_sticky <= 1'b0;
                     end else begin
