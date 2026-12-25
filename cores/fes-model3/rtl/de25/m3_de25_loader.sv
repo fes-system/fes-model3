@@ -154,9 +154,13 @@ module m3_de25_loader #(
     assign ldr_be         = clear_active ? 4'hF : host_byteenable;
     assign ldr_wdata      = clear_active ? 32'd0 : host_writedata;
 
+    wire launch_eligible = launch_cmd && !running && !memory_reset && memory_ready &&
+                           !axi_fault && (clear_status != CLR_FAILED);
+    wire clear_eligible  = clear_cmd && !running && !memory_reset && memory_ready && !axi_fault;
+
     assign host_waitrequest = rst || (clear_active ? mem_allowed :
                               ((transfer != TR_IDLE) && !(transfer == TR_TRANSFER && ldr_ack && memory_ready)) ||
-                              ((transfer == TR_IDLE) && (mem_allowed || (launch_cmd && memory_ready && !axi_idle))));
+                              ((transfer == TR_IDLE) && (mem_allowed || ((launch_eligible || clear_eligible) && !axi_idle))));
 
     always_ff @(posedge clk) begin
         if (rst || memory_reset) begin

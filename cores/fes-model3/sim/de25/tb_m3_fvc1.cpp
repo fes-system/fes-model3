@@ -327,6 +327,75 @@ int main(int argc, char** argv) {
     uint32_t got_px0 = tb.mem[2u * kSlotWords].w[0];
     tb.check("f5_slot2_row0_px0", got_px0 == expected_px0, got_px0, expected_px0);
 
+    // -------------------------------------------------------------------------
+    // Case 4: Cancelled SOF under beacon backpressure must NOT overwrite pixels
+    //         in previously committed slot 0 (wrapped back to slot 0 after F5).
+    // -------------------------------------------------------------------------
+    const uint32_t s0_row0_px0_before = tb.mem[0].w[0];
+    const uint32_t s0_row1_px0_before = tb.mem[kStrideWords].w[0];
+    const uint32_t s0_magic_before    = tb.read_magic(0);
+    const uint32_t s0_seq_before      = tb.read_seq_1FFFD(0);
+    const uint64_t s0_stamp_before    = tb.read_stamp(0);
+    const uint32_t s0_writes_before   = tb.slot_writes[0];
+
+    // Queue a beacon and stall ST_WRITE_ONE on its write (+0x1FFFE)
+    tb.top.beacon_valid = 1;
+    tb.top.beacon_word = 0x00010203u;
+    tb.step(false);
+    tb.top.beacon_valid = 0;
+
+    const uint32_t s0_1fffe = kCaptureBase + 0x1FFFEu;
+    bool hit_beacon = tb.wait_until_write_addr(s0_1fffe, 100, true);
+    tb.check("f6_hit_beacon_1FFFE", hit_beacon, hit_beacon ? 1 : 0, 1);
+
+    // Hold waitrequest=1 across rows 0, 1, 2 of Frame 6 so rows 0 & 1 enqueue
+    // while row 2 hits bank_in_use and cancels sof_pending.
+    tb.clocks_val = 0xAAAA555511112222ULL;
+    for (uint32_t y = 0; y < kHeight; ++y) {
+        bool stall_line = (y < 3u);
+        for (uint32_t x = 0; x < kWidth; ++x) {
+            tb.top.vid_de = 1;
+            tb.top.vid_x = x;
+            tb.top.vid_y = y;
+            tb.top.vid_rgb = 0x0055AA55u ^ ((y << 8) | x);
+            tb.top.vid_frame_done = (y == kHeight - 1 && x == kWidth - 1) ? 1 : 0;
+            tb.step(stall_line);
+        }
+        tb.top.vid_de = 0;
+        tb.top.vid_frame_done = 0;
+        for (int h = 0; h < 24; ++h) tb.step(stall_line);
+    }
+    tb.drain(256);
+
+    tb.check("f6_s0_row0_unchanged", tb.mem[0].w[0] == s0_row0_px0_before,
+             tb.mem[0].w[0], s0_row0_px0_before);
+    tb.check("f6_s0_row1_unchanged", tb.mem[kStrideWords].w[0] == s0_row1_px0_before,
+             tb.mem[kStrideWords].w[0], s0_row1_px0_before);
+    tb.check("f6_s0_magic_unchanged", tb.read_magic(0) == s0_magic_before,
+             tb.read_magic(0), s0_magic_before);
+    tb.check("f6_s0_seq_unchanged", tb.read_seq_1FFFD(0) == s0_seq_before,
+             tb.read_seq_1FFFD(0), s0_seq_before);
+    tb.check("f6_s0_stamp_unchanged", tb.read_stamp(0) == s0_stamp_before,
+             tb.read_stamp(0), s0_stamp_before);
+    // Only the single beacon write (+0x1FFFE) may have touched slot 0
+    tb.check("f6_s0_only_beacon_write", tb.slot_writes[0] == s0_writes_before + 1u,
+             tb.slot_writes[0], s0_writes_before + 1u);
+    tb.check("f6_cap_frame_count_still_3", tb.top.cap_frame_count == 3u,
+             tb.top.cap_frame_count, 3u);
+    tb.check("f6_cap_dropped_3", tb.top.cap_dropped == 3u,
+             tb.top.cap_dropped, 3u);
+
+    // Frame 7 commits cleanly into slot 0 after cancelled Frame 6
+    const uint64_t kStamp7 = 0x2468ACE013579BDFULL;
+    tb.drive_frame(kStamp7, 0x0013579Bu, false);
+    tb.drain(2000);
+
+    tb.check("f7_slot0_magic", tb.read_magic(0) == kFvc1Magic, tb.read_magic(0), kFvc1Magic);
+    tb.check("f7_slot0_stamp", tb.read_stamp(0) == kStamp7, tb.read_stamp(0), kStamp7);
+    tb.check("f7_cap_frame_count_4", tb.top.cap_frame_count == 4u, tb.top.cap_frame_count, 4u);
+    tb.check("f7_cap_last_slot_0", tb.top.cap_last_slot == 0u, tb.top.cap_last_slot, 0u);
+    tb.check("f7_cap_dropped_still_3", tb.top.cap_dropped == 3u, tb.top.cap_dropped, 3u);
+
     if (tb.failures == 0) {
         std::printf("PASS: m3_fvc1_capture EOF backpressure (cyc=%llu, %d/%d checks, 0 failures)\n",
                     (unsigned long long)tb.cyc, tb.checks, tb.checks);

@@ -308,12 +308,19 @@ module m3_fvc1_capture #(
                         cap_avm_writedata  <= {64'd0, RAST_MAGIC, beacon_latched};
                         state              <= ST_WRITE_ONE;
                     end else if (line_q_valid[q_rd]) begin
-                        active_y   <= line_q_y[q_rd];
-                        active_buf <= line_q_buf[q_rd];
-                        cur_addr   <= active_base + ({{18{1'b0}}, line_q_y[q_rd]} * {12'd0, STRIDE_WORDS});
-                        cur_beat   <= 7'd0;
-                        line_rem   <= 7'(BEATS_PER_LINE);
-                        state      <= ST_LINE_PREP;
+                        if (!slot_dirty) begin
+                            // SOF was cancelled before invalidating this slot; discard
+                            // queued lines without modifying previously committed DDR slot.
+                            line_q_valid[q_rd] <= 1'b0;
+                            q_rd               <= ~q_rd;
+                        end else begin
+                            active_y   <= line_q_y[q_rd];
+                            active_buf <= line_q_buf[q_rd];
+                            cur_addr   <= active_base + ({{18{1'b0}}, line_q_y[q_rd]} * {12'd0, STRIDE_WORDS});
+                            cur_beat   <= 7'd0;
+                            line_rem   <= 7'(BEATS_PER_LINE);
+                            state      <= ST_LINE_PREP;
+                        end
                     end
                 end
 
