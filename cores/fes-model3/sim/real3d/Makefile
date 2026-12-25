@@ -9,16 +9,17 @@ JOBS      ?= $(shell nproc)
 
 CXXFLAGS := -O2 -std=c++17 -Wall -Wextra -Werror
 VFLAGS   := -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -I$(RTL)
-SRCS     := $(addprefix $(RTL)/, r3d_pkg.sv r3d_sdpram.sv r3d_fp32.sv r3d_tex_upload.sv r3d_geom.sv)
+SRCS     := $(addprefix $(RTL)/, r3d_pkg.sv r3d_sdpram.sv r3d_fp32.sv r3d_tex_upload.sv r3d_geom.sv r3d_tex_cache.sv r3d_tex_sample.sv)
 
 REF_BIN  := $(BUILD)/r3d_ref
 FP32_SIM := $(BUILD)/fp32/Vr3d_fp32
 TXUP_SIM := $(BUILD)/tex_upload/Vr3d_tex_upload
 GEOM_SIM := $(BUILD)/geom/Vr3d_geom
+TXSP_SIM := $(BUILD)/tex_sample/Vtex_sample_tb_top
 
-.PHONY: test ref lint test-fp32 test-tex-upload test-geom clean
+.PHONY: test ref lint test-fp32 test-tex-upload test-geom test-tex-sample clean
 
-test: ref lint test-fp32 test-tex-upload test-geom
+test: ref lint test-fp32 test-tex-upload test-geom test-tex-sample
 
 $(REF_BIN): r3d_ref.hpp r3d_ref.cpp scenes.hpp scenes.cpp ref_main.cpp
 	@mkdir -p $(BUILD)
@@ -31,6 +32,8 @@ lint:
 	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_fp32 $(SRCS)
 	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_tex_upload $(SRCS)
 	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_geom $(SRCS)
+	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_tex_cache $(SRCS)
+	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_tex_sample $(SRCS)
 
 $(FP32_SIM): $(SRCS) $(RTL)/r3d_fp32_luts.svh tb_fp32.cpp
 	@mkdir -p $(BUILD)
@@ -58,6 +61,15 @@ $(GEOM_SIM): $(SRCS) $(RTL)/r3d_fp32_luts.svh tb_geom.cpp r3d_ref.hpp r3d_ref.cp
 
 test-geom: $(GEOM_SIM)
 	./$(GEOM_SIM)
+
+$(TXSP_SIM): $(RTL)/r3d_sdpram.sv $(RTL)/r3d_tex_cache.sv $(RTL)/r3d_tex_sample.sv $(RTL)/r3d_fp32_luts.svh tex_sample_tb_top.sv tb_tex_sample.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --x-assign fast --x-initial fast \
+		--no-timing $(VFLAGS) --top-module tex_sample_tb_top -CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/tex_sample $(RTL)/r3d_sdpram.sv $(RTL)/r3d_tex_cache.sv $(RTL)/r3d_tex_sample.sv tex_sample_tb_top.sv $(abspath tb_tex_sample.cpp) > $(BUILD)/txsp.log || { tail -40 $(BUILD)/txsp.log; exit 1; }
+
+test-tex-sample: $(TXSP_SIM)
+	./$(TXSP_SIM)
 
 clean:
 	rm -rf $(BUILD)
