@@ -589,7 +589,7 @@ def main():
                 shutil.copyfile(RTL_DIR / subdir / n, m3_proj / n)
                 m3_sv_files.append(f"model3/{n}")
         shutil.copyfile(RTL_DIR / "real3d/r3d_fp32_luts.svh", m3_proj / "r3d_fp32_luts.svh")
-        shutil.copyfile(HERE / "model3-managed.sdc", m3_proj / "model3-managed.sdc")
+        shutil.copyfile(HERE / "model3-managed.sdc", local / "model3-clocks.sdc")
 
         with ZipFile(archive) as zf:
             for rel in VENDOR_FILES:
@@ -783,6 +783,11 @@ qsys_top soc_inst (
         qsf_path = project / "golden_top.qsf"
         qsf = qsf_path.read_text()
         qsf = replace_once(qsf, "set_global_assignment -name SEED 1\n", f"set_global_assignment -name SEED {args.seed}\n")
+        qsf = replace_once(
+            qsf,
+            "set_global_assignment -name SDC_FILE fes_mailbox/clocks.sdc\n",
+            "",
+        )
         extra_qsf = "\n# Model 3 Option 2 managed shell sources\n"
         extra_qsf += "set_global_assignment -name IP_FILE fes_mailbox/machine_pll.ip\n"
         extra_qsf += "set_global_assignment -name VERILOG_FILE fes_mailbox/fes_de25_machine_audio.v\n"
@@ -795,9 +800,9 @@ qsys_top soc_inst (
         for sv in m3_sv_files:
             extra_qsf += f"set_global_assignment -name SYSTEMVERILOG_FILE {sv}\n"
         extra_qsf += "set_global_assignment -name SEARCH_PATH model3\n"
-        extra_qsf += "set_global_assignment -name SDC_FILE model3/model3-managed.sdc\n"
         extra_qsf += f'set_global_assignment -name OPTIMIZATION_MODE "{OPTIMIZATION_MODE}"\n'
         extra_qsf += "set_global_assignment -name VERILOG_MACRO QUARTUS=1\n"
+        extra_qsf += "set_global_assignment -name SDC_FILE fes_mailbox/model3-clocks.sdc\n"
         qsf_path.write_text(qsf + extra_qsf)
 
         # 7. Authenticate Quartus Pro tools and generate EMIF + GHRD Qsys systems
