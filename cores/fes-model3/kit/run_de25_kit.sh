@@ -473,13 +473,26 @@ if [[ -n "$VF3_DIR" && -f "$VF3_DIR/fixed_crom.bin" && -f "$VF3_DIR/vrom.bin" &&
   kssh_cmd -i 'cat > /tmp/m3_banked_crom.bin && /tmp/m3_kit_loader load 0x08000000 /tmp/m3_banked_crom.bin && /tmp/m3_kit_loader load 0x0C000000 /tmp/m3_banked_crom.bin; rc=$?; rm -f /tmp/m3_banked_crom.bin; exit $rc' < "$VF3_DIR/banked_crom.bin" | tee -a "$RUN_DIR/out/testB-load.txt"
 
   kssh_cmd '/tmp/m3_kit_loader run' | tee "$RUN_DIR/out/testB-run.txt"
-  kssh_cmd '/tmp/m3_kit_loader watch 8' | tee "$RUN_DIR/out/testB-watch.txt"
-  kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-1.txt"
-  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-1.png" || true
-  sleep 2
-  kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-2.txt"
-  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-2.png" || true
-  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=display&format=png" -o "$RUN_DIR/frames/vf3-display.png" || true
+
+  kssh_cmd '/tmp/m3_kit_loader watch 12' | tee "$RUN_DIR/out/testB-watch-12s.txt"
+  kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-12s.txt"
+  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-12s.png" || true
+
+  kssh_cmd '/tmp/m3_kit_loader watch 6' | tee "$RUN_DIR/out/testB-watch-18s.txt"
+  kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-18s.txt"
+  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-18s.png" || true
+
+  kssh_cmd '/tmp/m3_kit_loader watch 6' | tee "$RUN_DIR/out/testB-watch-24s.txt"
+  kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-24s.txt"
+  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-24s.png" || true
+
+  kssh_cmd '/tmp/m3_kit_loader watch 6' | tee "$RUN_DIR/out/testB-watch-30s.txt"
+  kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-30s.txt"
+  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-30s.png" || true
+  curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=display&format=png" -o "$RUN_DIR/frames/vf3-display-30s.png" || true
+
+  log "Dumping VF3 Bank B diagnostic words at t=30s"
+  kssh_cmd 'for a in 0x014F8000 0x01500000 0x02400000 0x02400004 0x02000400; do /tmp/m3_kit_loader read32 "$a"; done' | tee "$RUN_DIR/out/testB-diag-words.txt" || true
 fi
 
 # Capture final CPU-HDMI worker stats if available

@@ -390,7 +390,16 @@ int cmd_diag(M3Bridge& b) {
     p.li(3, 0x00); p.stb(3, 0x2E, 22);
     p.li(3, 0x00); p.stb(3, 0x2F, 22);
     p.label("wait_scsi"); p.lwz(4, 0x10, 31); p.cmpwi(0, 4, 0); p.beq("wait_scsi");
+    // Upload green texture via VROM port (0x9000_0000)
     p.li32(23, 0x90000000u); p.li32(3, 0x00100000u); p.stw(3, 0, 23);
+    // Upload yellow texture via CPU FIFO (0x9400_0000) to match tb_m3_de25.cpp
+    p.li32(24, 0x94000000u);
+    p.li32(3, 0x10100000u); p.stw(3, 0, 24);
+    uint32_t y_hdr = 1u | (1u << 21) | (1u << 22) | (1u << 23) | (1u << 24);
+    uint32_t y_hdr_be = ((y_hdr & 0xFFu) << 24) | ((y_hdr & 0xFF00u) << 8) | ((y_hdr >> 8) & 0xFF00u) | (y_hdr >> 24);
+    p.li32(3, y_hdr_be); p.stw(3, 0, 24);
+    p.li32(3, 0xE0FFE0FFu); p.li(4, 512); p.mtctr(4);
+    p.label("fifo_loop"); p.stw(3, 0, 24); p.bdnz("fifo_loop");
     p.li(3, 0x02); p.stb(3, 0x14, 13);
     p.li32(3, 0x01000000u); p.stw(3, 0x0C, 20);
     p.li32(25, 0x88000000u); p.stw(3, 0, 25);
@@ -406,10 +415,18 @@ int cmd_diag(M3Bridge& b) {
 
     // Release guest execution
     b.write32(kRegCmd, kCmdRun);
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     print_probe(b);
-    uint32_t sent = b.read32(kMainRamBase + 0x0C0000u);
+    uint32_t sent = b.read32(0x01000000u);
     std::printf("SENTINEL=0x%08X (exp 0xBEBAFECA LE or 0xCAFEBABE BE)\n", sent);
+    std::printf("DIAG_BRAM scsi_cnt=0x%08X dstat=0x%08X vbl_cnt=0x%08X los0=0x%08X\n",
+                b.read32(0x01000010u), b.read32(0x01000014u),
+                b.read32(0x01000018u), b.read32(0x0100003Cu));
+    std::printf("DIAG_R3D  vp=[0x%08X 0x%08X 0x%08X] cn0=0x%08X mat0=0x%08X poly=[0x%08X 0x%08X] vrom=[0x%08X 0x%08X]\n",
+                b.read32(0x02400000u), b.read32(0x02400004u), b.read32(0x02400008u),
+                b.read32(0x02000400u), b.read32(0x02004000u),
+                b.read32(0x02800400u), b.read32(0x02800404u),
+                b.read32(0x04004000u), b.read32(0x04004004u));
     uint32_t cin = b.read32(kRegCapInfo);
     uint32_t lst = b.read32(kRegStatus);
     bool ok = (((cin >> 16) & 0xFFFFu) > 0) && ((lst & 0x0Cu) == 0);
