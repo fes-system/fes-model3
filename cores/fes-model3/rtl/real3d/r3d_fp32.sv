@@ -1,0 +1,508 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Area-folded IEEE-754 FP32 multi-op ALU for the Real3D Step 1.0 renderer.
+// Subnormals are flushed to zero (standard GPU convention).
+// Ops:
+//   FP32_ADD / FP32_SUB: round-to-nearest-even (exact on normal inputs)
+//   FP32_MUL:            single 24x24 multiplier (1 DSP on Agilex 5), RNE
+//   FP32_RCP:            256-entry seed LUT + 2 Newton-Raphson iterations
+//   FP32_RSQRT:          256-entry seed LUT + 2 Newton-Raphson iterations
+//   FP32_LOG2:           unbiased exp + 256-entry Q0.24 linear-interp LUT
+//   FP32_ITOF:           signed 32-bit int -> FP32 (RNE)
+//   FP32_FTOI:           FP32 -> signed 32-bit int (truncating, saturating)
+//   FP32_PF16:           unsigned 16-bit Real3D ProFloat -> FP32
+//   FP32_CMP:            {unord, gt, eq, lt} in cmp_flags
+
+module r3d_fp32
+    import r3d_pkg::*;
+(
+    input  logic         clk,
+    input  logic         rst,
+    input  logic         start,
+    input  r3d_fp32_op_t op,
+    input  logic [31:0]  a,
+    input  logic [31:0]  b,
+    output logic         busy,
+    output logic         done,
+    output logic [31:0]  res,
+    output logic [3:0]   cmp_flags // {unord, gt, eq, lt}
+);
+
+    `include "r3d_fp32_luts.svh"
+
+    typedef enum logic [3:0] {
+        ST_IDLE       = 4'd0,
+        ST_RCP_AX     = 4'd1,
+        ST_RCP_2MAX   = 4'd2,
+        ST_RCP_XMUL   = 4'd3,
+        ST_RSQ_AY     = 4'd4,
+        ST_RSQ_AYY    = 4'd5,
+        ST_RSQ_15M    = 4'd6,
+        ST_RSQ_YMUL   = 4'd7,
+        ST_LOG2_FIN   = 4'd8
+    } state_t;
+
+    state_t       state;
+    r3d_fp32_op_t cur_op;
+    logic         iter;
+    logic [31:0]  norm_a;
+    logic [31:0]  cur_x;
+    logic [31:0]  cur_tmp;
+    logic         cur_sign;
+    logic signed [9:0] cur_exp_adj;
+    logic signed [31:0] log_fixed;
+
+    assign busy = (state != ST_IDLE);
+
+    // -------------------------------------------------------------------------
+    // Shared combinational IEEE-754 FP32 helpers (FTZ subnormals, RNE rounding)
+    // -------------------------------------------------------------------------
+    function automatic logic [31:0] fp32_ftz(input logic [31:0] x);
+        fp32_ftz = (x[30:23] == 8'd0) ? {x[31], 31'd0} : x;
+    endfunction
+
+    function automatic logic fp32_is_nan(input logic [31:0] x);
+        fp32_is_nan = (x[30:23] == 8'hFF) && (x[22:0] != 23'd0);
+    endfunction
+
+    function automatic logic fp32_is_inf(input logic [31:0] x);
+        fp32_is_inf = (x[30:23] == 8'hFF) && (x[22:0] == 23'd0);
+    endfunction
+
+    function automatic logic fp32_is_zero(input logic [31:0] x);
+        fp32_is_zero = (x[30:23] == 8'd0);
+    endfunction
+
+    function automatic logic [4:0] clz28(input logic [27:0] v);
+        logic [4:0] c;
+        c = 5'd28;
+        for (int i = 0; i < 28; i++) begin
+            if (v[i]) c = 5'(27 - i);
+        end
+        clz28 = c;
+    endfunction
+
+    function automatic logic [5:0] clz32(input logic [31:0] v);
+        logic [5:0] c;
+        c = 6'd32;
+        for (int i = 0; i < 32; i++) begin
+            if (v[i]) c = 6'(31 - i);
+        end
+        clz32 = c;
+    endfunction
+
+    // Round-to-nearest-even packer from 1.23 + G,R,S (total 27 bits: [26]=hidden, [25:3]=frac, [2:0]=GRS)
+    function automatic logic [31:0] fp32_pack(
+        input logic              sgn,
+        input logic signed [9:0] exp_i,
+        input logic [26:0]       sig
+    );
+        logic        inc;
+        logic [24:0] mant_inc;
+        logic signed [9:0] e;
+        if (sig == 27'd0) begin
+            fp32_pack = {sgn, 31'd0};
+        end else begin
+            inc = sig[2] && (sig[1] || sig[0] || sig[3]);
+            mant_inc = {1'b0, sig[26:3]} + {24'd0, inc};
+            e = exp_i;
+            if (mant_inc[24]) begin
+                e = e + 10'sd1;
+                mant_inc = mant_inc >> 1;
+            end
+            if (e >= 10'sd255)      fp32_pack = {sgn, 8'hFF, 23'd0};
+            else if (e <= 10'sd0)   fp32_pack = {sgn, 31'd0};
+            else                    fp32_pack = {sgn, e[7:0], mant_inc[22:0]};
+        end
+    endfunction
+
+    function automatic logic [31:0] fp32_add_func(input logic [31:0] ia, input logic [31:0] ib);
+        logic [31:0] xa, xb;
+        logic        sa, sb, s_hi, s_lo, do_sub;
+        logic [7:0]  ea, eb, e_hi, e_lo, ediff;
+        logic [23:0] ma, mb, m_hi, m_lo;
+        logic [27:0] hi_ext, lo_ext, sum_mag, norm_mag;
+        logic        sticky;
+        logic [4:0]  lz;
+        logic signed [9:0] e_out;
+        logic [26:0] sig_out;
+
+        xa = fp32_ftz(ia);
+        xb = fp32_ftz(ib);
+        sa = xa[31]; ea = xa[30:23]; ma = (ea == 8'd0) ? 24'd0 : {1'b1, xa[22:0]};
+        sb = xb[31]; eb = xb[30:23]; mb = (eb == 8'd0) ? 24'd0 : {1'b1, xb[22:0]};
+
+        if (fp32_is_nan(xa) || fp32_is_nan(xb)) begin
+            fp32_add_func = 32'h7FC0_0000;
+        end else if (fp32_is_inf(xa) && fp32_is_inf(xb)) begin
+            fp32_add_func = (sa != sb) ? 32'h7FC0_0000 : xa;
+        end else if (fp32_is_inf(xa)) begin
+            fp32_add_func = xa;
+        end else if (fp32_is_inf(xb)) begin
+            fp32_add_func = xb;
+        end else if (ea == 8'd0 && eb == 8'd0) begin
+            fp32_add_func = {sa & sb, 31'd0};
+        end else if (ea == 8'd0) begin
+            fp32_add_func = xb;
+        end else if (eb == 8'd0) begin
+            fp32_add_func = xa;
+        end else begin
+            if ({ea, ma} >= {eb, mb}) begin
+                s_hi = sa; e_hi = ea; m_hi = ma;
+                s_lo = sb; e_lo = eb; m_lo = mb;
+            end else begin
+                s_hi = sb; e_hi = eb; m_hi = mb;
+                s_lo = sa; e_lo = ea; m_lo = ma;
+            end
+            do_sub = (s_hi != s_lo);
+            ediff  = e_hi - e_lo;
+            hi_ext = {1'b0, m_hi, 3'b000};
+            if (ediff >= 8'd27) begin
+                lo_ext = 28'd0;
+                sticky = (m_lo != 24'd0);
+            end else begin
+                logic [26:0] shifted, dropped_mask;
+                shifted      = {m_lo, 3'b000} >> ediff;
+                dropped_mask = (27'd1 << ediff) - 27'd1;
+                sticky       = (({m_lo, 3'b000} & dropped_mask) != 27'd0);
+                lo_ext       = {1'b0, shifted};
+            end
+            if (do_sub) begin
+                sum_mag = hi_ext - lo_ext - {27'd0, sticky};
+                if (sticky) sum_mag[0] = 1'b1;
+            end else begin
+                sum_mag = hi_ext + lo_ext;
+                if (sticky) sum_mag[0] = 1'b1;
+            end
+            if (sum_mag == 28'd0) begin
+                fp32_add_func = 32'h0000_0000;
+            end else if (sum_mag[27]) begin
+                e_out   = {2'b00, e_hi} + 10'sd1;
+                sig_out = {sum_mag[27:2], sum_mag[1] | sum_mag[0]};
+                fp32_add_func = fp32_pack(s_hi, e_out, sig_out);
+            end else begin
+                lz = clz28(sum_mag);
+                if (lz > 5'd1) begin
+                    logic [4:0] sh;
+                    sh       = lz - 5'd1;
+                    norm_mag = sum_mag << sh;
+                    e_out    = {2'b00, e_hi} - {5'd0, sh};
+                end else begin
+                    norm_mag = sum_mag;
+                    e_out    = {2'b00, e_hi};
+                end
+                fp32_add_func = fp32_pack(s_hi, e_out, norm_mag[26:0]);
+            end
+        end
+    endfunction
+
+    // Single 24x24 multiplier shared across FP32_MUL, RCP, and RSQRT
+    logic [31:0] mul_in_a, mul_in_b;
+    logic [31:0] mul_res;
+    always_comb begin
+        mul_in_a = a;
+        mul_in_b = b;
+        unique case (state)
+            ST_RCP_AX:   begin mul_in_a = norm_a;  mul_in_b = cur_x;   end
+            ST_RCP_XMUL: begin mul_in_a = cur_x;   mul_in_b = cur_tmp; end
+            ST_RSQ_AY:   begin mul_in_a = norm_a;  mul_in_b = cur_x;   end
+            ST_RSQ_AYY:  begin mul_in_a = cur_tmp; mul_in_b = cur_x;   end
+            ST_RSQ_YMUL: begin mul_in_a = cur_x;   mul_in_b = cur_tmp; end
+            default:     begin mul_in_a = a;       mul_in_b = b;       end
+        endcase
+    end
+
+    always_comb begin
+        logic [31:0] xa, xb;
+        logic        sr;
+        logic [47:0] prod;
+        logic signed [9:0] e_sum;
+        logic [26:0] sig;
+        xa = fp32_ftz(mul_in_a);
+        xb = fp32_ftz(mul_in_b);
+        sr = xa[31] ^ xb[31];
+        e_sum = 10'sd0;
+        sig   = 27'd0;
+        prod  = {1'b1, xa[22:0]} * {1'b1, xb[22:0]};
+        if (fp32_is_nan(xa) || fp32_is_nan(xb) ||
+            (fp32_is_inf(xa) && fp32_is_zero(xb)) ||
+            (fp32_is_zero(xa) && fp32_is_inf(xb))) begin
+            mul_res = 32'h7FC0_0000;
+        end else if (fp32_is_inf(xa) || fp32_is_inf(xb)) begin
+            mul_res = {sr, 8'hFF, 23'd0};
+        end else if (fp32_is_zero(xa) || fp32_is_zero(xb)) begin
+            mul_res = {sr, 31'd0};
+        end else begin
+            e_sum = {2'b00, xa[30:23]} + {2'b00, xb[30:23]} - 10'sd127;
+            if (prod[47]) begin
+                e_sum = e_sum + 10'sd1;
+                sig   = {prod[47:22], |prod[21:0]};
+            end else begin
+                sig   = {prod[46:21], |prod[20:0]};
+            end
+            mul_res = fp32_pack(sr, e_sum, sig);
+        end
+    end
+
+    function automatic logic [31:0] fp32_itof(input logic [31:0] x);
+        logic        sgn;
+        logic [31:0] mag;
+        logic [5:0]  lz;
+        logic signed [9:0] e;
+        logic [31:0] shifted;
+        if (x == 32'd0) begin
+            fp32_itof = 32'd0;
+        end else begin
+            sgn = x[31];
+            mag = sgn ? (32'd0 - x) : x;
+            lz  = clz32(mag);
+            e   = 10'sd158 - {4'd0, lz}; // 127 + (31 - lz)
+            shifted = mag << lz;         // bit 31 = leading 1
+            fp32_itof = fp32_pack(sgn, e, {shifted[31:6], |shifted[5:0]});
+        end
+    endfunction
+
+    function automatic logic [31:0] fp32_ftoi(input logic [31:0] x);
+        logic [31:0] xa;
+        logic        sgn;
+        logic signed [9:0] e_unb;
+        logic [31:0] mag;
+        xa = fp32_ftz(x);
+        sgn = xa[31];
+        e_unb = {2'b00, xa[30:23]} - 10'sd127;
+        if (fp32_is_nan(xa)) begin
+            fp32_ftoi = 32'd0;
+        end else if (fp32_is_inf(xa) || e_unb >= 10'sd31) begin
+            fp32_ftoi = sgn ? 32'h8000_0000 : 32'h7FFF_FFFF;
+        end else if (e_unb < 10'sd0) begin
+            fp32_ftoi = 32'd0;
+        end else begin
+            if (e_unb >= 10'sd23)
+                mag = {8'd0, 1'b1, xa[22:0]} << (e_unb - 10'sd23);
+            else
+                mag = {8'd0, 1'b1, xa[22:0]} >> (10'sd23 - e_unb);
+            fp32_ftoi = sgn ? (32'd0 - mag) : mag;
+        end
+    endfunction
+
+    function automatic logic [3:0] fp32_cmp_func(input logic [31:0] ia, input logic [31:0] ib);
+        logic [31:0] xa, xb;
+        logic        az, bz, lt, eq, gt;
+        xa = fp32_ftz(ia);
+        xb = fp32_ftz(ib);
+        if (fp32_is_nan(xa) || fp32_is_nan(xb)) begin
+            fp32_cmp_func = 4'b1000;
+        end else begin
+            az = fp32_is_zero(xa);
+            bz = fp32_is_zero(xb);
+            if (az && bz) begin
+                eq = 1'b1; lt = 1'b0; gt = 1'b0;
+            end else if (xa[31] != xb[31]) begin
+                eq = 1'b0; lt = xa[31]; gt = !xa[31];
+            end else if (xa[30:0] == xb[30:0]) begin
+                eq = 1'b1; lt = 1'b0; gt = 1'b0;
+            end else begin
+                eq = 1'b0;
+                lt = xa[31] ? (xa[30:0] > xb[30:0]) : (xa[30:0] < xb[30:0]);
+                gt = !lt;
+            end
+            fp32_cmp_func = {1'b0, gt, eq, lt};
+        end
+    endfunction
+
+    // Helper: adjust exponent of an IEEE FP32 number by signed delta
+    function automatic logic [31:0] fp32_scale_exp(
+        input logic              sgn,
+        input logic [31:0]       x,
+        input logic signed [9:0] delta
+    );
+        logic signed [9:0] e;
+        e = {2'b00, x[30:23]} + delta;
+        if (x[30:23] == 8'd0) fp32_scale_exp = {sgn, 31'd0};
+        else if (e >= 10'sd255) fp32_scale_exp = {sgn, 8'hFF, 23'd0};
+        else if (e <= 10'sd0)   fp32_scale_exp = {sgn, 31'd0};
+        else                    fp32_scale_exp = {sgn, e[7:0], x[22:0]};
+    endfunction
+
+    // Fixed Q8.24 signed -> FP32 (for LOG2)
+    function automatic logic [31:0] q8_24_to_f32(input logic signed [31:0] v);
+        logic        sgn;
+        logic [31:0] mag;
+        logic [5:0]  lz;
+        logic signed [9:0] e;
+        logic [31:0] shifted;
+        if (v == 32'sd0) begin
+            q8_24_to_f32 = 32'd0;
+        end else begin
+            sgn = v[31];
+            mag = sgn ? (32'd0 - v) : v;
+            lz  = clz32(mag);
+            e   = 10'sd134 - {4'd0, lz}; // 127 + (31 - lz - 24)
+            shifted = mag << lz;
+            q8_24_to_f32 = fp32_pack(sgn, e, {shifted[31:6], |shifted[5:0]});
+        end
+    endfunction
+
+    // Main sequential FSM
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            state       <= ST_IDLE;
+            cur_op      <= FP32_ADD;
+            iter        <= 1'b0;
+            norm_a      <= 32'd0;
+            cur_x       <= 32'd0;
+            cur_tmp     <= 32'd0;
+            cur_sign    <= 1'b0;
+            cur_exp_adj <= 10'sd0;
+            log_fixed   <= 32'sd0;
+            done        <= 1'b0;
+            res         <= 32'd0;
+            cmp_flags   <= 4'd0;
+        end else begin
+            done <= 1'b0;
+            unique case (state)
+                ST_IDLE: begin
+                    if (start) begin
+                        cur_op <= op;
+                        unique case (op)
+                            FP32_ADD:  begin res <= fp32_add_func(a, b); done <= 1'b1; end
+                            FP32_SUB:  begin res <= fp32_add_func(a, {~b[31], b[30:0]}); done <= 1'b1; end
+                            FP32_MUL:  begin res <= mul_res; done <= 1'b1; end
+                            FP32_ITOF: begin res <= fp32_itof(a); done <= 1'b1; end
+                            FP32_FTOI: begin res <= fp32_ftoi(a); done <= 1'b1; end
+                            FP32_PF16: begin res <= r3d_pf16_to_f32(a[15:0]); done <= 1'b1; end
+                            FP32_CMP:  begin cmp_flags <= fp32_cmp_func(a, b); res <= {28'd0, fp32_cmp_func(a, b)}; done <= 1'b1; end
+
+                            FP32_RCP: begin
+                                logic [31:0] xa;
+                                xa = fp32_ftz(a);
+                                if (fp32_is_nan(xa)) begin
+                                    res <= 32'h7FC0_0000; done <= 1'b1;
+                                end else if (fp32_is_inf(xa)) begin
+                                    res <= {xa[31], 31'd0}; done <= 1'b1;
+                                end else if (fp32_is_zero(xa)) begin
+                                    res <= {xa[31], 8'hFF, 23'd0}; done <= 1'b1;
+                                end else begin
+                                    cur_sign    <= xa[31];
+                                    cur_exp_adj <= 10'sd127 - {2'b00, xa[30:23]};
+                                    norm_a      <= {1'b0, 8'd127, xa[22:0]};
+                                    cur_x       <= rcp_seed_lut(xa[22:15]);
+                                    iter        <= 1'b0;
+                                    state       <= ST_RCP_AX;
+                                end
+                            end
+
+                            FP32_RSQRT: begin
+                                logic [31:0] xa;
+                                logic signed [9:0] e_unb;
+                                xa = fp32_ftz(a);
+                                e_unb = {2'b00, xa[30:23]} - 10'sd127;
+                                if (fp32_is_nan(xa) || (xa[31] && !fp32_is_zero(xa))) begin
+                                    res <= 32'h7FC0_0000; done <= 1'b1;
+                                end else if (fp32_is_inf(xa)) begin
+                                    res <= 32'd0; done <= 1'b1;
+                                end else if (fp32_is_zero(xa)) begin
+                                    res <= {xa[31], 8'hFF, 23'd0}; done <= 1'b1;
+                                end else begin
+                                    logic odd;
+                                    odd = e_unb[0];
+                                    cur_sign    <= 1'b0;
+                                    cur_exp_adj <= -(odd ? ((e_unb - 10'sd1) >>> 1) : (e_unb >>> 1));
+                                    norm_a      <= {1'b0, odd ? 8'd128 : 8'd127, xa[22:0]};
+                                    cur_x       <= rsqrt_seed_lut({odd, xa[22:16]});
+                                    iter        <= 1'b0;
+                                    state       <= ST_RSQ_AY;
+                                end
+                            end
+
+                            FP32_LOG2: begin
+                                logic [31:0] xa;
+                                xa = fp32_ftz(a);
+                                if (fp32_is_nan(xa) || (xa[31] && !fp32_is_zero(xa))) begin
+                                    res <= 32'h7FC0_0000; done <= 1'b1;
+                                end else if (fp32_is_zero(xa)) begin
+                                    res <= 32'hFF80_0000; done <= 1'b1; // -inf
+                                end else if (fp32_is_inf(xa)) begin
+                                    res <= 32'h7F80_0000; done <= 1'b1; // +inf
+                                end else begin
+                                    logic signed [9:0] e_unb;
+                                    logic [7:0]  idx;
+                                    logic [14:0] frac;
+                                    logic [24:0] l0, l1, d;
+                                    logic [39:0] prod_l;
+                                    logic [23:0] log_m;
+                                    e_unb  = {2'b00, xa[30:23]} - 10'sd127;
+                                    idx    = xa[22:15];
+                                    frac   = xa[14:0];
+                                    l0     = {1'b0, log2_lut(idx)};
+                                    l1     = (idx == 8'hFF) ? 25'h100_0000 : {1'b0, log2_lut(idx + 8'd1)};
+                                    d      = l1 - l0;
+                                    prod_l = d * {10'd0, frac};
+                                    log_m  = l0[23:0] + prod_l[38:15];
+                                    log_fixed <= ({e_unb[7:0], 24'd0} | {8'd0, log_m});
+                                    state     <= ST_LOG2_FIN;
+                                end
+                            end
+
+                            default: begin res <= 32'd0; done <= 1'b1; end
+                        endcase
+                    end
+                end
+
+                ST_RCP_AX: begin
+                    cur_tmp <= mul_res;
+                    state   <= ST_RCP_2MAX;
+                end
+                ST_RCP_2MAX: begin
+                    cur_tmp <= fp32_add_func(32'h4000_0000, {~cur_tmp[31], cur_tmp[30:0]}); // 2.0 - a*x
+                    state   <= ST_RCP_XMUL;
+                end
+                ST_RCP_XMUL: begin
+                    if (!iter) begin
+                        cur_x <= mul_res;
+                        iter  <= 1'b1;
+                        state <= ST_RCP_AX;
+                    end else begin
+                        res   <= fp32_scale_exp(cur_sign, mul_res, cur_exp_adj);
+                        done  <= 1'b1;
+                        state <= ST_IDLE;
+                    end
+                end
+
+                ST_RSQ_AY: begin
+                    cur_tmp <= mul_res; // a*y
+                    state   <= ST_RSQ_AYY;
+                end
+                ST_RSQ_AYY: begin
+                    cur_tmp <= mul_res; // a*y*y
+                    state   <= ST_RSQ_15M;
+                end
+                ST_RSQ_15M: begin
+                    logic [31:0] half_p;
+                    half_p  = fp32_scale_exp(cur_tmp[31], cur_tmp, -10'sd1);
+                    cur_tmp <= fp32_add_func(32'h3FC0_0000, {~half_p[31], half_p[30:0]}); // 1.5 - 0.5*a*y*y
+                    state   <= ST_RSQ_YMUL;
+                end
+                ST_RSQ_YMUL: begin
+                    if (!iter) begin
+                        cur_x <= mul_res;
+                        iter  <= 1'b1;
+                        state <= ST_RSQ_AY;
+                    end else begin
+                        res   <= fp32_scale_exp(1'b0, mul_res, cur_exp_adj);
+                        done  <= 1'b1;
+                        state <= ST_IDLE;
+                    end
+                end
+
+                ST_LOG2_FIN: begin
+                    res   <= q8_24_to_f32(log_fixed);
+                    done  <= 1'b1;
+                    state <= ST_IDLE;
+                end
+
+                default: state <= ST_IDLE;
+            endcase
+        end
+    end
+
+endmodule
