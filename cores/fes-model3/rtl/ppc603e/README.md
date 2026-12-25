@@ -174,8 +174,8 @@ warnings** and bit-exact identical cycle/retired/cache-stat counts on both
 | `except` | **Pass** | 2,757 cycles, 838 retired |
 | `exc2` | **Pass** | 3,992 cycles, 1,245 retired (`TGPR`, `POW`, `EAR`/`eciwx`/`ecowx`, `IABR`, `SMI`, `SRESET`, `MCP`, trace) |
 | `ckstp` | **Pass** | Checkstop in 72 cycles, 36 retired (`MCP` with `MSR[ME]=0`) |
-| `fp` | **Pass** | 2,149 cycles, 616 retired (also passes Unicorn 603e; covers `VE`/`OE`/`UE`/`ZE`/`XE` traps, exact tiny `UE`, `RM` `-0.0`, `fctiw`/`fctiwz` in all 4 modes, `fsel`, `lfs`/`stfs` denormals, misaligned FP) |
-| `mmu` | **Pass** | 118,580 cycles, 50,378 retired (IBAT/DBAT + `PR=1` check, ITLB/DTLB misses, `PIH` tag match, `KEY`/`PP=00`/`PP=01`, `C=0`, `T=1`, `N=1`, `G=1`, `tlbie`, `TGPR` preservation, page/T-bit crossing alignment) |
+| `fp` | **Pass** | 2,280 cycles, 646 retired (also passes Unicorn 603e; covers `VE`/`OE`/`UE`/`ZE`/`XE` traps, exact tiny `UE`, `RM` `-0.0`, `fnmadd`/`fnmsub` cancellation sign, `fctiw`/`fctiwz` in all 4 modes, `fsel`, `lfs`/`stfs` denormals, misaligned FP) |
+| `mmu` | **Pass** | 118,809 cycles, 50,452 retired (IBAT/DBAT + `PR=1` check, ITLB/DTLB misses, `PIH` tag match, `KEY`/`PP=00`/`PP=01`, `C=0`, `T=1`, `N=1`, `G=1`, `tlbie`, `TGPR` preservation, physical `lwarx`/`stwcx.` reservation across remap & alias, page/T-bit crossing alignment) |
 | `cache` | **Pass** | 3,457 cycles, 630 retired (I hit 585/75 = 88.6%, D hit 16/31 = 34.0%; WB/WT/CI, `dcbf`/`dcbst`/`dcbi`/`icbi`/`dcbz`, `ILOCK`/`DLOCK`, `DCFI` discard, user-mode `dcbi` priv) |
 | `prog` (plain / `--waits --irq --tb`) | **Pass (`0x5d98295b`)** | 37,022 / 24,202 · 91,444 / 26,677 |
 | `prog-mmu` (plain / `--waits --irq --tb`) | **Pass (`0x5d98295b`)** | 41,160 / 24,226 · 97,106 / 26,899 |
@@ -233,9 +233,10 @@ Gates: `u_cpu` ≤ **9,000 ALMs**; all published corners pass at **66.67 MHz**
 | Phase 3 (MMU + GPR BRAM) | `1523313` | 8,801.9 | 9,945 | 17 | 3 | 102.38 | FAIL area (8,300 gate) |
 | Phase 3 (MMU + FPU/LSU/pipe opt) | `bc4073f` | 7,967.4 | 6,986 | 17 | 3 | 113.08 | **PASS** |
 | Phase 4 (caches, FF valid/dirty) | `ef0e8ab` | 12,555.8 | 9,129 | 43 | 3 | 108.05 | FAIL area |
-| **Phase 4 (caches, M20K meta — final)** | **`70b4a07`** | **8,592.5** | **7,158** | **43** | **3** | **109.76** | **PASS** |
+| Phase 4 (caches, M20K meta) | `70b4a07` | 8,592.5 | 7,158 | 43 | 3 | 109.76 | **PASS** |
+| **Phase 4 (Codex P2 fixes — final)** | **`856f39f`** | **8,616.1** | **7,159** | **43** | **3** | **107.53** | **PASS** |
 
-Final fit (`70b4a07`): **407.5 ALMs** under the 9,000-ALM budget, **+0.889 ns**
-worst setup slack, **+0.005 ns** worst hold slack, **+4.468 ns** worst min pulse
+Final fit (`856f39f`): **383.9 ALMs** under the 9,000-ALM budget, **+0.700 ns**
+worst setup slack, **+0.004 ns** worst hold slack, **+4.468 ns** worst min pulse
 slack across all 4 published corners (`Slow fix4 100C`, `Slow fix4 0C`,
 `Slow fix4a 0C`, `Fast fix4 0C`).
