@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// 16 KiB, 4-way set-associative VIPT instruction cache for PowerPC 603e.
+//   - 128 sets x 4 ways x 32-byte lines (8 x 32-bit words per line)
+//   - Index from effective address [11:5]; physical tag [31:12]
+//   - {valid[3:0], plru[2:0]} metadata packed in one 128x7 M20K (ppc603e_sdpram)
+//     cleared by a 128-cycle background loop on reset or HID0[ICFI]
+//   - Supports HID0[ICE], HID0[ILOCK], WIMG I-bit, CI_* window, and icbi.
+//   - Combinational bypass in ST_IDLE when ICE=0 or I=1 (zero extra cycles).
+
+module ppc603e_icache (
+    input  logic        clk,
+    input  logic        rst,
+
+    // Control
+    input  logic        ice,
+    input  logic        ilock,
+    input  logic        flash_inv,
+    input  logic        ci_en,
+    input  logic [31:0] ci_base,
+    input  logic [31:0] ci_mask,
+
+    // Core fetch interface (vaddr/paddr held stable while cpu_req=1)
+    input  logic        cpu_req,
+    input  logic [31:2] cpu_vaddr,
+    input  logic [31:2] cpu_paddr,
+    input  logic [3:0]  cpu_wimg,
+    output logic        cpu_ack,
+    output logic [31:0] cpu_rdata,
+
+    // icbi invalidate request from LSU
+    input  logic        icbi_req,
+    input  logic [6:0]  icbi_vidx,
+    input  logic [19:0] icbi_ptag,
+    output logic        icbi_ack,
+
+    // External 32-bit instruction bus
+    output logic        mem_req,
+    output logic [31:2] mem_addr,
+    input  logic        mem_ack,
+    input  logic [31:0] mem_rdata,
+
+    // Optional performance stat pulses
+    output logic        stat_hit,
+    output logic        stat_miss
+);
+
+    typedef enum logic [2:0] {
+        ST_IDLE      = 3'd0,
+        ST_TAG       = 3'd1,
+        ST_FILL      = 3'd2,
+        ST_BYPASS    = 3'd3,
+        ST_RESP      = 3'd4,
+        ST_ICBI_TAG  = 3'd5,
+        ST_ICBI_DONE = 3'd6
+    } state_t;
+
+    state_t      state;
+    logic [6:0]  req_set;
+    logic [2:0]  req_word;
+    logic [19:0] req_ptag;
+    logic [1:0]  fill_way;
+    logic [2:0]  fill_beat;
+    logic [31:0] resp_data;
+    logic        op_aborted;
+
+    // 128-cycle background clear state for reset and HID0[ICFI]
+    logic        inv_active;
+    logic [6:0]  inv_idx;
+
+    // Tag, data, and metadata ({valid[3:0], plru[2:0]}) block RAMs
+    logic [6:0]  tag_raddr, meta_raddr, meta_waddr;
+    logic [9:0]  data_raddr;
+    logic        ram_re, meta_re, meta_we;
+    logic [19:0] tag_q  [0:3];
+    logic [31:0] data_q [0:3];
+    logic [6:0]  meta_q, meta_wdata;
+    logic [3:0]  tag_we, data_we;
+
+    genvar w;
+    generate
+        for (w = 0; w < 4; w = w + 1) begin : g_way
+            ppc603e_sdpram #(.WIDTH(20), .DEPTH(128)) u_tag (
+                .clk   (clk),
+                .we    (tag_we[w]),
+                .waddr (req_set),
+                .wdata (req_ptag),
+                .re    (ram_re),
+                .raddr (tag_raddr),
+                .rdata (tag_q[w])
+            );
+
+            ppc603e_sdpram #(.WIDTH(32), .DEPTH(1024)) u_data (
+                .clk   (clk),
+                .we    (data_we[w]),
+                .waddr ({req_set, fill_beat}),
+                .wdata (mem_rdata),
+                .re    (ram_re),
+                .raddr (data_raddr),
+                .rdata (data_q[w])
+            );
+        end
+    endgenerate
+
+    ppc603e_sdpram #(.WIDTH(7), .DEPTH(128)) u_meta (
+        .clk   (clk),
+        .we    (meta_we),
+        .waddr (meta_waddr),
+        .wdata (meta_wdata),
+        .re    (meta_re),
+        .raddr (meta_raddr),
+        .rdata (meta_q)
+    );
+
+    logic [3:0] valid_q;
+    logic [2:0] plru_q;
+    assign valid_q = meta_q[6:3];
+    assign plru_q  = meta_q[2:0];
+
+    // 3-bit PLRU helpers (MPC603EUM Fig. 3-5)
+    function automatic logic [1:0] pick_victim(input logic [3:0] v, input logic [2:0] p);
+        if (!v[0])      pick_victim = 2'd0;
+        else if (!v[1]) pick_victim = 2'd1;
+        else if (!v[2]) pick_victim = 2'd2;
+        else if (!v[3]) pick_victim = 2'd3;
+        else if (!p[2]) pick_victim = p[1] ? 2'd1 : 2'd0;
+        else            pick_victim = p[0] ? 2'd3 : 2'd2;
+    endfunction
+
+    function automatic logic [2:0] next_plru(input logic [2:0] p, input logic [1:0] way);
+        next_plru = p;
+        unique case (way)
+            2'd0: begin next_plru[2] = 1'b1; next_plru[1] = 1'b1; end
+            2'd1: begin next_plru[2] = 1'b1; next_plru[1] = 1'b0; end
+            2'd2: begin next_plru[2] = 1'b0; next_plru[0] = 1'b1; end
+            2'd3: begin next_plru[2] = 1'b0; next_plru[0] = 1'b0; end
+        endcase
+    endfunction
+
+    logic cpu_ci_hit, cpu_i_eff;
+    assign cpu_ci_hit = ci_en && (({cpu_paddr, 2'b00} & ci_mask) == (ci_base & ci_mask));
+    assign cpu_i_eff  = cpu_wimg[2] || cpu_ci_hit;
+
+    logic bypass_now;
+    assign bypass_now = (state == ST_IDLE) && !icbi_req && (!ice || cpu_i_eff);
+
+    // Hit detection (valid in ST_TAG and ST_ICBI_TAG)
+    logic [3:0] hit_vec;
+    logic       any_hit;
+    logic [1:0] hit_way;
+    always_comb begin
+        for (int i = 0; i < 4; i++)
+            hit_vec[i] = valid_q[i] && (tag_q[i] == req_ptag);
+        any_hit = |hit_vec;
+        hit_way = hit_vec[0] ? 2'd0 :
+                  hit_vec[1] ? 2'd1 :
+                  hit_vec[2] ? 2'd2 : 2'd3;
+    end
+
+    logic [3:0] valid_fill_next, valid_icbi_next;
+    always_comb begin
+        valid_fill_next           = valid_q;
+        valid_fill_next[fill_way] = 1'b1;
+        valid_icbi_next           = valid_q;
+        valid_icbi_next[hit_way]  = 1'b0;
+    end
+
+    // Combinational RAM/bus control
+    always_comb begin
+        ram_re     = 1'b0;
+        meta_re    = 1'b0;
+        tag_raddr  = cpu_vaddr[11:5];
+        data_raddr = cpu_vaddr[11:2];
+        meta_raddr = cpu_vaddr[11:5];
+        tag_we     = 4'd0;
+        data_we    = 4'd0;
+        meta_we    = 1'b0;
+        meta_waddr = req_set;
+        meta_wdata = meta_q;
+
+        mem_req    = 1'b0;
+        mem_addr   = cpu_paddr;
+        cpu_ack    = 1'b0;
+        cpu_rdata  = resp_data;
+        icbi_ack   = (state == ST_ICBI_DONE);
+
+        if (state == ST_IDLE) begin
+            if (inv_active) begin
+                meta_we    = 1'b1;
+                meta_waddr = inv_idx;
+                meta_wdata = 7'd0;
+            end else if (!flash_inv && icbi_req) begin
+                ram_re     = 1'b1;
+                meta_re    = 1'b1;
+                tag_raddr  = icbi_vidx;
+                meta_raddr = icbi_vidx;
+            end else if (!flash_inv && !bypass_now && cpu_req) begin
+                ram_re     = 1'b1;
+                meta_re    = 1'b1;
+                tag_raddr  = cpu_vaddr[11:5];
+                data_raddr = cpu_vaddr[11:2];
+                meta_raddr = cpu_vaddr[11:5];
+            end
+            if (bypass_now) begin
+                mem_req   = cpu_req;
+                mem_addr  = cpu_paddr;
+                cpu_ack   = mem_ack;
+                cpu_rdata = mem_rdata;
+            end
+        end else if (state == ST_TAG) begin
+            if (any_hit && !op_aborted && !flash_inv) begin
+                meta_we    = 1'b1;
+                meta_wdata = {valid_q, next_plru(plru_q, hit_way)};
+            end
+        end else if (state == ST_FILL) begin
+            mem_req  = 1'b1;
+            mem_addr = {req_ptag, req_set, fill_beat};
+            if (mem_ack && !op_aborted && !flash_inv) begin
+                data_we[fill_way] = 1'b1;
+                if (fill_beat == 3'd7) begin
+                    tag_we[fill_way] = 1'b1;
+                    meta_we          = 1'b1;
+                    meta_wdata       = {valid_fill_next, next_plru(plru_q, fill_way)};
+                end
+            end
+        end else if (state == ST_BYPASS) begin
+            mem_req  = 1'b1;
+            mem_addr = {req_ptag, req_set, req_word};
+        end else if (state == ST_RESP) begin
+            cpu_ack   = 1'b1;
+            cpu_rdata = resp_data;
+        end else if (state == ST_ICBI_TAG) begin
+            if (any_hit && !op_aborted && !flash_inv) begin
+                meta_we    = 1'b1;
+                meta_wdata = {valid_icbi_next, plru_q};
+            end
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            state      <= ST_IDLE;
+            req_set    <= 7'd0;
+            req_word   <= 3'd0;
+            req_ptag   <= 20'd0;
+            fill_way   <= 2'd0;
+            fill_beat  <= 3'd0;
+            resp_data  <= 32'd0;
+            op_aborted <= 1'b0;
+            inv_active <= 1'b1;
+            inv_idx    <= 7'd0;
+            stat_hit   <= 1'b0;
+            stat_miss  <= 1'b0;
+        end else begin
+            stat_hit  <= 1'b0;
+            stat_miss <= 1'b0;
+
+            if (flash_inv) begin
+                inv_active <= 1'b1;
+                inv_idx    <= 7'd0;
+                if (state != ST_IDLE && state != ST_RESP)
+                    op_aborted <= 1'b1;
+            end
+
+            unique case (state)
+                ST_IDLE: begin
+                    op_aborted <= 1'b0;
+                    if (inv_active && !flash_inv) begin
+                        if (inv_idx == 7'd127)
+                            inv_active <= 1'b0;
+                        else
+                            inv_idx <= inv_idx + 7'd1;
+                    end else if (!flash_inv && icbi_req) begin
+                        req_set  <= icbi_vidx;
+                        req_ptag <= icbi_ptag;
+                        state    <= ST_ICBI_TAG;
+                    end else if (!flash_inv && !bypass_now && cpu_req) begin
+                        req_set  <= cpu_vaddr[11:5];
+                        req_word <= cpu_vaddr[4:2];
+                        req_ptag <= cpu_paddr[31:12];
+                        state    <= ST_TAG;
+                    end
+                end
+
+                ST_TAG: begin
+                    if (any_hit && !op_aborted && !flash_inv) begin
+                        stat_hit  <= 1'b1;
+                        resp_data <= data_q[hit_way];
+                        state     <= ST_RESP;
+                    end else begin
+                        stat_miss <= 1'b1;
+                        if (ilock || op_aborted || flash_inv) begin
+                            state <= ST_BYPASS;
+                        end else begin
+                            fill_way  <= pick_victim(valid_q, plru_q);
+                            fill_beat <= 3'd0;
+                            state     <= ST_FILL;
+                        end
+                    end
+                end
+
+                ST_FILL: begin
+                    if (mem_ack) begin
+                        if (fill_beat == req_word)
+                            resp_data <= mem_rdata;
+                        if (fill_beat == 3'd7)
+                            state <= ST_RESP;
+                        else
+                            fill_beat <= fill_beat + 3'd1;
+                    end
+                end
+
+                ST_BYPASS: begin
+                    if (mem_ack) begin
+                        resp_data <= mem_rdata;
+                        state     <= ST_RESP;
+                    end
+                end
+
+                ST_RESP: begin
+                    state <= ST_IDLE;
+                end
+
+                ST_ICBI_TAG: begin
+                    state <= ST_ICBI_DONE;
+                end
+
+                ST_ICBI_DONE: begin
+                    state <= ST_IDLE;
+                end
+
+                default: state <= ST_IDLE;
+            endcase
+        end
+    end
+
+endmodule

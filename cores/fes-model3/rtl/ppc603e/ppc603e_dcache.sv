@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// 16 KiB, 4-way set-associative VIPT data cache for PowerPC 603e.
+//   - 128 sets x 4 ways x 32-byte lines (4 x 64-bit beats per line)
+//   - Index from effective address [11:5]; physical tag [31:12]
+//   - {valid[3:0], dirty[3:0], plru[2:0]} metadata packed in one 128x11 M20K
+//     (ppc603e_sdpram), cleared by a 128-cycle background loop on reset/DCFI
+//   - Write-back / write-allocate (W=0, I=0), write-through (W=1, no WA),
+//     uncached bypass (I=1 or CI_* window or DLOCK miss).
+//   - Supports dcbf (1), dcbst (2), dcbi (3), dcbz (4).
+//   - Combinational bypass in ST_IDLE when DCE=0 (or I=1) for normal accesses.
+
+module ppc603e_dcache (
+    input  logic        clk,
+    input  logic        rst,
+
+    // Control
+    input  logic        dce,
+    input  logic        dlock,
+    input  logic        flash_inv,
+    input  logic        ci_en,
+    input  logic [31:0] ci_base,
+    input  logic [31:0] ci_mask,
+
+    // LSU interface (held stable while cpu_req=1)
+    input  logic        cpu_req,
+    input  logic        cpu_we,
+    input  logic [2:0]  cpu_cmo,    // 0=normal, 1=dcbf, 2=dcbst, 3=dcbi, 4=dcbz
+    input  logic [31:3] cpu_vaddr,
+    input  logic [31:3] cpu_paddr,
+    input  logic [7:0]  cpu_be,
+    input  logic [63:0] cpu_wdata,
+    input  logic [3:0]  cpu_wimg,
+    output logic        cpu_ack,
+    output logic [63:0] cpu_rdata,
+
+    // External 64-bit big-endian data bus
+    output logic        mem_req,
+    output logic        mem_we,
+    output logic [31:3] mem_addr,
+    output logic [7:0]  mem_be,
+    output logic [63:0] mem_wdata,
+    input  logic        mem_ack,
+    input  logic [63:0] mem_rdata,
+
+    // Optional performance stat pulses
+    output logic        stat_hit,
+    output logic        stat_miss
+);
+
+    localparam logic [2:0] CMO_NONE  = 3'd0;
+    localparam logic [2:0] CMO_DCBF  = 3'd1;
+    localparam logic [2:0] CMO_DCBST = 3'd2;
+    localparam logic [2:0] CMO_DCBI  = 3'd3;
+    localparam logic [2:0] CMO_DCBZ  = 3'd4;
+
+    typedef enum logic [2:0] {
+        ST_IDLE      = 3'd0,
+        ST_TAG       = 3'd1,
+        ST_WB_RD     = 3'd2,
+        ST_WB_WR     = 3'd3,
+        ST_FILL      = 3'd4,
+        ST_DCBZ_FILL = 3'd5,
+        ST_BYPASS    = 3'd6,
+        ST_RESP      = 3'd7
+    } state_t;
+
+    state_t      state, wb_after;
+    logic        req_we, req_w_bit;
+    logic [2:0]  req_cmo;
+    logic [6:0]  req_set;
+    logic [1:0]  req_beat;
+    logic [19:0] req_ptag;
+    logic [7:0]  req_be;
+    logic [63:0] req_wdata;
+    logic [1:0]  fill_way, wb_way;
+    logic [1:0]  fill_beat, wb_beat;
+    logic [19:0] wb_tag;
+    logic        wb_inv;
+    logic [63:0] resp_data;
+    logic        op_aborted;
+
+    // 128-cycle background clear state for reset and HID0[DCFI]
+    logic        inv_active;
+    logic [6:0]  inv_idx;
+
+    // Tag, data, and metadata ({valid[3:0], dirty[3:0], plru[2:0]}) block RAMs
+    logic [6:0]  tag_raddr, meta_raddr, meta_waddr;
+    logic [8:0]  data_raddr;
+    logic        ram_re, meta_re, meta_we;
+    logic [19:0] tag_q  [0:3];
+    logic [63:0] data_q [0:3];
+    logic [10:0] meta_q, meta_wdata;
+
+    logic [3:0]  tag_we, data_we;
+    logic [8:0]  data_waddr;
+    logic [63:0] data_wdata;
+
+    genvar w;
+    generate
+        for (w = 0; w < 4; w = w + 1) begin : g_way
+            ppc603e_sdpram #(.WIDTH(20), .DEPTH(128)) u_tag (
+                .clk   (clk),
+                .we    (tag_we[w]),
+                .waddr (req_set),
+                .wdata (req_ptag),
+                .re    (ram_re),
+                .raddr (tag_raddr),
+                .rdata (tag_q[w])
+            );
+
+            ppc603e_sdpram #(.WIDTH(64), .DEPTH(512)) u_data (
+                .clk   (clk),
+                .we    (data_we[w]),
+                .waddr (data_waddr),
+                .wdata (data_wdata),
+                .re    (ram_re),
+                .raddr (data_raddr),
+                .rdata (data_q[w])
+            );
+        end
+    endgenerate
+
+    ppc603e_sdpram #(.WIDTH(11), .DEPTH(128)) u_meta (
+        .clk   (clk),
+        .we    (meta_we),
+        .waddr (meta_waddr),
+        .wdata (meta_wdata),
+        .re    (meta_re),
+        .raddr (meta_raddr),
+        .rdata (meta_q)
+    );
+
+    logic [3:0] valid_q, dirty_q;
+    logic [2:0] plru_q;
+    assign valid_q = meta_q[10:7];
+    assign dirty_q = meta_q[6:3];
+    assign plru_q  = meta_q[2:0];
+
+    // Helpers
+    function automatic logic [1:0] pick_victim(input logic [3:0] v, input logic [2:0] p);
+        if (!v[0])      pick_victim = 2'd0;
+        else if (!v[1]) pick_victim = 2'd1;
+        else if (!v[2]) pick_victim = 2'd2;
+        else if (!v[3]) pick_victim = 2'd3;
+        else if (!p[2]) pick_victim = p[1] ? 2'd1 : 2'd0;
+        else            pick_victim = p[0] ? 2'd3 : 2'd2;
+    endfunction
+
+    function automatic logic [2:0] next_plru(input logic [2:0] p, input logic [1:0] way);
+        next_plru = p;
+        unique case (way)
+            2'd0: begin next_plru[2] = 1'b1; next_plru[1] = 1'b1; end
+            2'd1: begin next_plru[2] = 1'b1; next_plru[1] = 1'b0; end
+            2'd2: begin next_plru[2] = 1'b0; next_plru[0] = 1'b1; end
+            2'd3: begin next_plru[2] = 1'b0; next_plru[0] = 1'b0; end
+        endcase
+    endfunction
+
+    function automatic logic [63:0] merge_be(
+        input logic [63:0] old_d,
+        input logic [63:0] new_d,
+        input logic [7:0]  be
+    );
+        for (int i = 0; i < 8; i++)
+            merge_be[63 - 8*i -: 8] = be[7 - i] ? new_d[63 - 8*i -: 8] : old_d[63 - 8*i -: 8];
+    endfunction
+
+    logic cpu_ci_hit, cpu_i_eff;
+    assign cpu_ci_hit = ci_en && (({cpu_paddr, 3'b000} & ci_mask) == (ci_base & ci_mask));
+    assign cpu_i_eff  = cpu_wimg[2] || cpu_ci_hit;
+
+    logic bypass_now;
+    assign bypass_now = (state == ST_IDLE) && (cpu_cmo == CMO_NONE) && (!dce || cpu_i_eff);
+
+    // Hit detection (valid in ST_TAG)
+    logic [3:0] hit_vec;
+    logic       any_hit;
+    logic [1:0] hit_way, victim_way;
+    always_comb begin
+        for (int i = 0; i < 4; i++)
+            hit_vec[i] = valid_q[i] && (tag_q[i] == req_ptag);
+        any_hit    = |hit_vec;
+        hit_way    = hit_vec[0] ? 2'd0 :
+                     hit_vec[1] ? 2'd1 :
+                     hit_vec[2] ? 2'd2 : 2'd3;
+        victim_way = pick_victim(valid_q, plru_q);
+    end
+
+    // Precomputed updated metadata vectors
+    logic [3:0] v_inv_hit, d_inv_hit, d_set_hit, v_wb_next, d_wb_next, v_fill_next, d_fill_next;
+    always_comb begin
+        v_inv_hit            = valid_q;
+        v_inv_hit[hit_way]   = 1'b0;
+        d_inv_hit            = dirty_q;
+        d_inv_hit[hit_way]   = 1'b0;
+        d_set_hit            = dirty_q;
+        d_set_hit[hit_way]   = 1'b1;
+        v_wb_next            = valid_q;
+        if (wb_inv) v_wb_next[wb_way] = 1'b0;
+        d_wb_next            = dirty_q;
+        d_wb_next[wb_way]    = 1'b0;
+        v_fill_next          = valid_q;
+        v_fill_next[fill_way] = 1'b1;
+        d_fill_next          = dirty_q;
+        d_fill_next[fill_way] = (state == ST_DCBZ_FILL) ? 1'b1 : req_we;
+    end
+
+    // Combinational RAM / external bus control
+    always_comb begin
+        ram_re     = 1'b0;
+        meta_re    = 1'b0;
+        tag_raddr  = cpu_vaddr[11:5];
+        data_raddr = cpu_vaddr[11:3];
+        meta_raddr = cpu_vaddr[11:5];
+        tag_we     = 4'd0;
+        data_we    = 4'd0;
+        data_waddr = {req_set, fill_beat};
+        data_wdata = mem_rdata;
+        meta_we    = 1'b0;
+        meta_waddr = req_set;
+        meta_wdata = meta_q;
+
+        mem_req    = 1'b0;
+        mem_we     = 1'b0;
+        mem_addr   = cpu_paddr;
+        mem_be     = cpu_be;
+        cpu_ack    = 1'b0;
+
+        unique case (state)
+            ST_IDLE: begin
+                if (inv_active) begin
+                    meta_we    = 1'b1;
+                    meta_waddr = inv_idx;
+                    meta_wdata = 11'd0;
+                end else if (!flash_inv && !bypass_now && cpu_req) begin
+                    ram_re     = 1'b1;
+                    meta_re    = 1'b1;
+                    tag_raddr  = cpu_vaddr[11:5];
+                    data_raddr = cpu_vaddr[11:3];
+                    meta_raddr = cpu_vaddr[11:5];
+                end
+                if (bypass_now) begin
+                    mem_req  = cpu_req;
+                    mem_we   = cpu_we;
+                    mem_addr = cpu_paddr;
+                    mem_be   = cpu_be;
+                    cpu_ack  = mem_ack;
+                end
+            end
+
+            ST_TAG: begin
+                if (!op_aborted && !flash_inv) begin
+                    if (req_cmo == CMO_NONE && any_hit) begin
+                        meta_we    = 1'b1;
+                        meta_wdata = {valid_q, (req_we && !req_w_bit) ? d_set_hit : dirty_q, next_plru(plru_q, hit_way)};
+                        if (req_we) begin
+                            data_we[hit_way] = 1'b1;
+                            data_waddr       = {req_set, req_beat};
+                            data_wdata       = merge_be(data_q[hit_way], req_wdata, req_be);
+                        end
+                    end else if ((req_cmo == CMO_DCBF && any_hit && !dirty_q[hit_way]) ||
+                                 (req_cmo == CMO_DCBI && any_hit)) begin
+                        meta_we    = 1'b1;
+                        meta_wdata = {v_inv_hit, d_inv_hit, plru_q};
+                    end
+                end
+            end
+
+            ST_WB_RD: begin
+                ram_re     = 1'b1;
+                data_raddr = {req_set, wb_beat};
+            end
+
+            ST_WB_WR: begin
+                mem_req  = 1'b1;
+                mem_we   = 1'b1;
+                mem_addr = {wb_tag, req_set, wb_beat};
+                mem_be   = 8'hFF;
+                if (mem_ack && wb_beat == 2'd3 && wb_after == ST_RESP && !op_aborted && !flash_inv) begin
+                    meta_we    = 1'b1;
+                    meta_wdata = {v_wb_next, d_wb_next, plru_q};
+                end
+            end
+
+            ST_FILL: begin
+                mem_req  = 1'b1;
+                mem_we   = 1'b0;
+                mem_addr = {req_ptag, req_set, fill_beat};
+                mem_be   = 8'hFF;
+                if (mem_ack && !op_aborted && !flash_inv) begin
+                    data_we[fill_way] = 1'b1;
+                    data_waddr        = {req_set, fill_beat};
+                    data_wdata        = (req_we && fill_beat == req_beat)
+                                      ? merge_be(mem_rdata, req_wdata, req_be)
+                                      : mem_rdata;
+                    if (fill_beat == 2'd3) begin
+                        tag_we[fill_way] = 1'b1;
+                        meta_we          = 1'b1;
+                        meta_wdata       = {v_fill_next, d_fill_next, next_plru(plru_q, fill_way)};
+                    end
+                end
+            end
+
+            ST_DCBZ_FILL: begin
+                if (!op_aborted && !flash_inv) begin
+                    data_we[fill_way] = 1'b1;
+                    data_waddr        = {req_set, fill_beat};
+                    data_wdata        = 64'd0;
+                    if (fill_beat == 2'd3) begin
+                        tag_we[fill_way] = 1'b1;
+                        meta_we          = 1'b1;
+                        meta_wdata       = {v_fill_next, d_fill_next, next_plru(plru_q, fill_way)};
+                    end
+                end
+            end
+
+            ST_BYPASS: begin
+                mem_req  = 1'b1;
+                mem_we   = req_we;
+                mem_addr = {req_ptag, req_set, req_beat};
+                mem_be   = req_be;
+            end
+
+            ST_RESP: begin
+                cpu_ack = 1'b1;
+            end
+
+            default: ;
+        endcase
+    end
+
+    // Separate continuous assigns avoid false UNOPTFLAT loop through LSU's shared rotator.
+    assign mem_wdata = (state == ST_WB_WR) ? data_q[wb_way] :
+                       (state == ST_BYPASS) ? req_wdata :
+                       cpu_wdata;
+    assign cpu_rdata = (state == ST_IDLE && bypass_now) ? mem_rdata : resp_data;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            state      <= ST_IDLE;
+            wb_after   <= ST_RESP;
+            req_we     <= 1'b0;
+            req_w_bit  <= 1'b0;
+            req_cmo    <= CMO_NONE;
+            req_set    <= 7'd0;
+            req_beat   <= 2'd0;
+            req_ptag   <= 20'd0;
+            req_be     <= 8'd0;
+            req_wdata  <= 64'd0;
+            fill_way   <= 2'd0;
+            fill_beat  <= 2'd0;
+            wb_way     <= 2'd0;
+            wb_beat    <= 2'd0;
+            wb_tag     <= 20'd0;
+            wb_inv     <= 1'b0;
+            resp_data  <= 64'd0;
+            op_aborted <= 1'b0;
+            inv_active <= 1'b1;
+            inv_idx    <= 7'd0;
+            stat_hit   <= 1'b0;
+            stat_miss  <= 1'b0;
+        end else begin
+            stat_hit  <= 1'b0;
+            stat_miss <= 1'b0;
+
+            if (flash_inv) begin
+                inv_active <= 1'b1;
+                inv_idx    <= 7'd0;
+                if (state != ST_IDLE && state != ST_RESP)
+                    op_aborted <= 1'b1;
+            end
+
+            unique case (state)
+                ST_IDLE: begin
+                    op_aborted <= 1'b0;
+                    if (inv_active && !flash_inv) begin
+                        if (inv_idx == 7'd127)
+                            inv_active <= 1'b0;
+                        else
+                            inv_idx <= inv_idx + 7'd1;
+                    end else if (!flash_inv && !bypass_now && cpu_req) begin
+                        req_we    <= cpu_we;
+                        req_w_bit <= cpu_wimg[3];
+                        req_cmo   <= cpu_cmo;
+                        req_set   <= cpu_vaddr[11:5];
+                        req_beat  <= cpu_vaddr[4:3];
+                        req_ptag  <= cpu_paddr[31:12];
+                        req_be    <= cpu_be;
+                        req_wdata <= cpu_wdata;
+                        state     <= ST_TAG;
+                    end
+                end
+
+                ST_TAG: begin
+                    if (op_aborted || flash_inv) begin
+                        state <= (req_cmo == CMO_NONE) ? ST_BYPASS : ST_RESP;
+                    end else begin
+                        unique case (req_cmo)
+                            CMO_DCBF: begin
+                                if (any_hit && dirty_q[hit_way]) begin
+                                    wb_way   <= hit_way;
+                                    wb_tag   <= req_ptag;
+                                    wb_beat  <= 2'd0;
+                                    wb_inv   <= 1'b1;
+                                    wb_after <= ST_RESP;
+                                    state    <= ST_WB_RD;
+                                end else begin
+                                    state <= ST_RESP;
+                                end
+                            end
+
+                            CMO_DCBST: begin
+                                if (any_hit && dirty_q[hit_way]) begin
+                                    wb_way   <= hit_way;
+                                    wb_tag   <= req_ptag;
+                                    wb_beat  <= 2'd0;
+                                    wb_inv   <= 1'b0;
+                                    wb_after <= ST_RESP;
+                                    state    <= ST_WB_RD;
+                                end else begin
+                                    state <= ST_RESP;
+                                end
+                            end
+
+                            CMO_DCBI: begin
+                                state <= ST_RESP;
+                            end
+
+                            CMO_DCBZ: begin
+                                fill_beat <= 2'd0;
+                                if (any_hit) begin
+                                    stat_hit <= 1'b1;
+                                    fill_way <= hit_way;
+                                    state    <= ST_DCBZ_FILL;
+                                end else begin
+                                    stat_miss <= 1'b1;
+                                    fill_way  <= victim_way;
+                                    if (valid_q[victim_way] && dirty_q[victim_way]) begin
+                                        wb_way   <= victim_way;
+                                        wb_tag   <= tag_q[victim_way];
+                                        wb_beat  <= 2'd0;
+                                        wb_inv   <= 1'b0;
+                                        wb_after <= ST_DCBZ_FILL;
+                                        state    <= ST_WB_RD;
+                                    end else begin
+                                        state <= ST_DCBZ_FILL;
+                                    end
+                                end
+                            end
+
+                            default: begin // CMO_NONE
+                                if (any_hit) begin
+                                    stat_hit <= 1'b1;
+                                    if (req_we) begin
+                                        state <= req_w_bit ? ST_BYPASS : ST_RESP;
+                                    end else begin
+                                        resp_data <= data_q[hit_way];
+                                        state     <= ST_RESP;
+                                    end
+                                end else begin
+                                    stat_miss <= 1'b1;
+                                    if (dlock || (req_we && req_w_bit)) begin
+                                        state <= ST_BYPASS;
+                                    end else begin
+                                        fill_way  <= victim_way;
+                                        fill_beat <= 2'd0;
+                                        if (valid_q[victim_way] && dirty_q[victim_way]) begin
+                                            wb_way   <= victim_way;
+                                            wb_tag   <= tag_q[victim_way];
+                                            wb_beat  <= 2'd0;
+                                            wb_inv   <= 1'b0;
+                                            wb_after <= ST_FILL;
+                                            state    <= ST_WB_RD;
+                                        end else begin
+                                            state <= ST_FILL;
+                                        end
+                                    end
+                                end
+                            end
+                        endcase
+                    end
+                end
+
+                ST_WB_RD: begin
+                    state <= ST_WB_WR;
+                end
+
+                ST_WB_WR: begin
+                    if (mem_ack) begin
+                        if (wb_beat == 2'd3) begin
+                            fill_beat <= 2'd0;
+                            state     <= wb_after;
+                        end else begin
+                            wb_beat <= wb_beat + 2'd1;
+                            state   <= ST_WB_RD;
+                        end
+                    end
+                end
+
+                ST_FILL: begin
+                    if (mem_ack) begin
+                        if (!req_we && fill_beat == req_beat)
+                            resp_data <= mem_rdata;
+                        if (fill_beat == 2'd3)
+                            state <= ST_RESP;
+                        else
+                            fill_beat <= fill_beat + 2'd1;
+                    end
+                end
+
+                ST_DCBZ_FILL: begin
+                    if (fill_beat == 2'd3)
+                        state <= ST_RESP;
+                    else
+                        fill_beat <= fill_beat + 2'd1;
+                end
+
+                ST_BYPASS: begin
+                    if (mem_ack) begin
+                        resp_data <= mem_rdata;
+                        state     <= ST_RESP;
+                    end
+                end
+
+                ST_RESP: begin
+                    state <= ST_IDLE;
+                end
+
+                default: state <= ST_IDLE;
+            endcase
+        end
+    end
+
+endmodule
