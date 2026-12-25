@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Targeted unit test for m3_de25_loader CLR! / RUN! axi_idle backpressure.
+// Verifies that after STOP, CLR! is stalled while guest AXI traffic is still
+// outstanding (axi_idle == 0), proceeds to CLR_BUSY -> CLR_DONE once axi_idle
+// asserts, and releases without deadlock if axi_fault asserts.
+
+#include <cstdint>
+#include <cstdio>
+
+#include "Vm3_de25_loader.h"
+#include "verilated.h"
+
+namespace {
+
+constexpr uint32_t kRegBase      = (1u << 28);
+constexpr uint32_t kRegCmd       = kRegBase + 0x08u;
+constexpr uint32_t kRegClrStatus = kRegBase + 0x0Cu;
+constexpr uint32_t kCmdRun       = 0x52554E21u;
+constexpr uint32_t kCmdStop      = 0x53544F50u;
+constexpr uint32_t kCmdClr       = 0x434C5221u;
+
+struct LoaderTB {
+    Vm3_de25_loader top;
+    int checks = 0;
+    int failures = 0;
+    uint32_t clear_beats = 0;
+    bool req_inflight = false;
+
+    LoaderTB() {
+        top.clk = 0;
+        top.rst = 1;
+        top.memory_reset = 0;
+        top.memory_ready = 1;
+        top.axi_fault = 0;
+        top.axi_idle = 1;
+        top.host_address = 0;
+        top.host_byteenable = 0xFu;
+        top.host_read = 0;
+        top.host_write = 0;
+        top.host_writedata = 0;
+        top.out_port_e = 0;
+        top.out_port_f = 0;
+        top.eep_host_rdata = 0;
+        top.cap_frame_count = 0;
+        top.cap_last_slot = 0;
+        top.cap_last_seq = 0;
+        top.cap_dropped = 0;
+        top.checkstop = 0;
+        top.dbg_retire = 0;
+        top.dbg_pc = 0;
+        top.dbg_inst = 0;
+        top.dbg_tris_out = 0;
+        top.dbg_px_shaded = 0;
+        top.dbg_tc_hits = 0;
+        top.dbg_tc_misses = 0;
+        top.dbg_ppc_int_n = 1;
+        top.dbg_r3d_busy = 0;
+        top.dbg_scsi_busy = 0;
+        top.ldr_started = 0;
+        top.ldr_ack = 0;
+        top.ldr_rdata = 0;
+        top.eval();
+    }
+
+    void check(const char* name, bool ok, uint64_t got, uint64_t exp) {
+        checks++;
+        if (ok) {
+            std::printf("  %-34s PASS (got=0x%llX)\n", name, (unsigned long long)got);
+        } else {
+            std::printf("  %-34s FAIL (got=0x%llX exp=0x%llX)\n",
+                        name, (unsigned long long)got, (unsigned long long)exp);
+            failures++;
+        }
+    }
+
+    void tick() {
+        top.clk = 0;
+        top.eval();
+
+        // Simple 1-cycle ldr_* slave responder
+        bool do_start = top.ldr_req && !req_inflight;
+        bool do_ack   = req_inflight;
+        top.ldr_started = do_start ? 1 : 0;
+        top.ldr_ack     = do_ack ? 1 : 0;
+        if (do_start && top.ldr_clear_beat) {
+            clear_beats++;
+        }
+
+        top.clk = 1;
+        top.eval();
+
+        if (do_start) req_inflight = true;
+        if (do_ack)   req_inflight = false;
+    }
+
+    void reset_dut() {
+        top.rst = 1;
+        for (int i = 0; i < 4; ++i) tick();
+        top.rst = 0;
+        tick();
+    }
+
+    void write_reg(uint32_t addr, uint32_t val) {
+        top.host_address = addr;
+        top.host_byteenable = 0xFu;
+        top.host_read = 0;
+        top.host_write = 1;
+        top.host_writedata = val;
+        for (int i = 0; i < 32; ++i) {
+            top.clk = 0;
+            top.eval();
+            bool accepted = !top.host_waitrequest;
+            top.ldr_started = (top.ldr_req && !req_inflight) ? 1 : 0;
+            top.ldr_ack     = req_inflight ? 1 : 0;
+            top.clk = 1;
+            top.eval();
+            if (top.ldr_started) req_inflight = true;
+            if (top.ldr_ack)     req_inflight = false;
+            if (accepted) break;
+        }
+        top.host_write = 0;
+    }
+
+    uint32_t read_reg(uint32_t addr) {
+        top.host_address = addr;
+        top.host_byteenable = 0xFu;
+        top.host_read = 1;
+        top.host_write = 0;
+        uint32_t val = 0;
+        for (int i = 0; i < 32; ++i) {
+            top.clk = 0;
+            top.eval();
+            bool accepted = !top.host_waitrequest;
+            top.clk = 1;
+            top.eval();
+            if (top.host_readdatavalid) val = top.host_readdata;
+            if (accepted) {
+                top.host_read = 0;
+                break;
+            }
+        }
+        top.clk = 0;
+        top.eval();
+        if (top.host_readdatavalid) val = top.host_readdata;
+        top.clk = 1;
+        top.eval();
+        return val;
+    }
+};
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    LoaderTB tb;
+    tb.reset_dut();
+
+    // Start guest, then STOP with axi_idle=0 (outstanding guest AXI traffic)
+    tb.top.axi_idle = 1;
+    tb.write_reg(kRegCmd, kCmdRun);
+    tb.check("running_after_run", tb.top.running == 1, tb.top.running, 1);
+
+    tb.top.axi_idle = 0;
+    tb.write_reg(kRegCmd, kCmdStop);
+    tb.check("stopped_with_axi_busy", tb.top.running == 0, tb.top.running, 0);
+
+    // Issue CLR! while axi_idle == 0: host_waitrequest MUST stay 1 for 10 cycles
+    tb.top.host_address = kRegCmd;
+    tb.top.host_byteenable = 0xFu;
+    tb.top.host_read = 0;
+    tb.top.host_write = 1;
+    tb.top.host_writedata = kCmdClr;
+
+    int stalled_cycles = 0;
+    for (int i = 0; i < 10; ++i) {
+        tb.top.clk = 0;
+        tb.top.eval();
+        if (tb.top.host_waitrequest) stalled_cycles++;
+        tb.top.clk = 1;
+        tb.top.eval();
+    }
+    tb.check("clr_stalled_while_axi_busy", stalled_cycles == 10, stalled_cycles, 10);
+
+    // Release axi_idle=1: CLR! MUST accept immediately and transition to CLR_BUSY
+    tb.top.axi_idle = 1;
+    tb.top.clk = 0;
+    tb.top.eval();
+    bool clr_accepted = !tb.top.host_waitrequest;
+    tb.top.clk = 1;
+    tb.top.eval();
+    tb.top.host_write = 0;
+    tb.check("clr_accepted_when_axi_idle", clr_accepted, clr_accepted ? 1 : 0, 1);
+
+    uint32_t st_busy = tb.read_reg(kRegClrStatus);
+    tb.check("clr_status_busy", st_busy == 0x4D334301u, st_busy, 0x4D334301u);
+
+    // Drain clear FSM (CLEAR_MAIN_BEATS=8, CLEAR_GFX_BEATS=8)
+    for (int i = 0; i < 100; ++i) {
+        tb.tick();
+        if (!tb.top.ldr_req && !tb.req_inflight && i > 40) break;
+    }
+    uint32_t st_done = tb.read_reg(kRegClrStatus);
+    tb.check("clr_status_done", st_done == 0x4D334302u, st_done, 0x4D334302u);
+    tb.check("clr_beats_exact_16", tb.clear_beats == 16u, tb.clear_beats, 16u);
+
+    // Verify axi_fault releases host_waitrequest on CLR! and RUN! without deadlock
+    tb.top.axi_idle = 0;
+    tb.top.axi_fault = 1;
+    tb.top.host_address = kRegCmd;
+    tb.top.host_byteenable = 0xFu;
+    tb.top.host_write = 1;
+    tb.top.host_writedata = kCmdClr;
+    tb.top.clk = 0;
+    tb.top.eval();
+    bool clr_unblocked_fault = !tb.top.host_waitrequest;
+    tb.top.clk = 1;
+    tb.top.eval();
+    tb.check("clr_no_deadlock_on_axi_fault", clr_unblocked_fault, clr_unblocked_fault ? 1 : 0, 1);
+
+    tb.top.host_writedata = kCmdRun;
+    tb.top.clk = 0;
+    tb.top.eval();
+    bool run_unblocked_fault = !tb.top.host_waitrequest;
+    tb.top.clk = 1;
+    tb.top.eval();
+    tb.top.host_write = 0;
+    tb.check("run_no_deadlock_on_axi_fault", run_unblocked_fault, run_unblocked_fault ? 1 : 0, 1);
+
+    if (tb.failures == 0) {
+        std::printf("PASS: m3_de25_loader axi_idle backpressure (%d/%d checks, 0 failures)\n",
+                    tb.checks, tb.checks);
+        return 0;
+    }
+    std::printf("FAIL: m3_de25_loader axi_idle backpressure (%d failures)\n", tb.failures);
+    return 1;
+}

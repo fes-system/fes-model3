@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Clean-room DE25-Nano Model 3 Step 1.0 System Wrapper (Milestone M4a).
+// Integrates:
+//   - model3_sys       (PPC 603e + Real3D Step 1.0 + M3a peripherals + M3b bus/host)
+//   - m3_bankb_axi     (unified 256-bit AXI4 LPDDR4 Bank B memory bridge & arbiter)
+//   - m3_fvc1_capture  (FVC1 BGRX8888 raw-frame capture writer for shared CPU-HDMI)
+//   - m3_de25_loader   (Avalon-MM staging, RAM clear, input/EEPROM & telemetry bridge)
+//
+// Display output targets FES's shared CPU-based HDMI pipeline (de25-video-tiers.md
+// Option 2 + cpu-hdmi-capture-path.md): 128-bit Avalon-MM write master connects
+// directly to fes_de25_hps_window_capture -> F2SDRAM -> CpuHdmiWorker -> ADV7513.
+
+module m3_de25_system #(
+    parameter int          CYCLES_PER_LINE  = 4100,
+    parameter int          CYCLES_PER_SEC   = 100_000_000,
+    parameter int          USART_TX_CYCLES  = 32000,
+    parameter int          CLEAR_MAIN_BEATS = 262144,
+    parameter int          CLEAR_GFX_BEATS  = 1179648,
+    parameter logic [31:0] PVR_VAL          = 32'h0007_1202
+) (
+    input  logic         clk,
+    input  logic         rst,
+    input  logic         memory_ready,
+    input  logic         memory_reset,
+
+    // Avalon-MM host loader interface (JTAG-to-Avalon or HPS bridge)
+    input  logic [28:0]  host_address,
+    input  logic [3:0]   host_byteenable,
+    input  logic         host_read,
+    input  logic         host_write,
+    input  logic [31:0]  host_writedata,
+    output logic         host_waitrequest,
+    output logic         host_readdatavalid,
+    output logic [31:0]  host_readdata,
+
+    // 256-bit AXI4 master interface to LPDDR4 Bank B (256 MiB window)
+    output logic [27:0]  axi_awaddr,
+    output logic [7:0]   axi_awlen,
+    output logic         axi_awvalid,
+    input  logic         axi_awready,
+    output logic [255:0] axi_wdata,
+    output logic [31:0]  axi_wstrb,
+    output logic         axi_wlast,
+    output logic         axi_wvalid,
+    input  logic         axi_wready,
+    input  logic         axi_bvalid,
+    input  logic [1:0]   axi_bresp,
+    output logic         axi_bready,
+
+    output logic [27:0]  axi_araddr,
+    output logic [7:0]   axi_arlen,
+    output logic         axi_arvalid,
+    input  logic         axi_arready,
+    input  logic [255:0] axi_rdata,
+    input  logic [1:0]   axi_rresp,
+    input  logic         axi_rlast,
+    input  logic         axi_rvalid,
+    output logic         axi_rready,
+
+    // 128-bit Avalon-MM FVC1 capture write master (to fes_de25_hps_window_capture)
+    output logic [27:0]  cap_avm_address,
+    output logic [7:0]   cap_avm_burstcount,
+    output logic         cap_avm_write,
+    output logic [127:0] cap_avm_writedata,
+    output logic [15:0]  cap_avm_byteenable,
+    input  logic         cap_avm_waitrequest,
+
+    // Optional HDMI raster beacon from fes_de25_min_scanout
+    input  logic         beacon_valid,
+    input  logic [31:0]  beacon_word,
+
+    // Status LEDs / top-level diagnostics
+    output logic         running,
+    output logic         axi_fault,
+    output logic [31:0]  cap_frame_count,
+    output logic         cap_dropped_any,
+    output logic         checkstop
+);
+
+    wire guest_rst = rst || memory_reset || !memory_ready || !running;
+    wire axi_idle;
+
+    // Monotonic 64-bit timestamp clock for FVC1 frame trailers
+    logic [63:0] clocks;
+    always_ff @(posedge clk) begin
+        if (rst) clocks <= 64'd0;
+        else     clocks <= clocks + 64'd1;
+    end
+
+    // Board I/O & EEPROM wires
+    wire [7:0]  in_sys_b0, in_sys_b1, in_p1, in_p2, in_dsw;
+    wire [7:0]  out_port_e, out_port_f;
+    wire        eep_host_en, eep_host_we;
+    wire [5:0]  eep_host_addr;
+    wire [15:0] eep_host_wdata, eep_host_rdata;
+
+    // model3_sys memory ports
+    wire        sys_mem_req, sys_mem_we, sys_mem_ack;
+    wire [1:0]  sys_mem_region;
+    wire [23:0] sys_mem_addr;
+    wire [7:0]  sys_mem_be;
+    wire [63:0] sys_mem_wdata, sys_mem_rdata;
+
+    wire        r3d_mem_req, r3d_mem_we, r3d_mem_ack;
+    wire [2:0]  r3d_mem_region;
+    wire [22:0] r3d_mem_addr;
+    wire [3:0]  r3d_mem_be;
+    wire [31:0] r3d_mem_wdata, r3d_mem_rdata;
+
+    wire        tex_req, tex_ack;
+    wire [21:0] tex_addr;
+    wire [15:0] tex_wdata;
+    wire [1:0]  tex_be;
+
+    wire        tc_mem_req, tc_mem_ack;
+    wire [18:0] tc_mem_addr;
+    wire [127:0] tc_mem_rdata;
+
+    wire        fb_rd_req, fb_rd_ack, fb_rd_mark;
+    wire [17:0] fb_rd_addr;
+    wire [31:0] fb_rd_rgba, fb_rd_depth;
+    wire [7:0]  fb_rd_stencil;
+
+    wire        fb_wr_req, fb_wr_ack, fb_wr_rgba_we, fb_wr_mark, fb_wr_ds_we, fb_wr_res_we;
+    wire [17:0] fb_wr_addr;
+    wire [31:0] fb_wr_rgba, fb_wr_depth, fb_wr_res_rgba;
+    wire [7:0]  fb_wr_stencil;
+
+    wire        fb_scan_req, fb_scan_ack;
+    wire [17:0] fb_scan_addr;
+    wire [31:0] fb_scan_rgba;
+
+    wire        tg_vram_req, tg_vram_we, tg_vram_ack;
+    wire [17:0] tg_vram_addr;
+    wire [3:0]  tg_vram_be;
+    wire [31:0] tg_vram_wdata, tg_vram_rdata;
+
+    wire        tg_pal_req, tg_pal_we, tg_pal_ack;
+    wire [14:0] tg_pal_addr;
+    wire [3:0]  tg_pal_be;
+    wire [31:0] tg_pal_wdata, tg_pal_rdata;
+
+    // Composited video & FVC1 capture wires
+    wire        vid_de, vid_hsync, vid_vsync, vid_frame_done;
+    wire [8:0]  vid_x, vid_y;
+    wire [23:0] vid_rgb;
+
+    wire [1:0]  cap_last_slot;
+    wire [31:0] cap_last_seq, cap_dropped;
+    assign cap_dropped_any = (cap_dropped != 32'd0);
+
+    // Loader memory port wires
+    wire        ldr_req, ldr_we, ldr_clear_beat, ldr_started, ldr_ack;
+    wire [27:2] ldr_addr;
+    wire [3:0]  ldr_be;
+    wire [31:0] ldr_wdata, ldr_rdata;
+
+    // Telemetry wires
+    wire        dbg_retire, dbg_ppc_int_n, dbg_r3d_busy, dbg_scsi_busy;
+    wire [31:0] dbg_pc, dbg_inst, dbg_nodes_visited, dbg_nodes_culled;
+    wire [31:0] dbg_tris_out, dbg_px_tested, dbg_px_passed_z, dbg_px_shaded;
+    wire [31:0] dbg_tc_hits, dbg_tc_misses;
+    wire        midi_tx_valid;
+    wire [7:0]  midi_tx_data;
+
+    model3_sys #(
+        .CYCLES_PER_LINE (CYCLES_PER_LINE),
+        .CYCLES_PER_SEC  (CYCLES_PER_SEC),
+        .USART_TX_CYCLES (USART_TX_CYCLES),
+        .PVR_VAL         (PVR_VAL)
+    ) u_sys (
+        .clk               (clk),
+        .rst               (guest_rst),
+        .in_sys_b0         (in_sys_b0),
+        .in_sys_b1         (in_sys_b1),
+        .in_p1             (in_p1),
+        .in_p2             (in_p2),
+        .in_dsw            (in_dsw),
+        .out_port_e        (out_port_e),
+        .out_port_f        (out_port_f),
+        .eep_host_en       (eep_host_en),
+        .eep_host_we       (eep_host_we),
+        .eep_host_addr     (eep_host_addr),
+        .eep_host_wdata    (eep_host_wdata),
+        .eep_host_rdata    (eep_host_rdata),
+        .midi_tx_valid     (midi_tx_valid),
+        .midi_tx_data      (midi_tx_data),
+        .midi_tx_ready     (1'b1),
+        .midi_rx_valid     (1'b0),
+        .midi_rx_data      (8'h00),
+        .sys_mem_req       (sys_mem_req),
+        .sys_mem_we        (sys_mem_we),
+        .sys_mem_region    (sys_mem_region),
+        .sys_mem_addr      (sys_mem_addr),
+        .sys_mem_be        (sys_mem_be),
+        .sys_mem_wdata     (sys_mem_wdata),
+        .sys_mem_ack       (sys_mem_ack),
+        .sys_mem_rdata     (sys_mem_rdata),
+        .r3d_mem_req       (r3d_mem_req),
+        .r3d_mem_we        (r3d_mem_we),
+        .r3d_mem_region    (r3d_mem_region),
+        .r3d_mem_addr      (r3d_mem_addr),
+        .r3d_mem_be        (r3d_mem_be),
+        .r3d_mem_wdata     (r3d_mem_wdata),
+        .r3d_mem_ack       (r3d_mem_ack),
+        .r3d_mem_rdata     (r3d_mem_rdata),
+        .tex_req           (tex_req),
+        .tex_addr          (tex_addr),
+        .tex_wdata         (tex_wdata),
+        .tex_be            (tex_be),
+        .tex_ack           (tex_ack),
+        .tc_mem_req        (tc_mem_req),
+        .tc_mem_addr       (tc_mem_addr),
+        .tc_mem_ack        (tc_mem_ack),
+        .tc_mem_rdata      (tc_mem_rdata),
+        .fb_rd_req         (fb_rd_req),
+        .fb_rd_addr        (fb_rd_addr),
+        .fb_rd_ack         (fb_rd_ack),
+        .fb_rd_rgba        (fb_rd_rgba),
+        .fb_rd_mark        (fb_rd_mark),
+        .fb_rd_depth       (fb_rd_depth),
+        .fb_rd_stencil     (fb_rd_stencil),
+        .fb_wr_req         (fb_wr_req),
+        .fb_wr_addr        (fb_wr_addr),
+        .fb_wr_rgba_we     (fb_wr_rgba_we),
+        .fb_wr_rgba        (fb_wr_rgba),
+        .fb_wr_mark        (fb_wr_mark),
+        .fb_wr_ds_we       (fb_wr_ds_we),
+        .fb_wr_depth       (fb_wr_depth),
+        .fb_wr_stencil     (fb_wr_stencil),
+        .fb_wr_res_we      (fb_wr_res_we),
+        .fb_wr_res_rgba    (fb_wr_res_rgba),
+        .fb_wr_ack         (fb_wr_ack),
+        .fb_scan_req       (fb_scan_req),
+        .fb_scan_addr      (fb_scan_addr),
+        .fb_scan_ack       (fb_scan_ack),
+        .fb_scan_rgba      (fb_scan_rgba),
+        .tg_vram_req       (tg_vram_req),
+        .tg_vram_we        (tg_vram_we),
+        .tg_vram_addr      (tg_vram_addr),
+        .tg_vram_be        (tg_vram_be),
+        .tg_vram_wdata     (tg_vram_wdata),
+        .tg_vram_ack       (tg_vram_ack),
+        .tg_vram_rdata     (tg_vram_rdata),
+        .tg_pal_req        (tg_pal_req),
+        .tg_pal_we         (tg_pal_we),
+        .tg_pal_addr       (tg_pal_addr),
+        .tg_pal_be         (tg_pal_be),
+        .tg_pal_wdata      (tg_pal_wdata),
+        .tg_pal_ack        (tg_pal_ack),
+        .tg_pal_rdata      (tg_pal_rdata),
+        .vid_de            (vid_de),
+        .vid_x             (vid_x),
+        .vid_y             (vid_y),
+        .vid_rgb           (vid_rgb),
+        .vid_hsync         (vid_hsync),
+        .vid_vsync         (vid_vsync),
+        .vid_frame_done    (vid_frame_done),
+        .checkstop         (checkstop),
+        .dbg_retire        (dbg_retire),
+        .dbg_pc            (dbg_pc),
+        .dbg_inst          (dbg_inst),
+        .dbg_nodes_visited (dbg_nodes_visited),
+        .dbg_nodes_culled  (dbg_nodes_culled),
+        .dbg_tris_out      (dbg_tris_out),
+        .dbg_px_tested     (dbg_px_tested),
+        .dbg_px_passed_z   (dbg_px_passed_z),
+        .dbg_px_shaded     (dbg_px_shaded),
+        .dbg_tc_hits       (dbg_tc_hits),
+        .dbg_tc_misses     (dbg_tc_misses),
+        .dbg_ppc_int_n     (dbg_ppc_int_n),
+        .dbg_r3d_busy      (dbg_r3d_busy),
+        .dbg_scsi_busy     (dbg_scsi_busy)
+    );
+
+    m3_bankb_axi u_bankb (
+        .clk            (clk),
+        .rst            (rst || memory_reset),
+        .guest_rst      (guest_rst),
+        .memory_ready   (memory_ready),
+        .axi_fault      (axi_fault),
+        .axi_idle       (axi_idle),
+        .sys_mem_req    (sys_mem_req),
+        .sys_mem_we     (sys_mem_we),
+        .sys_mem_region (sys_mem_region),
+        .sys_mem_addr   (sys_mem_addr),
+        .sys_mem_be     (sys_mem_be),
+        .sys_mem_wdata  (sys_mem_wdata),
+        .sys_mem_ack    (sys_mem_ack),
+        .sys_mem_rdata  (sys_mem_rdata),
+        .r3d_mem_req    (r3d_mem_req),
+        .r3d_mem_we     (r3d_mem_we),
+        .r3d_mem_region (r3d_mem_region),
+        .r3d_mem_addr   (r3d_mem_addr),
+        .r3d_mem_be     (r3d_mem_be),
+        .r3d_mem_wdata  (r3d_mem_wdata),
+        .r3d_mem_ack    (r3d_mem_ack),
+        .r3d_mem_rdata  (r3d_mem_rdata),
+        .tex_req        (tex_req),
+        .tex_addr       (tex_addr),
+        .tex_wdata      (tex_wdata),
+        .tex_be         (tex_be),
+        .tex_ack        (tex_ack),
+        .tc_mem_req     (tc_mem_req),
+        .tc_mem_addr    (tc_mem_addr),
+        .tc_mem_ack     (tc_mem_ack),
+        .tc_mem_rdata   (tc_mem_rdata),
+        .fb_rd_req      (fb_rd_req),
+        .fb_rd_addr     (fb_rd_addr),
+        .fb_rd_ack      (fb_rd_ack),
+        .fb_rd_rgba     (fb_rd_rgba),
+        .fb_rd_mark     (fb_rd_mark),
+        .fb_rd_depth    (fb_rd_depth),
+        .fb_rd_stencil  (fb_rd_stencil),
+        .fb_wr_req      (fb_wr_req),
+        .fb_wr_addr     (fb_wr_addr),
+        .fb_wr_rgba_we  (fb_wr_rgba_we),
+        .fb_wr_rgba     (fb_wr_rgba),
+        .fb_wr_mark     (fb_wr_mark),
+        .fb_wr_ds_we    (fb_wr_ds_we),
+        .fb_wr_depth    (fb_wr_depth),
+        .fb_wr_stencil  (fb_wr_stencil),
+        .fb_wr_res_we   (fb_wr_res_we),
+        .fb_wr_res_rgba (fb_wr_res_rgba),
+        .fb_wr_ack      (fb_wr_ack),
+        .fb_scan_req    (fb_scan_req),
+        .fb_scan_addr   (fb_scan_addr),
+        .fb_scan_ack    (fb_scan_ack),
+        .fb_scan_rgba   (fb_scan_rgba),
+        .tg_vram_req    (tg_vram_req),
+        .tg_vram_we     (tg_vram_we),
+        .tg_vram_addr   (tg_vram_addr),
+        .tg_vram_be     (tg_vram_be),
+        .tg_vram_wdata  (tg_vram_wdata),
+        .tg_vram_ack    (tg_vram_ack),
+        .tg_vram_rdata  (tg_vram_rdata),
+        .tg_pal_req     (tg_pal_req),
+        .tg_pal_we      (tg_pal_we),
+        .tg_pal_addr    (tg_pal_addr),
+        .tg_pal_be      (tg_pal_be),
+        .tg_pal_wdata   (tg_pal_wdata),
+        .tg_pal_ack     (tg_pal_ack),
+        .tg_pal_rdata   (tg_pal_rdata),
+        .ldr_req        (ldr_req),
+        .ldr_we         (ldr_we),
+        .ldr_clear_beat (ldr_clear_beat),
+        .ldr_addr       (ldr_addr),
+        .ldr_be         (ldr_be),
+        .ldr_wdata      (ldr_wdata),
+        .ldr_started    (ldr_started),
+        .ldr_ack        (ldr_ack),
+        .ldr_rdata      (ldr_rdata),
+        .axi_awaddr     (axi_awaddr),
+        .axi_awlen      (axi_awlen),
+        .axi_awvalid    (axi_awvalid),
+        .axi_awready    (axi_awready),
+        .axi_wdata      (axi_wdata),
+        .axi_wstrb      (axi_wstrb),
+        .axi_wlast      (axi_wlast),
+        .axi_wvalid     (axi_wvalid),
+        .axi_wready     (axi_wready),
+        .axi_bvalid     (axi_bvalid),
+        .axi_bresp      (axi_bresp),
+        .axi_bready     (axi_bready),
+        .axi_araddr     (axi_araddr),
+        .axi_arlen      (axi_arlen),
+        .axi_arvalid    (axi_arvalid),
+        .axi_arready    (axi_arready),
+        .axi_rdata      (axi_rdata),
+        .axi_rresp      (axi_rresp),
+        .axi_rlast      (axi_rlast),
+        .axi_rvalid     (axi_rvalid),
+        .axi_rready     (axi_rready)
+    );
+
+    m3_fvc1_capture u_capture (
+        .clk                (clk),
+        .rst                (rst),
+        .vid_de             (vid_de),
+        .vid_x              (vid_x),
+        .vid_y              (vid_y),
+        .vid_rgb            (vid_rgb),
+        .vid_frame_done     (vid_frame_done),
+        .beacon_valid       (beacon_valid),
+        .beacon_word        (beacon_word),
+        .clocks             (clocks),
+        .cap_avm_address    (cap_avm_address),
+        .cap_avm_burstcount (cap_avm_burstcount),
+        .cap_avm_write      (cap_avm_write),
+        .cap_avm_writedata  (cap_avm_writedata),
+        .cap_avm_byteenable (cap_avm_byteenable),
+        .cap_avm_waitrequest(cap_avm_waitrequest),
+        .cap_frame_count    (cap_frame_count),
+        .cap_last_slot      (cap_last_slot),
+        .cap_last_seq       (cap_last_seq),
+        .cap_dropped        (cap_dropped)
+    );
+
+    m3_de25_loader #(
+        .CLEAR_MAIN_BEATS (CLEAR_MAIN_BEATS),
+        .CLEAR_GFX_BEATS  (CLEAR_GFX_BEATS)
+    ) u_loader (
+        .clk               (clk),
+        .rst               (rst),
+        .memory_reset      (memory_reset),
+        .memory_ready      (memory_ready),
+        .axi_fault         (axi_fault),
+        .axi_idle          (axi_idle),
+        .host_address      (host_address),
+        .host_byteenable   (host_byteenable),
+        .host_read         (host_read),
+        .host_write        (host_write),
+        .host_writedata    (host_writedata),
+        .host_waitrequest  (host_waitrequest),
+        .host_readdatavalid(host_readdatavalid),
+        .host_readdata     (host_readdata),
+        .running           (running),
+        .in_sys_b0         (in_sys_b0),
+        .in_sys_b1         (in_sys_b1),
+        .in_p1             (in_p1),
+        .in_p2             (in_p2),
+        .in_dsw            (in_dsw),
+        .out_port_e        (out_port_e),
+        .out_port_f        (out_port_f),
+        .eep_host_en       (eep_host_en),
+        .eep_host_we       (eep_host_we),
+        .eep_host_addr     (eep_host_addr),
+        .eep_host_wdata    (eep_host_wdata),
+        .eep_host_rdata    (eep_host_rdata),
+        .cap_frame_count   (cap_frame_count),
+        .cap_last_slot     (cap_last_slot),
+        .cap_last_seq      (cap_last_seq),
+        .cap_dropped       (cap_dropped),
+        .checkstop         (checkstop),
+        .dbg_retire        (dbg_retire),
+        .dbg_pc            (dbg_pc),
+        .dbg_inst          (dbg_inst),
+        .dbg_tris_out      (dbg_tris_out),
+        .dbg_px_shaded     (dbg_px_shaded),
+        .dbg_tc_hits       (dbg_tc_hits),
+        .dbg_tc_misses     (dbg_tc_misses),
+        .dbg_ppc_int_n     (dbg_ppc_int_n),
+        .dbg_r3d_busy      (dbg_r3d_busy),
+        .dbg_scsi_busy     (dbg_scsi_busy),
+        .ldr_req           (ldr_req),
+        .ldr_we            (ldr_we),
+        .ldr_clear_beat    (ldr_clear_beat),
+        .ldr_addr          (ldr_addr),
+        .ldr_be            (ldr_be),
+        .ldr_wdata         (ldr_wdata),
+        .ldr_started       (ldr_started),
+        .ldr_ack           (ldr_ack),
+        .ldr_rdata         (ldr_rdata)
+    );
+
+endmodule

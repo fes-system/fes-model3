@@ -1,0 +1,986 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// End-to-end Verilator verification for DE25-Nano m3_de25_system:
+//   - Realistic stalled 256-bit AXI4 LPDDR4 Bank B slave (independent AW/W/B/AR/R stalls)
+//   - Avalon-MM host loader: ID, STATUS, CLR! (preserving ROMs & Backup RAM),
+//     staging synthetic boot ROM + DMA scene + VROM texture, EEPROM preload/readback,
+//     RUN!, write-block while running, live telemetry, FBR1 raw FB readback, STOP
+//   - Full Model 3 Step 1.0 checks (MPC105, JTAG, RTC, CROM bank 1, 53C810A DMA,
+//     VBL IRQ, VROM/CPU textures, LOS[0], 2D/3D compositing)
+//   - Native FES CPU-HDMI FVC1 capture contract (3x2 MiB slots @ +0x00A0_0000,
+//     stride 3200 B, 4 KiB burst boundary checks, TRAILER+3 progress, RAST beacon)
+//   - Optional local-only ROM-zip mode: --vf3-zip <path> [--cycles N]
+
+#include "Vm3_de25_system.h"
+#include "verilated.h"
+
+#include <zlib.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <string>
+#include <vector>
+
+static constexpr int SCREEN_W = 496;
+static constexpr int SCREEN_H = 384;
+
+static constexpr uint32_t CAP_BASE_WORD  = 0x000A0000u;
+static constexpr uint32_t CAP_SLOT_WORDS = 0x00020000u;
+static constexpr uint32_t CAP_SLOT_BYTES = 2u * 1024u * 1024u;
+static constexpr uint32_t CAP_SLOTS      = 3u;
+static constexpr uint32_t CAP_WIN_BYTES  = CAP_SLOTS * CAP_SLOT_BYTES;
+static constexpr uint32_t CAP_STRIDE_B   = 200u * 16u;
+static constexpr uint32_t FVC1_MAGIC     = 0x31435646u;
+static constexpr uint32_t RAST_MAGIC     = 0x52415354u;
+
+static constexpr uint32_t BANKB_SIZE      = 256u * 1024 * 1024;
+static constexpr uint32_t REG_BASE        = 0x10000000u;
+static constexpr uint32_t MAIN_RAM_BASE   = 0x00000000u;
+static constexpr uint32_t FIXED_CROM_BASE = 0x00800000u;
+static constexpr uint32_t BACKUP_BASE     = 0x01000000u;
+static constexpr uint32_t TG_VRAM_BASE    = 0x01400000u;
+static constexpr uint32_t VROM_BASE       = 0x04000000u;
+static constexpr uint32_t BANKED_BASE     = 0x08000000u;
+
+// -----------------------------------------------------------------------------
+// Clean-room minimal PowerPC 603e instruction encoders
+// -----------------------------------------------------------------------------
+struct Asm {
+    std::vector<uint32_t> words;
+    std::map<std::string, uint32_t> labels;
+    struct Fixup { uint32_t idx; std::string lbl; bool link; bool cond; uint32_t bo, bi; };
+    std::vector<Fixup> fixups;
+    uint32_t base_pc;
+
+    explicit Asm(uint32_t base = 0) : base_pc(base) {}
+    uint32_t pc() const { return base_pc + uint32_t(words.size() * 4); }
+    void emit(uint32_t insn) { words.push_back(insn); }
+    void label(const std::string& n) { labels[n] = pc(); }
+
+    void addi(int rt, int ra, int16_t si) { emit((14u << 26) | (uint32_t(rt) << 21) | (uint32_t(ra) << 16) | uint16_t(si)); }
+    void addis(int rt, int ra, int16_t si) { emit((15u << 26) | (uint32_t(rt) << 21) | (uint32_t(ra) << 16) | uint16_t(si)); }
+    void ori(int ra, int rs, uint16_t ui) { emit((24u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | ui); }
+    void andi_(int ra, int rs, uint16_t ui) { emit((28u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | ui); }
+    void li(int rt, int16_t v) { addi(rt, 0, v); }
+    void lis(int rt, uint16_t hi) { addis(rt, 0, int16_t(hi)); }
+    void li32(int rt, uint32_t v) {
+        lis(rt, uint16_t(v >> 16));
+        if (v & 0xFFFFu) ori(rt, rt, uint16_t(v & 0xFFFFu));
+    }
+    void lwz(int rt, int16_t d, int ra) { emit((32u << 26) | (uint32_t(rt) << 21) | (uint32_t(ra) << 16) | uint16_t(d)); }
+    void stw(int rs, int16_t d, int ra) { emit((36u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | uint16_t(d)); }
+    void lbz(int rt, int16_t d, int ra) { emit((34u << 26) | (uint32_t(rt) << 21) | (uint32_t(ra) << 16) | uint16_t(d)); }
+    void stb(int rs, int16_t d, int ra) { emit((38u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | uint16_t(d)); }
+    void cmpwi(int bf, int ra, int16_t si) { emit((11u << 26) | (uint32_t(bf) << 23) | (uint32_t(ra) << 16) | uint16_t(si)); }
+    void or_(int ra, int rs, int rb) { emit((31u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | (uint32_t(rb) << 11) | (444u << 1)); }
+    void srwi(int ra, int rs, int n) { emit((21u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | (uint32_t((32 - n) & 31) << 11) | (uint32_t(n) << 6) | (31u << 1)); }
+    void rlwinm(int ra, int rs, int sh, int mb, int me) {
+        emit((21u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | (uint32_t(sh) << 11) | (uint32_t(mb) << 6) | (uint32_t(me) << 1));
+    }
+    void mfmsr(int rt) { emit((31u << 26) | (uint32_t(rt) << 21) | (83u << 1)); }
+    void mtmsr(int rs) { emit((31u << 26) | (uint32_t(rs) << 21) | (146u << 1)); }
+    void mfcr(int rt)  { emit((31u << 26) | (uint32_t(rt) << 21) | (19u << 1)); }
+    void mtcrf(uint8_t crm, int rs) { emit((31u << 26) | (uint32_t(rs) << 21) | (uint32_t(crm) << 12) | (144u << 1)); }
+    void rfi() { emit((19u << 26) | (50u << 1)); }
+    void sync() { emit((31u << 26) | (598u << 1)); }
+    void eieio() { emit((31u << 26) | (854u << 1)); }
+    void b(const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, false, false, 0, 0}); emit(0); }
+    void beq(const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, false, true, 12, 2}); emit(0); }
+    void bdnz(const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, false, true, 16, 0}); emit(0); }
+    void mtctr(int rs) { emit((31u << 26) | (uint32_t(rs) << 21) | (9u << 16) | (467u << 1)); }
+    void resolve() {
+        for (const auto& f : fixups) {
+            auto it = labels.find(f.lbl);
+            if (it == labels.end()) {
+                std::fprintf(stderr, "Missing label: %s\n", f.lbl.c_str());
+                std::exit(2);
+            }
+            int32_t off = int32_t(it->second) - int32_t(base_pc + f.idx * 4);
+            if (!f.cond) {
+                words[f.idx] = (18u << 26) | (uint32_t(off) & 0x03FFFFFCu) | (f.link ? 1u : 0u);
+            } else {
+                words[f.idx] = (16u << 26) | (f.bo << 21) | (f.bi << 16) | (uint32_t(off) & 0xFFFCu) | (f.link ? 1u : 0u);
+            }
+        }
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Realistic 256-bit AXI4 LPDDR4 Bank B slave with independent channel stalls
+// -----------------------------------------------------------------------------
+struct AxiBankB {
+    std::vector<uint8_t> mem;
+    uint32_t rng = 0x9E3779B9u;
+    bool stall_en = true;
+
+    bool     aw_have = false;
+    uint32_t aw_addr = 0;
+    bool     w_have  = false;
+    std::array<uint8_t, 32> w_data{};
+    uint32_t w_strb  = 0;
+    int      b_delay = 0;
+    bool     b_pend  = false;
+
+    bool     ar_active = false;
+    uint32_t ar_addr   = 0;
+    int      ar_left   = 0;
+    int      r_delay   = 0;
+
+    uint64_t aw_cnt = 0, ar_cnt = 0, r_beats = 0;
+
+    AxiBankB() : mem(BANKB_SIZE, 0) {}
+
+    uint32_t rnd() {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    }
+
+    static uint32_t le32(const uint8_t* p) {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    }
+    static uint32_t be32(const uint8_t* p) {
+        return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+    }
+    static void put_le32(std::vector<uint8_t>& dst, uint32_t off, uint32_t v) {
+        dst[off + 0] = uint8_t(v);
+        dst[off + 1] = uint8_t(v >> 8);
+        dst[off + 2] = uint8_t(v >> 16);
+        dst[off + 3] = uint8_t(v >> 24);
+    }
+    static void put_be32(std::vector<uint8_t>& dst, uint32_t off, uint32_t v) {
+        dst[off + 0] = uint8_t(v >> 24);
+        dst[off + 1] = uint8_t(v >> 16);
+        dst[off + 2] = uint8_t(v >> 8);
+        dst[off + 3] = uint8_t(v);
+    }
+
+    void drive_ready(Vm3_de25_system* top) {
+        bool aw_ok = !aw_have && !b_pend && (!stall_en || ((rnd() & 3u) != 0u));
+        bool w_ok  = !w_have  && !b_pend && (!stall_en || ((rnd() & 3u) != 0u));
+        bool ar_ok = !ar_active          && (!stall_en || ((rnd() & 3u) != 0u));
+        top->axi_awready = aw_ok ? 1 : 0;
+        top->axi_wready  = w_ok  ? 1 : 0;
+        top->axi_arready = ar_ok ? 1 : 0;
+    }
+
+    void drive_resp(Vm3_de25_system* top) {
+        top->axi_bvalid = (b_pend && b_delay == 0) ? 1 : 0;
+        top->axi_bresp  = 0;
+
+        if (ar_active && r_delay == 0) {
+            uint32_t off = ar_addr & (BANKB_SIZE - 32u);
+            for (int w = 0; w < 8; w++) {
+                top->axi_rdata[w] = le32(&mem[off + uint32_t(w * 4)]);
+            }
+            top->axi_rvalid = 1;
+            top->axi_rresp  = 0;
+            top->axi_rlast  = (ar_left == 0) ? 1 : 0;
+        } else {
+            top->axi_rvalid = 0;
+            top->axi_rresp  = 0;
+            top->axi_rlast  = 0;
+        }
+    }
+
+    // Call right after posedge clk (sample handshakes from previous values)
+    void step_after_edge(Vm3_de25_system* top,
+                         bool aw_hs, uint32_t aw_a,
+                         bool w_hs,  const uint32_t* w_d, uint32_t w_s,
+                         bool b_hs,
+                         bool ar_hs, uint32_t ar_a, uint32_t ar_l,
+                         bool r_hs) {
+        if (b_pend && b_delay > 0) b_delay--;
+        if (ar_active && r_delay > 0) r_delay--;
+
+        if (aw_hs) {
+            aw_have = true;
+            aw_addr = aw_a & (BANKB_SIZE - 32u);
+            aw_cnt++;
+        }
+        if (w_hs) {
+            w_have = true;
+            w_strb = w_s;
+            for (int i = 0; i < 8; i++) {
+                uint32_t v = w_d[i];
+                w_data[size_t(i * 4 + 0)] = uint8_t(v);
+                w_data[size_t(i * 4 + 1)] = uint8_t(v >> 8);
+                w_data[size_t(i * 4 + 2)] = uint8_t(v >> 16);
+                w_data[size_t(i * 4 + 3)] = uint8_t(v >> 24);
+            }
+        }
+        if (aw_have && w_have && !b_pend) {
+            for (int b = 0; b < 32; b++) {
+                if ((w_strb >> b) & 1u) {
+                    mem[aw_addr + uint32_t(b)] = w_data[size_t(b)];
+                }
+            }
+            aw_have = false;
+            w_have  = false;
+            b_pend  = true;
+            b_delay = stall_en ? int(rnd() & 3u) : 0;
+        }
+        if (b_hs && b_pend) {
+            b_pend = false;
+        }
+
+        if (ar_hs) {
+            ar_active = true;
+            ar_addr   = ar_a & (BANKB_SIZE - 32u);
+            ar_left   = int(ar_l);
+            r_delay   = stall_en ? int(rnd() & 3u) : 0;
+            ar_cnt++;
+        } else if (r_hs && ar_active) {
+            r_beats++;
+            if (ar_left == 0) {
+                ar_active = false;
+            } else {
+                ar_left--;
+                ar_addr = (ar_addr + 32u) & (BANKB_SIZE - 32u);
+                r_delay = stall_en ? int(rnd() & 1u) : 0;
+            }
+        }
+        (void)top;
+    }
+};
+
+// -----------------------------------------------------------------------------
+// FES HPS DDR FVC1 capture window (3 x 2 MiB slots @ word 0x000A_0000)
+// -----------------------------------------------------------------------------
+struct Fvc1CaptureWin {
+    std::vector<uint8_t> mem;
+    uint32_t rng = 0x51F7A321u;
+    int      burst_rem = 0;
+    uint32_t burst_addr = 0;
+    uint64_t beats_written = 0;
+    uint64_t bursts_seen = 0;
+    uint32_t page_violations = 0;
+    uint32_t range_violations = 0;
+    uint32_t beacon_sent = 0;
+
+    Fvc1CaptureWin() : mem(CAP_WIN_BYTES, 0) {}
+
+    uint32_t rnd() {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    }
+
+    uint32_t rd32(uint32_t byte_off) const {
+        if (byte_off + 4 > mem.size()) return 0;
+        return uint32_t(mem[byte_off]) | (uint32_t(mem[byte_off + 1]) << 8) |
+               (uint32_t(mem[byte_off + 2]) << 16) | (uint32_t(mem[byte_off + 3]) << 24);
+    }
+
+    void drive_wait(Vm3_de25_system* top) {
+        top->cap_avm_waitrequest = ((rnd() & 7u) == 0u) ? 1 : 0;
+    }
+
+    void step_after_edge(bool wr_hs, uint32_t word_addr, uint8_t bcnt,
+                         const uint32_t* wdata, uint16_t be) {
+        if (!wr_hs) return;
+        uint32_t eff_word = (burst_rem == 0) ? word_addr : burst_addr;
+        if (burst_rem == 0) {
+            bursts_seen++;
+            if (bcnt == 0 || bcnt > 64 || ((word_addr & 0xFFu) + uint32_t(bcnt) > 256u)) {
+                page_violations++;
+            }
+            burst_rem = int(bcnt) - 1;
+            burst_addr = eff_word + 1u;
+        } else {
+            burst_rem--;
+            burst_addr++;
+        }
+        if (eff_word < CAP_BASE_WORD || eff_word >= CAP_BASE_WORD + CAP_SLOTS * CAP_SLOT_WORDS) {
+            range_violations++;
+            return;
+        }
+        uint32_t boff = (eff_word - CAP_BASE_WORD) * 16u;
+        for (int b = 0; b < 16; b++) {
+            if ((be >> b) & 1u) {
+                uint32_t w = wdata[b / 4];
+                mem[boff + uint32_t(b)] = uint8_t(w >> ((b % 4) * 8));
+            }
+        }
+        beats_written++;
+    }
+};
+
+// Helper to step 1 fabric clock cycle
+struct Sim {
+    Vm3_de25_system* top;
+    AxiBankB axi;
+    Fvc1CaptureWin cap;
+    uint64_t cyc = 0;
+
+    explicit Sim(Vm3_de25_system* t) : top(t) {}
+
+    bool tick() {
+        axi.drive_ready(top);
+        axi.drive_resp(top);
+        cap.drive_wait(top);
+
+        // Inject synthetic HDMI RAST beacon periodically
+        if (cyc == 500000ull) {
+            cap.beacon_sent = 0x00010123u;
+            top->beacon_valid = 1;
+            top->beacon_word  = cap.beacon_sent;
+        } else {
+            top->beacon_valid = 0;
+        }
+
+        top->clk = 0;
+        top->eval();
+
+        // Sample synchronous Avalon-MM waitrequest RIGHT before posedge clk
+        bool host_accepted = !top->host_waitrequest;
+
+        bool aw_hs = top->axi_awvalid && top->axi_awready;
+        uint32_t aw_a = top->axi_awaddr;
+        bool w_hs  = top->axi_wvalid && top->axi_wready;
+        uint32_t w_d[8];
+        for (int i = 0; i < 8; i++) w_d[i] = top->axi_wdata[i];
+        uint32_t w_s = top->axi_wstrb;
+        bool b_hs  = top->axi_bvalid && top->axi_bready;
+        bool ar_hs = top->axi_arvalid && top->axi_arready;
+        uint32_t ar_a = top->axi_araddr;
+        uint32_t ar_l = top->axi_arlen;
+        bool r_hs  = top->axi_rvalid && top->axi_rready;
+
+        bool cap_hs = top->cap_avm_write && !top->cap_avm_waitrequest;
+        uint32_t cap_a = top->cap_avm_address;
+        uint8_t  cap_bc = top->cap_avm_burstcount;
+        uint32_t cap_d[4];
+        for (int i = 0; i < 4; i++) cap_d[i] = top->cap_avm_writedata[i];
+        uint16_t cap_be = top->cap_avm_byteenable;
+
+        top->clk = 1;
+        top->eval();
+        axi.step_after_edge(top, aw_hs, aw_a, w_hs, w_d, w_s, b_hs, ar_hs, ar_a, ar_l, r_hs);
+        cap.step_after_edge(cap_hs, cap_a, cap_bc, cap_d, cap_be);
+        cyc++;
+        return host_accepted;
+    }
+
+    void host_write(uint32_t addr, uint32_t data, uint8_t be = 0xF) {
+        top->host_address    = addr & 0x1FFFFFFFu;
+        top->host_writedata  = data;
+        top->host_byteenable = be;
+        top->host_write      = 1;
+        top->host_read       = 0;
+        for (int guard = 0; guard < 2000; guard++) {
+            if (tick()) break;
+        }
+        top->host_write = 0;
+    }
+
+    uint32_t host_read(uint32_t addr) {
+        top->host_address    = addr & 0x1FFFFFFFu;
+        top->host_byteenable = 0xF;
+        top->host_read       = 1;
+        top->host_write      = 0;
+        uint32_t val = 0xDEADBEEFu;
+        bool got = false;
+        for (int guard = 0; guard < 2000; guard++) {
+            bool accepted = tick();
+            if (top->host_readdatavalid) { val = top->host_readdata; got = true; }
+            if (accepted) break;
+        }
+        top->host_read = 0;
+        for (int guard = 0; guard < 16 && !got; guard++) {
+            tick();
+            if (top->host_readdatavalid) { val = top->host_readdata; got = true; }
+        }
+        return val;
+    }
+
+    void stage_be32(uint32_t base, uint32_t off, uint32_t v) {
+        // BE32 in byte-addressed array -> LE32 word in Bank B
+        uint32_t le = ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | (v >> 24);
+        host_write(base + off, le);
+    }
+
+    uint32_t read_be32_from_axi(uint32_t addr) {
+        return AxiBankB::be32(&axi.mem[addr]);
+    }
+};
+
+static float f2b_f(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
+static uint32_t f2b(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+static uint16_t f32_to_pf16(float f) {
+    if (f <= 0.0f) return 0x8000u;
+    uint32_t b = f2b(f);
+    int e = std::clamp(int((b >> 23) & 0xFFu) - 127, -32, 31);
+    uint32_t pe = (e >= 0) ? uint32_t(e) : uint32_t(e + 64);
+    return uint16_t((pe << 10) | ((b >> 13) & 0x3FFu));
+}
+static uint32_t pack_vcoord_n(float v, int8_t n) {
+    return uint32_t(int32_t(std::lround(v * 128.0f)) << 8) | uint8_t(n);
+}
+static uint32_t pack_fnorm(float f) {
+    return uint32_t(int32_t(std::lround(std::clamp(f, -1.0f, 1.0f) * 4194304.0f)) << 8);
+}
+
+// -----------------------------------------------------------------------------
+// Stage clean-room synthetic PPC 603e boot ROM + DMA scene + VROM texture via loader
+// -----------------------------------------------------------------------------
+static void stage_synthetic_boot(Sim& sim) {
+    // Banked CROM magic words (Bank 0 & Bank 1)
+    sim.stage_be32(BANKED_BASE, 0x00000000u, 0xBA000000u);
+    sim.stage_be32(BANKED_BASE, 0x00800000u, 0xBA01C0DEu);
+
+    // 32x32 16-bit solid GREEN texture (0x83E0) at VROM word address 0x1000
+    {
+        uint32_t off = VROM_BASE + 0x1000u * 4u;
+        uint32_t hdr = (0u) | (0u << 7) | (0u << 14) | (0u << 17) |
+                       (1u << 21) | (1u << 22) | (1u << 23) | (1u << 24);
+        sim.host_write(off + 0, 514u * 8u);
+        sim.host_write(off + 4, hdr);
+        for (int i = 0; i < 512; i++) {
+            sim.host_write(off + 8 + uint32_t(i * 4), 0x83E083E0u);
+        }
+    }
+
+    // Real3D viewport + cull node + base matrix + red triangle in Main RAM (LE32 in BE stream)
+    std::vector<uint32_t> vp(0x26, 0);
+    vp[0x01] = 0x01000000u;
+    vp[0x02] = 0x00000100u;
+    vp[0x03] = f2b(1.0f);
+    vp[0x04] = f2b(1.0f); vp[0x07] = f2b(1.0f);
+    vp[0x08] = f2b(0.5f); vp[0x09] = f2b(1.0f / (2.0f * 0.7741935f));
+    vp[0x0A] = f2b(0.5f); vp[0x0B] = f2b(0.5f);
+    float s = 0.70710678f;
+    vp[0x0C] = f2b(s); vp[0x0D] = f2b(-s);
+    vp[0x0E] = f2b(s); vp[0x0F] = f2b(s);
+    vp[0x10] = f2b(s); vp[0x11] = f2b(s);
+    vp[0x12] = f2b(s); vp[0x13] = f2b(-s);
+    vp[0x14] = uint32_t(SCREEN_W * 4) | (uint32_t(SCREEN_H * 4) << 16);
+    vp[0x16] = 0x1000; vp[0x17] = 0x2000;
+    vp[0x1C] = (uint32_t(248 * 16)) | (uint32_t(192 * 16) << 16);
+    vp[0x21] = f2b(1e-6f);
+    vp[0x24] = (0x40u << 8);
+    vp[0x25] = (0xFFu << 16);
+    for (size_t i = 0; i < vp.size(); i++) sim.host_write(MAIN_RAM_BASE + 0x2000u + uint32_t(i * 4), vp[i]);
+
+    uint32_t cn[8] = {};
+    cn[0] = 2u | 0x10u;
+    cn[1] = 0x7Fu << 12;
+    cn[5] = 0x01000100u;
+    cn[6] = 0x01000000u;
+    cn[7] = uint32_t(f32_to_pf16(100.0f)) | (uint32_t(f32_to_pf16(100.0f)) << 16);
+    for (int i = 0; i < 8; i++) sim.host_write(MAIN_RAM_BASE + 0x2200u + uint32_t(i * 4), cn[i]);
+
+    float id_mat[12] = { 0,0,0, 0,0,-1, 1,0,0, 0,-1,0 };
+    for (int i = 0; i < 12; i++) sim.host_write(MAIN_RAM_BASE + 0x2600u + uint32_t(i * 4), f2b(id_mat[i]));
+
+    uint32_t poly[19] = {};
+    poly[0] = (32u << 26);
+    poly[1] = pack_fnorm(0.0f) | 0x40u | 0x10u | 0x04u | 0x02u;
+    poly[2] = pack_fnorm(0.0f);
+    poly[3] = pack_fnorm(1.0f);
+    poly[4] = (240u << 24) | (16u << 16) | (16u << 8);
+    poly[5] = 0x1000u << 8;
+    poly[6] = 0x00800000u | 0x00010000u | (16u << 11);
+    poly[7] = pack_vcoord_n(-2.5f, 0); poly[8] = pack_vcoord_n(-2.0f, 0); poly[9]  = pack_vcoord_n(-4.0f, 127);
+    poly[11] = pack_vcoord_n( 2.5f, 0); poly[12] = pack_vcoord_n(-2.0f, 0); poly[13] = pack_vcoord_n(-4.0f, 127);
+    poly[15] = pack_vcoord_n( 0.0f, 0); poly[16] = pack_vcoord_n( 2.0f, 0); poly[17] = pack_vcoord_n(-4.0f, 127);
+    for (int i = 0; i < 19; i++) sim.host_write(MAIN_RAM_BASE + 0x2400u + uint32_t(i * 4), poly[i]);
+
+    // NCR 53C810A SCRIPTS program at Main RAM 0x3000
+    uint32_t sp = 0x3000u;
+    auto s_emit = [&](uint32_t w) { sim.host_write(MAIN_RAM_BASE + sp, w); sp += 4; };
+    s_emit(0xC0000000u | uint32_t(vp.size() * 4)); s_emit(0x00002000u); s_emit(0x8E000000u);
+    s_emit(0xC0000020u); s_emit(0x00002200u); s_emit(0x8C000400u);
+    s_emit(0xC0000030u); s_emit(0x00002600u); s_emit(0x8C004000u);
+    s_emit(0xC0000000u | (19u * 4u)); s_emit(0x00002400u); s_emit(0x98000400u);
+    s_emit(0x98080000u); s_emit(0xD00DCAFEu);
+
+    // External interrupt handler at 0xFFF0_0500 (preserves CR across IRQ)
+    Asm isr(0xFFF00500u);
+    isr.li32(3, 0xF00C0100u);
+    isr.stw(4, 0, 3); isr.stw(5, 4, 3); isr.stw(6, 8, 3);
+    isr.mfcr(4); isr.stw(4, 12, 3);
+    isr.li32(4, 0xC0000000u);
+    isr.lbz(5, 0x14, 4);
+    isr.andi_(5, 5, 0x01);
+    isr.beq("chk_vbl");
+    isr.lbz(5, 0x0C, 4);
+    isr.lwz(6, 0x10 - 0x100, 3); isr.addi(6, 6, 1); isr.stw(6, 0x10 - 0x100, 3);
+    isr.stw(5, 0x14 - 0x100, 3);
+    isr.label("chk_vbl");
+    isr.li32(4, 0xF0100000u);
+    isr.lbz(5, 0x18, 4);
+    isr.andi_(5, 5, 0x02);
+    isr.beq("isr_done");
+    isr.li(5, 0x02); isr.stb(5, 0x18, 4);
+    isr.lwz(6, 0x18 - 0x100, 3); isr.addi(6, 6, 1); isr.stw(6, 0x18 - 0x100, 3);
+    isr.label("isr_done");
+    isr.lwz(4, 12, 3); isr.mtcrf(0xFF, 4);
+    isr.lwz(4, 0, 3); isr.lwz(5, 4, 3); isr.lwz(6, 8, 3);
+    isr.rfi();
+    isr.resolve();
+    for (size_t i = 0; i < isr.words.size(); i++)
+        sim.stage_be32(FIXED_CROM_BASE, 0x700500u + uint32_t(i * 4), isr.words[i]);
+
+    // Reset trampoline at 0xFFF0_0100
+    Asm tramp(0xFFF00100u);
+    tramp.emit((18u << 26) | ((0xFFF01000u - 0xFFF00100u) & 0x03FFFFFCu));
+    sim.stage_be32(FIXED_CROM_BASE, 0x700100u, tramp.words[0]);
+
+    // Main boot program at 0xFFF0_1000
+    Asm p(0xFFF01000u);
+    p.li32(31, 0xF00C0000u);
+    p.li(3, 0);
+    for (int off = 0; off < 0x40; off += 4) p.stw(3, int16_t(off), 31);
+
+    // MPC105 PCI probe + direct write
+    p.li32(10, 0xF0800CF8u);
+    p.li32(11, 0xF0C00CF8u);
+    p.li32(3, 0x00000080u); p.stw(3, 0, 10); p.eieio(); p.lwz(4, 0, 11); p.stw(4, 0x20, 31);
+    p.li32(3, 0x00680080u); p.stw(3, 0, 10); p.eieio(); p.lwz(4, 0, 11); p.stw(4, 0x24, 31);
+    p.li32(3, 0x00700080u); p.stw(3, 0, 10); p.eieio(); p.lwz(4, 0, 11); p.stw(4, 0x28, 31);
+    p.li32(12, 0xF8FFF080u); p.li32(3, 0x11223344u); p.stw(3, 0, 12); p.eieio();
+    p.li32(3, 0x80000080u); p.stw(3, 0, 10); p.eieio(); p.lwz(4, 0, 11); p.stw(4, 0x2C, 31);
+
+    // JTAG Mars01 IDCODE
+    p.li32(13, 0xF0100000u);
+    auto emit_jtag_clk = [&](int tms, int tdi) {
+        uint8_t base = 0x80u | (tms ? 0x04u : 0u) | (tdi ? 0x20u : 0u);
+        p.li(6, base); p.stb(6, 0x0C, 13);
+        p.lbz(5, 0x10, 13); p.srwi(5, 5, 5); p.andi_(5, 5, 1);
+        p.li(6, base | 0x40u); p.stb(6, 0x0C, 13);
+        p.li(6, base); p.stb(6, 0x0C, 13);
+    };
+    for (int i = 0; i < 5; i++) emit_jtag_clk(1, 0);
+    emit_jtag_clk(0, 0); emit_jtag_clk(1, 0); emit_jtag_clk(0, 0); emit_jtag_clk(0, 0);
+    for (int i = 0; i < 3; i++) emit_jtag_clk(0, 0);
+    p.li(7, 0);
+    for (int b = 0; b < 32; b++) {
+        emit_jtag_clk(b == 31 ? 1 : 0, 0);
+        if (b > 0) p.rlwinm(5, 5, b, 31 - b, 31 - b);
+        p.or_(7, 7, 5);
+    }
+    p.stw(7, 0x30, 31);
+    emit_jtag_clk(1, 0); emit_jtag_clk(0, 0);
+
+    // RTC battery check
+    p.li32(14, 0xF0140000u);
+    p.lbz(4, 1, 14);
+    p.stw(4, 0x34, 31);
+
+    // CROM bank 1 switch
+    p.li(3, 0xFE); p.stb(3, 0x08, 13); p.eieio();
+    p.li32(15, 0xFF000000u); p.lwz(4, 0, 15); p.stw(4, 0x38, 31);
+
+    // 315-5649 + 93C46 EEPROM write addr 3 = 0x5AA5
+    p.li32(16, 0xF0040000u);
+    auto emit_eep_clk = [&](int cs, int di) {
+        uint8_t base = 0x01u | (cs ? 0x40u : 0u) | (di ? 0x20u : 0u);
+        p.li(6, base); p.stb(6, 0, 16);
+        p.li(6, base | 0x80u); p.stb(6, 0, 16);
+        p.li(6, base); p.stb(6, 0, 16);
+    };
+    auto emit_eep_bits = [&](uint32_t bits, int n) {
+        for (int i = n - 1; i >= 0; i--) emit_eep_clk(1, (bits >> i) & 1);
+    };
+    emit_eep_bits(0x130u, 9); emit_eep_clk(0, 0);
+    emit_eep_bits((0x5u << 22) | (3u << 16) | 0x5AA5u, 25); emit_eep_clk(0, 0);
+    emit_eep_clk(0, 0); emit_eep_clk(0, 0);
+
+    // Tilegen 2D FG magenta (160..191) + BG dark blue
+    p.li32(18, 0xF1000000u);
+    p.li32(19, 0xF1100000u);
+    p.li32(20, 0xF1180000u);
+    p.li32(3, 0x00800000u); p.stw(3, 0, 19);
+    p.li32(3, 0x00400000u); p.stw(3, 4, 19);
+    p.li32(3, 0x1F7C0000u); p.stw(3, 8, 19);
+    p.li32(3, 0x11111111u); for (int i = 0; i < 8; i++) p.stw(3, int16_t(0x20 + i * 4), 18);
+    p.li32(3, 0x22222222u); for (int i = 0; i < 8; i++) p.stw(3, int16_t(0x40 + i * 4), 18);
+    p.li32(21, 0xF10F7000u); p.li32(3, 0xFFFFFFFFu); p.li(4, 384); p.mtctr(4);
+    p.label("mask_loop"); p.stw(3, 0, 21); p.addi(21, 21, 4); p.bdnz("mask_loop");
+    p.li32(21, 0xF10FC000u); p.li32(3, 0x00800080u); p.li(4, 32 * 48); p.mtctr(4);
+    p.label("nt2_loop"); p.stw(3, 0, 21); p.addi(21, 21, 4); p.bdnz("nt2_loop");
+    p.li32(21, 0xF10F8000u); p.li32(3, 0x01000100u);
+    for (int row = 20; row < 24; row++)
+        for (int pair = 10; pair < 12; pair++)
+            p.stw(3, int16_t(row * 128 + pair * 4), 21);
+    p.li32(3, 0x00510000u); p.stw(3, 0x20, 20);
+    p.li32(3, 0x00000080u); p.stw(3, 0x60, 20); p.stw(3, 0x68, 20);
+    p.li32(3, 0x04010000u); p.stw(3, 0x08, 20);
+
+    // Enable MSR.EE and run 53C810A SCRIPTS DMA
+    p.mfmsr(3); p.ori(3, 3, 0x8000u); p.mtmsr(3); p.sync();
+    p.li32(22, 0xC0000000u);
+    p.li(3, 0x04); p.stb(3, 0x39, 22);
+    p.li(3, 0x00); p.stb(3, 0x2C, 22);
+    p.li(3, 0x30); p.stb(3, 0x2D, 22);
+    p.li(3, 0x00); p.stb(3, 0x2E, 22);
+    p.li(3, 0x00); p.stb(3, 0x2F, 22);
+    p.label("wait_scsi"); p.lwz(4, 0x10, 31); p.cmpwi(0, 4, 0); p.beq("wait_scsi");
+
+    // Upload green texture via VROM port (0x9000_0000)
+    p.li32(23, 0x90000000u); p.li32(3, 0x00100000u); p.stw(3, 0, 23);
+
+    // Upload yellow texture via CPU FIFO (0x9400_0000)
+    p.li32(24, 0x94000000u);
+    p.li32(3, 0x10100000u); p.stw(3, 0, 24);
+    uint32_t y_hdr = 1u | (1u << 21) | (1u << 22) | (1u << 23) | (1u << 24);
+    uint32_t y_hdr_be = ((y_hdr & 0xFFu) << 24) | ((y_hdr & 0xFF00u) << 8) | ((y_hdr >> 8) & 0xFF00u) | (y_hdr >> 24);
+    p.li32(3, y_hdr_be); p.stw(3, 0, 24);
+    p.li32(3, 0xE0FFE0FFu); p.li(4, 512); p.mtctr(4);
+    p.label("fifo_loop"); p.stw(3, 0, 24); p.bdnz("fifo_loop");
+
+    // Enable VBL IRQ, trigger DrawFrame + Real3D Flush
+    p.li(3, 0x02); p.stb(3, 0x14, 13);
+    p.li32(3, 0x01000000u); p.stw(3, 0x0C, 20);
+    p.li32(25, 0x88000000u); p.stw(3, 0, 25);
+    p.label("wait_vbl"); p.lwz(4, 0x18, 31); p.cmpwi(0, 4, 0); p.beq("wait_vbl");
+
+    p.li32(26, 0x84000000u);
+    p.label("wait_r3d"); p.lwz(4, 0, 26); p.andi_(5, 4, 0x8000u); p.beq("wait_r3d");
+    p.label("wait_los"); p.lwz(4, 0x14, 26); p.cmpwi(0, 4, 0); p.beq("wait_los");
+    p.stw(4, 0x3C, 31);
+
+    p.li32(3, 0xCAFEBABEu); p.stw(3, 0x00, 31);
+    p.label("halt"); p.b("halt");
+    p.resolve();
+
+    for (size_t i = 0; i < p.words.size(); i++)
+        sim.stage_be32(FIXED_CROM_BASE, 0x701000u + uint32_t(i * 4), p.words[i]);
+}
+
+// -----------------------------------------------------------------------------
+// Optional local-only VF3 ZIP loader (writes directly to Bank B backing store)
+// -----------------------------------------------------------------------------
+static bool zip_extract_file(const std::string& zip_path, const std::string& member, std::vector<uint8_t>& out) {
+    FILE* f = std::fopen(zip_path.c_str(), "rb");
+    if (!f) return false;
+    std::fseek(f, 0, SEEK_END);
+    long sz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (std::fread(buf.data(), 1, buf.size(), f) != buf.size()) { std::fclose(f); return false; }
+    std::fclose(f);
+    auto u16 = [&](size_t o) { return uint16_t(buf[o] | (buf[o + 1] << 8)); };
+    auto u32 = [&](size_t o) { return uint32_t(buf[o] | (buf[o + 1] << 8) | (buf[o + 2] << 16) | (buf[o + 3] << 24)); };
+    size_t pos = 0;
+    while (pos + 30 <= buf.size() && u32(pos) == 0x04034b50u) {
+        uint16_t meth = u16(pos + 8);
+        uint32_t csz  = u32(pos + 18);
+        uint32_t usz  = u32(pos + 22);
+        uint16_t nlen = u16(pos + 26);
+        uint16_t elen = u16(pos + 28);
+        std::string name(reinterpret_cast<const char*>(&buf[pos + 30]), nlen);
+        size_t data_off = pos + 30 + nlen + elen;
+        if (name == member) {
+            out.assign(usz, 0);
+            if (meth == 0) {
+                std::memcpy(out.data(), &buf[data_off], std::min(csz, usz));
+                return true;
+            } else if (meth == 8) {
+                z_stream zs{};
+                zs.next_in = const_cast<Bytef*>(&buf[data_off]);
+                zs.avail_in = csz;
+                zs.next_out = out.data();
+                zs.avail_out = usz;
+                if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
+                int rc = inflate(&zs, Z_FINISH);
+                inflateEnd(&zs);
+                return rc == Z_STREAM_END;
+            }
+            return false;
+        }
+        pos = data_off + csz;
+    }
+    return false;
+}
+
+static bool load_vf3_into_bankb(const std::string& path, AxiBankB& axi) {
+    auto load_be = [&](const char* files[4], uint32_t base_off) {
+        for (int f = 0; f < 4; f++) {
+            std::vector<uint8_t> d;
+            if (!zip_extract_file(path, files[f], d)) return false;
+            for (size_t i = 0; i + 1 < d.size(); i += 2) {
+                uint32_t o = base_off + uint32_t((i / 2) * 8 + f * 2);
+                axi.mem[o + 0] = d[i + 1];
+                axi.mem[o + 1] = d[i + 0];
+            }
+        }
+        return true;
+    };
+    const char* crom_files[4] = {"epr-19230d.20", "epr-19229d.19", "epr-19228d.18", "epr-19227d.17"};
+    if (!load_be(crom_files, FIXED_CROM_BASE + 0x600000u)) return false;
+    const char* b0[4] = {"mpr-19196.4", "mpr-19195.3", "mpr-19194.2", "mpr-19193.1"};
+    const char* b1[4] = {"mpr-19200.8", "mpr-19199.7", "mpr-19198.6", "mpr-19197.5"};
+    const char* b2[4] = {"mpr-19204.12", "mpr-19203.11", "mpr-19202.10", "mpr-19201.9"};
+    const char* b3[4] = {"mpr-19208.16", "mpr-19207.15", "mpr-19206.14", "mpr-19205.13"};
+    if (!load_be(b0, BANKED_BASE + 0x0000000u)) return false;
+    if (!load_be(b1, BANKED_BASE + 0x1000000u)) return false;
+    if (!load_be(b2, BANKED_BASE + 0x2000000u)) return false;
+    if (!load_be(b3, BANKED_BASE + 0x3000000u)) return false;
+    std::memcpy(&axi.mem[FIXED_CROM_BASE], &axi.mem[BANKED_BASE], 0x600000u);
+    std::memcpy(&axi.mem[BANKED_BASE + 0x4000000u], &axi.mem[BANKED_BASE], 0x4000000u);
+    for (int f = 0; f < 16; f++) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "mpr-%d.%d", 19211 + f, 26 + f);
+        std::vector<uint8_t> d;
+        if (!zip_extract_file(path, name, d)) return false;
+        for (size_t i = 0; i + 1 < d.size(); i += 2) {
+            size_t o = VROM_BASE + (i / 2) * 32 + size_t(f) * 2;
+            axi.mem[o + 0] = d[i + 0];
+            axi.mem[o + 1] = d[i + 1];
+        }
+    }
+    std::printf("Loaded VF3 ROM into Bank B (first insn = 0x%08X)\n",
+                AxiBankB::be32(&axi.mem[FIXED_CROM_BASE + 0x700100u]));
+    return true;
+}
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    std::string vf3_zip;
+    uint64_t max_cycles = 40000000ull;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--vf3-zip" && i + 1 < argc) vf3_zip = argv[++i];
+        else if (a == "--cycles" && i + 1 < argc) max_cycles = std::strtoull(argv[++i], nullptr, 0);
+    }
+
+    auto* top = new Vm3_de25_system;
+    Sim sim(top);
+    top->rst = 1;
+    top->memory_reset = 1;
+    top->memory_ready = 0;
+    top->host_address = 0;
+    top->host_byteenable = 0xF;
+    top->host_read = 0;
+    top->host_write = 0;
+    top->host_writedata = 0;
+    top->cap_avm_waitrequest = 0;
+    top->beacon_valid = 0;
+    top->beacon_word = 0;
+    for (int i = 0; i < 8; i++) sim.tick();
+    top->rst = 0;
+    top->memory_reset = 0;
+    top->memory_ready = 1;
+    for (int i = 0; i < 4; i++) sim.tick();
+
+    bool vf3_mode = !vf3_zip.empty();
+    if (vf3_mode) {
+        if (!load_vf3_into_bankb(vf3_zip, sim.axi)) return 2;
+        sim.host_write(REG_BASE + 0x08, 0x52554E21u); // RUN!
+        for (uint64_t c = 0; c < max_cycles; c++) {
+            sim.tick();
+            if (c > 0 && c % 1000000ull == 0) {
+                uint32_t st = sim.host_read(REG_BASE + 0x04);
+                uint32_t pc = sim.host_read(REG_BASE + 0x18);
+                uint32_t rc = sim.host_read(REG_BASE + 0x20);
+                std::printf("  [cyc %lluM] pc=0x%08X retired=%u status=0x%08X aw=%llu ar=%llu\n",
+                            (unsigned long long)(c / 1000000ull), pc, rc, st,
+                            (unsigned long long)sim.axi.aw_cnt, (unsigned long long)sim.axi.ar_cnt);
+            }
+            if (top->checkstop || top->axi_fault) break;
+        }
+        uint32_t st = sim.host_read(REG_BASE + 0x04);
+        uint32_t pc = sim.host_read(REG_BASE + 0x18);
+        uint32_t rc = sim.host_read(REG_BASE + 0x20);
+        std::printf("VF3 DE25 smoke done: pc=0x%08X retired=%u status=0x%08X checkstop=%u axi_fault=%u\n",
+                    pc, rc, st, top->checkstop, top->axi_fault);
+        delete top;
+        return (top->checkstop || top->axi_fault) ? 1 : 0;
+    }
+
+    int fails = 0;
+    auto chk = [&](const char* name, bool ok, uint32_t got = 0) {
+        std::printf("  %-30s %s (got=0x%08X)\n", name, ok ? "PASS" : "FAIL", got);
+        if (!ok) fails++;
+    };
+
+    // 1. ID & initial STATUS
+    uint32_t id = sim.host_read(REG_BASE + 0x00);
+    uint32_t st0 = sim.host_read(REG_BASE + 0x04);
+    chk("loader_id_M3L1", id == 0x4D334C31u, id);
+    chk("loader_initial_status", (st0 & 0x07u) == 0x01u, st0);
+
+    // 2. Dirty RAM + sentinel ROM/Backup, trigger CLR!, verify RUN! ignored during clear
+    sim.host_write(MAIN_RAM_BASE + 0x00u, 0xDEADBEEFu);
+    sim.host_write(TG_VRAM_BASE  + 0x00u, 0xBAD01234u);
+    sim.host_write(FIXED_CROM_BASE + 0x00u, 0xA55A1234u);
+    sim.host_write(BACKUP_BASE   + 0x00u, 0x55AA4321u);
+    sim.host_write(REG_BASE + 0x08, 0x434C5221u); // CLR!
+    sim.host_write(REG_BASE + 0x08, 0x52554E21u); // RUN! during clear (must be ignored!)
+    bool ran_during_clr = (sim.host_read(REG_BASE + 0x04) & 0x02u) != 0;
+    uint32_t cst = 0;
+    for (int i = 0; i < 10000; i++) {
+        cst = sim.host_read(REG_BASE + 0x0C);
+        if (cst == 0x4D334302u || cst == 0x4D334303u) break;
+    }
+    chk("clear_done_and_run_blocked", !ran_during_clr && cst == 0x4D334302u, cst);
+    bool clr_ok = (sim.host_read(MAIN_RAM_BASE) == 0u) &&
+                  (sim.host_read(TG_VRAM_BASE) == 0u) &&
+                  (sim.host_read(FIXED_CROM_BASE) == 0xA55A1234u) &&
+                  (sim.host_read(BACKUP_BASE) == 0x55AA4321u);
+    chk("clear_preserves_rom_backup", clr_ok, sim.host_read(BACKUP_BASE));
+
+    // 3. Stage clean-room synthetic PPC boot ROM + DMA scene + VROM texture via loader
+    stage_synthetic_boot(sim);
+    uint32_t rom_chk = sim.host_read(FIXED_CROM_BASE + 0x700100u);
+    chk("loader_stage_readback", rom_chk != 0 && rom_chk != 0xFFFFFFFFu && rom_chk != 0xDEADBEEFu, rom_chk);
+
+    // 4. Launch guest with RUN!, verify host writes to ROM are blocked while running
+    sim.host_write(REG_BASE + 0x08, 0x52554E21u); // RUN!
+    uint32_t st_run = sim.host_read(REG_BASE + 0x04);
+    sim.host_write(FIXED_CROM_BASE + 0x700100u, 0x00000000u); // must be blocked!
+    uint32_t rom_after = sim.host_read(FIXED_CROM_BASE + 0x700100u);
+    chk("run_and_host_write_blocked", (st_run & 0x02u) != 0 && rom_after == rom_chk, rom_after);
+
+    // 4b. Preload 93C46 EEPROM word 0 = 0x1234 via loader while out of guest reset and verify readback
+    sim.host_write(REG_BASE + 0x44, 0x1234u);
+    sim.host_write(REG_BASE + 0x40, 0x80000000u | 0u); // write addr 0
+    sim.host_write(REG_BASE + 0x40, 0u);               // read addr 0
+    for (int i = 0; i < 4; i++) sim.tick();
+    uint32_t eep0 = sim.host_read(REG_BASE + 0x44);
+    chk("loader_eep_preload_rd", eep0 == 0x1234u, eep0);
+
+    // 6. Run until guest finishes sentinel + Real3D finishes a full frame +
+    //    at least 2 FVC1 capture frames committed (verifying slot rotation!)
+    bool sentinel_hit = false;
+    bool r3d_done_seen = false;
+    uint32_t max_tris_out = 0;
+    uint32_t fc_at_r3d_done = 0;
+    uint32_t fc_after_r3d = 0;
+    bool done = false;
+    while (sim.cyc < max_cycles) {
+        sim.tick();
+        if (!sentinel_hit && AxiBankB::be32(&sim.axi.mem[BACKUP_BASE + 0x00]) == 0xCAFEBABEu) {
+            sentinel_hit = true;
+        }
+        if ((sim.cyc & 0x3FFFu) == 0u) {
+            uint32_t t_now = sim.host_read(REG_BASE + 0x28);
+            if (t_now > max_tris_out) max_tris_out = t_now;
+            if (sentinel_hit) {
+                uint32_t st = sim.host_read(REG_BASE + 0x04);
+                uint32_t px = sim.host_read(REG_BASE + 0x24);
+                uint32_t ci = sim.host_read(REG_BASE + 0x10);
+                uint32_t fc = ci >> 16;
+                if (!r3d_done_seen && px > 1000 && ((st & 0x20u) == 0u)) {
+                    r3d_done_seen = true;
+                    fc_at_r3d_done = fc;
+                }
+                if (r3d_done_seen && fc >= (fc_at_r3d_done + 2u) && fc >= 2u) {
+                    fc_after_r3d = fc;
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if (top->checkstop || top->axi_fault) break;
+    }
+
+    // 7. Verify all Model 3 Step 1.0 checks via Bank B & loader telemetry
+    uint32_t st_end  = sim.host_read(REG_BASE + 0x04);
+    uint32_t ci_end  = sim.host_read(REG_BASE + 0x10);
+    uint32_t cap_seq = sim.host_read(REG_BASE + 0x14);
+    uint32_t cap_drp = sim.host_read(REG_BASE + 0x48);
+    uint32_t retire  = sim.host_read(REG_BASE + 0x20);
+    uint32_t px_sh   = sim.host_read(REG_BASE + 0x24);
+    uint32_t tris    = sim.host_read(REG_BASE + 0x28);
+    if (tris > max_tris_out) max_tris_out = tris;
+
+    // Read EEPROM word 3 written by guest PPC
+    sim.host_write(REG_BASE + 0x40, 3u);
+    for (int i = 0; i < 4; i++) sim.tick();
+    uint32_t eep3 = sim.host_read(REG_BASE + 0x44);
+
+    uint32_t pci0  = sim.read_be32_from_axi(BACKUP_BASE + 0x20);
+    uint32_t pci13 = sim.read_be32_from_axi(BACKUP_BASE + 0x24);
+    uint32_t pci14 = sim.read_be32_from_axi(BACKUP_BASE + 0x28);
+    uint32_t pcid  = sim.read_be32_from_axi(BACKUP_BASE + 0x2C);
+    uint32_t jtag  = sim.read_be32_from_axi(BACKUP_BASE + 0x30);
+    uint32_t rtc   = sim.read_be32_from_axi(BACKUP_BASE + 0x34);
+    uint32_t bank1 = sim.read_be32_from_axi(BACKUP_BASE + 0x38);
+    uint32_t los0  = sim.read_be32_from_axi(BACKUP_BASE + 0x3C);
+    uint32_t sirq  = sim.read_be32_from_axi(BACKUP_BASE + 0x10);
+    uint32_t dstat = sim.read_be32_from_axi(BACKUP_BASE + 0x14);
+    uint32_t virq  = sim.read_be32_from_axi(BACKUP_BASE + 0x18);
+    uint16_t tex0  = uint16_t(sim.axi.mem[0x03000000u] | (sim.axi.mem[0x03000001u] << 8));
+    uint16_t tex32 = uint16_t(sim.axi.mem[0x03000000u + 64] | (sim.axi.mem[0x03000001u + 64] << 8));
+
+    chk("boot_sentinel_cafebabe", sentinel_hit && !top->checkstop, AxiBankB::be32(&sim.axi.mem[BACKUP_BASE]));
+    chk("no_axi_fault_or_drops", (st_end & ((1u << 2) | (1u << 3) | (1u << 7))) == 0u && cap_drp == 0u, st_end);
+    chk("mpc105_dev0_13_14_dir",
+        pci0 == 0x57100100u && pci13 == 0xDB11C316u && pci14 == 0x00100100u && pcid == 0x11223344u, pci13);
+    chk("jtag_mars01_idcode", jtag == 0x116C6057u, jtag);
+    chk("rtc_72421_battery_ok", rtc == 0x03u, rtc);
+    chk("crom_bank1_switch", bank1 == 0xBA01C0DEu, bank1);
+    chk("io_5649_eeprom_93c46", eep3 == 0x5AA5u, eep3);
+    chk("scsi_dma_irq_serviced", sirq >= 1 && dstat == 0x84u, (sirq << 8) | dstat);
+    chk("vbl_irq_serviced", virq >= 1, virq);
+    chk("tex_vrom_and_cpu_fifo", tex0 == 0x83E0u && tex32 == 0xFFE0u, (uint32_t(tex0) << 16) | tex32);
+    chk("telemetry_stats", retire > 100 && max_tris_out >= 1 && px_sh > 1000, px_sh);
+    uint32_t los0_le = ((los0 & 0xFFu) << 24) | ((los0 & 0xFF00u) << 8) | ((los0 >> 8) & 0xFF00u) | (los0 >> 24);
+    float los0_f = f2b_f(los0_le);
+    chk("r3d_los0_hit", los0_f > 0.20f && los0_f < 0.30f, los0_le);
+
+    // 8. Native FES CPU-HDMI FVC1 capture contract checks
+    uint32_t slot_idx = ci_end & 3u;
+    uint32_t s_base   = slot_idx * CAP_SLOT_BYTES;
+    uint32_t t_base   = s_base + (CAP_SLOT_BYTES - 64u);
+    uint32_t t_seq    = sim.cap.rd32(t_base + 0);
+    uint32_t t_dims   = sim.cap.rd32(t_base + 4);
+    uint64_t t_stamp  = uint64_t(sim.cap.rd32(t_base + 8)) | (uint64_t(sim.cap.rd32(t_base + 12)) << 32);
+    uint32_t t_magic  = sim.cap.rd32(t_base + 16);
+    uint32_t t_ptok   = sim.cap.rd32(t_base + 24);
+    uint32_t t_pmeta  = sim.cap.rd32(t_base + 28);
+    uint32_t t_ftok   = sim.cap.rd32(t_base + 40);
+    uint32_t t_fmagic = sim.cap.rd32(t_base + 44);
+    uint32_t s0_bval  = sim.cap.rd32((CAP_SLOT_BYTES - 64u) + 32);
+    uint32_t s0_bmag  = sim.cap.rd32((CAP_SLOT_BYTES - 64u) + 36);
+
+    bool beacon_ok = (s0_bmag == RAST_MAGIC) && (s0_bval == sim.cap.beacon_sent);
+    bool slot_ok   = done && (t_seq != 0) && (t_seq == cap_seq) &&
+                     (t_dims == ((uint32_t(SCREEN_H) << 16) | uint32_t(SCREEN_W))) &&
+                     (t_stamp > 0) && (t_magic == FVC1_MAGIC) &&
+                     (t_ptok == t_seq) && ((t_pmeta & 0x3FFu) == uint32_t(SCREEN_H)) &&
+                     (t_ftok == t_seq) && (t_fmagic == FVC1_MAGIC) &&
+                     (sim.cap.page_violations == 0) && (sim.cap.range_violations == 0);
+    chk("fvc1_rast_beacon", beacon_ok, s0_bval);
+    chk("fvc1_slot_committed", slot_ok, t_magic);
+    chk("fvc1_slot_rotation", fc_after_r3d >= 2u && (ci_end >> 16) >= 2u, ci_end);
+
+    auto fvc_px = [&](int x, int y) {
+        return sim.cap.rd32(s_base + uint32_t(y) * CAP_STRIDE_B + uint32_t(x) * 4u);
+    };
+    uint32_t p_fg = fvc_px(176, 176);
+    uint32_t p_3d = fvc_px(248, 192);
+    uint32_t p_bg = fvc_px(10, 10);
+    auto is_mag = [](uint32_t p) { return ((p >> 16) & 0xFF) >= 240 && ((p >> 8) & 0xFF) == 0 && (p & 0xFF) >= 240; };
+    auto is_red = [](uint32_t p) { return ((p >> 16) & 0xFF) >= 220 && ((p >> 8) & 0xFF) <= 30 && (p & 0xFF) <= 30; };
+    auto is_blu = [](uint32_t p) { return ((p >> 16) & 0xFF) == 0 && ((p >> 8) & 0xFF) == 0 && (p & 0xFF) >= 120; };
+    chk("fvc1_2d_fg_above_3d", is_mag(p_fg), p_fg);
+    chk("fvc1_3d_red_triangle", is_red(p_3d), p_3d);
+    chk("fvc1_2d_bg_below_3d", is_blu(p_bg), p_bg);
+
+    // 9. STOP command
+    sim.host_write(REG_BASE + 0x08, 0x53544F50u); // STOP
+    uint32_t st_stop = sim.host_read(REG_BASE + 0x04);
+    chk("loader_stop_halts_guest", (st_stop & 0x02u) == 0u, st_stop);
+
+    std::printf("%s: m3_de25_system (cyc=%llu, aw=%llu, ar=%llu, cap_beats=%llu, cap_frames=%u, %d failures)\n",
+                fails ? "FAIL" : "PASS",
+                (unsigned long long)sim.cyc,
+                (unsigned long long)sim.axi.aw_cnt,
+                (unsigned long long)sim.axi.ar_cnt,
+                (unsigned long long)sim.cap.beats_written,
+                ci_end >> 16, fails);
+    delete top;
+    return fails ? 1 : 0;
+}

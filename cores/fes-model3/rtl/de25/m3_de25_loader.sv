@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Clean-room DE25-Nano Avalon-MM host loader, RAM clearer, input/EEPROM & telemetry bridge.
+//
+// 29-bit word-aligned byte address map (host_address[28:0], 32-bit words):
+//   host_address[28] == 0: 256 MiB LPDDR4 Bank B memory aperture
+//                          (R/W when !running && !clear_active; R/O when running)
+//   host_address[28] == 1: Control/status/telemetry register page
+//     0x00 (R)  : ID           = 32'h4D334C31 ("M3L1")
+//     0x04 (R)  : STATUS       = {24'd0, cap_dropped_any, dbg_scsi_busy,
+//                                 dbg_r3d_busy, ~dbg_ppc_int_n, checkstop, axi_fault,
+//                                 running, memory_ready}
+//     0x08 (W)  : CMD          = "RUN!" (0x52554E21), "STOP" (0x53544F50), "CLR!" (0x434C5221)
+//     0x0C (R)  : CLEAR_STATUS = {24'h4D3343, 6'b0, clear_status} (0=idle,1=busy,2=done,3=fail)
+//     0x10 (R)  : CAP_INFO     = {cap_frame_count[15:0], 13'd0, (cap_frame_count != 0), cap_last_slot[1:0]}
+//     0x14 (R)  : CAP_SEQ      = cap_last_seq
+//     0x18 (R)  : DBG_PC
+//     0x1C (R)  : DBG_INST
+//     0x20 (R)  : DBG_RETIRE_CNT
+//     0x24 (R)  : DBG_PX_SHADED
+//     0x28 (R)  : DBG_TRIS_OUT
+//     0x2C (R)  : DBG_TC_HITS
+//     0x30 (R)  : DBG_TC_MISSES
+//     0x34 (RW) : INPUT_SYS_P1 = {in_dsw, in_p2, in_p1, in_sys_b0} (reset 0xFFFF_FFFF)
+//     0x38 (RW) : INPUT_SYS_B1 = {24'd0, in_sys_b1} (reset 0x0000_00FF)
+//     0x3C (R)  : OUT_PORTS    = {16'd0, out_port_f, out_port_e}
+//     0x40 (RW) : EEP_CTRL     = W: pulse eep_host_en (we=[31], addr=[5:0]); R: last ctrl/data
+//                                (operates when running == 1, outside guest reset)
+//     0x44 (RW) : EEP_DATA     = [15:0] write data / captured readback data
+//     0x48 (R)  : CAP_DROPPED  = cap_dropped
+
+module m3_de25_loader #(
+    parameter int CLEAR_MAIN_BEATS = 262144,  // 8 MiB @ 32 B/beat (0x0000_0000..0x007F_FFFF)
+    parameter int CLEAR_GFX_BEATS  = 1179648  // 36 MiB @ 32 B/beat (0x0140_0000..0x037F_FFFF)
+) (
+    input  logic        clk,
+    input  logic        rst,
+    input  logic        memory_reset,
+    input  logic        memory_ready,
+    input  logic        axi_fault,
+    input  logic        axi_idle,
+
+    // Avalon-MM slave (32-bit, byte-addressed)
+    input  logic [28:0] host_address,
+    input  logic [3:0]  host_byteenable,
+    input  logic        host_read,
+    input  logic        host_write,
+    input  logic [31:0] host_writedata,
+    output logic        host_waitrequest,
+    output logic        host_readdatavalid,
+    output logic [31:0] host_readdata,
+
+    // Guest control & inputs
+    output logic        running,
+    output logic [7:0]  in_sys_b0,
+    output logic [7:0]  in_sys_b1,
+    output logic [7:0]  in_p1,
+    output logic [7:0]  in_p2,
+    output logic [7:0]  in_dsw,
+    input  logic [7:0]  out_port_e,
+    input  logic [7:0]  out_port_f,
+
+    // 93C46 EEPROM host preload/readback
+    output logic        eep_host_en,
+    output logic        eep_host_we,
+    output logic [5:0]  eep_host_addr,
+    output logic [15:0] eep_host_wdata,
+    input  logic [15:0] eep_host_rdata,
+
+    // Status & FVC1 capture telemetry
+    input  logic [31:0] cap_frame_count,
+    input  logic [1:0]  cap_last_slot,
+    input  logic [31:0] cap_last_seq,
+    input  logic [31:0] cap_dropped,
+    input  logic        checkstop,
+    input  logic        dbg_retire,
+    input  logic [31:0] dbg_pc,
+    input  logic [31:0] dbg_inst,
+    input  logic [31:0] dbg_tris_out,
+    input  logic [31:0] dbg_px_shaded,
+    input  logic [31:0] dbg_tc_hits,
+    input  logic [31:0] dbg_tc_misses,
+    input  logic        dbg_ppc_int_n,
+    input  logic        dbg_r3d_busy,
+    input  logic        dbg_scsi_busy,
+
+    // To m3_bankb_axi ldr_* port
+    output logic        ldr_req,
+    output logic        ldr_we,
+    output logic        ldr_clear_beat,
+    output logic [27:2] ldr_addr,
+    output logic [3:0]  ldr_be,
+    output logic [31:0] ldr_wdata,
+    input  logic        ldr_started,
+    input  logic        ldr_ack,
+    input  logic [31:0] ldr_rdata
+);
+
+    localparam logic [31:0] LOADER_ID = 32'h4D33_4C31; // "M3L1"
+    localparam logic [31:0] CMD_RUN   = 32'h5255_4E21; // "RUN!"
+    localparam logic [31:0] CMD_STOP  = 32'h5354_4F50; // "STOP"
+    localparam logic [31:0] CMD_CLR   = 32'h434C_5221; // "CLR!"
+
+    localparam logic [22:0] MAIN_BASE_BEAT = 23'h00_0000;
+    localparam logic [22:0] GFX_BASE_BEAT  = 23'h0A_0000;
+
+    typedef enum logic [1:0] {
+        TR_IDLE     = 2'd0,
+        TR_TRANSFER = 2'd1,
+        TR_DRAIN    = 2'd2
+    } transfer_t;
+
+    typedef enum logic [1:0] {
+        CLR_IDLE   = 2'd0,
+        CLR_BUSY   = 2'd1,
+        CLR_DONE   = 2'd2,
+        CLR_FAILED = 2'd3
+    } clear_t;
+
+    transfer_t   transfer;
+    clear_t      clear_status;
+    logic        clear_phase_gfx;
+    logic [20:0] clear_idx;
+
+    logic [31:0] retire_cnt;
+    logic [31:0] eep_ctrl_reg;
+    logic [15:0] eep_wdata_reg;
+    logic [15:0] eep_rdata_reg;
+    logic        eep_cap_pend;
+
+    wire is_reg     = host_address[28];
+    wire [7:0] roff = host_address[7:0];
+    wire is_mem     = !host_address[28] && (host_address[1:0] == 2'b00);
+    wire host_req   = host_read || host_write;
+
+    wire clear_active   = (clear_status == CLR_BUSY);
+    wire mem_allowed    = is_mem && (host_read || (host_write && !running));
+    wire mem_blocked_wr = is_mem && host_write && running;
+
+    wire cmd_write  = host_write && is_reg && (roff == 8'h08) && (host_byteenable == 4'hF);
+    wire launch_cmd = cmd_write && (host_writedata == CMD_RUN);
+    wire stop_cmd   = cmd_write && (host_writedata == CMD_STOP);
+    wire clear_cmd  = cmd_write && (host_writedata == CMD_CLR);
+
+    wire clear_last_main = (!clear_phase_gfx) && (clear_idx == 21'(CLEAR_MAIN_BEATS - 1));
+    wire clear_last_gfx  = clear_phase_gfx && (clear_idx == 21'(CLEAR_GFX_BEATS - 1));
+    wire [22:0] clear_beat_addr = clear_phase_gfx ? (GFX_BASE_BEAT + {2'd0, clear_idx})
+                                                  : (MAIN_BASE_BEAT + {2'd0, clear_idx});
+
+    assign ldr_req        = !rst && !memory_reset && memory_ready && (transfer == TR_IDLE) &&
+                            (clear_active ? !axi_fault : mem_allowed);
+    assign ldr_we         = clear_active ? 1'b1 : host_write;
+    assign ldr_clear_beat = clear_active;
+    assign ldr_addr       = clear_active ? {clear_beat_addr, 3'b000} : host_address[27:2];
+    assign ldr_be         = clear_active ? 4'hF : host_byteenable;
+    assign ldr_wdata      = clear_active ? 32'd0 : host_writedata;
+
+    wire launch_eligible = launch_cmd && !running && !memory_reset && memory_ready &&
+                           !axi_fault && (clear_status != CLR_FAILED);
+    wire clear_eligible  = clear_cmd && !running && !memory_reset && memory_ready && !axi_fault;
+
+    assign host_waitrequest = rst || (clear_active ? mem_allowed :
+                              ((transfer != TR_IDLE) && !(transfer == TR_TRANSFER && ldr_ack && memory_ready)) ||
+                              ((transfer == TR_IDLE) && (mem_allowed || ((launch_eligible || clear_eligible) && !axi_idle))));
+
+    always_ff @(posedge clk) begin
+        if (rst || memory_reset) begin
+            transfer <= TR_IDLE;
+        end else begin
+            unique case (transfer)
+                TR_IDLE: begin
+                    if (ldr_started) transfer <= TR_TRANSFER;
+                end
+                TR_TRANSFER: begin
+                    if (ldr_ack) begin
+                        transfer <= TR_IDLE;
+                    end else if ((!clear_active && !host_req) || !memory_ready || (clear_active && axi_fault)) begin
+                        transfer <= TR_DRAIN;
+                    end
+                end
+                TR_DRAIN: begin
+                    if (ldr_ack) transfer <= TR_IDLE;
+                end
+                default: transfer <= TR_IDLE;
+            endcase
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            clear_status    <= CLR_IDLE;
+            clear_phase_gfx <= 1'b0;
+            clear_idx       <= 21'd0;
+        end else if (!running && (clear_active || clear_status == CLR_DONE) &&
+                     (memory_reset || !memory_ready || axi_fault)) begin
+            clear_status <= CLR_FAILED;
+        end else if (clear_active) begin
+            if ((transfer == TR_TRANSFER) && ldr_ack) begin
+                if (clear_last_main) begin
+                    if (CLEAR_GFX_BEATS > 0) begin
+                        clear_phase_gfx <= 1'b1;
+                        clear_idx       <= 21'd0;
+                    end else begin
+                        clear_status <= CLR_DONE;
+                    end
+                end else if (clear_last_gfx) begin
+                    clear_status <= CLR_DONE;
+                end else begin
+                    clear_idx <= clear_idx + 21'd1;
+                end
+            end
+        end else if (clear_cmd && !running && !host_waitrequest && !memory_reset &&
+                     memory_ready && !axi_fault && axi_idle && (transfer == TR_IDLE)) begin
+            clear_status    <= CLR_BUSY;
+            clear_phase_gfx <= (CLEAR_MAIN_BEATS == 0);
+            clear_idx       <= 21'd0;
+        end
+    end
+
+    assign eep_host_addr  = eep_ctrl_reg[5:0];
+    assign eep_host_we    = eep_ctrl_reg[31];
+    assign eep_host_wdata = eep_wdata_reg;
+
+    always_ff @(posedge clk) begin
+        eep_host_en  <= 1'b0;
+        eep_cap_pend <= eep_host_en && !eep_host_we;
+
+        if (rst) begin
+            running            <= 1'b0;
+            host_readdatavalid <= 1'b0;
+            host_readdata      <= 32'd0;
+            retire_cnt         <= 32'd0;
+            in_sys_b0          <= 8'hFF;
+            in_sys_b1          <= 8'hFF;
+            in_p1              <= 8'hFF;
+            in_p2              <= 8'hFF;
+            in_dsw             <= 8'hFF;
+            eep_ctrl_reg       <= 32'd0;
+            eep_wdata_reg      <= 16'd0;
+            eep_rdata_reg      <= 16'd0;
+            eep_cap_pend       <= 1'b0;
+        end else begin
+            if (eep_cap_pend) eep_rdata_reg <= eep_host_rdata;
+
+            if (!running) begin
+                retire_cnt <= 32'd0;
+            end else if (dbg_retire) begin
+                retire_cnt <= retire_cnt + 32'd1;
+            end
+
+            if (memory_reset || !memory_ready || (stop_cmd && !host_waitrequest)) begin
+                running <= 1'b0;
+            end else if (launch_cmd && !host_waitrequest && !axi_fault &&
+                         !clear_active && (clear_status != CLR_FAILED)) begin
+                running <= 1'b1;
+            end
+
+            if (host_write && !host_waitrequest && is_reg) begin
+                unique case (roff)
+                    8'h34: begin
+                        if (host_byteenable[0]) in_sys_b0 <= host_writedata[7:0];
+                        if (host_byteenable[1]) in_p1     <= host_writedata[15:8];
+                        if (host_byteenable[2]) in_p2     <= host_writedata[23:16];
+                        if (host_byteenable[3]) in_dsw    <= host_writedata[31:24];
+                    end
+                    8'h38: begin
+                        if (host_byteenable[0]) in_sys_b1 <= host_writedata[7:0];
+                    end
+                    8'h40: begin
+                        eep_ctrl_reg <= host_writedata;
+                        eep_host_en  <= 1'b1;
+                    end
+                    8'h44: begin
+                        if (host_byteenable[0]) eep_wdata_reg[7:0]  <= host_writedata[7:0];
+                        if (host_byteenable[1]) eep_wdata_reg[15:8] <= host_writedata[15:8];
+                    end
+                    default: ;
+                endcase
+            end
+
+            host_readdatavalid <= host_read && !host_waitrequest;
+            if (host_read && !host_waitrequest) begin
+                if (is_reg) begin
+                    unique case (roff)
+                        8'h00: host_readdata <= LOADER_ID;
+                        8'h04: host_readdata <= {24'd0, (cap_dropped != 32'd0), dbg_scsi_busy,
+                                                 dbg_r3d_busy, ~dbg_ppc_int_n, checkstop,
+                                                 axi_fault, running, memory_ready};
+                        8'h0C: host_readdata <= {24'h4D3343, 6'd0, clear_status};
+                        8'h10: host_readdata <= {cap_frame_count[15:0], 13'd0,
+                                                 (cap_frame_count != 32'd0), cap_last_slot};
+                        8'h14: host_readdata <= cap_last_seq;
+                        8'h18: host_readdata <= dbg_pc;
+                        8'h1C: host_readdata <= dbg_inst;
+                        8'h20: host_readdata <= retire_cnt;
+                        8'h24: host_readdata <= dbg_px_shaded;
+                        8'h28: host_readdata <= dbg_tris_out;
+                        8'h2C: host_readdata <= dbg_tc_hits;
+                        8'h30: host_readdata <= dbg_tc_misses;
+                        8'h34: host_readdata <= {in_dsw, in_p2, in_p1, in_sys_b0};
+                        8'h38: host_readdata <= {24'd0, in_sys_b1};
+                        8'h3C: host_readdata <= {16'd0, out_port_f, out_port_e};
+                        8'h40: host_readdata <= {eep_ctrl_reg[31:16], eep_rdata_reg};
+                        8'h44: host_readdata <= {16'd0, eep_rdata_reg};
+                        8'h48: host_readdata <= cap_dropped;
+                        default: host_readdata <= 32'h0000_0000;
+                    endcase
+                end else if (mem_blocked_wr) begin
+                    host_readdata <= 32'd0;
+                end else begin
+                    host_readdata <= ((transfer == TR_TRANSFER) && !axi_fault) ? ldr_rdata : 32'hFFFF_FFFF;
+                end
+            end
+        end
+    end
+
+endmodule
