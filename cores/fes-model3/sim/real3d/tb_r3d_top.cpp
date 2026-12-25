@@ -154,6 +154,11 @@ int main(int argc, char** argv) {
             uint32_t l0 = top->los_val[0], l1 = top->los_val[1];
             float f0 = bits2f(l0);
             if ((l0 & 1u) != 0 || std::fabs(f0 - 0.2f) > 0.01f || (l1 & 1u) != 1) los_ok = false;
+        } else if (sc.name == "perf_bench") {
+            // Runs immediately after priority_los without reset: LOS must be cleared.
+            for (int k = 0; k < 4; k++) {
+                if (top->los_val[k] != 0u) los_ok = false;
+            }
         }
         bool ok = (bad_pct <= 0.5) && los_ok;
         if (!ok) fails++;
@@ -163,6 +168,112 @@ int main(int argc, char** argv) {
                     top->dbg_px_passed_z, top->dbg_px_shaded,
                     top->dbg_tc_hits, top->dbg_tc_misses,
                     (unsigned long long)cycles);
+    }
+
+    // P2 regression: VP0 (cull_hi, pri 1, disabled, no fog/LOS) links to VP1 in
+    // low culling RAM (0x000400, pri 0, ambient fog=0x80, fog_density=0.05, LOS=(248,192)).
+    {
+        auto f2b = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; };
+        ref.reset_memory();
+        scenes[0].build(ref);
+        for (int i = 0; i < 0x26; i++) ref.cull_lo[0x400 + i] = ref.cull_hi[i];
+        ref.cull_lo[0x400 + 0x00] = 0u; // pri 0, enabled
+        ref.cull_lo[0x400 + 0x01] = 0x01000000u;
+        ref.cull_lo[0x400 + 0x1C] = (248u * 16u) | ((192u * 16u) << 16);
+        ref.cull_lo[0x400 + 0x20] = 0u; // scroll_fog = 0
+        ref.cull_lo[0x400 + 0x23] = f2b(0.05f); // fog_density > 0
+        ref.cull_lo[0x400 + 0x25] = 0x00800000u; // fog_ambient = 128/255
+
+        ref.cull_hi[0x00] = (1u << 3) | 0x20u; // pri 1, disabled
+        ref.cull_hi[0x01] = 0x000400u; // next -> low culling RAM
+        ref.cull_hi[0x02] = 0u;
+        ref.cull_hi[0x1C] = 0u;
+        ref.cull_hi[0x20] = 0u;
+        ref.cull_hi[0x23] = 0u;
+        ref.cull_hi[0x25] = 0x00FF0000u;
+
+        ref.render_frame(scenes[0].sun_clamp, false);
+        fb.reset();
+        top->sun_clamp = scenes[0].sun_clamp ? 1 : 0;
+        top->frame_start = 1;
+        top->clk = 0; top->eval();
+        top->clk = 1; top->eval();
+        top->frame_start = 0;
+
+        uint64_t cycles = 0;
+        bool done = false;
+        while (cycles < 40000000ull) {
+            top->geom_mem_ack = 0;
+            if (top->geom_mem_req) {
+                uint32_t a = top->geom_mem_addr, reg = top->geom_mem_region, w = 0;
+                if (reg == 0 && a < ref.cull_lo.size()) w = ref.cull_lo[a];
+                else if (reg == 1 && a < ref.cull_hi.size()) w = ref.cull_hi[a];
+                else if (reg == 2 && a < ref.poly_ram.size()) w = ref.poly_ram[a];
+                else if (reg == 3 && a < ref.vrom.size()) w = ref.vrom[a];
+                top->geom_mem_rdata = w;
+                top->geom_mem_ack = 1;
+            }
+            top->tc_mem_ack = 0;
+            if (top->tc_mem_req) {
+                uint32_t base = top->tc_mem_addr * 8u;
+                for (int i = 0; i < 4; i++) {
+                    uint32_t lo = (base + i * 2 < ref.tex_ram.size()) ? ref.tex_ram[base + i * 2] : 0u;
+                    uint32_t hi = (base + i * 2 + 1 < ref.tex_ram.size()) ? ref.tex_ram[base + i * 2 + 1] : 0u;
+                    top->tc_mem_rdata[i] = lo | (hi << 16);
+                }
+                top->tc_mem_ack = 1;
+            }
+            top->fb_rd_ack = 0;
+            if (top->fb_rd_req) {
+                uint32_t a = top->fb_rd_addr;
+                if (a < uint32_t(W * H)) {
+                    top->fb_rd_rgba = fb.rgba[a]; top->fb_rd_mark = fb.mark[a];
+                    top->fb_rd_depth = fb.depth[a]; top->fb_rd_stencil = fb.stencil[a];
+                }
+                top->fb_rd_ack = 1;
+            }
+            top->fb_wr_ack = 0;
+            if (top->fb_wr_req) {
+                uint32_t a = top->fb_wr_addr;
+                if (a < uint32_t(W * H)) {
+                    if (top->fb_wr_rgba_we) { fb.rgba[a] = top->fb_wr_rgba; fb.mark[a] = top->fb_wr_mark ? 1u : 0u; }
+                    if (top->fb_wr_ds_we) { fb.depth[a] = top->fb_wr_depth; fb.stencil[a] = uint8_t(top->fb_wr_stencil); }
+                    if (top->fb_wr_res_we) { fb.res_rgba[a] = top->fb_wr_res_rgba; }
+                }
+                top->fb_wr_ack = 1;
+            }
+            top->clk = 0; top->eval();
+            top->clk = 1; top->eval();
+            cycles++;
+            if (top->frame_done) { done = true; break; }
+        }
+        if (!done) {
+            std::fprintf(stderr, "  low_cull_amb   TIMEOUT after %llu cycles\n", (unsigned long long)cycles);
+            fails++;
+        } else {
+            int max_diff = 0, bad_px = 0;
+            for (int i = 0; i < W * H; i++) {
+                uint32_t gp = fb.res_rgba[i], ep = ref.resolved_rgba[i];
+                int dm = std::max({
+                    std::abs(int((gp >> 24) & 0xFF) - int((ep >> 24) & 0xFF)),
+                    std::abs(int((gp >> 16) & 0xFF) - int((ep >> 16) & 0xFF)),
+                    std::abs(int((gp >> 8)  & 0xFF) - int((ep >> 8)  & 0xFF)),
+                    std::abs(int((gp)       & 0xFF) - int((ep)       & 0xFF))
+                });
+                if (dm > max_diff) max_diff = dm;
+                if (dm > 3) bad_px++;
+            }
+            uint32_t l0 = top->los_val[0], e0 = 0;
+            std::memcpy(&e0, &ref.los_val[0], 4);
+            bool los_ok = ((l0 & 1u) == (e0 & 1u)) && (std::fabs(bits2f(l0) - ref.los_val[0]) <= 0.01f) &&
+                          (top->los_val[1] == 0u) && (top->los_val[2] == 0u) && (top->los_val[3] == 0u);
+            bool bg_ok = ((fb.res_rgba[0] & 0xFFu) == 127u) && ((fb.res_rgba[0] >> 8) == 0u);
+            bool ok = (bad_px == 0) && los_ok && bg_ok;
+            if (!ok) fails++;
+            std::printf("  %-14s %s  bad_px=%d  max_d=%d  bg=%08x  los=%08x/%08x(%s)  cyc=%llu\n",
+                        "low_cull_amb", ok ? "PASS" : "FAIL", bad_px, max_diff, fb.res_rgba[0],
+                        l0, e0, los_ok ? "OK" : "BAD", (unsigned long long)cycles);
+        }
     }
 
     delete top;

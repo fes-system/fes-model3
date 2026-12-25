@@ -385,21 +385,33 @@ module r3d_top
         ST_WAIT_RAST  = 4'd7,
         ST_RUN_LOS    = 4'd8,
         ST_RESOLVE    = 4'd9,
-        ST_DONE       = 4'd10
+        ST_DONE       = 4'd10,
+        ST_AMB_FOG    = 4'd11
     } state_t;
 
     state_t state;
     assign frame_busy = (state != ST_IDLE);
 
+    function automatic logic pre_cull_addr_ok(input logic [23:0] a);
+        pre_cull_addr_ok = (a != 24'd0) && (((a >= 24'h80_0000) && (a < 24'h84_0000)) || (a < 24'h10_0000));
+    endfunction
+    function automatic logic [1:0] pre_cull_region(input logic [23:0] a);
+        pre_cull_region = (a >= 24'h80_0000) ? 2'd1 : 2'd0;
+    endfunction
+    function automatic logic [22:0] pre_cull_offset(input logic [23:0] a);
+        pre_cull_offset = (a >= 24'h80_0000) ? {5'd0, a[17:0]} : {3'd0, a[19:0]};
+    endfunction
+
     // Geometry memory mux: pre-scan uses geom_mem_* when active, else r3d_geom
     logic        pre_mem_req;
+    logic [1:0]  pre_mem_region;
     logic [22:0] pre_mem_addr;
     logic        pre_active;
     assign pre_active      = (state == ST_PRE_VP_RD) || (state == ST_PRE_VP_WT);
-    assign geom_mem_req    = pre_active ? pre_mem_req : g_mem_req;
-    assign geom_mem_region = pre_active ? 2'd1        : g_mem_region;
-    assign geom_mem_addr   = pre_active ? pre_mem_addr: g_mem_addr;
-    assign g_mem_ack       = pre_active ? 1'b0        : geom_mem_ack;
+    assign geom_mem_req    = pre_active ? pre_mem_req    : g_mem_req;
+    assign geom_mem_region = pre_active ? pre_mem_region : g_mem_region;
+    assign geom_mem_addr   = pre_active ? pre_mem_addr   : g_mem_addr;
+    assign g_mem_ack       = pre_active ? 1'b0           : geom_mem_ack;
 
     // Combinational viewport mux: u_geom holds g_vp_cfg stable while g_tri_valid=1,
     // and sfog_* / los_*_tbl / r_los_pri are stable when r_fog_rect / r_los pulse.
@@ -414,13 +426,19 @@ module r3d_top
     logic        seen_ov, seen_lay;
     logic [15:0] los_x_tbl [0:3], los_y_tbl [0:3];
 
-    // Pre-scan scratch for scroll fog
+    // Pre-scan scratch for ambient/scroll fog and LOS
     logic [23:0] pv_addr, pv_next;
     logic [5:0]  pv_step;
-    logic        pv_end;
+    logic [6:0]  pv_cnt;
+    logic        pv_end, pv_fdens_pos;
     logic [1:0]  pv_pri;
     logic [7:0]  pv_sfog, pv_fog_r, pv_fog_g, pv_fog_b, pv_famb, pv_fatt;
     logic [15:0] pv_w, pv_h, pv_x, pv_y, pv_losx, pv_losy;
+    logic [3:0]  pri_seen, afog_found;
+    logic [7:0]  afog_amb [0:3];
+    logic [15:0] afog_x [0:3], afog_y [0:3], afog_w [0:3], afog_h [0:3];
+    logic        fog_is_amb;
+    logic [1:0]  afog_sel_pri;
     logic        sfog_found;
     logic [1:0]  sfog_pri;
     logic [7:0]  sfog_a, sfog_r, sfog_g, sfog_b, sfog_amb, sfog_att;
@@ -431,10 +449,10 @@ module r3d_top
         r_vp_in   = '0;
         if (r_fog_rect) begin
             r_vp_load    = 1'b1;
-            r_vp_in.vp_x = sfog_x;
-            r_vp_in.vp_y = sfog_y;
-            r_vp_in.vp_w = sfog_w;
-            r_vp_in.vp_h = sfog_h;
+            r_vp_in.vp_x = fog_is_amb ? afog_x[afog_sel_pri] : sfog_x;
+            r_vp_in.vp_y = fog_is_amb ? afog_y[afog_sel_pri] : sfog_y;
+            r_vp_in.vp_w = fog_is_amb ? afog_w[afog_sel_pri] : sfog_w;
+            r_vp_in.vp_h = fog_is_amb ? afog_h[afog_sel_pri] : sfog_h;
         end else if (r_los) begin
             r_vp_load     = 1'b1;
             r_vp_in.los_x = los_x_tbl[r_los_pri];
@@ -460,8 +478,9 @@ module r3d_top
             r_los_pri   <= 2'd0;
             r_resolve   <= 1'b0;
             r_fr <= 8'd0; r_fg <= 8'd0; r_fb <= 8'd0; r_fa <= 8'd0; r_fatt <= 8'd0; r_famb <= 8'd0;
-            pre_mem_req <= 1'b0;
-            pre_mem_addr<= 23'd0;
+            pre_mem_req   <= 1'b0;
+            pre_mem_region<= 2'd1;
+            pre_mem_addr  <= 23'd0;
             seq_pri     <= 2'd0;
             seq_ov      <= 1'b0;
             seq_lay     <= 1'b0;
@@ -470,19 +489,29 @@ module r3d_top
             pv_addr     <= 24'd0;
             pv_next     <= 24'd0;
             pv_step     <= 6'd0;
+            pv_cnt      <= 7'd0;
             pv_end      <= 1'b0;
+            pv_fdens_pos<= 1'b0;
             pv_pri      <= 2'd0;
             pv_sfog     <= 8'd0;
             pv_fog_r    <= 8'd0; pv_fog_g <= 8'd0; pv_fog_b <= 8'd0;
             pv_famb     <= 8'd0; pv_fatt  <= 8'd0;
             pv_w <= 16'd0; pv_h <= 16'd0; pv_x <= 16'd0; pv_y <= 16'd0;
             pv_losx <= 16'd0; pv_losy <= 16'd0;
+            pri_seen    <= 4'd0;
+            afog_found  <= 4'd0;
+            fog_is_amb  <= 1'b0;
+            afog_sel_pri<= 2'd0;
             sfog_found  <= 1'b0;
             sfog_pri    <= 2'd3;
             sfog_a <= 8'd0; sfog_r <= 8'd0; sfog_g <= 8'd0; sfog_b <= 8'd0;
             sfog_amb <= 8'd0; sfog_att <= 8'd0;
             sfog_x <= 16'd0; sfog_y <= 16'd0; sfog_w <= 16'd0; sfog_h <= 16'd0;
-            for (int i = 0; i < 4; i++) begin los_x_tbl[i] <= 16'd0; los_y_tbl[i] <= 16'd0; end
+            for (int i = 0; i < 4; i++) begin
+                los_x_tbl[i] <= 16'd0; los_y_tbl[i] <= 16'd0;
+                afog_amb[i]  <= 8'hFF;
+                afog_x[i]    <= 16'd0; afog_y[i] <= 16'd0; afog_w[i] <= 16'd0; afog_h[i] <= 16'd0;
+            end
         end else begin
             frame_done <= 1'b0;
             g_start    <= 1'b0;
@@ -496,10 +525,17 @@ module r3d_top
                 ST_IDLE: begin
                     pre_mem_req <= 1'b0;
                     if (frame_start) begin
-                        sfog_found <= 1'b0;
-                        sfog_pri   <= 2'd3;
-                        sfog_a     <= 8'd0;
-                        for (int i = 0; i < 4; i++) begin los_x_tbl[i] <= 16'd0; los_y_tbl[i] <= 16'd0; end
+                        pri_seen     <= 4'd0;
+                        afog_found   <= 4'd0;
+                        fog_is_amb   <= 1'b0;
+                        pv_fdens_pos <= 1'b0;
+                        sfog_found   <= 1'b0;
+                        sfog_pri     <= 2'd3;
+                        sfog_a       <= 8'd0;
+                        for (int i = 0; i < 4; i++) begin
+                            los_x_tbl[i] <= 16'd0; los_y_tbl[i] <= 16'd0;
+                            afog_amb[i]  <= 8'hFF;
+                        end
                         r_clear_fb <= 1'b1;
                         state      <= ST_CLR_FB;
                     end
@@ -509,13 +545,28 @@ module r3d_top
                     if (r_done) begin
                         pv_addr <= 24'h80_0000;
                         pv_step <= 6'd0;
+                        pv_cnt  <= 7'd0;
                         state   <= ST_PRE_VP_RD;
                     end
                 end
 
                 ST_PRE_VP_RD: begin
-                    if (pv_addr < 24'h80_0000 || pv_addr >= 24'h84_0000) begin
-                        if (sfog_found) begin
+                    if (pv_cnt >= 7'd64 || !pre_cull_addr_ok(pv_addr)) begin
+                        logic [1:0] ap;
+                        ap = pri_seen[0] ? 2'd0 : pri_seen[1] ? 2'd1 : pri_seen[2] ? 2'd2 : 2'd3;
+                        if ((pri_seen != 4'd0) && afog_found[ap]) begin
+                            afog_sel_pri <= ap;
+                            fog_is_amb   <= 1'b1;
+                            r_fr         <= 8'd0;
+                            r_fg         <= 8'd0;
+                            r_fb         <= 8'd0;
+                            r_fa         <= 8'd255 - afog_amb[ap];
+                            r_fatt       <= 8'd0;
+                            r_famb       <= 8'd255;
+                            r_fog_rect   <= 1'b1;
+                            state        <= ST_AMB_FOG;
+                        end else if (sfog_found) begin
+                            fog_is_amb   <= 1'b0;
                             r_fr         <= sfog_r;
                             r_fg         <= sfog_g;
                             r_fb         <= sfog_b;
@@ -534,9 +585,10 @@ module r3d_top
                             state      <= ST_CLR_DS;
                         end
                     end else begin
-                        pre_mem_req  <= 1'b1;
-                        pre_mem_addr <= {5'd0, pv_addr[17:0]} + {17'd0, pv_step};
-                        state        <= ST_PRE_VP_WT;
+                        pre_mem_req    <= 1'b1;
+                        pre_mem_region <= pre_cull_region(pv_addr);
+                        pre_mem_addr   <= pre_cull_offset(pv_addr) + {17'd0, pv_step};
+                        state          <= ST_PRE_VP_WT;
                     end
                 end
 
@@ -551,14 +603,28 @@ module r3d_top
                             6'h1C: begin pv_losx <= (geom_mem_rdata[15:0] + 16'd8) >> 4; pv_losy <= (geom_mem_rdata[31:16] + 16'd8) >> 4; end
                             6'h20: pv_sfog <= geom_mem_rdata[7:0];
                             6'h22: begin pv_fog_r <= geom_mem_rdata[23:16]; pv_fog_g <= geom_mem_rdata[15:8]; pv_fog_b <= geom_mem_rdata[7:0]; end
+                            6'h23: pv_fdens_pos <= (geom_mem_rdata[30:23] != 8'd0) && ({1'b0, geom_mem_rdata[30:0]} < 32'h47C3_4F80);
                             6'h24: pv_fatt <= geom_mem_rdata[23:16];
                             6'h25: pv_famb <= geom_mem_rdata[23:16];
                             default: ;
                         endcase
                         if (pv_step == 6'h25) begin
+                            logic       fstart_pos;
+                            logic [7:0] famb_u8;
+                            fstart_pos = !geom_mem_rdata[15] && (geom_mem_rdata[14:0] != 15'd0);
+                            famb_u8    = geom_mem_rdata[23:16];
+                            pri_seen[pv_pri] <= 1'b1;
                             if (pv_losx != 16'd0 || pv_losy != 16'd0) begin
                                 los_x_tbl[pv_pri] <= pv_losx;
                                 los_y_tbl[pv_pri] <= pv_losy;
+                            end
+                            if (pv_sfog == 8'd0 && (pv_fdens_pos || fstart_pos) && (famb_u8 < afog_amb[pv_pri])) begin
+                                afog_found[pv_pri] <= 1'b1;
+                                afog_amb[pv_pri]   <= famb_u8;
+                                afog_x[pv_pri]     <= pv_x;
+                                afog_y[pv_pri]     <= pv_y;
+                                afog_w[pv_pri]     <= pv_w;
+                                afog_h[pv_pri]     <= pv_h;
                             end
                             if (pv_sfog != 8'd0 && (!sfog_found || pv_pri < sfog_pri || (pv_pri == sfog_pri && pv_sfog > sfog_a))) begin
                                 sfog_found <= 1'b1;
@@ -568,18 +634,43 @@ module r3d_top
                                 sfog_g     <= pv_fog_g;
                                 sfog_b     <= pv_fog_b;
                                 sfog_att   <= pv_fatt;
-                                sfog_amb   <= geom_mem_rdata[23:16];
+                                sfog_amb   <= famb_u8;
                                 sfog_x     <= pv_x;
                                 sfog_y     <= pv_y;
                                 sfog_w     <= pv_w;
                                 sfog_h     <= pv_h;
                             end
+                            pv_cnt  <= pv_cnt + 7'd1;
                             pv_step <= 6'd0;
                             pv_addr <= pv_end ? 24'd0 : pv_next;
                         end else begin
                             pv_step <= pv_step + 6'd1;
                         end
                         state <= ST_PRE_VP_RD;
+                    end
+                end
+
+                ST_AMB_FOG: begin
+                    if (r_done) begin
+                        if (sfog_found) begin
+                            fog_is_amb <= 1'b0;
+                            r_fr       <= sfog_r;
+                            r_fg       <= sfog_g;
+                            r_fb       <= sfog_b;
+                            r_fa       <= sfog_a;
+                            r_fatt     <= sfog_att;
+                            r_famb     <= sfog_amb;
+                            r_fog_rect <= 1'b1;
+                            state      <= ST_SCROLL_FOG;
+                        end else begin
+                            seq_pri    <= 2'd0;
+                            seq_ov     <= 1'b0;
+                            seq_lay    <= 1'b0;
+                            seen_ov    <= 1'b0;
+                            seen_lay   <= 1'b0;
+                            r_clear_ds <= 1'b1;
+                            state      <= ST_CLR_DS;
+                        end
                     end
                 end
 

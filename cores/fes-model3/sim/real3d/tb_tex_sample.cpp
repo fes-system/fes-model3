@@ -109,12 +109,10 @@ static bool run_sample(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex
         C4 p00 = ft(i0, j0), p10 = ft(i1, j0), p01 = ft(i0, j1), p11 = ft(i1, j1);
         if (q.alpha_test) {
             auto d = [](C4& dst, const C4& src) { if (src.a > dst.a) { dst.r = src.r; dst.g = src.g; dst.b = src.b; } };
-            C4 q00 = p00, q10 = p10, q01 = p01, q11 = p11;
-            d(q00, p10); d(q00, p01);
-            d(q10, p00); d(q10, p11);
-            d(q01, p00); d(q01, p11);
-            d(q11, p10); d(q11, p01);
-            p00 = q00; p10 = q10; p01 = q01; p11 = q11;
+            d(p10, p00); d(p01, p00);
+            d(p00, p10); d(p11, p10);
+            d(p00, p01); d(p11, p01);
+            d(p01, p11); d(p10, p11);
         }
         return mixc(mixc(p00, p10, fx), mixc(p01, p11, fx), fy);
     };
@@ -234,6 +232,12 @@ int main(int argc, char** argv) {
     for (int y = 0; y < 128; y++)
         for (int x = 0; x < 128; x++)
             tex_ram[(SHEET_H + y) * SHEET_W + (128 + x)] = (((x >> 2) ^ (y >> 2)) & 1) ? 0x7FFF : 0x0000;
+    // Page 0 (128, 64): sequential alpha-test dilation regression (RGBA4)
+    // p00=opaque blue (0x00FF), p10=half-alpha green (0x0F08), p01/p11=transparent black
+    tex_ram[64 * SHEET_W + 128] = 0x00FF;
+    tex_ram[64 * SHEET_W + 129] = 0x0F08;
+    tex_ram[65 * SHEET_W + 128] = 0x0000;
+    tex_ram[65 * SHEET_W + 129] = 0x0000;
 
     std::vector<SampleReq> tests;
     static const char* FMT_NAMES[12] = {
@@ -253,6 +257,7 @@ int main(int argc, char** argv) {
     tests.push_back({ "inverted_rgb",      0, 0, 0, 0, 0, 0, 0, 0, false, false, true, true,  false, 0, 0, 0.75f, 0.75f, 1.0f, 1.0f });
     tests.push_back({ "alpha_test_disc",   0, 0, 0, 0, 0, 0, 0, 0, true,  false, true, false, false, 0, 0, 0.25f, 0.25f, 1.0f, 1.0f });
     tests.push_back({ "alpha_test_dilate", 0, 0, 0, 0, 0, 0, 0, 0, true,  true,  true, false, false, 0, 0, 0.50f, 0.50f, 1.0f, 1.0f });
+    tests.push_back({ "alpha_test_dilate_seq", 0, 128, 64, 0, 0, 7, 1, 1, true, false, true, false, false, 0, 0, 1.0f / 32.0f, 1.0f / 32.0f, 1.0f, 1.0f });
     tests.push_back({ "no_tex_alpha",      0, 0, 0, 0, 0, 0, 0, 0, false, false, false, false, false, 0, 0, 0.25f, 0.25f, 1.0f, 1.0f });
 
     int fails = 0;

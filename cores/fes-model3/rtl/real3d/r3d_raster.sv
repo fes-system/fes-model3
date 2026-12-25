@@ -456,6 +456,9 @@ module r3d_raster
                     fb_wr_ds_we   <= 1'b0;
                     fb_wr_res_we  <= 1'b0;
                     if (cmd_clear_ds || cmd_clear_fb) begin
+                        if (cmd_clear_fb) begin
+                            for (int i = 0; i < 4; i++) los_val[i] <= 32'd0;
+                        end
                         clr_addr  <= 18'd0;
                         clr_end   <= 18'd190464;
                         clr_is_fb <= cmd_clear_fb;

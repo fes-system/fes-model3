@@ -509,13 +509,11 @@ module r3d_tex_sample (
                             logic [31:0] p00, p10, p01, p11;
                             p00 = taps[0]; p10 = taps[1]; p01 = taps[2]; p11 = taps[3];
                             if (r_at) begin
-                                logic [31:0] q00, q10, q01, q11;
-                                q00 = dilate_rgb(p00, p10); q00 = dilate_rgb(q00, p01);
-                                q10 = dilate_rgb(p10, p00); q10 = dilate_rgb(q10, p11);
-                                q01 = dilate_rgb(p01, p00); q01 = dilate_rgb(q01, p11);
-                                q11 = dilate_rgb(p11, p10); q11 = dilate_rgb(q11, p01);
-                                taps[0] <= q00; taps[1] <= q10; taps[2] <= q01; taps[3] <= q11;
-                                p00 = q00; p10 = q10;
+                                p10 = dilate_rgb(p10, p00); p01 = dilate_rgb(p01, p00);
+                                p00 = dilate_rgb(p00, p10); p11 = dilate_rgb(p11, p10);
+                                p00 = dilate_rgb(p00, p01); p11 = dilate_rgb(p11, p01);
+                                p01 = dilate_rgb(p01, p11); p10 = dilate_rgb(p10, p11);
+                                taps[0] <= p00; taps[1] <= p10; taps[2] <= p01; taps[3] <= p11;
                             end
                             bilin_top  <= lerp_rgba(p00, p10, cur_fx);
                             bilin_step <= 2'd1;
