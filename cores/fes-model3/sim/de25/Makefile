@@ -19,6 +19,8 @@ R3D_SRCS := \
 	$(R3D_DIR)/r3d_pkg.sv \
 	$(R3D_DIR)/r3d_sdpram.sv \
 	$(R3D_DIR)/r3d_fp32.sv \
+	$(R3D_DIR)/r3d_fp32_mul_pipe.sv \
+	$(R3D_DIR)/r3d_fast_rcp.sv \
 	$(R3D_DIR)/r3d_tex_upload.sv \
 	$(R3D_DIR)/r3d_tex_cache.sv \
 	$(R3D_DIR)/r3d_tex_sample.sv \

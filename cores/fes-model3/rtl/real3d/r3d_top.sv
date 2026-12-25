@@ -236,7 +236,7 @@ module r3d_top
     logic        tc_req_valid, tc_req_page, tc_resp_valid, tc_busy;
     logic [10:0] tc_req_x;
     logic [9:0]  tc_req_y;
-    logic [15:0] tc_resp_texel;
+    logic [15:0] tc_resp_texel, tc_resp_texel1;
 
     logic        ts_req_valid, ts_busy, ts_resp_valid;
     logic        ts_tex_page, ts_alpha_test, ts_trans_edge, ts_texture_alpha;
@@ -260,6 +260,7 @@ module r3d_top
         .req_y      (tc_req_y),
         .resp_valid (tc_resp_valid),
         .resp_texel (tc_resp_texel),
+        .resp_texel1(tc_resp_texel1),
         .busy       (tc_busy),
         .mem_req    (tc_mem_req),
         .mem_addr   (tc_mem_addr),
@@ -299,6 +300,7 @@ module r3d_top
         .tc_req_y      (tc_req_y),
         .tc_resp_valid (tc_resp_valid),
         .tc_resp_texel (tc_resp_texel),
+        .tc_resp_texel1(tc_resp_texel1),
         .resp_valid    (ts_resp_valid),
         .out_r         (ts_out_r),
         .out_g         (ts_out_g),

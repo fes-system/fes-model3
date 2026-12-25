@@ -43,6 +43,7 @@ module r3d_tex_sample (
     output logic [9:0]  tc_req_y,
     input  logic        tc_resp_valid,
     input  logic [15:0] tc_resp_texel,
+    input  logic [15:0] tc_resp_texel1,
 
     // Sample output
     output logic        resp_valid,
@@ -93,9 +94,16 @@ module r3d_tex_sample (
 
     // 5-bit -> 8-bit exact rounded scale (c * 255 + 15) / 31
     function automatic logic [7:0] expand5(input logic [4:0] c);
-        logic [12:0] num;
-        num = ({8'd0, c} * 13'd255) + 13'd15;
-        expand5 = 8'(num / 13'd31);
+        case (c)
+            5'd0:  expand5 = 8'd0;   5'd1:  expand5 = 8'd8;   5'd2:  expand5 = 8'd16;  5'd3:  expand5 = 8'd25;
+            5'd4:  expand5 = 8'd33;  5'd5:  expand5 = 8'd41;  5'd6:  expand5 = 8'd49;  5'd7:  expand5 = 8'd58;
+            5'd8:  expand5 = 8'd66;  5'd9:  expand5 = 8'd74;  5'd10: expand5 = 8'd82;  5'd11: expand5 = 8'd90;
+            5'd12: expand5 = 8'd99;  5'd13: expand5 = 8'd107; 5'd14: expand5 = 8'd115; 5'd15: expand5 = 8'd123;
+            5'd16: expand5 = 8'd132; 5'd17: expand5 = 8'd140; 5'd18: expand5 = 8'd148; 5'd19: expand5 = 8'd156;
+            5'd20: expand5 = 8'd165; 5'd21: expand5 = 8'd173; 5'd22: expand5 = 8'd181; 5'd23: expand5 = 8'd189;
+            5'd24: expand5 = 8'd197; 5'd25: expand5 = 8'd206; 5'd26: expand5 = 8'd214; 5'd27: expand5 = 8'd222;
+            5'd28: expand5 = 8'd230; 5'd29: expand5 = 8'd239; 5'd30: expand5 = 8'd247; default: expand5 = 8'd255;
+        endcase
     endfunction
 
     // Decode all 12 Step 1.0 texel formats -> RGBA8
@@ -276,7 +284,7 @@ module r3d_tex_sample (
 
     // Pass state (pass 0 = base mip level, pass 1 = mip+1 or microtexture)
     logic        pass;
-    logic [1:0]  bilin_step;
+    logic [2:0]  bilin_step;
     logic [31:0] bilin_top, bilin_bot;
     logic        do_second;
     logic        second_is_micro;
@@ -290,6 +298,25 @@ module r3d_tex_sample (
     logic [10:0] cur_j0, cur_j1;
     logic        cur_page;
     logic [8:0]  cur_fx, cur_fy;
+
+    wire [10:0] tap_x0      = cur_lx + cur_i0;
+    wire [10:0] tap_x1      = cur_lx + cur_i1;
+    wire        cur_pair_ok = (tap_x1 == (tap_x0 + 11'd1)) && (tap_x0[2:0] != 3'd7);
+    wire [31:0] dec_t0      = decode_texel(r_fmt, tc_resp_texel);
+    wire [31:0] dec_t1      = decode_texel(r_fmt, tc_resp_texel1);
+
+    // Single shared RGBA linear interpolator across all ST_BILIN steps
+    logic [31:0] lerp_c0, lerp_c1;
+    logic [8:0]  lerp_t;
+    always_comb begin
+        unique case (bilin_step)
+            3'd1:    begin lerp_c0 = taps[0];   lerp_c1 = taps[1];   lerp_t = cur_fx;  end
+            3'd2:    begin lerp_c0 = taps[2];   lerp_c1 = taps[3];   lerp_t = cur_fx;  end
+            3'd3:    begin lerp_c0 = bilin_top; lerp_c1 = bilin_bot; lerp_t = cur_fy;  end
+            default: begin lerp_c0 = col_pass0; lerp_c1 = bilin_top; lerp_t = blend_t; end
+        endcase
+    end
+    wire [31:0] lerp_res = lerp_rgba(lerp_c0, lerp_c1, lerp_t);
 
     // Compute pixel dilate + bilinear for taps[0..3]
     function automatic logic [31:0] dilate_rgb(input logic [31:0] dst, input logic [31:0] src);
@@ -328,7 +355,7 @@ module r3d_tex_sample (
             r_vq         <= 32'sd0;
             r_lod_q8     <= 16'sd0;
             pass         <= 1'b0;
-            bilin_step   <= 2'd0;
+            bilin_step   <= 3'd0;
             bilin_top    <= 32'd0;
             bilin_bot    <= 32'd0;
             do_second    <= 1'b0;
@@ -491,51 +518,74 @@ module r3d_tex_sample (
 
                 ST_WAIT_TAP: begin
                     if (tc_resp_valid) begin
-                        taps[tap_idx] <= decode_texel(r_fmt, tc_resp_texel);
-                        if (tap_idx == 2'd3) begin
-                            bilin_step <= 2'd0;
+                        taps[tap_idx] <= dec_t0;
+                        if (tap_idx == 2'd0 && cur_pair_ok) begin
+                            // Capture horizontal pair (t0, t1) in one lookup and issue row 1 immediately
+                            taps[2'd1]   <= dec_t1;
+                            tap_idx      <= 2'd2;
+                            tc_req_valid <= 1'b1;
+                            tc_req_page  <= cur_page;
+                            tc_req_x     <= tap_x0;
+                            tc_req_y     <= cur_ly + cur_j1[9:0];
+                        end else if ((tap_idx == 2'd2 && cur_pair_ok) || (tap_idx == 2'd3)) begin
+                            if (tap_idx == 2'd2 && cur_pair_ok)
+                                taps[2'd3] <= dec_t1;
+                            bilin_step <= r_at ? 3'd0 : 3'd1;
                             state      <= ST_BILIN;
                         end else begin
-                            tap_idx <= tap_idx + 2'd1;
-                            state   <= ST_REQ_TAP;
+                            logic [1:0]  next_idx;
+                            logic [10:0] nsx, nsy;
+                            next_idx     = tap_idx + 2'd1;
+                            nsx          = cur_lx + (next_idx[0] ? cur_i1 : cur_i0);
+                            nsy          = {1'b0, cur_ly} + (next_idx[1] ? cur_j1 : cur_j0);
+                            tap_idx      <= next_idx;
+                            tc_req_valid <= 1'b1;
+                            tc_req_page  <= cur_page;
+                            tc_req_x     <= nsx[10:0];
+                            tc_req_y     <= nsy[9:0];
                         end
                     end
                 end
 
-                // Time-multiplexed single lerp_rgba (0 DSPs, short critical path)
+                // Single shared lerp_rgba across H0, H1, V, and trilinear/micro blend
                 ST_BILIN: begin
                     case (bilin_step)
-                        2'd0: begin
+                        3'd0: begin
                             logic [31:0] p00, p10, p01, p11;
                             p00 = taps[0]; p10 = taps[1]; p01 = taps[2]; p11 = taps[3];
-                            if (r_at) begin
-                                p10 = dilate_rgb(p10, p00); p01 = dilate_rgb(p01, p00);
-                                p00 = dilate_rgb(p00, p10); p11 = dilate_rgb(p11, p10);
-                                p00 = dilate_rgb(p00, p01); p11 = dilate_rgb(p11, p01);
-                                p01 = dilate_rgb(p01, p11); p10 = dilate_rgb(p10, p11);
-                                taps[0] <= p00; taps[1] <= p10; taps[2] <= p01; taps[3] <= p11;
-                            end
-                            bilin_top  <= lerp_rgba(p00, p10, cur_fx);
-                            bilin_step <= 2'd1;
+                            p10 = dilate_rgb(p10, p00); p01 = dilate_rgb(p01, p00);
+                            p00 = dilate_rgb(p00, p10); p11 = dilate_rgb(p11, p10);
+                            p00 = dilate_rgb(p00, p01); p11 = dilate_rgb(p11, p01);
+                            p01 = dilate_rgb(p01, p11); p10 = dilate_rgb(p10, p11);
+                            taps[0] <= p00; taps[1] <= p10; taps[2] <= p01; taps[3] <= p11;
+                            bilin_step <= 3'd1;
                         end
-                        2'd1: begin
-                            bilin_bot  <= lerp_rgba(taps[2], taps[3], cur_fx);
-                            bilin_step <= 2'd2;
+                        3'd1: begin
+                            bilin_top  <= lerp_res;
+                            bilin_step <= 3'd2;
                         end
-                        2'd2: begin
-                            bilin_top  <= lerp_rgba(bilin_top, bilin_bot, cur_fy);
-                            bilin_step <= 2'd3;
+                        3'd2: begin
+                            bilin_bot  <= lerp_res;
+                            bilin_step <= 3'd3;
                         end
-                        default: begin
-                            bilin_step <= 2'd0;
+                        3'd3: begin
+                            bilin_step <= 3'd0;
                             if (!pass && do_second) begin
-                                col_pass0 <= bilin_top;
+                                col_pass0 <= lerp_res;
                                 pass      <= 1'b1;
                                 state     <= ST_SETUP;
-                            end else begin
-                                col_pass0 <= pass ? lerp_rgba(col_pass0, bilin_top, blend_t) : bilin_top;
+                            end else if (!pass) begin
+                                col_pass0 <= lerp_res;
                                 state     <= ST_FINISH;
+                            end else begin
+                                bilin_top  <= lerp_res;
+                                bilin_step <= 3'd4;
                             end
+                        end
+                        default: begin
+                            bilin_step <= 3'd0;
+                            col_pass0  <= lerp_res;
+                            state      <= ST_FINISH;
                         end
                     endcase
                 end

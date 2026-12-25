@@ -48,9 +48,9 @@ int main(int argc, char** argv) {
     std::printf("r3d_top end-to-end verification across %zu synthetic Step 1.0 scenes\n", scenes.size());
     for (const auto& sc : scenes) {
         // Synthetic scenes mutate ref.tex_ram directly without going through r3d_tex_upload;
-        // reset before mip_micro so it does not read tex_formats's stale cached texels.
+        // reset before mip_micro and frustum_clip so they do not read stale cached texels.
         // Do NOT reset before perf_bench, which asserts LOS clears on frame_start.
-        if (sc.name == "mip_micro") {
+        if (sc.name == "mip_micro" || sc.name == "frustum_clip") {
             top->rst = 1;
             for (int i = 0; i < 2; i++) { top->clk = 0; top->eval(); top->clk = 1; top->eval(); }
             top->rst = 0;
