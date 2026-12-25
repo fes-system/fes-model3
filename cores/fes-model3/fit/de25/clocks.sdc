@@ -21,14 +21,14 @@ foreach rst_chain {fabric_reset calibration_reset} {
 
 # Explicit 2-FF CDC synchronizers (calibration/controller ready into 100 MHz)
 foreach sync_reg {calibration_sync[0] controller_sync[0]} {
-    set pins [get_registers -nowarn $sync_reg]
-    if {[get_collection_size $pins] > 0} {
-        set_false_path -to $pins
+    set m3_sync_regs [get_registers -nowarn $sync_reg]
+    if {[get_collection_size $m3_sync_regs] > 0} {
+        set_false_path -to $m3_sync_regs
     }
 }
 
 # Active-low status LED outputs have no external synchronous timing contract
-set led_out [get_ports -nowarn LED[*]]
-if {[get_collection_size $led_out] > 0} {
-    set_false_path -to $led_out
+set m3_led_out [get_ports -nowarn LED[*]]
+if {[get_collection_size $m3_led_out] > 0} {
+    set_false_path -to $m3_led_out
 }
