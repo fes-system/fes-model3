@@ -1,0 +1,744 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ten original synthetic Step 1.0 Real3D test scenes covering geometry,
+// culling/LOD, texture unpack/formats, mipmaps/microtextures, lighting/specular,
+// fog layers, checkerboard translucency, priority/overlay/LOS, and perf bench.
+#include "scenes.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <sstream>
+
+namespace r3d_ref {
+
+namespace {
+
+inline uint16_t f32_to_pf16(float f) {
+    if (f <= 0.0f) return 0x8000u; // smallest representable (2^-32)
+    uint32_t b = f32_to_bits(f);
+    int e = int((b >> 23) & 0xFFu) - 127;
+    if (e < -32) e = -32;
+    if (e > 31)  e = 31;
+    uint32_t pe = (e >= 0) ? uint32_t(e) : uint32_t(e + 64);
+    uint32_t pm = (b >> 13) & 0x3FFu;
+    return uint16_t((pe << 10) | pm);
+}
+
+inline uint32_t pack_vcoord(float v) {
+    int32_t iv = int32_t(std::lround(v * 128.0f));
+    return uint32_t(iv << 8);
+}
+
+inline uint32_t pack_vcoord_n(float v, int8_t n) {
+    return pack_vcoord(v) | uint8_t(n);
+}
+
+inline float clampf_local(float x) {
+    return x < -1.0f ? -1.0f : (x > 1.0f ? 1.0f : x);
+}
+
+inline uint32_t pack_fnorm_safe(float f) {
+    int32_t iv = int32_t(std::lround(std::clamp(f, -1.0f, 1.0f) * 4194304.0f));
+    return uint32_t(iv << 8);
+}
+
+inline uint32_t encode_tex_hdr(int x_px, int y_px, int page, int w_code, int h_code,
+                               int type, bool sixteen_bit, bool write_msb, bool write_lsb) {
+    return (uint32_t(x_px / 32) & 0x3Fu) |
+           ((uint32_t(y_px / 32) & 0x1Fu) << 7) |
+           ((uint32_t(w_code) & 7u) << 14) |
+           ((uint32_t(h_code) & 7u) << 17) |
+           ((uint32_t(page) & 1u) << 20) |
+           (write_lsb ? (1u << 21) : 0u) |
+           (write_msb ? (1u << 22) : 0u) |
+           (sixteen_bit ? (1u << 23) : 0u) |
+           ((uint32_t(type) & 0xFFu) << 24);
+}
+
+// Re-encode a linear width*height 16-bit image into Real3D 8x8/8x4/8x2 tiled packet
+// in VROM at vrom_word_addr, then upload via Step 1.0 single-word texture port.
+static constexpr unsigned ENC_8X8[64] = {
+     1,  0,  5,  4,  9,  8, 13, 12,
+     3,  2,  7,  6, 11, 10, 15, 14,
+    17, 16, 21, 20, 25, 24, 29, 28,
+    19, 18, 23, 22, 27, 26, 31, 30,
+    33, 32, 37, 36, 41, 40, 45, 44,
+    35, 34, 39, 38, 43, 42, 47, 46,
+    49, 48, 53, 52, 57, 56, 61, 60,
+    51, 50, 55, 54, 59, 58, 63, 62
+};
+static constexpr unsigned ENC_8X4[32] = {
+     1,  0,  5,  4,  3,  2,  7,  6,
+     9,  8, 13, 12, 11, 10, 15, 14,
+    17, 16, 21, 20, 19, 18, 23, 22,
+    25, 24, 29, 28, 27, 26, 31, 30
+};
+static constexpr unsigned ENC_8X2[16] = {
+     1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14
+};
+
+void swizzle_16bit_level(std::vector<uint16_t>& out, const uint16_t* img, int w, int h) {
+    int tx = std::min(8, w);
+    int ty = std::min(8, h);
+    const unsigned* enc = (tx == 8) ? ENC_8X8 : (tx == 4) ? ENC_8X4 : ENC_8X2;
+    for (int y = 0; y < h; y += ty) {
+        for (int x = 0; x < w; x += tx) {
+            std::vector<uint16_t> tile(size_t(tx) * ty, 0);
+            for (int yy = 0; yy < ty; yy++) {
+                for (int xx = 0; xx < tx; xx++) {
+                    tile[enc[yy * tx + xx]] = img[(y + yy) * w + (x + xx)];
+                }
+            }
+            out.insert(out.end(), tile.begin(), tile.end());
+        }
+    }
+}
+
+void swizzle_8bit_level(std::vector<uint16_t>& out, const uint8_t* img, int w, int h) {
+    int tx = std::min(8, w);
+    int ty = std::min(8, h);
+    const unsigned* enc = (tx == 8) ? ENC_8X8 : (tx == 4) ? ENC_8X4 : ENC_8X2;
+    for (int y = 0; y < h; y += ty) {
+        for (int x = 0; x < w; x += tx) {
+            std::vector<uint16_t> tile(std::max(1, (tx * ty) / 2), 0);
+            for (int yy = 0; yy < ty; yy++) {
+                for (int xx = 0; xx < tx; xx++) {
+                    int shift = 8 * ((xx & 1) ^ 1);
+                    uint32_t idx = (uint32_t(yy) ^ 1u) * uint32_t(tx) + (uint32_t(xx) ^ 1u) - (uint32_t(tx) & 1u);
+                    size_t widx = enc[idx] / 2;
+                    tile[widx] |= uint16_t(img[(y + yy) * w + (x + xx)] << shift);
+                }
+            }
+            out.insert(out.end(), tile.begin(), tile.end());
+        }
+    }
+}
+
+void upload_via_vrom(RefRenderer& r, uint32_t vrom_word_addr, uint32_t hdr, const std::vector<uint16_t>& payload) {
+    size_t u32_cnt = (payload.size() + 1) / 2;
+    uint32_t total_words = uint32_t(2 + u32_cnt);
+    r.vrom[vrom_word_addr] = total_words * 8u; // (2 + len/2)/4 == total_words
+    r.vrom[vrom_word_addr + 1] = hdr;
+    for (size_t i = 0; i < u32_cnt; i++) {
+        uint16_t lo = payload[i * 2];
+        uint16_t hi = (i * 2 + 1 < payload.size()) ? payload[i * 2 + 1] : 0;
+        r.vrom[vrom_word_addr + 2 + i] = uint32_t(lo) | (uint32_t(hi) << 16);
+    }
+    r.write_tex_port(vrom_word_addr);
+}
+
+// Writes the classic Model 3 coordinate base matrix at matrix slot 0 (cancels
+// InitMatrixStack's Z,X,Y fix-up so model space = right-handed view space).
+void write_base_matrix(RefRenderer& r, uint32_t base_addr, uint32_t slot = 0,
+                       float tx = 0, float ty = 0, float tz = 0) {
+    uint32_t p = base_addr + slot * 12;
+    float vals[12];
+    if (slot == 0) {
+        // M0: row0=(0,0,-1), row1=(1,0,0), row2=(0,-1,0)
+        vals[0] = tx; vals[1] = ty; vals[2] = tz;
+        vals[3] = 0;  vals[4] = 0;  vals[5] = -1;
+        vals[6] = 1;  vals[7] = 0;  vals[8] = 0;
+        vals[9] = 0;  vals[10] = -1; vals[11] = 0;
+    } else {
+        // Identity + translation
+        vals[0] = tx; vals[1] = ty; vals[2] = tz;
+        vals[3] = 1;  vals[4] = 0;  vals[5] = 0;
+        vals[6] = 0;  vals[7] = 1;  vals[8] = 0;
+        vals[9] = 0;  vals[10] = 0; vals[11] = 1;
+    }
+    for (int i = 0; i < 12; i++) r.cull_lo[p + i] = f32_to_bits(vals[i]);
+}
+
+struct VpCfg {
+    int pri = 0;
+    int x = 0, y = 0, w = SCREEN_W, h = SCREEN_H;
+    uint32_t next = 0x01000000u;
+    uint32_t child = 0;
+    uint32_t mat_base = 0x1000;
+    uint32_t lod_base = 0x2000;
+    float sun_x = 0, sun_y = 0, sun_z = -1, sun_int = 1.0f;
+    float amb_int = 0.25f;
+    float fog_r = 0, fog_g = 0, fog_b = 0;
+    float fog_density = 0, fog_start = 0, fog_atten = 0, fog_amb = 1.0f;
+    float scroll_fog = 0, scroll_att = 0;
+    int spot_col = 0, spot_fog_col = 0;
+    float spot_x = 248, spot_y = 192, spot_sx = 2048, spot_sy = 2048;
+    float spot_start = 1e6f, spot_extent = 0;
+    int los_x = 0, los_y = 0;
+    float l = -1.0f, r_ = 1.0f, b = -0.7741935f, t = 0.7741935f;
+};
+
+void write_viewport(RefRenderer& r, uint32_t cull_hi_off, const VpCfg& c) {
+    uint32_t* vp = &r.cull_hi[cull_hi_off];
+    vp[0x00] = (uint32_t(c.pri & 3) << 3);
+    vp[0x01] = c.next;
+    vp[0x02] = c.child;
+    vp[0x03] = f32_to_bits(1.0f); // cota
+    // sun: New3D reads (vn[5], -vn[6], -vn[4])
+    vp[0x04] = f32_to_bits(-c.sun_z);
+    vp[0x05] = f32_to_bits(c.sun_x);
+    vp[0x06] = f32_to_bits(-c.sun_y);
+    vp[0x07] = f32_to_bits(c.sun_int);
+
+    float cv = 1.0f / (c.r_ - c.l);
+    float cw = 1.0f / (c.t - c.b);
+    float jo = -c.l * cv;
+    float io = c.t * cw;
+    vp[0x08] = f32_to_bits(cv);
+    vp[0x09] = f32_to_bits(cw);
+    vp[0x0A] = f32_to_bits(io);
+    vp[0x0B] = f32_to_bits(jo);
+
+    // Wide-open default frustum planes (unit normals pointing outward from z<0)
+    float s = 0.70710678f;
+    vp[0x0C] = f32_to_bits(s);  vp[0x0D] = f32_to_bits(-s); // left
+    vp[0x0E] = f32_to_bits(s);  vp[0x0F] = f32_to_bits(s);  // top
+    vp[0x10] = f32_to_bits(s);  vp[0x11] = f32_to_bits(s);  // right
+    vp[0x12] = f32_to_bits(s);  vp[0x13] = f32_to_bits(-s); // bottom
+
+    vp[0x14] = (uint32_t(c.w * 4) & 0xFFFFu) | ((uint32_t(c.h * 4) & 0xFFFFu) << 16);
+    vp[0x15] = 0; // envIdx = 0
+    vp[0x16] = c.mat_base;
+    vp[0x17] = c.lod_base;
+    vp[0x1A] = (uint32_t(c.x * 16) & 0xFFFFu) | ((uint32_t(c.y * 16) & 0xFFFFu) << 16);
+    vp[0x1C] = (uint32_t(c.los_x * 16) & 0xFFFFu) | ((uint32_t(c.los_y * 16) & 0xFFFFu) << 16);
+
+    int16_t sp_x = int16_t(c.spot_x * 8.0f);
+    int16_t sp_y = int16_t(c.spot_y * 8.0f);
+    vp[0x1D] = uint32_t(uint16_t(sp_y)) | (uint32_t(uint16_t(c.spot_sy)) << 16);
+    vp[0x1E] = uint32_t(uint16_t(sp_x)) | (uint32_t(uint16_t(c.spot_sx)) << 16);
+    vp[0x1F] = f32_to_bits(c.spot_extent);
+    vp[0x20] = uint32_t(int(std::lround(clampf_local(c.scroll_fog) * 255.0f)) & 0xFF) |
+               (uint32_t(c.spot_fog_col & 7) << 8) |
+               (uint32_t(c.spot_col & 7) << 11);
+    vp[0x21] = f32_to_bits(1.0f / c.spot_start);
+    vp[0x22] = (uint32_t(int(std::lround(c.fog_r * 255.0f)) & 0xFF) << 16) |
+               (uint32_t(int(std::lround(c.fog_g * 255.0f)) & 0xFF) << 8) |
+               uint32_t(int(std::lround(c.fog_b * 255.0f)) & 0xFF);
+    vp[0x23] = f32_to_bits(c.fog_density);
+    vp[0x24] = (uint32_t(int(std::lround(c.fog_atten * 255.0f)) & 0xFF) << 16) |
+               (uint32_t(int(std::lround(c.amb_int * 255.0f)) & 0xFF) << 8) |
+               uint32_t(int(std::lround(c.scroll_att * 255.0f)) & 0xFF);
+    int16_t fs = int16_t(std::lround(c.fog_start * 255.0f));
+    vp[0x25] = uint32_t(uint16_t(fs)) | (uint32_t(int(std::lround(c.fog_amb * 255.0f)) & 0xFF) << 16);
+}
+
+void write_cull_node(RefRenderer& r, uint32_t addr, uint32_t child_ptr, uint32_t sibling_ptr = 0x01000000u,
+                     bool use_translate = false, float tx = 0, float ty = 0, float tz = 0,
+                     uint32_t mat_off = 0, uint32_t lod_idx = 0x7F,
+                     float cull_r = 100.0f, float blend_r = 100.0f, uint32_t extra_w0 = 0,
+                     uint32_t color_tbl_addr = 0, bool set_color_tbl = false) {
+    uint32_t w0 = 2u | extra_w0 | (use_translate ? 0x10u : 0u) | (set_color_tbl ? 0x04u : 0u);
+    uint32_t w3 = (mat_off & 0xFFFu) | ((lod_idx & 0x7Fu) << 12) | ((color_tbl_addr & 0x1FFFu) << 19);
+    uint32_t w7 = (child_ptr & 0x07FFFFFFu) | (((color_tbl_addr >> 13) & 0xFu) << 28);
+    uint32_t w8 = (sibling_ptr & 0x01FFFFFFu) | (((color_tbl_addr >> 17) & 0x7Fu) << 25);
+    uint32_t w9 = uint32_t(f32_to_pf16(cull_r)) | (uint32_t(f32_to_pf16(blend_r)) << 16);
+    r.cull_lo[addr + 0] = w0;
+    r.cull_lo[addr + 1] = w3;
+    r.cull_lo[addr + 2] = f32_to_bits(tx);
+    r.cull_lo[addr + 3] = f32_to_bits(ty);
+    r.cull_lo[addr + 4] = f32_to_bits(tz);
+    r.cull_lo[addr + 5] = w7;
+    r.cull_lo[addr + 6] = w8;
+    r.cull_lo[addr + 7] = w9;
+}
+
+struct PolyCfg {
+    bool is_quad = false;
+    bool last = true;
+    bool smooth = false;
+    bool fixed_shade = false;
+    bool double_sided = false;
+    bool rgb_color = true;
+    bool no_los = false;
+    bool textured = false;
+    bool alpha_test = false;
+    bool trans_edge = false;
+    bool tex_alpha = false;
+    bool light_en = false;
+    bool spec_en = false;
+    bool high_pri = false;
+    bool layered = false;
+    bool trans_layer = false;
+    bool inverted = false;
+    bool micro = false;
+    int  micro_id = 0;
+    int  micro_min_lod = 0;
+    int  tex_fmt = 0;
+    int  tex_x = 0, tex_y = 0, tex_w_code = 0, tex_h_code = 0, tex_page = 0;
+    bool mir_u = false, mir_v = false, smooth_u = true, smooth_v = true;
+    uint32_t tex_np_raw = 0x1000; // 1.0 in 12.12
+    int  shininess = 0;
+    int  spec_val = 32;
+    int  fog_mod = 16; // 1.0
+    uint8_t r = 255, g = 255, b = 255;
+    int  color_idx = 0;
+    bool poly_alpha_en = false; // false = opaque (bit 23 = 1)
+    int  alpha_32 = 32;
+    float fnx = 0, fny = 0, fnz = 1;
+    bool uv_scale_1 = true;
+    struct V {
+        float x = 0, y = 0, z = -4;
+        int8_t nx = 0, ny = 0, nz = 127;
+        uint8_t fx_u8 = 0;
+        uint16_t u = 0, v = 0;
+    } v[4];
+};
+
+uint32_t write_poly(RefRenderer& r, uint32_t addr, const PolyCfg& p) {
+    uint32_t w0 = (uint32_t(p.spec_val & 0x3F) << 26) |
+                  (p.spec_en ? 0x80u : 0u) |
+                  (p.is_quad ? 0x40u : 0u);
+    uint32_t w1 = pack_fnorm_safe(p.fnx) |
+                  (p.trans_edge ? 0x80u : 0u) |
+                  (p.uv_scale_1 ? 0x40u : 0u) |
+                  (p.fixed_shade ? 0x20u : 0u) |
+                  (p.double_sided ? 0x10u : 0u) |
+                  (p.smooth ? 0x08u : 0u) |
+                  (p.last ? 0x04u : 0u) |
+                  (p.rgb_color ? 0x02u : 0u) |
+                  (p.no_los ? 0x01u : 0u);
+    uint32_t w2 = pack_fnorm_safe(p.fny) |
+                  (uint32_t(p.micro_id & 7) << 5) |
+                  (p.micro ? 0x10u : 0u) |
+                  (uint32_t(p.micro_min_lod & 3) << 2) |
+                  (p.mir_u ? 0x02u : 0u) |
+                  (p.mir_v ? 0x01u : 0u);
+    uint32_t w3 = pack_fnorm_safe(p.fnz) |
+                  (p.smooth_u ? 0x80u : 0u) |
+                  (p.smooth_v ? 0x40u : 0u) |
+                  (uint32_t(p.tex_w_code & 7) << 3) |
+                  uint32_t(p.tex_h_code & 7);
+    uint32_t tx_tile = uint32_t(p.tex_x / 32);
+    uint32_t ty_tile = uint32_t(p.tex_y / 32);
+    uint32_t w4 = (p.rgb_color ? ((uint32_t(p.r) << 24) | (uint32_t(p.g) << 16) | (uint32_t(p.b) << 8))
+                               : (uint32_t(p.color_idx & 0xFFF) << 8)) |
+                  (uint32_t(p.tex_page & 1) << 6) |
+                  ((tx_tile >> 1) & 0x1Fu);
+    uint32_t w5 = (p.tex_np_raw << 8) | ((tx_tile & 1u) << 7) | (ty_tile & 0x1Fu);
+    uint32_t w6 = (p.alpha_test ? 0x80000000u : 0u) |
+                  (p.inverted ? (2u << 24) : 0u) |
+                  (p.poly_alpha_en ? (uint32_t(p.alpha_32 & 0x3F) << 18) : 0x00800000u) |
+                  (p.trans_layer ? 0x00020000u : 0u) |
+                  (p.light_en ? 0u : 0x00010000u) |
+                  (uint32_t(p.fog_mod & 0x1F) << 11) |
+                  (p.textured ? 0x400u : 0u) |
+                  (uint32_t(p.tex_fmt & 7) << 7) |
+                  (uint32_t(p.shininess & 3) << 5) |
+                  (p.high_pri ? 0x10u : 0u) |
+                  (p.layered ? 0x08u : 0u) |
+                  (p.tex_alpha ? 0x01u : 0u);
+    r.poly_ram[addr + 0] = w0;
+    r.poly_ram[addr + 1] = w1;
+    r.poly_ram[addr + 2] = w2;
+    r.poly_ram[addr + 3] = w3;
+    r.poly_ram[addr + 4] = w4;
+    r.poly_ram[addr + 5] = w5;
+    r.poly_ram[addr + 6] = w6;
+    int nv = p.is_quad ? 4 : 3;
+    uint32_t out = addr + 7;
+    for (int i = 0; i < nv; i++) {
+        uint8_t bx = p.fixed_shade ? p.v[i].fx_u8 : uint8_t(p.v[i].nx);
+        r.poly_ram[out + 0] = pack_vcoord(p.v[i].x) | bx;
+        r.poly_ram[out + 1] = pack_vcoord_n(p.v[i].y, p.v[i].ny);
+        r.poly_ram[out + 2] = pack_vcoord_n(p.v[i].z, p.v[i].nz);
+        r.poly_ram[out + 3] = (uint32_t(p.v[i].u) << 16) | uint32_t(p.v[i].v);
+        out += 4;
+    }
+    return out;
+}
+
+void setup_basic_vp(RefRenderer& r, const VpCfg& vp, uint32_t child) {
+    write_base_matrix(r, vp.mat_base, 0);
+    VpCfg c = vp;
+    c.child = child;
+    write_viewport(r, 0, c);
+}
+
+inline uint8_t pr(uint32_t p) { return uint8_t((p >> 24) & 0xFF); }
+inline uint8_t pg(uint32_t p) { return uint8_t((p >> 16) & 0xFF); }
+inline uint8_t pb(uint32_t p) { return uint8_t((p >> 8)  & 0xFF); }
+
+// --- Scene 1: flat_tri ---
+void build_flat_tri(RefRenderer& r) {
+    PolyCfg p;
+    p.r = 255; p.g = 64; p.b = 32;
+    p.v[0] = { -1.5f, -1.0f, -4.0f, 0,0,127, 0,0,0 };
+    p.v[1] = {  1.5f, -1.0f, -4.0f, 0,0,127, 0,0,0 };
+    p.v[2] = {  0.0f,  1.2f, -4.0f, 0,0,127, 0,0,0 };
+    write_poly(r, 0x100, p);
+    // Backface triangle on the right (fnz = -1 -> dot(v, n) > 0 -> culled)
+    PolyCfg bf = p;
+    bf.fnz = -1.0f; bf.r = 0; bf.g = 255; bf.b = 0;
+    bf.v[0].x = 2.0f; bf.v[1].x = 3.5f; bf.v[2].x = 2.75f;
+    write_poly(r, 0x200, bf);
+    // Double-sided triangle with fnz = -1 on the left (visible!)
+    PolyCfg ds = p;
+    ds.fnz = -1.0f; ds.double_sided = true; ds.r = 32; ds.g = 128; ds.b = 255;
+    ds.v[0].x = -3.4f; ds.v[1].x = -2.0f; ds.v[2].x = -2.7f;
+    write_poly(r, 0x300, ds);
+
+    write_cull_node(r, 0x100, 0x01000100u, 0x120);
+    write_cull_node(r, 0x120, 0x01000200u, 0x140);
+    write_cull_node(r, 0x140, 0x01000300u);
+    VpCfg vp;
+    setup_basic_vp(r, vp, 0x100);
+}
+bool check_flat_tri(const RefRenderer& r, std::string& msg) {
+    uint32_t c = r.get_resolved_pixel(248, 192);
+    uint32_t l = r.get_resolved_pixel(80, 192);
+    uint32_t right = r.get_resolved_pixel(420, 192);
+    if (pr(c) < 250 || pg(c) > 70) { msg = "center flat tri wrong color"; return false; }
+    if (pb(l) < 250 || pr(l) > 40) { msg = "double-sided tri missing"; return false; }
+    if (right != 0) { msg = "backface tri was not culled"; return false; }
+    return true;
+}
+
+// --- Scene 2: gouraud_quad ---
+void build_gouraud_quad(RefRenderer& r) {
+    PolyCfg p;
+    p.is_quad = true; p.smooth = true; p.light_en = true;
+    p.r = 255; p.g = 255; p.b = 255;
+    p.v[0] = { -2.0f, -1.5f, -4.0f,  0,   0,  127, 0,0,0 }; // lit
+    p.v[1] = {  2.0f, -1.5f, -4.0f, 127,  0,    0, 0,0,0 }; // dark
+    p.v[2] = {  2.0f,  1.5f, -4.0f, 127,  0,    0, 0,0,0 }; // dark
+    p.v[3] = { -2.0f,  1.5f, -4.0f,  0,   0,  127, 0,0,0 }; // lit
+    write_poly(r, 0x100, p);
+    write_cull_node(r, 0x100, 0x01000100u);
+    VpCfg vp; vp.sun_x = 0; vp.sun_y = 0; vp.sun_z = 1; vp.sun_int = 0.8f; vp.amb_int = 0.2f;
+    setup_basic_vp(r, vp, 0x100);
+}
+bool check_gouraud_quad(const RefRenderer& r, std::string& msg) {
+    uint32_t l = r.get_resolved_pixel(150, 192);
+    uint32_t ri = r.get_resolved_pixel(340, 192);
+    if (pr(l) <= pr(ri) + 60) { msg = "expected strong smooth lighting gradient"; return false; }
+    return true;
+}
+
+// --- Scene 3: cull_tree ---
+void build_cull_tree(RefRenderer& r) {
+    // Color table at poly_ram[0x500]
+    r.poly_ram[0x500] = 0x0000FF40;
+    PolyCfg p;
+    p.rgb_color = false; p.color_idx = 0;
+    p.v[0] = { -1.0f, -1.0f, 0.0f, 0,0,127, 0,0,0 };
+    p.v[1] = {  1.0f, -1.0f, 0.0f, 0,0,127, 0,0,0 };
+    p.v[2] = {  0.0f,  1.0f, 0.0f, 0,0,127, 0,0,0 };
+    write_poly(r, 0x100, p);
+    // LOD table 0: del_sz[3] = 0.05 (so distant object is culled)
+    r.cull_lo[0x2000 + 6] = f32_to_bits(0.05f);
+    r.cull_lo[0x2000 + 7] = f32_to_bits(1.0f);
+    // Visible translated node (z=-5, lod_idx=0x7F), colour table set to 0x500 (bit 28 allows sibling on colour-table node)
+    write_cull_node(r, 0x100, 0x01000100u, 0x120, true, 0, 0, -5.0f, 0, 0x7F, 10.0f, 10.0f, 0x10000000u, 0x500, true);
+    // Frustum-culled node (far left x=-50, z=-5)
+    write_cull_node(r, 0x120, 0x01000100u, 0x140, true, -50.0f, 0, -5.0f, 0, 0x7F, 1.0f, 1.0f);
+    // LOD-culled node (z=-200, blend_r=1 -> lod_scale=0.005 < 0.05)
+    write_cull_node(r, 0x140, 0x01000100u, 0x01000000u, true, 0, 0, -200.0f, 0, 0, 50.0f, 1.0f);
+    VpCfg vp;
+    setup_basic_vp(r, vp, 0x100);
+}
+bool check_cull_tree(const RefRenderer& r, std::string& msg) {
+    uint32_t c = r.get_resolved_pixel(248, 192);
+    if (pg(c) < 240 || pr(c) > 10) { msg = "color table node did not render green"; return false; }
+    if (r.stats.nodes_culled < 2) { msg = "expected >= 2 culled nodes (frustum + LOD)"; return false; }
+    return true;
+}
+
+// --- Scene 4: tex_formats ---
+void build_tex_formats(RefRenderer& r) {
+    // 16-bit T1RGB5 32x32 checker at (0,0) page 0
+    std::vector<uint16_t> t16(32 * 32);
+    for (int y = 0; y < 32; y++)
+        for (int x = 0; x < 32; x++)
+            t16[y * 32 + x] = (((x >> 3) ^ (y >> 3)) & 1) ? 0x7C00 : 0x001F; // red / blue
+    std::vector<uint16_t> pkt16;
+    swizzle_16bit_level(pkt16, t16.data(), 32, 32);
+    upload_via_vrom(r, 0x1000, encode_tex_hdr(0, 0, 0, 0, 0, 1, true, false, false), pkt16);
+
+    // 8-bit texture uploaded into LSB byte at (64,0) page 0 (tests odd row-swap unpack)
+    std::vector<uint8_t> t8(32 * 32);
+    for (int y = 0; y < 32; y++)
+        for (int x = 0; x < 32; x++)
+            t8[y * 32 + x] = uint8_t((y < 16) ? 0x40 : 0xC0); // top dark, bottom bright
+    std::vector<uint16_t> pkt8;
+    swizzle_8bit_level(pkt8, t8.data(), 32, 32);
+    upload_via_vrom(r, 0x2000, encode_tex_hdr(64, 0, 0, 0, 0, 1, false, false, true), pkt8);
+
+    // Quad 1 (left): fmt 0 (T1RGB5), NP=4.0 -> lod = 0.0 (mip 0)
+    PolyCfg q1;
+    q1.is_quad = true; q1.textured = true; q1.tex_fmt = 0; q1.tex_x = 0; q1.tex_y = 0;
+    q1.tex_np_raw = 0x4000;
+    q1.v[0] = { -2.8f, -1.2f, -4.0f, 0,0,127, 0, 0,  0 };
+    q1.v[1] = { -0.3f, -1.2f, -4.0f, 0,0,127, 0, 32, 0 };
+    q1.v[2] = { -0.3f,  1.2f, -4.0f, 0,0,127, 0, 32, 32 };
+    q1.v[3] = { -2.8f,  1.2f, -4.0f, 0,0,127, 0, 0,  32 };
+    write_poly(r, 0x100, q1);
+
+    // Quad 2 (right): fmt 5 (8-bit LSB grayscale), NP=4.0 -> lod = 0.0 (mip 0)
+    PolyCfg q2;
+    q2.is_quad = true; q2.textured = true; q2.tex_fmt = 5; q2.tex_x = 64; q2.tex_y = 0;
+    q2.tex_np_raw = 0x4000;
+    q2.v[0] = { 0.3f, -1.2f, -4.0f, 0,0,127, 0, 0,  0 };
+    q2.v[1] = { 2.8f, -1.2f, -4.0f, 0,0,127, 0, 32, 0 };
+    q2.v[2] = { 2.8f,  1.2f, -4.0f, 0,0,127, 0, 32, 32 };
+    q2.v[3] = { 0.3f,  1.2f, -4.0f, 0,0,127, 0, 0,  32 };
+    write_poly(r, 0x200, q2);
+
+    write_cull_node(r, 0x100, 0x01000100u, 0x120);
+    write_cull_node(r, 0x120, 0x01000200u);
+    VpCfg vp;
+    setup_basic_vp(r, vp, 0x100);
+}
+bool check_tex_formats(const RefRenderer& r, std::string& msg) {
+    // Check exact 16-bit and 8-bit tex_ram unpack round-trip.
+    if (r.tex_ram[0] != 0x001F || r.tex_ram[8] != 0x7C00) {
+        msg = "16-bit T1RGB5 swizzle unpack mismatch"; return false;
+    }
+    if ((r.tex_ram[64] & 0xFF) != 0x40 || (r.tex_ram[20 * 2048 + 64] & 0xFF) != 0xC0) {
+        msg = "8-bit row-swapped unpack mismatch"; return false;
+    }
+    // v=0 (dark 0x40) maps to bottom of quad (y_top_down=260), v=32 (bright 0xC0) to top (y_top_down=120).
+    uint32_t top8 = r.get_resolved_pixel(350, 120);
+    uint32_t bot8 = r.get_resolved_pixel(350, 260);
+    if (pr(top8) <= pr(bot8) + 40) { msg = "8-bit quad gradient missing"; return false; }
+    return true;
+}
+
+// --- Scene 5: mip_micro ---
+void build_mip_micro(RefRenderer& r) {
+    // 32x32 base level (red), 16x16 mip 1 (green), 8x8 mip 2 (blue)
+    std::vector<uint16_t> l0(32 * 32, 0x7C00), l1(16 * 16, 0x03E0), l2(8 * 8, 0x001F);
+    std::vector<uint16_t> pkt;
+    swizzle_16bit_level(pkt, l0.data(), 32, 32);
+    swizzle_16bit_level(pkt, l1.data(), 16, 16);
+    swizzle_16bit_level(pkt, l2.data(), 8, 8);
+    upload_via_vrom(r, 0x1000, encode_tex_hdr(0, 0, 0, 0, 0, 0, true, false, false), pkt);
+    // Microtexture 0 on page 1 (128x128 white/black checker)
+    std::vector<uint16_t> micro(128 * 128);
+    for (int y = 0; y < 128; y++)
+        for (int x = 0; x < 128; x++)
+            micro[y * 128 + x] = (((x >> 4) ^ (y >> 4)) & 1) ? 0x7FFF : 0x0000;
+    std::vector<uint16_t> mpkt;
+    swizzle_16bit_level(mpkt, micro.data(), 128, 128);
+    upload_via_vrom(r, 0x4000, encode_tex_hdr(0, 0, 1, 2, 2, 1, true, false, false), mpkt);
+
+    // Left quad: high NP -> lod = -log2(0.0625 * 4 * 8) = -1.0 < 0 (triggers microtexture blend onto red!)
+    PolyCfg q1;
+    q1.is_quad = true; q1.textured = true; q1.micro = true; q1.micro_id = 0; q1.micro_min_lod = 0;
+    q1.tex_np_raw = 0x8000;
+    q1.v[0] = { -2.8f, -1.2f, -4.0f, 0,0,127, 0, 0,  0 };
+    q1.v[1] = { -0.2f, -1.2f, -4.0f, 0,0,127, 0, 32, 0 };
+    q1.v[2] = { -0.2f,  1.2f, -4.0f, 0,0,127, 0, 32, 32 };
+    q1.v[3] = { -2.8f,  1.2f, -4.0f, 0,0,127, 0, 0,  32 };
+    write_poly(r, 0x100, q1);
+
+    // Right quad: NP=2.0 -> lod = -log2(0.0625 * 4 * 2) = +1.0 (selects mip 1 green!)
+    PolyCfg q2 = q1;
+    q2.micro = false; q2.tex_np_raw = 0x2000;
+    q2.v[0].x = 0.2f; q2.v[1].x = 2.8f; q2.v[2].x = 2.8f; q2.v[3].x = 0.2f;
+    write_poly(r, 0x200, q2);
+
+    write_cull_node(r, 0x100, 0x01000100u, 0x120);
+    write_cull_node(r, 0x120, 0x01000200u);
+    VpCfg vp;
+    setup_basic_vp(r, vp, 0x100);
+}
+bool check_mip_micro(const RefRenderer& r, std::string& msg) {
+    // Mip 1 (right quad) should be green-dominant.
+    uint32_t mip_px = r.get_resolved_pixel(350, 192);
+    if (pg(mip_px) < 200 || pr(mip_px) > 40) { msg = "mip 1 did not select green level"; return false; }
+    // Left quad (microtex) must contain at least 2 distinct shades from checker blend.
+    uint32_t p0 = r.get_resolved_pixel(120, 180);
+    bool diff = false;
+    for (int x = 120; x < 200; x++) {
+        if (r.get_resolved_pixel(x, 180) != p0) { diff = true; break; }
+    }
+    if (!diff) { msg = "microtexture modulation not visible"; return false; }
+    return true;
+}
+
+// --- Scene 6: lighting_spec ---
+void build_lighting_spec(RefRenderer& r) {
+    // Smooth quad with specular vs unlit quad
+    PolyCfg q1;
+    q1.is_quad = true; q1.light_en = true; q1.smooth = true; q1.spec_en = true;
+    q1.shininess = 1; q1.spec_val = 63; q1.r = 128; q1.g = 64; q1.b = 64;
+    q1.v[0] = { -2.5f, -1.2f, -4.0f,  0,  0, 127, 0,0,0 };
+    q1.v[1] = { -0.2f, -1.2f, -4.0f, 100, 0,  78, 0,0,0 };
+    q1.v[2] = { -0.2f,  1.2f, -4.0f, 100, 0,  78, 0,0,0 };
+    q1.v[3] = { -2.5f,  1.2f, -4.0f,  0,  0, 127, 0,0,0 };
+    write_poly(r, 0x100, q1);
+    PolyCfg q2 = q1;
+    q2.spec_en = false;
+    q2.v[0].x = 0.2f; q2.v[1].x = 2.5f; q2.v[2].x = 2.5f; q2.v[3].x = 0.2f;
+    write_poly(r, 0x200, q2);
+    write_cull_node(r, 0x100, 0x01000100u, 0x120);
+    write_cull_node(r, 0x120, 0x01000200u);
+    VpCfg vp; vp.sun_x = 0; vp.sun_y = 0; vp.sun_z = 1; vp.sun_int = 0.8f; vp.amb_int = 0.2f;
+    setup_basic_vp(r, vp, 0x100);
+}
+bool check_lighting_spec(const RefRenderer& r, std::string& msg) {
+    uint32_t sp = r.get_resolved_pixel(110, 192);
+    uint32_t df = r.get_resolved_pixel(270, 192);
+    if (pr(sp) <= pr(df) + 30) { msg = "specular peak not brighter than diffuse"; return false; }
+    return true;
+}
+
+// --- Scene 7: fog_layers ---
+void build_fog_layers(RefRenderer& r) {
+    PolyCfg near_q;
+    near_q.is_quad = true; near_q.r = 255; near_q.g = 0; near_q.b = 0;
+    near_q.v[0] = { -2.0f, -1.0f, -3.0f, 0,0,127, 0,0,0 };
+    near_q.v[1] = { -0.2f, -1.0f, -3.0f, 0,0,127, 0,0,0 };
+    near_q.v[2] = { -0.2f,  1.0f, -3.0f, 0,0,127, 0,0,0 };
+    near_q.v[3] = { -2.0f,  1.0f, -3.0f, 0,0,127, 0,0,0 };
+    write_poly(r, 0x100, near_q);
+    PolyCfg far_q = near_q;
+    far_q.v[0] = { 0.4f, -2.0f, -10.0f, 0,0,127, 0,0,0 };
+    far_q.v[1] = { 4.4f, -2.0f, -10.0f, 0,0,127, 0,0,0 };
+    far_q.v[2] = { 4.4f,  2.0f, -10.0f, 0,0,127, 0,0,0 };
+    far_q.v[3] = { 0.4f,  2.0f, -10.0f, 0,0,127, 0,0,0 };
+    write_poly(r, 0x200, far_q);
+    write_cull_node(r, 0x100, 0x01000100u, 0x120);
+    write_cull_node(r, 0x120, 0x01000200u);
+    VpCfg vp;
+    vp.fog_r = 0.0f; vp.fog_g = 0.5f; vp.fog_b = 1.0f;
+    vp.fog_density = 0.1f; vp.fog_start = 0.0f; vp.scroll_fog = 1.0f;
+    setup_basic_vp(r, vp, 0x100);
+}
+bool check_fog_layers(const RefRenderer& r, std::string& msg) {
+    uint32_t bg = r.get_resolved_pixel(20, 20);
+    uint32_t nr = r.get_resolved_pixel(170, 192);
+    uint32_t fr = r.get_resolved_pixel(350, 192);
+    if (pb(bg) < 200) { msg = "scroll fog background missing"; return false; }
+    if (pb(fr) <= pb(nr) + 80) { msg = "far quad not fogged more than near quad"; return false; }
+    return true;
+}
+
+// --- Scene 8: trans_check ---
+void build_trans_check(RefRenderer& r) {
+    // Opaque blue background quad
+    PolyCfg bg;
+    bg.is_quad = true; bg.r = 0; bg.g = 0; bg.b = 255;
+    bg.v[0] = { -3.0f, -2.0f, -6.0f, 0,0,127, 0,0,0 };
+    bg.v[1] = {  3.0f, -2.0f, -6.0f, 0,0,127, 0,0,0 };
+    bg.v[2] = {  3.0f,  2.0f, -6.0f, 0,0,127, 0,0,0 };
+    bg.v[3] = { -3.0f,  2.0f, -6.0f, 0,0,127, 0,0,0 };
+    write_poly(r, 0x100, bg);
+    // Translucent red quad (alpha = 16/32 = 0.5) on layer 0
+    PolyCfg tr;
+    tr.is_quad = true; tr.poly_alpha_en = true; tr.alpha_32 = 16; tr.trans_layer = false;
+    tr.r = 255; tr.g = 0; tr.b = 0;
+    tr.v[0] = { -1.5f, -1.2f, -4.0f, 0,0,127, 0,0,0 };
+    tr.v[1] = {  1.5f, -1.2f, -4.0f, 0,0,127, 0,0,0 };
+    tr.v[2] = {  1.5f,  1.2f, -4.0f, 0,0,127, 0,0,0 };
+    tr.v[3] = { -1.5f,  1.2f, -4.0f, 0,0,127, 0,0,0 };
+    write_poly(r, 0x200, tr);
+    write_cull_node(r, 0x100, 0x01000100u, 0x120);
+    write_cull_node(r, 0x120, 0x01000200u);
+    VpCfg vp;
+    setup_basic_vp(r, vp, 0x100);
+}
+bool check_trans_check(const RefRenderer& r, std::string& msg) {
+    uint32_t c0 = r.get_resolved_pixel(248, 192);
+    uint32_t c1 = r.get_resolved_pixel(249, 192);
+    // Resolved pixel over 50% red + opaque blue must blend smoothly to purple.
+    if (pr(c0) < 100 || pb(c0) < 100 || pr(c1) < 100 || pb(c1) < 100) {
+        msg = "checkerboard translucency did not resolve to blend"; return false;
+    }
+    return true;
+}
+
+// --- Scene 9: priority_los ---
+void build_priority_los(RefRenderer& r) {
+    // Priority 0: solid quad at z=-5 covering center, LOS at (248, 192) -> hits geometry (bit 0 = 0)
+    PolyCfg p0;
+    p0.is_quad = true; p0.r = 0; p0.g = 200; p0.b = 0;
+    p0.v[0] = { -1.5f, -1.5f, -5.0f, 0,0,127, 0,0,0 };
+    p0.v[1] = {  1.5f, -1.5f, -5.0f, 0,0,127, 0,0,0 };
+    p0.v[2] = {  1.5f,  1.5f, -5.0f, 0,0,127, 0,0,0 };
+    p0.v[3] = { -1.5f,  1.5f, -5.0f, 0,0,127, 0,0,0 };
+    write_poly(r, 0x100, p0);
+    // Priority 1: high-priority overlay red quad in corner, LOS aimed at empty sky (10, 10) -> bit 0 = 1
+    PolyCfg p1;
+    p1.is_quad = true; p1.high_pri = true; p1.r = 255; p1.g = 255; p1.b = 0;
+    p1.v[0] = { -0.5f, -0.5f, -20.0f, 0,0,127, 0,0,0 };
+    p1.v[1] = {  0.5f, -0.5f, -20.0f, 0,0,127, 0,0,0 };
+    p1.v[2] = {  0.5f,  0.5f, -20.0f, 0,0,127, 0,0,0 };
+    p1.v[3] = { -0.5f,  0.5f, -20.0f, 0,0,127, 0,0,0 };
+    write_poly(r, 0x200, p1);
+    write_cull_node(r, 0x100, 0x01000100u);
+    write_cull_node(r, 0x120, 0x01000200u);
+
+    write_base_matrix(r, 0x1000, 0);
+    VpCfg vp0; vp0.pri = 0; vp0.los_x = 248; vp0.los_y = 192; vp0.child = 0x100; vp0.next = 0x800040u;
+    VpCfg vp1; vp1.pri = 1; vp1.los_x = 10;  vp1.los_y = 10;  vp1.child = 0x120; vp1.next = 0x01000000u;
+    write_viewport(r, 0x00, vp0);
+    write_viewport(r, 0x40, vp1);
+}
+bool check_priority_los(const RefRenderer& r, std::string& msg) {
+    uint32_t los0 = f32_to_bits(r.los_val[0]);
+    uint32_t los1 = f32_to_bits(r.los_val[1]);
+    if ((los0 & 1u) != 0) { msg = "LOS0 expected geometry hit (bit0=0)"; return false; }
+    float inv_z = r.los_val[0];
+    if (std::fabs(inv_z - 0.2f) > 0.01f) { msg = "LOS0 expected depth ~1/5.0 = 0.2"; return false; }
+    if ((los1 & 1u) != 1) { msg = "LOS1 expected sky miss (bit0=1)"; return false; }
+    uint32_t c = r.get_resolved_pixel(248, 192);
+    if (pr(c) < 240 || pg(c) < 240 || pb(c) > 10) { msg = "high-priority overlay did not draw over pri 0"; return false; }
+    return true;
+}
+
+// --- Scene 10: perf_bench (1,000 textured lit triangles) ---
+void build_perf_bench(RefRenderer& r) {
+    std::vector<uint16_t> t16(32 * 32);
+    for (int y = 0; y < 32; y++)
+        for (int x = 0; x < 32; x++)
+            t16[y * 32 + x] = uint16_t(((x & 31) << 10) | ((y & 31) << 5) | (((x ^ y) & 31)));
+    std::vector<uint16_t> pkt;
+    swizzle_16bit_level(pkt, t16.data(), 32, 32);
+    upload_via_vrom(r, 0x1000, encode_tex_hdr(0, 0, 0, 0, 0, 1, true, false, false), pkt);
+
+    uint32_t paddr = 0x100;
+    for (int i = 0; i < 1000; i++) {
+        int gx = i % 25;
+        int gy = (i / 25) % 20;
+        int gz = i / 500;
+        float x0 = -3.6f + gx * 0.28f;
+        float y0 = -2.6f + gy * 0.25f;
+        float z0 = -4.5f - gz * 0.8f;
+        PolyCfg p;
+        p.textured = true; p.light_en = true; p.last = (i == 999);
+        p.v[0] = { x0,         y0,         z0, 0,0,127, 0, 0,  0 };
+        p.v[1] = { x0 + 0.35f, y0,         z0, 0,0,127, 0, 32, 0 };
+        p.v[2] = { x0 + 0.17f, y0 + 0.32f, z0, 0,0,127, 0, 16, 32 };
+        paddr = write_poly(r, paddr, p);
+    }
+    write_cull_node(r, 0x100, 0x01000100u);
+    VpCfg vp; vp.sun_x = 0.3f; vp.sun_y = 0.4f; vp.sun_z = 0.86f; vp.sun_int = 0.8f; vp.amb_int = 0.2f;
+    setup_basic_vp(r, vp, 0x100);
+}
+bool check_perf_bench(const RefRenderer& r, std::string& msg) {
+    if (r.stats.tris_submitted != 1000) { msg = "expected 1000 submitted tris"; return false; }
+    if (r.stats.pixels_shaded < 50000) { msg = "expected substantial pixel coverage"; return false; }
+    return true;
+}
+
+} // namespace
+
+std::vector<SceneDesc> get_all_scenes() {
+    return {
+        { "flat_tri",      false, false, build_flat_tri,      check_flat_tri },
+        { "gouraud_quad",  false, false, build_gouraud_quad,  check_gouraud_quad },
+        { "cull_tree",     false, false, build_cull_tree,     check_cull_tree },
+        { "tex_formats",   false, false, build_tex_formats,   check_tex_formats },
+        { "mip_micro",     false, false, build_mip_micro,     check_mip_micro },
+        { "lighting_spec", false, false, build_lighting_spec, check_lighting_spec },
+        { "fog_layers",    false, false, build_fog_layers,    check_fog_layers },
+        { "trans_check",   false, false, build_trans_check,   check_trans_check },
+        { "priority_los",  false, false, build_priority_los,  check_priority_los },
+        { "perf_bench",    false, false, build_perf_bench,    check_perf_bench },
+    };
+}
+
+} // namespace r3d_ref

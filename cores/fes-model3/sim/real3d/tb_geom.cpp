@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Verilator testbench for r3d_geom: runs all 10 synthetic Step 1.0 scenes with
+// random memory waits and checks triangle counts, culling counts, and cycle budget.
+#include "Vr3d_geom.h"
+#include "verilated.h"
+#include "scenes.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+static uint32_t get_bits(const uint32_t* w, int lsb, int width) {
+    int wi = lsb / 32, bi = lsb % 32;
+    uint64_t v = w[wi] >> bi;
+    if (bi + width > 32) v |= uint64_t(w[wi + 1]) << (32 - bi);
+    return uint32_t(v & ((width == 32) ? 0xFFFFFFFFull : ((1ull << width) - 1ull)));
+}
+static float get_f32(const uint32_t* w, int lsb) {
+    uint32_t u = get_bits(w, lsb, 32);
+    float f; std::memcpy(&f, &u, 4); return f;
+}
+struct UnpackedTri {
+    struct V { float sx, sy, inv_w, u, v, shade, view_z, face_dot, lod_base; } v[3];
+    uint8_t r, g, b, orig_a;
+    float col_a;
+    bool high_pri, layered, textured;
+    uint32_t tex_fmt;
+};
+static UnpackedTri unpack_tri(const uint32_t* w) {
+    // Packed LSB-first from end of r3d_tri_t
+    UnpackedTri t{};
+    // proj_3_2 [31:0], flat_spec_rz [63:32], orig_col_a [71:64], col_a [103:72], b[111:104], g[119:112], r[127:120]
+    t.orig_a = uint8_t(get_bits(w, 64, 8));
+    t.col_a  = get_f32(w, 72);
+    t.b      = uint8_t(get_bits(w, 104, 8));
+    t.g      = uint8_t(get_bits(w, 112, 8));
+    t.r      = uint8_t(get_bits(w, 120, 8));
+    // fog_mod[132:128], spec_val[138:133], shininess[140:139], wrap_v[142:141], wrap_u[144:143],
+    // tex_page[145], tex_h[148:146], tex_w[151:149], tex_y[161:152], tex_x[172:162], tex_fmt[176:173],
+    // micro_min[178:177], micro_id[181:179], micro[182], inv[183], spec[184], no_los[185], trans_map[186],
+    // trans_layer[187], layered[188], high_pri[189], smooth[190], fixed[191], light[192], poly_a[193], tex_a[194],
+    // trans_edge[195], alpha_test[196], textured[197]
+    t.tex_fmt  = get_bits(w, 173, 4);
+    t.layered  = get_bits(w, 188, 1) != 0;
+    t.high_pri = get_bits(w, 189, 1) != 0;
+    t.textured = get_bits(w, 197, 1) != 0;
+    // v2 at 198, v1 at 486, v0 at 774
+    for (int i = 0; i < 3; i++) {
+        int base = 198 + (2 - i) * 288;
+        t.v[i].lod_base = get_f32(w, base + 0);
+        t.v[i].face_dot = get_f32(w, base + 32);
+        t.v[i].view_z   = get_f32(w, base + 64);
+        t.v[i].shade    = get_f32(w, base + 96);
+        t.v[i].v        = get_f32(w, base + 128);
+        t.v[i].u        = get_f32(w, base + 160);
+        t.v[i].inv_w    = get_f32(w, base + 192);
+        t.v[i].sy       = get_f32(w, base + 224);
+        t.v[i].sx       = get_f32(w, base + 256);
+    }
+    return t;
+}
+
+static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
+                              int pri, bool overlay, bool layered,
+                              std::vector<UnpackedTri>& out_tris,
+                              uint32_t& nodes_vis, uint32_t& nodes_cull,
+                              bool& found_ov, bool& found_lay, std::mt19937& rng) {
+    top->pass_pri = pri;
+    top->pass_overlay = overlay ? 1 : 0;
+    top->pass_layered = layered ? 1 : 0;
+    top->sun_clamp = 0;
+    top->tri_ready = 1;
+    top->mem_ack = 0;
+    top->start = 1;
+    top->clk = 0; top->eval();
+    top->clk = 1; top->eval();
+    top->start = 0;
+
+    int wait = 0;
+    uint64_t cycles = 0;
+    while (cycles < 2000000) {
+        top->mem_ack = 0;
+        if (top->mem_req) {
+            if (wait == 0) {
+                top->mem_ack = 1;
+                uint32_t a = top->mem_addr;
+                uint32_t reg = top->mem_region;
+                uint32_t w = 0;
+                if (reg == 0 && a < ref.cull_lo.size()) w = ref.cull_lo[a];
+                else if (reg == 1 && a < ref.cull_hi.size()) w = ref.cull_hi[a];
+                else if (reg == 2 && a < ref.poly_ram.size()) w = ref.poly_ram[a];
+                else if (reg == 3 && a < ref.vrom.size()) w = ref.vrom[a];
+                top->mem_rdata = w;
+                wait = int(rng() % 2);
+            } else {
+                wait--;
+            }
+        }
+        if (top->tri_valid && top->tri_ready) {
+            UnpackedTri t = unpack_tri(reinterpret_cast<const uint32_t*>(top->tri_out.data()));
+            out_tris.push_back(t);
+            if (std::getenv("TRACE_GEOM")) {
+                std::printf("    [tri pri=%d ov=%d lay=%d] v0=(%.2f,%.2f,iw=%.3f,u=%.2f,v=%.2f,sh=%.2f) rgb=(%u,%u,%u)\n",
+                            pri, int(overlay), int(layered),
+                            t.v[0].sx, t.v[0].sy, t.v[0].inv_w, t.v[0].u, t.v[0].v, t.v[0].shade,
+                            t.r, t.g, t.b);
+            }
+        }
+        top->clk = 0; top->eval();
+        top->clk = 1; top->eval();
+        cycles++;
+        if (top->done) {
+            nodes_vis = top->dbg_nodes_visited;
+            nodes_cull = top->dbg_nodes_culled;
+            found_ov = top->found_overlay;
+            found_lay = top->found_layered;
+            return cycles;
+        }
+    }
+    std::fprintf(stderr, "TIMEOUT in r3d_geom pass pri=%d ov=%d lay=%d\n", pri, overlay, layered);
+    std::exit(2);
+}
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    auto* top = new Vr3d_geom;
+    top->rst = 1; top->start = 0; top->mem_ack = 0; top->tri_ready = 1;
+    for (int i = 0; i < 3; i++) { top->clk = 0; top->eval(); top->clk = 1; top->eval(); }
+    top->rst = 0;
+
+    r3d_ref::RefRenderer ref;
+    ref.capture_clipped_tris = true;
+    auto scenes = r3d_ref::get_all_scenes();
+    std::mt19937 rng(0xFEEDFACEu);
+    int fails = 0;
+
+    std::printf("r3d_geom verification across %zu synthetic Step 1.0 scenes\n", scenes.size());
+    for (const auto& sc : scenes) {
+        ref.reset_memory();
+        sc.build(ref);
+        ref.render_frame(sc.sun_clamp, sc.block_culling);
+
+        uint64_t total_cyc = 0;
+        std::vector<UnpackedTri> got_tris;
+        uint32_t total_nv = 0, total_nc = 0;
+        for (int pri = 0; pri <= 3; pri++) {
+            uint32_t nv = 0, nc = 0;
+            bool fov = false, flay = false;
+            total_cyc += run_geom_pass(top, ref, pri, false, false, got_tris, nv, nc, fov, flay, rng);
+            total_nv += nv; total_nc += nc;
+            if (flay) {
+                total_cyc += run_geom_pass(top, ref, pri, false, true, got_tris, nv, nc, fov, flay, rng);
+            }
+            if (fov) {
+                total_cyc += run_geom_pass(top, ref, pri, true, false, got_tris, nv, nc, fov, flay, rng);
+                if (flay) {
+                    total_cyc += run_geom_pass(top, ref, pri, true, true, got_tris, nv, nc, fov, flay, rng);
+                }
+            }
+        }
+        bool ok = true;
+        std::string reason;
+        if (got_tris.size() != ref.captured_tris.size()) {
+            ok = false;
+            reason = "tri count mismatch";
+        } else {
+            double max_pos = 0.0, max_attr = 0.0;
+            for (size_t i = 0; i < got_tris.size(); i++) {
+                const auto& g = got_tris[i];
+                const auto& e = ref.captured_tris[i];
+                if (g.r != e.r || g.g != e.g || g.b != e.b ||
+                    g.high_pri != e.high_pri || g.layered != e.layered || g.textured != e.textured) {
+                    ok = false;
+                    reason = "tri[" + std::to_string(i) + "] attr/rgb mismatch";
+                    break;
+                }
+                for (int k = 0; k < 3; k++) {
+                    double dx = std::fabs(double(g.v[k].sx) - double(e.v[k].sx));
+                    double dy = std::fabs(double(g.v[k].sy) - double(e.v[k].sy));
+                    double diw = std::fabs(double(g.v[k].inv_w) - double(e.v[k].inv_w));
+                    double du = std::fabs(double(g.v[k].u) - double(e.v[k].u));
+                    double dv = std::fabs(double(g.v[k].v) - double(e.v[k].v));
+                    double ds = std::fabs(double(g.v[k].shade) - double(e.v[k].shade));
+                    if (dx > max_pos) max_pos = dx;
+                    if (dy > max_pos) max_pos = dy;
+                    double ma = std::max({diw, du, dv, ds});
+                    if (ma > max_attr) max_attr = ma;
+                    if (dx > 1e-2 || dy > 1e-2 || ma > 1e-3) {
+                        ok = false;
+                        char buf[256];
+                        std::snprintf(buf, sizeof(buf),
+                                      "tri[%zu] v%d diff sx=%.4f/%.4f sy=%.4f/%.4f iw=%.5f/%.5f u=%.5f/%.5f v=%.5f/%.5f sh=%.5f/%.5f",
+                                      i, k, g.v[k].sx, e.v[k].sx, g.v[k].sy, e.v[k].sy,
+                                      g.v[k].inv_w, e.v[k].inv_w, g.v[k].u, e.v[k].u,
+                                      g.v[k].v, e.v[k].v, g.v[k].shade, e.v[k].shade);
+                        reason = buf;
+                        break;
+                    }
+                }
+                if (!ok) break;
+            }
+            if (ok && (total_nv != ref.stats.nodes_visited || total_nc != ref.stats.nodes_culled)) {
+                ok = false;
+                reason = "node visited/culled count mismatch";
+            }
+            if (ok && sc.name == "perf_bench" && total_cyc >= 650000) {
+                ok = false;
+                reason = "perf_bench exceeded 650k cycles";
+            }
+            if (ok) {
+                std::printf("  %-14s PASS  tris=%zu  nod=%u/%u  max_pos=%.2e  max_attr=%.2e  cyc=%llu\n",
+                            sc.name.c_str(), got_tris.size(), total_nv, total_nc, max_pos, max_attr,
+                            (unsigned long long)total_cyc);
+            }
+        }
+        if (!ok) {
+            fails++;
+            std::printf("  %-14s FAIL  tris=%zu (ref=%zu)  nod=%u/%u (ref=%llu/%llu)  cyc=%llu  [%s]\n",
+                        sc.name.c_str(), got_tris.size(), ref.captured_tris.size(),
+                        total_nv, total_nc,
+                        (unsigned long long)ref.stats.nodes_visited,
+                        (unsigned long long)ref.stats.nodes_culled,
+                        (unsigned long long)total_cyc, reason.c_str());
+        }
+    }
+
+    delete top;
+    if (fails) {
+        std::printf("FAIL: %d scenes failed\n", fails);
+        return 1;
+    }
+    std::printf("PASS: r3d_geom (all %zu/%zu scenes passed)\n", scenes.size(), scenes.size());
+    return 0;
+}

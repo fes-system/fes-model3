@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Simulations for the FES Model 3 Real3D Step 1.0 renderer.
+
+VERILATOR ?= verilator
+CXX       ?= g++
+RTL       := ../../rtl/real3d
+BUILD     ?= build
+JOBS      ?= $(shell nproc)
+
+CXXFLAGS := -O2 -std=c++17 -Wall -Wextra -Werror
+VFLAGS   := -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -I$(RTL)
+SRCS     := $(addprefix $(RTL)/, r3d_pkg.sv r3d_sdpram.sv r3d_fp32.sv r3d_tex_upload.sv r3d_geom.sv r3d_tex_cache.sv r3d_tex_sample.sv r3d_raster.sv r3d_top.sv)
+
+REF_BIN  := $(BUILD)/r3d_ref
+FP32_SIM := $(BUILD)/fp32/Vr3d_fp32
+TXUP_SIM := $(BUILD)/tex_upload/Vr3d_tex_upload
+GEOM_SIM := $(BUILD)/geom/Vr3d_geom
+TXSP_SIM := $(BUILD)/tex_sample/Vtex_sample_tb_top
+TOP_SIM  := $(BUILD)/top/Vr3d_top
+
+.PHONY: test ref lint test-fp32 test-tex-upload test-geom test-tex-sample test-top clean
+
+test: ref lint test-fp32 test-tex-upload test-geom test-tex-sample test-top
+
+$(REF_BIN): r3d_ref.hpp r3d_ref.cpp scenes.hpp scenes.cpp ref_main.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -o $@ r3d_ref.cpp scenes.cpp ref_main.cpp -lm
+
+ref: $(REF_BIN)
+	./$(REF_BIN)
+
+lint:
+	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_fp32 $(SRCS)
+	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_tex_upload $(SRCS)
+	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_geom $(SRCS)
+	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_tex_cache $(SRCS)
+	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_tex_sample $(SRCS)
+	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_raster $(SRCS)
+	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_top $(SRCS)
+
+$(FP32_SIM): $(SRCS) $(RTL)/r3d_fp32_luts.svh tb_fp32.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --x-assign fast --x-initial fast \
+		--no-timing $(VFLAGS) --top-module r3d_fp32 -CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/fp32 $(SRCS) $(abspath tb_fp32.cpp) > $(BUILD)/fp32.log || { tail -40 $(BUILD)/fp32.log; exit 1; }
+
+test-fp32: $(FP32_SIM)
+	./$(FP32_SIM)
+
+$(TXUP_SIM): $(RTL)/r3d_tex_upload.sv tb_tex_upload.cpp r3d_ref.hpp r3d_ref.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --x-assign fast --x-initial fast \
+		--no-timing $(VFLAGS) --top-module r3d_tex_upload -CFLAGS "-O2 -std=c++17 -I$(CURDIR)" \
+		--Mdir $(BUILD)/tex_upload $(RTL)/r3d_tex_upload.sv $(abspath tb_tex_upload.cpp) $(abspath r3d_ref.cpp) > $(BUILD)/txup.log || { tail -40 $(BUILD)/txup.log; exit 1; }
+
+test-tex-upload: $(TXUP_SIM)
+	./$(TXUP_SIM)
+
+$(GEOM_SIM): $(SRCS) $(RTL)/r3d_fp32_luts.svh tb_geom.cpp r3d_ref.hpp r3d_ref.cpp scenes.hpp scenes.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --x-assign fast --x-initial fast \
+		--no-timing $(VFLAGS) --top-module r3d_geom -CFLAGS "-O2 -std=c++17 -I$(CURDIR)" \
+		--Mdir $(BUILD)/geom $(SRCS) $(abspath tb_geom.cpp) $(abspath r3d_ref.cpp) $(abspath scenes.cpp) > $(BUILD)/geom.log || { tail -40 $(BUILD)/geom.log; exit 1; }
+
+test-geom: $(GEOM_SIM)
+	./$(GEOM_SIM)
+
+$(TXSP_SIM): $(RTL)/r3d_sdpram.sv $(RTL)/r3d_tex_cache.sv $(RTL)/r3d_tex_sample.sv $(RTL)/r3d_fp32_luts.svh tex_sample_tb_top.sv tb_tex_sample.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --x-assign fast --x-initial fast \
+		--no-timing $(VFLAGS) --top-module tex_sample_tb_top -CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/tex_sample $(RTL)/r3d_sdpram.sv $(RTL)/r3d_tex_cache.sv $(RTL)/r3d_tex_sample.sv tex_sample_tb_top.sv $(abspath tb_tex_sample.cpp) > $(BUILD)/txsp.log || { tail -40 $(BUILD)/txsp.log; exit 1; }
+
+test-tex-sample: $(TXSP_SIM)
+	./$(TXSP_SIM)
+
+$(TOP_SIM): $(SRCS) $(RTL)/r3d_fp32_luts.svh tb_r3d_top.cpp r3d_ref.hpp r3d_ref.cpp scenes.hpp scenes.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --x-assign fast --x-initial fast \
+		--no-timing $(VFLAGS) --top-module r3d_top -CFLAGS "-O2 -std=c++17 -I$(CURDIR)" \
+		--Mdir $(BUILD)/top $(SRCS) $(abspath tb_r3d_top.cpp) $(abspath r3d_ref.cpp) $(abspath scenes.cpp) > $(BUILD)/top.log || { tail -40 $(BUILD)/top.log; exit 1; }
+
+test-top: $(TOP_SIM)
+	./$(TOP_SIM)
+
+clean:
+	rm -rf $(BUILD)
