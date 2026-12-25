@@ -53,7 +53,7 @@ ALL_SRCS := $(PPC_SRCS) $(R3D_SRCS) $(PERIPH_SRCS) $(SYS_SRCS) $(DE25_SRCS)
 INC_FLAGS := -I$(PPC_DIR) -I$(R3D_DIR) -I$(PERIPH_DIR) -I$(SYS_DIR) -I$(DE25_DIR)
 LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM $(INC_FLAGS)
 
-.PHONY: all lint test test-de25 clean
+.PHONY: all lint test test-fvc1 test-de25 clean
 
 all: test
 
@@ -61,6 +61,15 @@ lint:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) --lint-only $(LINT_FLAGS) --top-module m3_de25_system $(ALL_SRCS)
 	@echo "PASS: lint (m3_de25_system, 0 warnings)"
+
+test-fvc1:
+	@mkdir -p $(BUILD)/fvc1
+	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
+		$(LINT_FLAGS) --top-module m3_fvc1_capture \
+		-CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/fvc1 $(DE25_DIR)/m3_fvc1_capture.sv $(CURDIR)/tb_m3_fvc1.cpp > $(BUILD)/fvc1.log \
+		|| { tail -40 $(BUILD)/fvc1.log; exit 1; }
+	./$(BUILD)/fvc1/Vm3_fvc1_capture
 
 test-de25:
 	@mkdir -p $(BUILD)/de25
@@ -73,7 +82,7 @@ test-de25:
 		|| { tail -40 $(BUILD)/de25.log; exit 1; }
 	./$(BUILD)/de25/Vm3_de25_system
 
-test: lint test-de25
+test: lint test-fvc1 test-de25
 
 clean:
 	rm -rf $(BUILD)

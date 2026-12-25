@@ -123,9 +123,11 @@ module m3_fvc1_capture #(
                        ((state == ST_LINE_PREP || state == ST_LINE_READ || state == ST_LINE_BURST) &&
                         (active_buf == vid_y[0]));
     wire eof_busy = eof_pending || (state == ST_WRITE_ONE && (write_kind == 2'd1 || write_kind == 2'd2));
+    wire drop_sof = beat_we && frame_start && eof_busy;
+    wire drop_eof = (state == ST_IDLE) && eof_pending && !line_q_valid[q_rd] && !eof_valid;
 
     // Pure synchronous dual-port M20K RAM (write and read disjoint by bank_in_use)
-    wire       line_wr_en   = !rst && !eof_busy && beat_we && (frame_start ? !bank_in_use : (!bank_in_use && frame_valid));
+    wire       line_wr_en   = !rst && !eof_busy && beat_we && (frame_start ? !bank_in_use : (frame_open && !bank_in_use && frame_valid));
     wire [7:0] line_wr_addr = {vid_y[0], beat_idx};
     wire [6:0] line_rd_beat = (state == ST_LINE_PREP) ? cur_beat :
                               (state == ST_LINE_READ) ? (cur_beat + 7'd1) :
@@ -189,26 +191,32 @@ module m3_fvc1_capture #(
                 beacon_latched <= beacon_word;
             end
 
+            if (drop_sof || drop_eof) begin
+                cap_dropped <= cap_dropped + {31'd0, drop_sof} + {31'd0, drop_eof};
+            end
+
             // SOF / bank-hazard tracking
             if (beat_we) begin
                 if (frame_start) begin
-                    frame_open <= 1'b1;
-                    if (!bank_in_use && !eof_pending) begin
-                        frame_valid <= 1'b1;
-                        sof_pending <= 1'b1;
-                        frame_stamp <= clocks;
-                    end else begin
-                        frame_valid <= 1'b0;
-                        sof_pending <= 1'b0;
+                    if (!eof_busy) begin
+                        frame_open <= 1'b1;
+                        if (!bank_in_use) begin
+                            frame_valid <= 1'b1;
+                            sof_pending <= 1'b1;
+                            frame_stamp <= clocks;
+                        end else begin
+                            frame_valid <= 1'b0;
+                            sof_pending <= 1'b0;
+                        end
                     end
-                end else if (bank_in_use) begin
+                end else if (bank_in_use && frame_open) begin
                     frame_valid <= 1'b0;
                     sof_pending <= 1'b0;
                 end
             end
 
-            if (last_line_beat) begin
-                if (!bank_in_use && !eof_pending && frame_valid && !line_q_valid[q_wr]) begin
+            if (last_line_beat && frame_open) begin
+                if (!bank_in_use && !eof_busy && frame_valid && !line_q_valid[q_wr]) begin
                     line_q_valid[q_wr] <= 1'b1;
                     line_q_y[q_wr]     <= {1'b0, vid_y};
                     line_q_buf[q_wr]   <= vid_y[0];
@@ -222,7 +230,7 @@ module m3_fvc1_capture #(
             if (vid_frame_done && frame_open) begin
                 frame_open  <= 1'b0;
                 eof_pending <= 1'b1;
-                eof_valid   <= frame_valid && (!last_line_beat || (!bank_in_use && !line_q_valid[q_wr]));
+                eof_valid   <= frame_valid && (!last_line_beat || (!bank_in_use && !eof_busy && !line_q_valid[q_wr]));
             end
 
             unique case (state)
@@ -274,10 +282,8 @@ module m3_fvc1_capture #(
                             cap_avm_address    <= active_base + 28'h0001_FFFD;
                             cap_avm_byteenable <= 16'hFFFF;
                             cap_avm_writedata  <= 128'd0;
-                            cap_dropped        <= cap_dropped + 32'd1;
                             state              <= ST_WRITE_ONE;
                         end else begin
-                            cap_dropped <= cap_dropped + 32'd1;
                             seq         <= (seq == 32'hFFFF_FFFF) ? 32'd1 : (seq + 32'd1);
                         end
                     end else if (sof_pending) begin
