@@ -263,7 +263,9 @@ module r3d_tex_sample (
         ST_REQ_TAP  = 3'd2,
         ST_WAIT_TAP = 3'd3,
         ST_BILIN    = 3'd4,
-        ST_FINISH   = 3'd5
+        ST_FINISH   = 3'd5,
+        ST_PREP     = 3'd6,
+        ST_SETUP_V  = 3'd7
     } state_t;
 
     state_t state;
@@ -280,7 +282,9 @@ module r3d_tex_sample (
     logic [2:0]  r_mid;
     logic [1:0]  r_mml;
     logic signed [31:0] r_uq, r_vq;
-    logic signed [15:0] r_lod_q8;
+    logic signed [15:0] r_lod_q8, r_liw_q8;
+    logic [31:0]        r_v_f32, r_lb_f32;
+    logic               r_lod_bad;
 
     // Pass state (pass 0 = base mip level, pass 1 = mip+1 or microtexture)
     logic        pass;
@@ -305,15 +309,19 @@ module r3d_tex_sample (
     wire [31:0] dec_t0      = decode_texel(r_fmt, tc_resp_texel);
     wire [31:0] dec_t1      = decode_texel(r_fmt, tc_resp_texel1);
 
-    // Single shared U/V calc_tex_loc pair across all 3 ST_SETUP branches (was 6x)
+    // Single shared f32_to_q16 and f32_log2_q8 across ST_IDLE (U, inv_w) & ST_PREP (V, lod_base)
+    wire signed [31:0] q16_res  = f32_to_q16((state == ST_PREP) ? r_v_f32 : u_f32);
+    wire signed [15:0] log2_res = f32_log2_q8((state == ST_PREP) ? r_lb_f32 : inv_w_f32);
+
+    // Single shared calc_tex_loc across all 3 ST_SETUP branches and U/V axes (was 6x)
     logic [3:0]         st_num_lvls, st_min_dim_log, st_lvl_i, st_lvl2;
     logic signed [15:0] st_max_lod_q8, st_f_lvl;
     logic [8:0]         st_frac_l;
-    logic [1:0]         loc_wu, loc_wv;
-    logic [3:0]         loc_lu, loc_lv;
-    logic signed [31:0] loc_qu, loc_qv;
-    logic [10:0]        loc_i0, loc_i1, loc_j0, loc_j1;
-    logic [8:0]         loc_fx, loc_fy;
+    logic [1:0]         loc_wu, loc_wv, loc_w;
+    logic [3:0]         loc_lu, loc_lv, loc_l;
+    logic signed [31:0] loc_qu, loc_qv, loc_q;
+    logic [10:0]        loc_o0, loc_o1;
+    logic [8:0]         loc_f;
     logic [10:0]        st_cur_lx;
     logic [9:0]         st_cur_ly;
     logic               st_cur_page;
@@ -371,8 +379,10 @@ module r3d_tex_sample (
             st_cur_ly   = {1'b0, r_mid[2], r_mid[0], 7'd0};
         end
 
-        calc_tex_loc(loc_wu, loc_lu, loc_qu, loc_i0, loc_i1, loc_fx);
-        calc_tex_loc(loc_wv, loc_lv, loc_qv, loc_j0, loc_j1, loc_fy);
+        loc_w = (state == ST_SETUP_V) ? loc_wv : loc_wu;
+        loc_l = (state == ST_SETUP_V) ? loc_lv : loc_lu;
+        loc_q = (state == ST_SETUP_V) ? loc_qv : loc_qu;
+        calc_tex_loc(loc_w, loc_l, loc_q, loc_o0, loc_o1, loc_f);
     end
 
     // Single shared RGBA linear interpolator across all ST_BILIN steps
@@ -424,6 +434,10 @@ module r3d_tex_sample (
             r_uq         <= 32'sd0;
             r_vq         <= 32'sd0;
             r_lod_q8     <= 16'sd0;
+            r_liw_q8     <= 16'sd0;
+            r_v_f32      <= 32'd0;
+            r_lb_f32     <= 32'd0;
+            r_lod_bad    <= 1'b0;
             pass         <= 1'b0;
             bilin_step   <= 3'd0;
             bilin_top    <= 32'd0;
@@ -451,37 +465,38 @@ module r3d_tex_sample (
             unique case (state)
                 ST_IDLE: begin
                     if (req_valid) begin
-                        logic signed [15:0] l_iw, l_lb, l_sum, lod;
-                        r_page  <= tex_page;
-                        r_tx    <= tex_x;
-                        r_ty    <= tex_y;
-                        r_twc   <= (tex_w_code >= 3'd6) ? 3'd0 : tex_w_code;
-                        r_thc   <= (tex_h_code >= 3'd6) ? 3'd0 : tex_h_code;
-                        r_fmt   <= tex_fmt;
-                        r_wu    <= wrap_u;
-                        r_wv    <= wrap_v;
-                        r_at    <= alpha_test;
-                        r_te    <= trans_edge;
-                        r_ta    <= texture_alpha;
-                        r_inv   <= inverted;
-                        r_micro <= micro_tex;
-                        r_mid   <= micro_id;
-                        r_mml   <= micro_min_lod;
-                        r_uq    <= f32_to_q16(u_f32);
-                        r_vq    <= f32_to_q16(v_f32);
-                        if (inv_w_f32[31] || inv_w_f32[30:23] == 8'd0 ||
-                            lod_base_f32[31] || lod_base_f32[30:23] == 8'd0) begin
-                            lod = 16'sd0;
-                        end else begin
-                            l_iw  = f32_log2_q8(inv_w_f32);
-                            l_lb  = f32_log2_q8(lod_base_f32);
-                            l_sum = (l_iw <<< 1) + l_lb;
-                            lod   = -l_sum;
-                        end
-                        r_lod_q8 <= lod;
-                        pass     <= 1'b0;
-                        state    <= ST_SETUP;
+                        r_page    <= tex_page;
+                        r_tx      <= tex_x;
+                        r_ty      <= tex_y;
+                        r_twc     <= (tex_w_code >= 3'd6) ? 3'd0 : tex_w_code;
+                        r_thc     <= (tex_h_code >= 3'd6) ? 3'd0 : tex_h_code;
+                        r_fmt     <= tex_fmt;
+                        r_wu      <= wrap_u;
+                        r_wv      <= wrap_v;
+                        r_at      <= alpha_test;
+                        r_te      <= trans_edge;
+                        r_ta      <= texture_alpha;
+                        r_inv     <= inverted;
+                        r_micro   <= micro_tex;
+                        r_mid     <= micro_id;
+                        r_mml     <= micro_min_lod;
+                        r_uq      <= q16_res;
+                        r_v_f32   <= v_f32;
+                        r_lb_f32  <= lod_base_f32;
+                        r_liw_q8  <= log2_res;
+                        r_lod_bad <= (inv_w_f32[31] || inv_w_f32[30:23] == 8'd0 ||
+                                      lod_base_f32[31] || lod_base_f32[30:23] == 8'd0);
+                        state     <= ST_PREP;
                     end
+                end
+
+                ST_PREP: begin
+                    logic signed [15:0] l_sum;
+                    r_vq     <= q16_res;
+                    l_sum    = (r_liw_q8 <<< 1) + log2_res;
+                    r_lod_q8 <= r_lod_bad ? 16'sd0 : -l_sum;
+                    pass     <= 1'b0;
+                    state    <= ST_SETUP;
                 end
 
                 ST_SETUP: begin
@@ -508,10 +523,18 @@ module r3d_tex_sample (
                     cur_page <= st_cur_page;
                     cur_lx   <= st_cur_lx;
                     cur_ly   <= st_cur_ly;
-                    cur_i0   <= loc_i0; cur_i1 <= loc_i1; cur_fx <= loc_fx;
-                    cur_j0   <= loc_j0; cur_j1 <= loc_j1; cur_fy <= loc_fy;
-                    tap_idx  <= 2'd0;
-                    state    <= ST_REQ_TAP;
+                    cur_i0   <= loc_o0;
+                    cur_i1   <= loc_o1;
+                    cur_fx   <= loc_f;
+                    state    <= ST_SETUP_V;
+                end
+
+                ST_SETUP_V: begin
+                    cur_j0  <= loc_o0;
+                    cur_j1  <= loc_o1;
+                    cur_fy  <= loc_f;
+                    tap_idx <= 2'd0;
+                    state   <= ST_REQ_TAP;
                 end
 
                 ST_REQ_TAP: begin

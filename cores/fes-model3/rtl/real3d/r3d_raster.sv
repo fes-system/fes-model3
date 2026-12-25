@@ -225,51 +225,6 @@ module r3d_raster
     // -------------------------------------------------------------------------
     // Fixed-point & Block-FP conversion helpers
     // -------------------------------------------------------------------------
-    function automatic logic signed [31:0] f32_to_q8(input logic [31:0] x);
-        logic        sgn;
-        logic [7:0]  exp;
-        logic [23:0] mant;
-        logic signed [9:0] sh;
-        logic [31:0] mag;
-        sgn  = x[31];
-        exp  = x[30:23];
-        mant = {1'b1, x[22:0]};
-        if (exp == 8'd0) begin
-            f32_to_q8 = 32'sd0;
-        end else begin
-            sh = {2'b00, exp} - 10'sd142;
-            if (sh >= 10'sd8)       mag = 32'h3FFF_FFFF;
-            else if (sh >= 10'sd0)  mag = {8'd0, mant} << sh[4:0];
-            else if (sh > -10'sd24) mag = {8'd0, mant} >> (-sh[4:0]);
-            else                    mag = 32'd0;
-            f32_to_q8 = sgn ? (32'sd0 - $signed(mag)) : $signed(mag);
-        end
-    endfunction
-
-    // FP32 -> signed 20-bit Q7.12 (1.0 = 4096, range [-128.0, +128.0))
-    function automatic logic signed [19:0] f32_to_q12(input logic [31:0] x);
-        logic        sgn;
-        logic [7:0]  exp;
-        logic [23:0] mant;
-        logic signed [9:0] sh;
-        logic [31:0] mag;
-        sgn  = x[31];
-        exp  = x[30:23];
-        mant = {1'b1, x[22:0]};
-        if (exp == 8'd0) begin
-            f32_to_q12 = 20'sd0;
-        end else begin
-            // Value = mant * 2^(exp - 150); Q12 = mant * 2^(exp - 138)
-            sh = {2'b00, exp} - 10'sd138;
-            if (sh >= 10'sd8)       mag = 32'h0007_FFFF;
-            else if (sh >= 10'sd0)  mag = {8'd0, mant} << sh[4:0];
-            else if (sh > -10'sd24) mag = {8'd0, mant} >> (-sh[4:0]);
-            else                    mag = 32'd0;
-            if (mag > 32'h0007_FFFF) mag = 32'h0007_FFFF;
-            f32_to_q12 = sgn ? -$signed(mag[19:0]) : $signed(mag[19:0]);
-        end
-    endfunction
-
     // Unsigned 8-bit [0..255] -> signed 20-bit Q7.12 [0..4096]
     // Exact round(u * 4096 / 255) ~= (u * 4112 + 128) >> 8 (shift-add, 0 DSPs)
     function automatic logic signed [19:0] u8_to_q12(input logic [7:0] u);
@@ -540,7 +495,7 @@ module r3d_raster
     r3d_tri_t tri_r;
     logic [31:0] cur_a0, cur_a1, cur_a2;
     logic signed [31:0] sx_q[0:2], sy_q[0:2];
-    logic signed [47:0] e_row[0:2], e_cur[0:2], e_dx[0:2], e_dy[0:2];
+    logic signed [39:0] e_row[0:2], e_cur[0:2], e_dx[0:2], e_dy[0:2];
     logic signed [39:0] blk_row[0:6], blk_cur[0:6], blk_dx[0:6], blk_dy[0:6];
     logic [9:0]  blk_exp[0:6];
     logic signed [23:0] sm_a0, sm_b0, sm_a1, sm_b1;
@@ -588,13 +543,8 @@ module r3d_raster
     // Resolve scratch (3-row M20K ring buffer)
     logic [1:0]  pf_row_sel, res_cur_rb, res_up_rb, res_dn_rb;
     logic [9:0]  pf_x, pf_y, res_x, res_y;
-    logic        res_pf_done, res_row_init;
+    logic        res_row_init, res_is_mix;
     logic [32:0] res_px_l, res_px_c, res_px_r, res_px_u, res_px_d;
-    logic [2:0]  res_nt, res_no;
-    logic [10:0] res_tr, res_tg, res_tb, res_ta;
-    logic [10:0] res_or, res_og, res_ob, res_oa;
-    logic [7:0]  res_cr, res_cg, res_cb, res_ca;
-    logic        res_tp, res_is_mix;
     logic [7:0]  ov_fr, ov_fg, ov_fb, ov_fa, ov_br, ov_bg, ov_bb, ov_ba;
     logic [7:0]  ov_b_wt, ov_a8;
     logic [16:0] ov_r_num, ov_g_num, ov_b_num, ov_inv_a8;
@@ -646,53 +596,141 @@ module r3d_raster
     end
     wire [31:0] blk_conv_res = blk_to_f32(blk_conv_val, blk_conv_exp);
 
-    // 1x shared f32_to_blk (was 3x)
+    // Unified 1x shared f32_to_blk (replaces f32_to_blk x3, f32_to_q8 x6, f32_to_q12 x10)
+    // e_ref=155 puts 2^0 at bit 8 (Q8); e_ref=151 puts 2^0 at bit 12 (Q12)
     logic [31:0] blk_in_f;
+    logic [9:0]  blk_in_eref;
     always_comb begin
-        case (step)
-            6'd50:   blk_in_f = ps_s_f;
-            6'd51:   blk_in_f = ps_dx_f;
-            default: blk_in_f = ps_dy_f;
-        endcase
-    end
-    wire signed [39:0] blk_in_res = f32_to_blk(blk_in_f, blk_exp[ps_idx]);
-
-    // 1x shared f32_to_q8 (was 6x)
-    logic [31:0] q8_conv_in;
-    always_comb begin
-        case (step)
-            6'd53:   q8_conv_in = tri_r.v0.sx;
-            6'd54:   q8_conv_in = tri_r.v0.sy;
-            6'd55:   q8_conv_in = tri_r.v1.sx;
-            6'd56:   q8_conv_in = tri_r.v1.sy;
-            6'd57:   q8_conv_in = tri_r.v2.sx;
-            default: q8_conv_in = tri_r.v2.sy;
-        endcase
-    end
-    wire signed [31:0] q8_conv_res = f32_to_q8(q8_conv_in);
-
-    // 1x shared f32_to_q12 (was 10x)
-    logic [31:0] q12_conv_in;
-    always_comb begin
-        q12_conv_in = 32'd0;
+        blk_in_f    = 32'd0;
+        blk_in_eref = 10'd151;
         case (state)
             ST_TRI_SETUP: begin
                 case (step)
-                    6'd53:   q12_conv_in = tri_r.col_a;
-                    6'd54:   q12_conv_in = vp.sun_int;
-                    6'd55:   q12_conv_in = vp.ambient_int;
-                    6'd56:   q12_conv_in = vp.fog_start;
-                    6'd57:   q12_conv_in = tri_r.flat_spec_rz;
-                    default: q12_conv_in = fpu_res;
+                    6'd50: begin blk_in_f = ps_s_f;             blk_in_eref = blk_exp[ps_idx]; end
+                    6'd51: begin blk_in_f = ps_dx_f;            blk_in_eref = blk_exp[ps_idx]; end
+                    6'd52: begin blk_in_f = ps_dy_f;            blk_in_eref = blk_exp[ps_idx]; end
+                    6'd53: begin blk_in_f = tri_r.v0.sx;        blk_in_eref = 10'd155; end
+                    6'd54: begin blk_in_f = tri_r.v0.sy;        blk_in_eref = 10'd155; end
+                    6'd55: begin blk_in_f = tri_r.v1.sx;        blk_in_eref = 10'd155; end
+                    6'd56: begin blk_in_f = tri_r.v1.sy;        blk_in_eref = 10'd155; end
+                    6'd57: begin blk_in_f = tri_r.v2.sx;        blk_in_eref = 10'd155; end
+                    6'd58: begin blk_in_f = tri_r.v2.sy;        blk_in_eref = 10'd155; end
+                    6'd59: begin blk_in_f = tri_r.col_a;        blk_in_eref = 10'd151; end
+                    6'd60: begin blk_in_f = vp.sun_int;         blk_in_eref = 10'd151; end
+                    6'd61: begin blk_in_f = vp.ambient_int;     blk_in_eref = 10'd151; end
+                    6'd62: begin blk_in_f = vp.fog_start;       blk_in_eref = 10'd151; end
+                    6'd63: begin blk_in_f = tri_r.flat_spec_rz; blk_in_eref = 10'd151; end
+                    default: begin blk_in_f = fpu_res;          blk_in_eref = 10'd151; end
                 endcase
             end
-            ST_PX_SPOT:   q12_conv_in = fpu_res;
+            ST_PX_SPOT:   begin blk_in_f = fpu_res; blk_in_eref = 10'd151; end
             ST_PX_MULW,
-            ST_PX_TEX_WT: q12_conv_in = m0_res;
+            ST_PX_TEX_WT: begin blk_in_f = m0_res;  blk_in_eref = 10'd151; end
             default: ;
         endcase
     end
-    wire signed [19:0] q12_conv_res = f32_to_q12(q12_conv_in);
+    wire signed [39:0] blk_in_res   = f32_to_blk(blk_in_f, blk_in_eref);
+    wire signed [31:0] q8_conv_res  = (blk_in_res > 40'sd1073741823)  ?  32'sd1073741823 :
+                                      (blk_in_res < -40'sd1073741823) ? -32'sd1073741823 :
+                                      blk_in_res[31:0];
+    wire signed [19:0] q12_conv_res = (blk_in_res > 40'sd524287)      ?  20'sd524287 :
+                                      (blk_in_res < -40'sd524287)     ? -20'sd524287 :
+                                      blk_in_res[19:0];
+
+    // 1x shared fb_idx (was 10x)
+    logic [9:0] fb_x_sel, fb_y_sel;
+    always_comb begin
+        r3d_vp_t ve_fb;
+        ve_fb    = vp_load ? vp_in : vp;
+        fb_x_sel = cur_x;
+        fb_y_sel = cur_y;
+        case (state)
+            ST_IDLE: begin
+                fb_x_sel = (ve_fb.los_x >= 16'd496) ? 10'd495 : ve_fb.los_x[9:0];
+                fb_y_sel = (ve_fb.los_y == 16'd0)   ? 10'd383 :
+                           (ve_fb.los_y >= 16'd384) ? 10'd0   : (10'd384 - ve_fb.los_y[9:0]);
+            end
+            ST_RES_PREF: begin
+                fb_x_sel = fb_rd_req ? (pf_x + 10'd1) : pf_x;
+                fb_y_sel = pf_y;
+            end
+            ST_RES_AVG,
+            ST_RES_OVER3: begin
+                fb_x_sel = res_x;
+                fb_y_sel = res_y;
+            end
+            default: ;
+        endcase
+    end
+    wire [17:0] fb_idx_w = fb_idx(fb_x_sel, fb_y_sel);
+
+    // 4x shared div255_16 lanes (was 14x)
+    logic [16:0] d255_in0, d255_in1, d255_in2, d255_in3;
+    always_comb begin
+        r3d_vp_t ve_d;
+        ve_d     = vp_load ? vp_in : vp;
+        d255_in0 = 17'd0; d255_in1 = 17'd0; d255_in2 = 17'd0; d255_in3 = 17'd0;
+        case (state)
+            ST_IDLE: begin
+                d255_in0 = {1'b0, {8'd0, ve_d.fog_r} * {8'd0, ve_d.fog_ambient}};
+                d255_in1 = {1'b0, {8'd0, ve_d.fog_g} * {8'd0, ve_d.fog_ambient}};
+                d255_in2 = {1'b0, {8'd0, ve_d.fog_b} * {8'd0, ve_d.fog_ambient}};
+            end
+            ST_FOG_CALC: begin
+                d255_in0 = {1'b0, {8'd0, fog_rect_r} * {8'd0, fog_rect_amb}};
+                d255_in1 = {1'b0, {8'd0, fog_rect_g} * {8'd0, fog_rect_amb}};
+                d255_in2 = {1'b0, {8'd0, fog_rect_b} * {8'd0, fog_rect_amb}};
+            end
+            ST_FOG_LOOP: begin
+                d255_in0 = {1'b0, {8'd0, fog_amb_r} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fb_rd_rgba[31:24]} * {8'd0, fog_inva}};
+                d255_in1 = {1'b0, {8'd0, fog_amb_g} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fb_rd_rgba[23:16]} * {8'd0, fog_inva}};
+                d255_in2 = {1'b0, {8'd0, fog_amb_b} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fb_rd_rgba[15:8]}  * {8'd0, fog_inva}};
+                d255_in3 = {1'b0, {8'd0, fog_a_r}   * 16'd255}          + {1'b0, {8'd0, fb_rd_rgba[7:0]}   * {8'd0, fog_inva}};
+            end
+            ST_RES_OVER1: begin
+                d255_in0 = {1'b0, {8'd0, ov_ba} * {8'd0, 8'd255 - ov_fa}};
+            end
+            ST_RES_OVER3: begin
+                d255_in0 = ov_r_num;
+                d255_in1 = ov_g_num;
+                d255_in2 = ov_b_num;
+            end
+            default: ;
+        endcase
+    end
+    wire [7:0] d255_res0 = div255_16(d255_in0);
+    wire [7:0] d255_res1 = div255_16(d255_in1);
+    wire [7:0] d255_res2 = div255_16(d255_in2);
+    wire [7:0] d255_res3 = div255_16(d255_in3);
+
+    // 4x shared u8_to_q12 lanes (was 10x)
+    logic [7:0] u8q_in0, u8q_in1, u8q_in2, u8q_in3;
+    always_comb begin
+        u8q_in0 = 8'd0; u8q_in1 = 8'd0; u8q_in2 = 8'd0; u8q_in3 = 8'd0;
+        case (state)
+            ST_IDLE: begin
+                u8q_in0 = tri_in.col_r;
+                u8q_in1 = tri_in.col_g;
+                u8q_in2 = tri_in.col_b;
+            end
+            ST_TRI_SETUP: begin
+                u8q_in0 = fog_amb_r;
+                u8q_in1 = fog_amb_g;
+                u8q_in2 = fog_amb_b;
+            end
+            ST_PX_COMB1: begin
+                u8q_in0 = ts_out_r;
+                u8q_in1 = ts_out_g;
+                u8q_in2 = ts_out_b;
+                u8q_in3 = ts_out_a;
+            end
+            default: ;
+        endcase
+    end
+    wire signed [19:0] u8q_res0 = u8_to_q12(u8q_in0);
+    wire signed [19:0] u8q_res1 = u8_to_q12(u8q_in1);
+    wire signed [19:0] u8q_res2 = u8_to_q12(u8q_in2);
+    wire signed [19:0] u8q_res3 = u8_to_q12(u8q_in3);
 
     // Specular squaring next term (shared with mq1_a on final squaring cycle)
     wire [25:0] spec_sq_prod = (26'(spec_sq_q) * 26'(spec_sq_q)) + 26'd2048;
@@ -720,10 +758,10 @@ module r3d_raster
                 mq1_a = $signed({7'd0, spec_sq_next}); mq1_b = spec_gain_q;
             end
             ST_PX_COMB1: begin
-                mq0_a = u8_to_q12(ts_out_r); mq0_b = tri_cr_q;
-                mq1_a = u8_to_q12(ts_out_g); mq1_b = tri_cg_q;
-                mq2_a = u8_to_q12(ts_out_b); mq2_b = tri_cb_q;
-                mq3_a = u8_to_q12(ts_out_a); mq3_b = tri_ca_q;
+                mq0_a = u8q_res0; mq0_b = tri_cr_q;
+                mq1_a = u8q_res1; mq1_b = tri_cg_q;
+                mq2_a = u8q_res2; mq2_b = tri_cb_q;
+                mq3_a = u8q_res3; mq3_b = tri_ca_q;
             end
             ST_PX_COMB2: begin
                 mq0_a = col_r_q; mq0_b = lr_q;
@@ -778,7 +816,7 @@ module r3d_raster
     // Single shared pixel-advance adder bank (was duplicated 7x via advance_pixel task)
     wire adv_x_lt = (cur_x < max_x);
     wire adv_y_lt = (cur_y < max_y);
-    wire signed [47:0] e_next[0:2];
+    wire signed [39:0] e_next[0:2];
     wire signed [39:0] blk_next[0:6];
     generate
         for (genvar ej = 0; ej < 3; ej++) begin : g_e_add
@@ -843,7 +881,7 @@ module r3d_raster
             end
             for (int i = 0; i < 3; i++) begin
                 sx_q[i] <= 32'sd0; sy_q[i] <= 32'sd0;
-                e_row[i] <= 48'sd0; e_cur[i] <= 48'sd0; e_dx[i] <= 48'sd0; e_dy[i] <= 48'sd0;
+                e_row[i] <= 40'sd0; e_cur[i] <= 40'sd0; e_dx[i] <= 40'sd0; e_dy[i] <= 40'sd0;
                 tl[i] <= 1'b0;
             end
             min_x <= 10'd0; max_x <= 10'd0; min_y <= 10'd0; max_y <= 10'd0;
@@ -863,7 +901,7 @@ module r3d_raster
             lr_q <= 20'sd0; lg_q <= 20'sd0; lb_q <= 20'sd0;
             pf_row_sel <= 2'd0; res_cur_rb <= 2'd0; res_up_rb <= 2'd2; res_dn_rb <= 2'd1;
             pf_x <= 10'd0; pf_y <= 10'd0; res_x <= 10'd0; res_y <= 10'd0;
-            res_pf_done <= 1'b0; res_row_init <= 1'b0;
+            res_row_init <= 1'b0;
             res_px_l <= 33'd0; res_px_c <= 33'd0; res_px_r <= 33'd0; res_px_u <= 33'd0; res_px_d <= 33'd0;
             res_is_mix <= 1'b0;
             ov_fr <= 8'd0; ov_fg <= 8'd0; ov_fb <= 8'd0; ov_fa <= 8'd0;
@@ -922,11 +960,7 @@ module r3d_raster
                         ve = vp_load ? vp_in : vp;
                         los_pri_r <= cmd_los_pri;
                         if (ve.los_x != 16'd0 || ve.los_y != 16'd0) begin
-                            logic [9:0] lx, ly;
-                            lx = (ve.los_x >= 16'd496) ? 10'd495 : ve.los_x[9:0];
-                            ly = (ve.los_y == 16'd0)   ? 10'd383 :
-                                 (ve.los_y >= 16'd384) ? 10'd0   : (10'd384 - ve.los_y[9:0]);
-                            call_fb_rd(fb_idx(lx, ly), ST_LOS_RD, 1'b0);
+                            call_fb_rd(fb_idx_w, ST_LOS_RD, 1'b0);
                         end else begin
                             cmd_done <= 1'b1;
                         end
@@ -943,7 +977,6 @@ module r3d_raster
                             pf_y        <= 10'd0;
                             res_x       <= 10'd0;
                             res_y       <= 10'd0;
-                            res_pf_done <= 1'b0;
                             state       <= ST_RES_PREF;
                         end
                     end else if (tri_valid) begin
@@ -971,15 +1004,12 @@ module r3d_raster
                             tri_spot_en    <= s_en;
                             tri_need_vz    <= f_en || s_en;
                             tri_orig_a_lt1 <= (tri_in.orig_col_a < 8'd255);
-                            cr_t = u8_to_q12(tri_in.col_r);
-                            cg_t = u8_to_q12(tri_in.col_g);
-                            cb_t = u8_to_q12(tri_in.col_b);
-                            tri_cr_q       <= tri_in.translator_map ? (cr_t <<< 4) : cr_t;
-                            tri_cg_q       <= tri_in.translator_map ? (cg_t <<< 4) : cg_t;
-                            tri_cb_q       <= tri_in.translator_map ? (cb_t <<< 4) : cb_t;
-                            fog_cr_q       <= u8_to_q12(div255_16({1'b0, {8'd0, ve.fog_r} * {8'd0, ve.fog_ambient}}));
-                            fog_cg_q       <= u8_to_q12(div255_16({1'b0, {8'd0, ve.fog_g} * {8'd0, ve.fog_ambient}}));
-                            fog_cb_q       <= u8_to_q12(div255_16({1'b0, {8'd0, ve.fog_b} * {8'd0, ve.fog_ambient}}));
+                            tri_cr_q       <= tri_in.translator_map ? (u8q_res0 <<< 4) : u8q_res0;
+                            tri_cg_q       <= tri_in.translator_map ? (u8q_res1 <<< 4) : u8q_res1;
+                            tri_cb_q       <= tri_in.translator_map ? (u8q_res2 <<< 4) : u8q_res2;
+                            fog_amb_r      <= d255_res0;
+                            fog_amb_g      <= d255_res1;
+                            fog_amb_b      <= d255_res2;
                             fog_int_q      <= $signed({7'd0, tri_in.fog_mod, 8'd0});
                             spec_gain_q    <= 20'sd0;
                             z_bias_f <= tri_in.layered ? R3D_LAYER_DEPTH_BIAS : F32_ONE;
@@ -1107,8 +1137,8 @@ module r3d_raster
                                     dx = sx_q[ib] - sx_q[ia];
                                     dy = sy_q[ib] - sy_q[ia];
                                     tl[e]   <= (dy < 32'sd0) || (dy == 32'sd0 && dx > 32'sd0);
-                                    e_dx[e] <= -(48'(dy) <<< 8);
-                                    e_dy[e] <=  (48'(dx) <<< 8);
+                                    e_dx[e] <= -(40'(dy) <<< 8);
+                                    e_dy[e] <=  (40'(dx) <<< 8);
                                 end
                                 dx0 = sx_q[2] - sx_q[1]; dy0 = sy_q[2] - sy_q[1];
                                 rx0 = ({14'd0, bmnx[9:0], 8'h80}) - sx_q[1];
@@ -1125,7 +1155,9 @@ module r3d_raster
                             step  <= 6'd5;
                         end
                         6'd5: begin
-                            e_row[sm_idx] <= sm_p0 - sm_p1;
+                            logic signed [47:0] diff_e;
+                            diff_e = sm_p0 - sm_p1;
+                            e_row[sm_idx] <= diff_e[39:0];
                             if (sm_idx < 2'd2) begin
                                 logic [1:0] ia, ib;
                                 logic signed [31:0] dxe, dye, rxe, rye;
@@ -1351,13 +1383,24 @@ module r3d_raster
                                 step   <= 6'd40;
                             end
                         end
-                        // Shared sequential f32_to_q8 + f32_to_q12 constant conversion
-                        6'd53: begin sx_q[0] <= q8_conv_res; tri_ca_q    <= q12_conv_res; step <= 6'd54; end
-                        6'd54: begin sy_q[0] <= q8_conv_res; sun_int_q   <= q12_conv_res; step <= 6'd55; end
-                        6'd55: begin sx_q[1] <= q8_conv_res; amb_int_q   <= q12_conv_res; step <= 6'd56; end
-                        6'd56: begin sy_q[1] <= q8_conv_res; fog_start_q <= q12_conv_res; step <= 6'd57; end
-                        6'd57: begin sx_q[2] <= q8_conv_res; flat_spec_q <= q12_conv_res; step <= 6'd58; end
-                        6'd58: begin sy_q[2] <= q8_conv_res; step <= 6'd0; end
+                        // Shared sequential f32_to_blk (Q8 coords + Q12 constants) & u8_to_q12 fog color
+                        6'd53: begin sx_q[0] <= q8_conv_res; step <= 6'd54; end
+                        6'd54: begin sy_q[0] <= q8_conv_res; step <= 6'd55; end
+                        6'd55: begin sx_q[1] <= q8_conv_res; step <= 6'd56; end
+                        6'd56: begin sy_q[1] <= q8_conv_res; step <= 6'd57; end
+                        6'd57: begin sx_q[2] <= q8_conv_res; step <= 6'd58; end
+                        6'd58: begin sy_q[2] <= q8_conv_res; step <= 6'd59; end
+                        6'd59: begin
+                            tri_ca_q <= q12_conv_res;
+                            fog_cr_q <= u8q_res0;
+                            fog_cg_q <= u8q_res1;
+                            fog_cb_q <= u8q_res2;
+                            step     <= 6'd60;
+                        end
+                        6'd60: begin sun_int_q   <= q12_conv_res; step <= 6'd61; end
+                        6'd61: begin amb_int_q   <= q12_conv_res; step <= 6'd62; end
+                        6'd62: begin fog_start_q <= q12_conv_res; step <= 6'd63; end
+                        6'd63: begin flat_spec_q <= q12_conv_res; step <= 6'd0;  end
                         default: state <= ST_IDLE;
                     endcase
                 end
@@ -1367,9 +1410,9 @@ module r3d_raster
                 // =============================================================
                 ST_TRI_PX: begin
                     logic in0, in1, in2;
-                    in0 = (e_cur[0] > 48'sd0) || ((e_cur[0] == 48'sd0) && tl[0]);
-                    in1 = (e_cur[1] > 48'sd0) || ((e_cur[1] == 48'sd0) && tl[1]);
-                    in2 = (e_cur[2] > 48'sd0) || ((e_cur[2] == 48'sd0) && tl[2]);
+                    in0 = (e_cur[0] > 40'sd0) || ((e_cur[0] == 40'sd0) && tl[0]);
+                    in1 = (e_cur[1] > 40'sd0) || ((e_cur[1] == 40'sd0) && tl[1]);
+                    in2 = (e_cur[2] > 40'sd0) || ((e_cur[2] == 40'sd0) && tl[2]);
                     if (in0 && in1 && in2) begin
                         dbg_px_tested <= dbg_px_tested + 32'd1;
                         if (blk_cur[0][39] || (blk_cur[0] == 40'sd0)) begin
@@ -1378,7 +1421,7 @@ module r3d_raster
                             // Convert inv_w to FP32 and launch fb_rd(need_rgba=0) simultaneously
                             px_iw_f         <= blk_conv_res;
                             fb_rd_req       <= 1'b1;
-                            fb_rd_addr      <= fb_idx(cur_x, cur_y);
+                            fb_rd_addr      <= fb_idx_w;
                             fb_rd_need_rgba <= 1'b0;
                             z_rd_done       <= 1'b0;
                             z_mul_done      <= 1'b0;
@@ -1728,7 +1771,7 @@ module r3d_raster
                         ua = transl ? q12_to_u8(col_a_q) : 8'd255;
                         dbg_px_shaded <= dbg_px_shaded + 32'd1;
                         fb_wr_req     <= 1'b1;
-                        fb_wr_addr    <= fb_idx(cur_x, cur_y);
+                        fb_wr_addr    <= fb_idx_w;
                         fb_wr_rgba_we <= 1'b1;
                         fb_wr_rgba    <= {ur, ug, ub, ua};
                         fb_wr_mark    <= transl;
@@ -1749,9 +1792,9 @@ module r3d_raster
                 // Fog rect pass (ambient / scroll fog background fill)
                 // =============================================================
                 ST_FOG_CALC: begin
-                    fog_amb_r <= div255_16({1'b0, {8'd0, fog_rect_r} * {8'd0, fog_rect_amb}});
-                    fog_amb_g <= div255_16({1'b0, {8'd0, fog_rect_g} * {8'd0, fog_rect_amb}});
-                    fog_amb_b <= div255_16({1'b0, {8'd0, fog_rect_b} * {8'd0, fog_rect_amb}});
+                    fog_amb_r <= d255_res0;
+                    fog_amb_g <= d255_res1;
+                    fog_amb_b <= d255_res2;
                     fog_a_r   <= fog_rect_a;
                     fog_inva  <= 8'd255 - fog_rect_a;
                     step      <= 6'd0;
@@ -1760,18 +1803,13 @@ module r3d_raster
 
                 ST_FOG_LOOP: begin
                     if (step == 6'd0) begin
-                        call_fb_rd(fb_idx(cur_x, cur_y), ST_FOG_LOOP, 1'b1);
+                        call_fb_rd(fb_idx_w, ST_FOG_LOOP, 1'b1);
                         step <= 6'd1;
                     end else if (step == 6'd1) begin
-                        logic [7:0] out_r8, out_g8, out_b8, out_a8;
-                        out_r8 = div255_16({1'b0, {8'd0, fog_amb_r} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fb_rd_rgba[31:24]} * {8'd0, fog_inva}});
-                        out_g8 = div255_16({1'b0, {8'd0, fog_amb_g} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fb_rd_rgba[23:16]} * {8'd0, fog_inva}});
-                        out_b8 = div255_16({1'b0, {8'd0, fog_amb_b} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fb_rd_rgba[15:8]}  * {8'd0, fog_inva}});
-                        out_a8 = div255_16({1'b0, {8'd0, fog_a_r}   * 16'd255}          + {1'b0, {8'd0, fb_rd_rgba[7:0]}   * {8'd0, fog_inva}});
                         fb_wr_req     <= 1'b1;
-                        fb_wr_addr    <= fb_idx(cur_x, cur_y);
+                        fb_wr_addr    <= fb_idx_w;
                         fb_wr_rgba_we <= 1'b1;
-                        fb_wr_rgba    <= {out_r8, out_g8, out_b8, out_a8};
+                        fb_wr_rgba    <= {d255_res0, d255_res1, d255_res2, d255_res3};
                         fb_wr_mark    <= 1'b0;
                         fb_wr_ds_we   <= 1'b0;
                         fb_wr_res_we  <= 1'b0;
@@ -1816,7 +1854,7 @@ module r3d_raster
                 ST_RES_PREF: begin
                     if (!fb_rd_req) begin
                         fb_rd_req       <= 1'b1;
-                        fb_rd_addr      <= fb_idx(pf_x, pf_y);
+                        fb_rd_addr      <= fb_idx_w;
                         fb_rd_need_rgba <= 1'b1;
                     end else if (fb_rd_ack) begin
                         rb_we[pf_row_sel] <= 1'b1;
@@ -1836,8 +1874,8 @@ module r3d_raster
                                 state        <= ST_RES_LOAD;
                             end
                         end else begin
-                            pf_x            <= pf_x + 10'd1;
-                            fb_rd_addr      <= fb_idx(pf_x + 10'd1, pf_y);
+                            pf_x       <= pf_x + 10'd1;
+                            fb_rd_addr <= fb_idx_w;
                         end
                     end
                 end
@@ -1890,8 +1928,9 @@ module r3d_raster
                 ST_RES_AVG: begin
                     logic [32:0] pc, pl, pr, pu, pd;
                     logic [10:0] tr_s, tg_s, tb_s, ta_s, or_s, og_s, ob_s, oa_s;
-                    logic [2:0]  nt_s, no_s;
-                    logic [7:0]  tr, tg, tb, ta, or_, og, ob, oa;
+                    logic [2:0]  nt_s, no_s, av_n;
+                    logic        use_o;
+                    logic [7:0]  av_r, av_g, av_b, av_a;
                     pc = res_px_c;
                     pl = res_px_l;
                     pr = res_px_r;
@@ -1927,22 +1966,21 @@ module r3d_raster
                         end
                     end
 
-                    res_cr <= pc[31:24]; res_cg <= pc[23:16]; res_cb <= pc[15:8]; res_ca <= pc[7:0];
-                    res_tp <= pc[32];
-                    res_tr <= tr_s; res_tg <= tg_s; res_tb <= tb_s; res_ta <= ta_s; res_nt <= nt_s;
-                    res_or <= or_s; res_og <= og_s; res_ob <= ob_s; res_oa <= oa_s; res_no <= no_s;
                     // Shift horizontal window for next pixel
                     res_px_l <= pc;
                     res_px_c <= pr;
 
-                    tr  = div_n4(tr_s, nt_s); tg  = div_n4(tg_s, nt_s);
-                    tb  = div_n4(tb_s, nt_s); ta  = div_n4(ta_s, nt_s);
-                    or_ = div_n4(or_s, no_s); og  = div_n4(og_s, no_s);
-                    ob  = div_n4(ob_s, no_s); oa  = div_n4(oa_s, no_s);
+                    // Only 1 branch ever needs opaque avg (pc[32] && nt_s == 0); share 4x div_n4!
+                    use_o = pc[32] && (nt_s == 3'd0);
+                    av_n  = use_o ? no_s : nt_s;
+                    av_r  = div_n4(use_o ? or_s : tr_s, av_n);
+                    av_g  = div_n4(use_o ? og_s : tg_s, av_n);
+                    av_b  = div_n4(use_o ? ob_s : tb_s, av_n);
+                    av_a  = div_n4(use_o ? oa_s : ta_s, av_n);
 
                     if (!pc[32] && nt_s < 3'd2) begin
                         fb_wr_req      <= 1'b1;
-                        fb_wr_addr     <= fb_idx(res_x, res_y);
+                        fb_wr_addr     <= fb_idx_w;
                         fb_wr_rgba_we  <= 1'b0;
                         fb_wr_ds_we    <= 1'b0;
                         fb_wr_res_we   <= 1'b1;
@@ -1975,8 +2013,8 @@ module r3d_raster
                         logic [9:0] w10;
                         logic [8:0] w, iw;
                         is_l0 = !(res_x[0] ^ res_y[0]);
-                        l0r = is_l0 ? pc[31:24] : tr; l0g = is_l0 ? pc[23:16] : tg; l0b = is_l0 ? pc[15:8] : tb; l0a = is_l0 ? pc[7:0] : ta;
-                        l1r = is_l0 ? tr : pc[31:24]; l1g = is_l0 ? tg : pc[23:16]; l1b = is_l0 ? tb : pc[15:8]; l1a = is_l0 ? ta : pc[7:0];
+                        l0r = is_l0 ? pc[31:24] : av_r; l0g = is_l0 ? pc[23:16] : av_g; l0b = is_l0 ? pc[15:8] : av_b; l0a = is_l0 ? pc[7:0] : av_a;
+                        l1r = is_l0 ? av_r : pc[31:24]; l1g = is_l0 ? av_g : pc[23:16]; l1b = is_l0 ? av_b : pc[15:8]; l1a = is_l0 ? av_a : pc[7:0];
                         w10 = ({2'd0, l1a} + (10'd255 - {2'd0, l0a})) >> 1;
                         w   = w10[8:0];
                         iw  = 9'd255 - w;
@@ -1989,9 +2027,9 @@ module r3d_raster
                     end else begin
                         if (pc[32]) begin
                             ov_fr <= pc[31:24]; ov_fg <= pc[23:16]; ov_fb <= pc[15:8]; ov_fa <= pc[7:0];
-                            ov_br <= or_;       ov_bg <= og;        ov_bb <= ob;       ov_ba <= oa;
+                            ov_br <= av_r;      ov_bg <= av_g;      ov_bb <= av_b;     ov_ba <= av_a;
                         end else begin
-                            ov_fr <= tr;        ov_fg <= tg;        ov_fb <= tb;       ov_fa <= ta;
+                            ov_fr <= av_r;      ov_fg <= av_g;      ov_fb <= av_b;     ov_fa <= av_a;
                             ov_br <= pc[31:24]; ov_bg <= pc[23:16]; ov_bb <= pc[15:8]; ov_ba <= pc[7:0];
                         end
                         res_is_mix <= 1'b0;
@@ -2000,12 +2038,9 @@ module r3d_raster
                 end
 
                 ST_RES_OVER1: begin
-                    logic [7:0] inv_fa, b_wt;
                     logic [8:0] a_num;
-                    inv_fa  = 8'd255 - ov_fa;
-                    b_wt    = div255_16({1'b0, {8'd0, ov_ba} * {8'd0, inv_fa}});
-                    a_num   = {1'b0, ov_fa} + {1'b0, b_wt};
-                    ov_b_wt <= b_wt;
+                    a_num   = {1'b0, ov_fa} + {1'b0, d255_res0};
+                    ov_b_wt <= d255_res0;
                     ov_a8   <= a_num[8] ? 8'd255 : a_num[7:0];
                     state   <= ST_RES_OVER2;
                 end
@@ -2021,7 +2056,7 @@ module r3d_raster
                 ST_RES_OVER3: begin
                     logic [31:0] out_p;
                     if (res_is_mix) begin
-                        out_p = {div255_16(ov_r_num), div255_16(ov_g_num), div255_16(ov_b_num), 8'd255};
+                        out_p = {d255_res0, d255_res1, d255_res2, 8'd255};
                     end else if (ov_a8 == 8'd0) begin
                         out_p = 32'd0;
                     end else begin
@@ -2038,7 +2073,7 @@ module r3d_raster
                     end
 
                     fb_wr_req      <= 1'b1;
-                    fb_wr_addr     <= fb_idx(res_x, res_y);
+                    fb_wr_addr     <= fb_idx_w;
                     fb_wr_rgba_we  <= 1'b0;
                     fb_wr_ds_we    <= 1'b0;
                     fb_wr_res_we   <= 1'b1;
