@@ -197,7 +197,7 @@ module ppc603e_lsu
     assign cur_key  = pr_mode ? cur_sr[29] : cur_sr[30];
     assign cur_vsid = cur_sr[23:0];
 
-    logic cur_is_store, cur_is_fp_mem, cur_is_larx_sc, cur_is_elem;
+    logic cur_is_store, cur_is_fp_mem, cur_is_larx_sc;
     assign cur_is_store   = (cur_op == LSU_STORE) || (cur_op == LSU_STMW) ||
                             (cur_op == LSU_STSWI) || (cur_op == LSU_STSWX) ||
                             (cur_op == LSU_DCBZ)  || (cur_op == LSU_STWCX) ||
@@ -205,9 +205,6 @@ module ppc603e_lsu
                             (cur_op == LSU_DCBI);
     assign cur_is_fp_mem  = (cur_op == LSU_FLOAD) || (cur_op == LSU_FSTORE) || (cur_op == LSU_STFIWX);
     assign cur_is_larx_sc = (cur_op == LSU_LWARX) || (cur_op == LSU_STWCX);
-    assign cur_is_elem    = (cur_op == LSU_LOAD)  || (cur_op == LSU_STORE) ||
-                            (cur_op == LSU_FLOAD) || (cur_op == LSU_FSTORE) ||
-                            (cur_op == LSU_STFIWX)|| (cur_op == LSU_LWARX) || (cur_op == LSU_STWCX);
 
     // DTLB compare signals (valid during ST_XLATE2)
     logic        dtlb_m0, dtlb_m1, dtlb_hit;
@@ -648,14 +645,6 @@ module ppc603e_lsu
                         end
                         done  <= 1'b1;
                         state <= ST_IDLE;
-                    end else if (!rexlating && cur_is_elem &&
-                                 (({1'b0, cur_ea[11:0]} + nbytes_single[12:0]) > 13'd4096)) begin
-                        // Page-crossing elementary access under page translation (MPC603EUM Table 4-15).
-                        align_exc   <= 1'b1;
-                        align_dar   <= cur_ea;
-                        align_dsisr <= align_dsisr_from_inst(inst);
-                        done        <= 1'b1;
-                        state       <= ST_IDLE;
                     end else begin
                         state <= ST_XLATE2;
                     end
@@ -718,11 +707,19 @@ module ppc603e_lsu
                                 state <= ST_IDLE;
                             end else begin
                                 // Crosses 8-byte boundary: save left-aligned first beat.
+                                logic [31:0] next_ea;
+                                next_ea      = {cur_ea[31:3] + 29'd1, 3'b000};
                                 fp_accum     <= rot_out;
                                 byte_off     <= 3'(int'(nbytes_single) - int'(first_fit));
-                                cur_ea       <= {cur_ea[31:3] + 29'd1, 3'b000};
-                                cur_pa       <= {cur_pa[31:3] + 29'd1, 3'b000};
+                                cur_ea       <= next_ea;
                                 split_second <= 1'b1;
+                                if (dr_en && (next_ea[31:12] != cur_ea[31:12])) begin
+                                    rexlating <= 1'b1;
+                                    xlate_ret <= ST_REQ;
+                                    state     <= ST_XLATE;
+                                end else begin
+                                    cur_pa <= {cur_pa[31:3] + 29'd1, 3'b000};
+                                end
                             end
                         end else begin
                             // Second beat completes the misaligned access.

@@ -724,6 +724,54 @@ bool check_perf_bench(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// --- Scene 11: frustum_clip (huge close-to-camera quad straddling near + all 4 side planes) ---
+void build_frustum_clip(RefRenderer& r) {
+    // Huge sloped quad extending far outside the frustum on all sides and behind the near plane.
+    // Without 5-plane clipping, corners project past +/-50,000 px and overflow r3d_raster.
+    // Upload full mip chain so trilinear filtering never blends with zeroed tex_ram.
+    std::vector<uint16_t> t16(32 * 32), l1(16 * 16), l2(8 * 8);
+    for (int y = 0; y < 32; y++)
+        for (int x = 0; x < 32; x++)
+            t16[y * 32 + x] = (((x >> 3) ^ (y >> 3)) & 1) ? 0x03E0 : 0x7FFF; // green / white
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 16; x++)
+            l1[y * 16 + x] = (((x >> 2) ^ (y >> 2)) & 1) ? 0x03E0 : 0x7FFF;
+    for (int y = 0; y < 8; y++)
+        for (int x = 0; x < 8; x++)
+            l2[y * 8 + x] = (((x >> 1) ^ (y >> 1)) & 1) ? 0x03E0 : 0x7FFF;
+    std::vector<uint16_t> pkt;
+    swizzle_16bit_level(pkt, t16.data(), 32, 32);
+    swizzle_16bit_level(pkt, l1.data(), 16, 16);
+    swizzle_16bit_level(pkt, l2.data(), 8, 8);
+    upload_via_vrom(r, 0x1000, encode_tex_hdr(0, 0, 0, 0, 0, 0, true, false, false), pkt);
+
+    // Keep tex_np realistic (lod <= 0 over the visible frustum) so mip 0 is sampled cleanly.
+    PolyCfg q;
+    q.is_quad = true; q.textured = true; q.double_sided = true; q.tex_fmt = 0;
+    q.tex_x = 0; q.tex_y = 0; q.tex_np_raw = 0x40000;
+    q.v[0] = { -60.0f, -40.0f,   2.0f, 0, 0, 127, 0,  0,  0 };
+    q.v[1] = {  60.0f, -40.0f,   2.0f, 0, 0, 127, 0, 32,  0 };
+    q.v[2] = {  60.0f,  40.0f, -12.0f, 0, 0, 127, 0, 32, 32 };
+    q.v[3] = { -60.0f,  40.0f, -12.0f, 0, 0, 127, 0,  0, 32 };
+    write_poly(r, 0x100, q);
+
+    write_cull_node(r, 0x100, 0x01000100u, 0x01000000u, false, 0, 0, 0, 0, 0x7F, 200.0f, 200.0f);
+    VpCfg vp;
+    setup_basic_vp(r, vp, 0x100);
+}
+bool check_frustum_clip(const RefRenderer& r, std::string& msg) {
+    uint32_t c = r.get_resolved_pixel(248, 192);
+    uint32_t tl = r.get_resolved_pixel(10, 10);
+    uint32_t tr = r.get_resolved_pixel(485, 10);
+    if (pg(c) < 120 || pg(tl) < 120 || pg(tr) < 120) {
+        msg = "huge clipped quad missing center or top corners"; return false;
+    }
+    if (r.stats.tris_clipped == 0) {
+        msg = "expected tris_clipped > 0"; return false;
+    }
+    return true;
+}
+
 } // namespace
 
 std::vector<SceneDesc> get_all_scenes() {
@@ -738,6 +786,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "trans_check",   false, false, build_trans_check,   check_trans_check },
         { "priority_los",  false, false, build_priority_los,  check_priority_los },
         { "perf_bench",    false, false, build_perf_bench,    check_perf_bench },
+        { "frustum_clip",  false, false, build_frustum_clip,  check_frustum_clip },
     };
 }
 

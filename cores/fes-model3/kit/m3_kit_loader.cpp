@@ -59,6 +59,12 @@ constexpr uint32_t kRegTcMisses  = kRegBase + 0x30;
 constexpr uint32_t kRegInputSysP1 = kRegBase + 0x34;
 constexpr uint32_t kRegInputSysB1 = kRegBase + 0x38;
 constexpr uint32_t kRegCapDrop   = kRegBase + 0x48;
+constexpr uint32_t kRegDbgLed    = kRegBase + 0x4C;
+constexpr uint32_t kRegDbgSrr0   = kRegBase + 0x50;
+constexpr uint32_t kRegDbgSrr1   = kRegBase + 0x54;
+constexpr uint32_t kRegDbgDar    = kRegBase + 0x58;
+constexpr uint32_t kRegDbgDsisr  = kRegBase + 0x5C;
+constexpr uint32_t kRegDbgLr     = kRegBase + 0x60;
 
 constexpr uint32_t kCmdRun      = 0x52554E21u; // "RUN!"
 constexpr uint32_t kCmdStop     = 0x53544F50u; // "STOP"
@@ -142,16 +148,24 @@ void print_probe(M3Bridge& b) {
     uint32_t px  = b.read32(kRegPxShaded);
     uint32_t tch = b.read32(kRegTcHits);
     uint32_t tcm = b.read32(kRegTcMisses);
+    uint32_t led = b.read32(kRegDbgLed);
+    uint32_t sr0 = b.read32(kRegDbgSrr0);
+    uint32_t sr1 = b.read32(kRegDbgSrr1);
+    uint32_t dar = b.read32(kRegDbgDar);
+    uint32_t dsi = b.read32(kRegDbgDsisr);
+    uint32_t lr  = b.read32(kRegDbgLr);
     std::printf(
         "M3H1=0x%08X BR_STATUS=0x%08X (run=%u mem_rdy=%u grant=%u busy=%u hold=%u)\n"
         "M3L1=0x%08X STATUS=0x%08X (mem_rdy=%u run=%u axi_fault=%u checkstop=%u int=%u r3d=%u scsi=%u drop_any=%u)\n"
         "CLEAR_STATUS=0x%08X CAP_INFO=0x%08X (frames=%u slot=%u) CAP_SEQ=%u CAP_DROPPED=%u\n"
-        "PC=0x%08X INST=0x%08X RETIRE=%u TRIS=%u PX=%u TC_HIT=%u TC_MISS=%u\n",
+        "PC=0x%08X INST=0x%08X RETIRE=%u TRIS=%u PX=%u TC_HIT=%u TC_MISS=%u\n"
+        "EXC LED=0x%02X SRR0=0x%08X SRR1=0x%08X DAR=0x%08X DSISR=0x%08X LR=0x%08X\n",
         hid, hst, hst & 1, (hst >> 1) & 1, (hst >> 2) & 1, (hst >> 3) & 1, (hst >> 4) & 1,
         lid, lst, lst & 1, (lst >> 1) & 1, (lst >> 2) & 1, (lst >> 3) & 1,
         (lst >> 4) & 1, (lst >> 5) & 1, (lst >> 6) & 1, (lst >> 7) & 1,
         cst, cin, (cin >> 16) & 0xFFFFu, cin & 3u, csq, cdr,
-        pc, ins, ret, tri, px, tch, tcm);
+        pc, ins, ret, tri, px, tch, tcm,
+        led & 0xFFu, sr0, sr1, dar, dsi, lr);
 }
 
 int cmd_clear(M3Bridge& b) {

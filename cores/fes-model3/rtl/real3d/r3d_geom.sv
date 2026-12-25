@@ -244,12 +244,13 @@ module r3d_geom
         ST_TX_FACE_NORM  = 7'd41,
         ST_TX_VERT       = 7'd42,
         ST_TRI_SETUP     = 7'd43,
-        ST_TRI_CLIP      = 7'd44,
-        ST_TRI_DIV       = 7'd45,
-        ST_TRI_EMIT      = 7'd46,
-        ST_POLY_NEXT     = 7'd47,
-        ST_VP_NEXT       = 7'd48,
-        ST_DONE          = 7'd49
+        ST_CL_LOAD       = 7'd44,
+        ST_TRI_CLIP      = 7'd45,
+        ST_TRI_DIV       = 7'd46,
+        ST_TRI_EMIT      = 7'd47,
+        ST_POLY_NEXT     = 7'd48,
+        ST_VP_NEXT       = 7'd49,
+        ST_DONE          = 7'd50
     } state_t;
 
     state_t state, mem_ret, fpu_ret, mm_ret;
@@ -315,14 +316,55 @@ module r3d_geom
     logic [31:0] flat_sun_f, flat_spec_rz;
     logic [1:0]  tri_idx; // 0 = (0,1,2), 1 = (0,2,3)
 
-    // Near-plane clipper buffers (up to 4 verts)
+    // 5-plane Sutherland-Hodgman clipper (2 ping-pong x 8 verts x 9 fields in 1 M20K)
     typedef struct packed {
         logic [31:0] cx, cy, cw, vz, u, v, sh, fd, lb;
     } cvert_t;
-    cvert_t cl_out [0:3];
-    logic [2:0] cl_nout;
-    logic [1:0] cl_i, cl_emitted;
+    cvert_t cl_prv_v, cl_cur_v;
+    logic        cl_ram_we, cl_ram_re;
+    logic [7:0]  cl_ram_waddr, cl_ram_raddr;
+    logic [31:0] cl_ram_wdata, cl_ram_rdata;
+    logic        cl_bank;
+    logic        cl_trivial_acc;
+    logic        cl_fast;
+    logic [2:0]  cl_plane;
+    logic [3:0]  cl_nin, cl_nout, cl_i, cl_f, cl_emitted;
+    logic [1:0]  cl_ld_slot;
     logic [31:0] cl_t;
+
+    r3d_sdpram #(.WIDTH(32), .DEPTH(256)) u_cl_ram (
+        .clk   (clk),
+        .we    (cl_ram_we),
+        .waddr (cl_ram_waddr),
+        .wdata (cl_ram_wdata),
+        .re    (cl_ram_re),
+        .raddr (cl_ram_raddr),
+        .rdata (cl_ram_rdata)
+    );
+
+    function automatic logic f32_in_plane(input cvert_t v, input logic [2:0] p);
+        case (p)
+            3'd0:    f32_in_plane = !v.cw[31] && (v.cw >= R3D_NEAR_PLANE);
+            3'd1:    f32_in_plane = !v.cw[31] && (!v.cx[31] || (v.cx[30:0] <= v.cw[30:0])); // cx >= -cw
+            3'd2:    f32_in_plane = !v.cw[31] && ( v.cx[31] || (v.cx[30:0] <= v.cw[30:0])); // cx <=  cw
+            3'd3:    f32_in_plane = !v.cw[31] && (!v.cy[31] || (v.cy[30:0] <= v.cw[30:0])); // cy >= -cw
+            default: f32_in_plane = !v.cw[31] && ( v.cy[31] || (v.cy[30:0] <= v.cw[30:0])); // cy <=  cw
+        endcase
+    endfunction
+
+    function automatic logic [31:0] cvert_get(input cvert_t v, input logic [3:0] f);
+        case (f)
+            4'd0:    cvert_get = v.cx;
+            4'd1:    cvert_get = v.cy;
+            4'd2:    cvert_get = v.cw;
+            4'd3:    cvert_get = v.vz;
+            4'd4:    cvert_get = v.u;
+            4'd5:    cvert_get = v.v;
+            4'd6:    cvert_get = v.sh;
+            4'd7:    cvert_get = v.fd;
+            default: cvert_get = v.lb;
+        endcase
+    endfunction
 
     // Current viewport scratch
     logic [31:0] vp_cv, vp_cw, vp_io, vp_jo;
@@ -365,25 +407,40 @@ module r3d_geom
         else        tri_vmap = (k == 2'd0) ? 2'd0 : ((k == 2'd1) ? 2'd2 : 2'd3);
     endfunction
 
-    // Selected field lerp for Sutherland-Hodgman clip
+    // Combinational read address for clipper M20K + selected field lerp
     logic [31:0] cl_a_val, cl_b_val;
-    cvert_t cl_cur_v, cl_prv_v;
     always_comb begin
-        logic [1:0] ci, pi;
-        ci = tri_vmap(tri_idx[0], cl_i);
-        pi = tri_vmap(tri_idx[0], (cl_i == 2'd0) ? 2'd2 : (cl_i - 2'd1));
-        cl_cur_v = '{tv_cx[ci], tv_cy[ci], tv_cw[ci], tv_vz[ci], tv_u[ci], tv_v[ci], tv_sh[ci], tv_fd[ci], tv_lb[ci]};
-        cl_prv_v = '{tv_cx[pi], tv_cy[pi], tv_cw[pi], tv_vz[pi], tv_u[pi], tv_v[pi], tv_sh[pi], tv_fd[pi], tv_lb[pi]};
-        case (sub_step[3:0])
-            4'd1: begin cl_a_val = cl_prv_v.cx; cl_b_val = cl_cur_v.cx; end
-            4'd2: begin cl_a_val = cl_prv_v.cy; cl_b_val = cl_cur_v.cy; end
-            4'd3: begin cl_a_val = cl_prv_v.vz; cl_b_val = cl_cur_v.vz; end
-            4'd4: begin cl_a_val = cl_prv_v.u;  cl_b_val = cl_cur_v.u;  end
-            4'd5: begin cl_a_val = cl_prv_v.v;  cl_b_val = cl_cur_v.v;  end
-            4'd6: begin cl_a_val = cl_prv_v.sh; cl_b_val = cl_cur_v.sh; end
-            4'd7: begin cl_a_val = cl_prv_v.fd; cl_b_val = cl_cur_v.fd; end
-            default: begin cl_a_val = cl_prv_v.lb; cl_b_val = cl_cur_v.lb; end
-        endcase
+        logic [3:0] p_idx;
+        logic [5:0] rf;
+        logic [3:0] ev;
+        p_idx        = 4'd0;
+        rf           = 6'd0;
+        ev           = 4'd0;
+        cl_a_val     = cvert_get(cl_prv_v, cl_f);
+        cl_b_val     = cvert_get(cl_cur_v, cl_f);
+
+        cl_ram_re    = 1'b0;
+        cl_ram_raddr = 8'd0;
+        if (state == ST_TRI_CLIP) begin
+            if (sub_step <= 6'd8) begin
+                p_idx        = cl_nin - 4'd1;
+                cl_ram_re    = 1'b1;
+                cl_ram_raddr = {cl_bank, p_idx[2:0], sub_step[3:0]};
+            end else if (sub_step >= 6'd10 && sub_step <= 6'd18) begin
+                rf           = sub_step - 6'd10;
+                cl_ram_re    = 1'b1;
+                cl_ram_raddr = {cl_bank, cl_i[2:0], rf[3:0]};
+            end
+        end else if (state == ST_TRI_DIV && !cl_fast && sub_step <= 6'd2) begin
+            cl_ram_re    = 1'b1;
+            cl_ram_raddr = {cl_bank, cl_i[2:0], sub_step[3:0]};
+        end else if (state == ST_TRI_EMIT && cl_ld_slot != 2'd3 && sub_step <= 6'd8) begin
+            if (cl_ld_slot == 2'd0)      ev = 4'd0;
+            else if (cl_ld_slot == 2'd1) ev = cl_emitted + 4'd1;
+            else                         ev = cl_emitted + 4'd2;
+            cl_ram_re    = 1'b1;
+            cl_ram_raddr = {cl_bank, ev[2:0], sub_step[3:0]};
+        end
     end
 
     // Helper: push traversal stack frame
@@ -448,9 +505,21 @@ module r3d_geom
             cur_node_addr     <= 24'd0;
             cur_plist_addr    <= 24'd0;
             cur_plist_idx     <= 12'd0;
-            cl_nout           <= 3'd0;
-            cl_i              <= 2'd0;
-            cl_emitted        <= 2'd0;
+            cl_ram_we         <= 1'b0;
+            cl_ram_waddr      <= 8'd0;
+            cl_ram_wdata      <= 32'd0;
+            cl_bank           <= 1'b0;
+            cl_trivial_acc    <= 1'b0;
+            cl_fast           <= 1'b0;
+            cl_plane          <= 3'd0;
+            cl_nin            <= 4'd0;
+            cl_nout           <= 4'd0;
+            cl_i              <= 4'd0;
+            cl_f              <= 4'd0;
+            cl_emitted        <= 4'd0;
+            cl_ld_slot        <= 2'd0;
+            cl_prv_v          <= '0;
+            cl_cur_v          <= '0;
             tri_idx           <= 2'd0;
             mlod              <= 2'd0;
             tvx               <= 32'd0;
@@ -467,6 +536,7 @@ module r3d_geom
             vp_valid  <= 1'b0;
             mstk_we   <= 1'b0;
             tstk_we   <= 1'b0;
+            cl_ram_we <= 1'b0;
             if (!EXT_FPU || state != ST_FPU_WAIT || fpu_gnt) fpu_start <= 1'b0;
 
             unique case (state)
@@ -570,7 +640,7 @@ module r3d_geom
                             vp_cfg.fog_g <= mem_rdata[15:8];
                             vp_cfg.fog_b <= mem_rdata[7:0];
                         end
-                        6'h23: vp_cfg.fog_density <= {1'b0, mem_rdata[30:0]};
+                        6'h23: vp_cfg.fog_density <= ({1'b0, mem_rdata[30:0]} >= 32'h47C3_4F80) ? F32_ZERO : {1'b0, mem_rdata[30:0]};
                         6'h24: begin
                             vp_cfg.fog_atten  <= mem_rdata[23:16];
                             vp_cfg.scroll_att <= mem_rdata[7:0];
@@ -617,10 +687,25 @@ module r3d_geom
                         6'd2: begin vp_cfg.ambient_int <= fpu_res; sub_step <= 6'd3; call_fpu(FP32_ITOF, reg_b, 32'd0, ST_VP_PROJ); end
                         6'd3: begin sub_step <= 6'd4; call_fpu(FP32_MUL, fpu_res, F32_INV255, ST_VP_PROJ); end
                         6'd4: begin vp_cfg.fog_start <= fpu_res; sub_step <= 6'd5; call_fpu(FP32_ITOF, {16'd0, vp_cfg.vp_x}, 32'd0, ST_VP_PROJ); end
-                        6'd5: begin vp_xf <= fpu_res; sub_step <= 6'd6; call_fpu(FP32_ITOF, {16'd0, vp_cfg.vp_y}, 32'd0, ST_VP_PROJ); end
+                        6'd5: begin vp_xf <= fpu_res; sub_step <= 6'd6; call_fpu(FP32_ITOF, {{16{vp_cfg.vp_y[15]}}, vp_cfg.vp_y}, 32'd0, ST_VP_PROJ); end
                         6'd6: begin vp_yf <= fpu_res; sub_step <= 6'd7; call_fpu(FP32_ITOF, {16'd0, vp_cfg.vp_w}, 32'd0, ST_VP_PROJ); end
                         6'd7: begin vp_wf <= fpu_res; sub_step <= 6'd8; call_fpu(FP32_ITOF, {16'd0, vp_cfg.vp_h}, 32'd0, ST_VP_PROJ); end
-                        6'd8: begin vp_hf <= fpu_res; sub_step <= 6'd9; call_fpu(FP32_RCP, vp_cv, 32'd0, ST_VP_PROJ); end
+                        6'd8: begin
+                            vp_hf <= fpu_res;
+                            if (vp_cv[30:23] == 8'd0 || vp_cw[30:23] == 8'd0) begin
+                                reg_c    <= F32_ONE;
+                                reg_d    <= F32_ONE;
+                                p00      <= F32_ONE;
+                                p02      <= F32_ZERO;
+                                p11      <= F32_ONE;
+                                p12      <= F32_ZERO;
+                                sub_step <= 6'd0;
+                                state    <= ST_VP_SPOT;
+                            end else begin
+                                sub_step <= 6'd9;
+                                call_fpu(FP32_RCP, vp_cv, 32'd0, ST_VP_PROJ);
+                            end
+                        end
                         6'd9: begin reg_c <= fpu_res; sub_step <= 6'd10; call_fpu(FP32_RCP, vp_cw, 32'd0, ST_VP_PROJ); end
                         6'd10: begin
                             reg_d <= fpu_res; // 1/cw = t - b
@@ -1026,7 +1111,7 @@ module r3d_geom
                     else if (sub_step == 6'd2) begin sub_step <= 6'd3; call_fpu(FP32_ADD, acc, fpu_res, ST_RESET_MAT); end
                     else if (sub_step == 6'd3) begin acc <= fpu_res; sub_step <= 6'd4; call_fpu(FP32_MUL, reg_c, reg_c, ST_RESET_MAT); end
                     else if (sub_step == 6'd4) begin sub_step <= 6'd5; call_fpu(FP32_ADD, acc, fpu_res, ST_RESET_MAT); end
-                    else if (sub_step == 6'd5) begin sub_step <= 6'd6; call_fpu(FP32_RSQRT, fpu_res, 32'd0, ST_RESET_MAT); end
+                    else if (sub_step == 6'd5) begin sub_step <= 6'd6; call_fpu(FP32_RSQRT, (fpu_res[30:23] == 8'd0) ? F32_ONE : fpu_res, 32'd0, ST_RESET_MAT); end
                     else if (sub_step == 6'd6) begin reg_d <= fpu_res; sub_step <= 6'd7; call_fpu(FP32_MUL, reg_a, fpu_res, ST_RESET_MAT); end
                     else if (sub_step == 6'd7) begin arg_mat[0] <= fpu_res; sub_step <= 6'd8; call_fpu(FP32_MUL, reg_b, reg_d, ST_RESET_MAT); end
                     else if (sub_step == 6'd8) begin arg_mat[1] <= fpu_res; sub_step <= 6'd9; call_fpu(FP32_MUL, reg_c, reg_d, ST_RESET_MAT); end
@@ -1039,7 +1124,7 @@ module r3d_geom
                     else if (sub_step == 6'd11) begin sub_step <= 6'd12; call_fpu(FP32_ADD, acc, fpu_res, ST_RESET_MAT); end
                     else if (sub_step == 6'd12) begin acc <= fpu_res; sub_step <= 6'd13; call_fpu(FP32_MUL, reg_c, reg_c, ST_RESET_MAT); end
                     else if (sub_step == 6'd13) begin sub_step <= 6'd14; call_fpu(FP32_ADD, acc, fpu_res, ST_RESET_MAT); end
-                    else if (sub_step == 6'd14) begin sub_step <= 6'd15; call_fpu(FP32_RSQRT, fpu_res, 32'd0, ST_RESET_MAT); end
+                    else if (sub_step == 6'd14) begin sub_step <= 6'd15; call_fpu(FP32_RSQRT, (fpu_res[30:23] == 8'd0) ? F32_ONE : fpu_res, 32'd0, ST_RESET_MAT); end
                     else if (sub_step == 6'd15) begin reg_d <= fpu_res; sub_step <= 6'd16; call_fpu(FP32_MUL, reg_a, fpu_res, ST_RESET_MAT); end
                     else if (sub_step == 6'd16) begin arg_mat[4] <= fpu_res; sub_step <= 6'd17; call_fpu(FP32_MUL, reg_b, reg_d, ST_RESET_MAT); end
                     else if (sub_step == 6'd17) begin arg_mat[5] <= fpu_res; sub_step <= 6'd18; call_fpu(FP32_MUL, reg_c, reg_d, ST_RESET_MAT); end
@@ -1052,7 +1137,7 @@ module r3d_geom
                     else if (sub_step == 6'd20) begin sub_step <= 6'd21; call_fpu(FP32_ADD, acc, fpu_res, ST_RESET_MAT); end
                     else if (sub_step == 6'd21) begin acc <= fpu_res; sub_step <= 6'd22; call_fpu(FP32_MUL, reg_c, reg_c, ST_RESET_MAT); end
                     else if (sub_step == 6'd22) begin sub_step <= 6'd23; call_fpu(FP32_ADD, acc, fpu_res, ST_RESET_MAT); end
-                    else if (sub_step == 6'd23) begin sub_step <= 6'd24; call_fpu(FP32_RSQRT, fpu_res, 32'd0, ST_RESET_MAT); end
+                    else if (sub_step == 6'd23) begin sub_step <= 6'd24; call_fpu(FP32_RSQRT, (fpu_res[30:23] == 8'd0) ? F32_ONE : fpu_res, 32'd0, ST_RESET_MAT); end
                     else if (sub_step == 6'd24) begin reg_d <= fpu_res; sub_step <= 6'd25; call_fpu(FP32_MUL, reg_a, fpu_res, ST_RESET_MAT); end
                     else if (sub_step == 6'd25) begin arg_mat[8] <= fpu_res; sub_step <= 6'd26; call_fpu(FP32_MUL, reg_b, reg_d, ST_RESET_MAT); end
                     else if (sub_step == 6'd26) begin arg_mat[9] <= fpu_res; sub_step <= 6'd27; call_fpu(FP32_MUL, reg_c, reg_d, ST_RESET_MAT); end
@@ -1342,10 +1427,11 @@ module r3d_geom
                 // =============================================================
                 ST_MODEL_START: begin
                     model_is_vrom   <= (model_addr >= 24'h10_0000);
-                    model_max_words <= (model_addr >= 24'h10_0000) ? (24'h80_0000 - model_addr) : (24'h10_0000 - model_addr);
+                    // Upper 32 MiB VROM mirrors the lower 32 MiB (addr[22:0] wraps).
+                    model_max_words <= (model_addr >= 24'h10_0000) ? (24'd0 - model_addr) : (24'h10_0000 - model_addr);
                     poly_pos        <= 24'd0;
-                    if (model_addr >= 24'h80_0000) state <= ST_TRAV_POP;
-                    else begin step <= 6'd0; call_mem(model_addr >= 24'h10_0000 ? 2'd3 : 2'd2, model_addr[22:0], ST_POLY_HDR_RD); end
+                    step            <= 6'd0;
+                    call_mem((model_addr >= 24'h10_0000) ? 2'd3 : 2'd2, model_addr[22:0], ST_POLY_HDR_RD);
                 end
 
                 ST_POLY_HDR_RD: begin
@@ -1730,13 +1816,33 @@ module r3d_geom
 
                 ST_TRI_SETUP: begin
                     logic [1:0] i0, i1, i2;
-                    i0 = tri_vmap(tri_idx[0], 2'd0);
-                    i1 = tri_vmap(tri_idx[0], 2'd1);
-                    i2 = tri_vmap(tri_idx[0], 2'd2);
-                    // Backface cull when all 3 vertices have face_dot > 0
-                    if (!tv_fd[i0][31] && (tv_fd[i0][30:23] != 8'd0) &&
-                        !tv_fd[i1][31] && (tv_fd[i1][30:23] != 8'd0) &&
-                        !tv_fd[i2][31] && (tv_fd[i2][30:23] != 8'd0)) begin
+                    cvert_t     vv0, vv1, vv2;
+                    logic [4:0] inp0, inp1, inp2;
+                    logic       all_pos_w, t_rej, t_acc, bf_cull;
+                    i0  = tri_vmap(tri_idx[0], 2'd0);
+                    i1  = tri_vmap(tri_idx[0], 2'd1);
+                    i2  = tri_vmap(tri_idx[0], 2'd2);
+                    vv0 = '{tv_cx[i0], tv_cy[i0], tv_cw[i0], tv_vz[i0], tv_u[i0], tv_v[i0], tv_sh[i0], tv_fd[i0], tv_lb[i0]};
+                    vv1 = '{tv_cx[i1], tv_cy[i1], tv_cw[i1], tv_vz[i1], tv_u[i1], tv_v[i1], tv_sh[i1], tv_fd[i1], tv_lb[i1]};
+                    vv2 = '{tv_cx[i2], tv_cy[i2], tv_cw[i2], tv_vz[i2], tv_u[i2], tv_v[i2], tv_sh[i2], tv_fd[i2], tv_lb[i2]};
+                    for (int p = 0; p < 5; p++) begin
+                        inp0[p] = f32_in_plane(vv0, 3'(p));
+                        inp1[p] = f32_in_plane(vv1, 3'(p));
+                        inp2[p] = f32_in_plane(vv2, 3'(p));
+                    end
+                    all_pos_w = !vv0.cw[31] && !vv1.cw[31] && !vv2.cw[31];
+                    bf_cull = !tv_fd[i0][31] && (tv_fd[i0][30:23] != 8'd0) &&
+                              !tv_fd[i1][31] && (tv_fd[i1][30:23] != 8'd0) &&
+                              !tv_fd[i2][31] && (tv_fd[i2][30:23] != 8'd0);
+                    t_rej = !(inp0[0] || inp1[0] || inp2[0]) ||
+                            (all_pos_w && (
+                                !(inp0[1] || inp1[1] || inp2[1]) ||
+                                !(inp0[2] || inp1[2] || inp2[2]) ||
+                                !(inp0[3] || inp1[3] || inp2[3]) ||
+                                !(inp0[4] || inp1[4] || inp2[4])));
+                    t_acc = (inp0 == 5'h1F) && (inp1 == 5'h1F) && (inp2 == 5'h1F);
+
+                    if (bf_cull || t_rej) begin
                         if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
                             tri_idx <= 2'd1;
                         end else if (poly_flip_pass) begin
@@ -1746,90 +1852,218 @@ module r3d_geom
                         end else begin
                             state <= ST_POLY_NEXT;
                         end
+                    end else if (t_acc) begin
+                        // Fast path: all 3 vertices inside all 5 frustum planes -> skip clipper M20K
+                        cl_trivial_acc <= 1'b1;
+                        cl_fast        <= 1'b1;
+                        cl_nin         <= 4'd3;
+                        cl_i           <= 4'd0;
+                        sub_step       <= 6'd0;
+                        state          <= ST_TRI_DIV;
                     end else begin
-                        cl_i     <= 2'd0;
-                        cl_nout  <= 3'd0;
-                        sub_step <= 6'd0;
-                        state    <= ST_TRI_CLIP;
+                        cl_trivial_acc <= 1'b0;
+                        cl_fast        <= 1'b0;
+                        cl_bank        <= 1'b0;
+                        cl_i           <= 4'd0;
+                        cl_f           <= 4'd0;
+                        cl_nin         <= 4'd3;
+                        cl_nout        <= 4'd0;
+                        cl_plane       <= 3'd0;
+                        sub_step       <= 6'd0;
+                        state          <= ST_CL_LOAD;
                     end
                 end
 
-                // Sutherland-Hodgman near-plane clip against cw >= NEAR_PLANE
-                ST_TRI_CLIP: begin
-                    logic cur_in, prv_in;
-                    cur_in = !cl_cur_v.cw[31] && (cl_cur_v.cw >= R3D_NEAR_PLANE);
-                    prv_in = !cl_prv_v.cw[31] && (cl_prv_v.cw >= R3D_NEAR_PLANE);
-                    if (sub_step == 6'd0) begin
-                        if (cur_in != prv_in) begin
-                            sub_step <= 6'd10;
-                            call_fpu(FP32_SUB, R3D_NEAR_PLANE, cl_prv_v.cw, ST_TRI_CLIP);
-                        end else begin
-                            if (cur_in && cl_nout < 3'd4) begin
-                                cl_out[cl_nout[1:0]] <= cl_cur_v;
-                                cl_nout <= cl_nout + 3'd1;
-                            end
-                            if (cl_i == 2'd2) begin
-                                step  <= 6'd0;
-                                sub_step <= 6'd0;
-                                state <= ST_TRI_DIV;
-                            end else begin
-                                cl_i <= cl_i + 2'd1;
-                            end
-                        end
-                    end else if (sub_step == 6'd10) begin
-                        reg_a <= fpu_res; sub_step <= 6'd11;
-                        call_fpu(FP32_SUB, cl_cur_v.cw, cl_prv_v.cw, ST_TRI_CLIP);
-                    end else if (sub_step == 6'd11) begin
-                        sub_step <= 6'd12; call_fpu(FP32_RCP, fpu_res, 32'd0, ST_TRI_CLIP);
-                    end else if (sub_step == 6'd12) begin
-                        sub_step <= 6'd13; call_fpu(FP32_MUL, reg_a, fpu_res, ST_TRI_CLIP);
-                    end else if (sub_step == 6'd13) begin
-                        cl_t <= fpu_res;
-                        cl_out[cl_nout[1:0]].cw <= R3D_NEAR_PLANE;
-                        sub_step <= 6'd1;
-                    end else if (sub_step >= 6'd1 && sub_step <= 6'd8) begin
-                        // Interpolate field: a + (b - a) * cl_t
-                        call_fpu(FP32_SUB, cl_b_val, cl_a_val, ST_TRI_CLIP);
-                        sub_step <= sub_step + 6'd16;
-                    end else if (sub_step >= 6'd17 && sub_step <= 6'd24) begin
-                        call_fpu(FP32_MUL, fpu_res, cl_t, ST_TRI_CLIP);
-                        sub_step <= sub_step + 6'd16;
-                    end else if (sub_step >= 6'd33 && sub_step <= 6'd40) begin
-                        call_fpu(FP32_ADD, cl_a_val, fpu_res, ST_TRI_CLIP);
-                        sub_step <= sub_step + 6'd16;
-                    end else if (sub_step >= 6'd49 && sub_step <= 6'd56) begin
-                        case (sub_step - 6'd48)
-                            6'd1: cl_out[cl_nout[1:0]].cx <= fpu_res;
-                            6'd2: cl_out[cl_nout[1:0]].cy <= fpu_res;
-                            6'd3: cl_out[cl_nout[1:0]].vz <= fpu_res;
-                            6'd4: cl_out[cl_nout[1:0]].u  <= fpu_res;
-                            6'd5: cl_out[cl_nout[1:0]].v  <= fpu_res;
-                            6'd6: cl_out[cl_nout[1:0]].sh <= fpu_res;
-                            6'd7: cl_out[cl_nout[1:0]].fd <= fpu_res;
-                            default: cl_out[cl_nout[1:0]].lb <= fpu_res;
-                        endcase
-                        if (sub_step == 6'd56) begin
-                            if (cur_in && cl_nout < 3'd3) begin
-                                cl_out[cl_nout[1:0] + 2'd1] <= cl_cur_v;
-                                cl_nout <= cl_nout + 3'd2;
-                            end else begin
-                                cl_nout <= cl_nout + 3'd1;
-                            end
+                // Load triangle's 3 vertices into clipper M20K bank 0 (27 cycles)
+                ST_CL_LOAD: begin
+                    logic [1:0] vi;
+                    cvert_t     vv;
+                    vi = tri_vmap(tri_idx[0], cl_i[1:0]);
+                    vv = '{tv_cx[vi], tv_cy[vi], tv_cw[vi], tv_vz[vi], tv_u[vi], tv_v[vi], tv_sh[vi], tv_fd[vi], tv_lb[vi]};
+                    cl_ram_we    <= 1'b1;
+                    cl_ram_waddr <= {1'b0, cl_i[2:0], cl_f};
+                    cl_ram_wdata <= cvert_get(vv, cl_f);
+                    if (cl_f == 4'd8) begin
+                        cl_f <= 4'd0;
+                        if (cl_i == 4'd2) begin
+                            cl_i     <= 4'd0;
                             sub_step <= 6'd0;
-                            if (cl_i == 2'd2) begin
-                                step  <= 6'd0;
-                                state <= ST_TRI_DIV;
+                            state    <= cl_trivial_acc ? ST_TRI_DIV : ST_TRI_CLIP;
+                        end else begin
+                            cl_i <= cl_i + 4'd1;
+                        end
+                    end else begin
+                        cl_f <= cl_f + 4'd1;
+                    end
+                end
+
+                // 5-plane Sutherland-Hodgman frustum clip using M20K ping-pong buffers
+                //   Plane 0: cw >= NEAR_PLANE
+                //   Plane 1: cx >= -cw   (d = cx + cw)
+                //   Plane 2: cx <=  cw   (d = cw - cx)
+                //   Plane 3: cy >= -cw   (d = cy + cw)
+                //   Plane 4: cy <=  cw   (d = cw - cy)
+                ST_TRI_CLIP: begin
+                    if (sub_step == 6'd0) begin
+                        sub_step <= 6'd1; // comb read of cl_prv_v field 0
+                    end else if (sub_step >= 6'd1 && sub_step <= 6'd9) begin
+                        case (sub_step)
+                            6'd1: cl_prv_v.cx <= cl_ram_rdata;
+                            6'd2: cl_prv_v.cy <= cl_ram_rdata;
+                            6'd3: cl_prv_v.cw <= cl_ram_rdata;
+                            6'd4: cl_prv_v.vz <= cl_ram_rdata;
+                            6'd5: cl_prv_v.u  <= cl_ram_rdata;
+                            6'd6: cl_prv_v.v  <= cl_ram_rdata;
+                            6'd7: cl_prv_v.sh <= cl_ram_rdata;
+                            6'd8: cl_prv_v.fd <= cl_ram_rdata;
+                            default: cl_prv_v.lb <= cl_ram_rdata;
+                        endcase
+                        sub_step <= sub_step + 6'd1;
+                    end else if (sub_step == 6'd10) begin
+                        sub_step <= 6'd11; // comb read of cl_cur_v field 0
+                    end else if (sub_step >= 6'd11 && sub_step <= 6'd19) begin
+                        case (sub_step)
+                            6'd11: cl_cur_v.cx <= cl_ram_rdata;
+                            6'd12: cl_cur_v.cy <= cl_ram_rdata;
+                            6'd13: cl_cur_v.cw <= cl_ram_rdata;
+                            6'd14: cl_cur_v.vz <= cl_ram_rdata;
+                            6'd15: cl_cur_v.u  <= cl_ram_rdata;
+                            6'd16: cl_cur_v.v  <= cl_ram_rdata;
+                            6'd17: cl_cur_v.sh <= cl_ram_rdata;
+                            6'd18: cl_cur_v.fd <= cl_ram_rdata;
+                            default: cl_cur_v.lb <= cl_ram_rdata;
+                        endcase
+                        sub_step <= sub_step + 6'd1;
+                    end else if (sub_step == 6'd20) begin
+                        logic cur_in, prv_in;
+                        cur_in = f32_in_plane(cl_cur_v, cl_plane);
+                        prv_in = f32_in_plane(cl_prv_v, cl_plane);
+                        if ((cur_in != prv_in) && (cl_nout < 4'd8)) begin
+                            sub_step <= 6'd21;
+                            case (cl_plane)
+                                3'd0:    call_fpu(FP32_SUB, cl_prv_v.cw, R3D_NEAR_PLANE, ST_TRI_CLIP);
+                                3'd1:    call_fpu(FP32_ADD, cl_prv_v.cx, cl_prv_v.cw,    ST_TRI_CLIP);
+                                3'd2:    call_fpu(FP32_SUB, cl_prv_v.cw, cl_prv_v.cx,    ST_TRI_CLIP);
+                                3'd3:    call_fpu(FP32_ADD, cl_prv_v.cy, cl_prv_v.cw,    ST_TRI_CLIP);
+                                default: call_fpu(FP32_SUB, cl_prv_v.cw, cl_prv_v.cy,    ST_TRI_CLIP);
+                            endcase
+                        end else if (cur_in && (cl_nout < 4'd8)) begin
+                            cl_f     <= 4'd0;
+                            sub_step <= 6'd40;
+                        end else begin
+                            sub_step <= 6'd50;
+                        end
+                    end else if (sub_step == 6'd21) begin
+                        reg_a    <= fpu_res; // d_prv
+                        sub_step <= 6'd22;
+                        case (cl_plane)
+                            3'd0:    call_fpu(FP32_SUB, cl_cur_v.cw, R3D_NEAR_PLANE, ST_TRI_CLIP);
+                            3'd1:    call_fpu(FP32_ADD, cl_cur_v.cx, cl_cur_v.cw,    ST_TRI_CLIP);
+                            3'd2:    call_fpu(FP32_SUB, cl_cur_v.cw, cl_cur_v.cx,    ST_TRI_CLIP);
+                            3'd3:    call_fpu(FP32_ADD, cl_cur_v.cy, cl_cur_v.cw,    ST_TRI_CLIP);
+                            default: call_fpu(FP32_SUB, cl_cur_v.cw, cl_cur_v.cy,    ST_TRI_CLIP);
+                        endcase
+                    end else if (sub_step == 6'd22) begin
+                        reg_b    <= fpu_res; // d_cur
+                        sub_step <= 6'd23;
+                        call_fpu(FP32_SUB, reg_a, fpu_res, ST_TRI_CLIP);
+                    end else if (sub_step == 6'd23) begin
+                        if (fpu_res[30:23] == 8'd0) begin
+                            cl_t     <= F32_ZERO;
+                            cl_f     <= 4'd0;
+                            sub_step <= 6'd28;
+                        end else begin
+                            sub_step <= 6'd24;
+                            call_fpu(FP32_RCP, fpu_res, 32'd0, ST_TRI_CLIP);
+                        end
+                    end else if (sub_step == 6'd24) begin
+                        sub_step <= 6'd25;
+                        call_fpu(FP32_MUL, reg_a, fpu_res, ST_TRI_CLIP);
+                    end else if (sub_step == 6'd25) begin
+                        if (fpu_res[31])                         cl_t <= F32_ZERO;
+                        else if ({1'b0, fpu_res[30:0]} > F32_ONE) cl_t <= F32_ONE;
+                        else                                     cl_t <= fpu_res;
+                        cl_f     <= 4'd0;
+                        sub_step <= 6'd28;
+                    end else if (sub_step == 6'd28) begin
+                        if (cl_plane == 3'd0 && cl_f == 4'd2) begin
+                            cl_ram_we    <= 1'b1;
+                            cl_ram_waddr <= {~cl_bank, cl_nout[2:0], 4'd2};
+                            cl_ram_wdata <= R3D_NEAR_PLANE;
+                            cl_f         <= 4'd3;
+                        end else begin
+                            sub_step <= 6'd29;
+                            call_fpu(FP32_SUB, cl_b_val, cl_a_val, ST_TRI_CLIP);
+                        end
+                    end else if (sub_step == 6'd29) begin
+                        sub_step <= 6'd30;
+                        call_fpu(FP32_MUL, fpu_res, cl_t, ST_TRI_CLIP);
+                    end else if (sub_step == 6'd30) begin
+                        sub_step <= 6'd31;
+                        call_fpu(FP32_ADD, cl_a_val, fpu_res, ST_TRI_CLIP);
+                    end else if (sub_step == 6'd31) begin
+                        cl_ram_we    <= 1'b1;
+                        cl_ram_waddr <= {~cl_bank, cl_nout[2:0], cl_f};
+                        cl_ram_wdata <= fpu_res;
+                        if (cl_f == 4'd8) begin
+                            cl_nout  <= cl_nout + 4'd1;
+                            sub_step <= 6'd32;
+                        end else begin
+                            cl_f     <= cl_f + 4'd1;
+                            sub_step <= 6'd28;
+                        end
+                    end else if (sub_step == 6'd32) begin
+                        if (f32_in_plane(cl_cur_v, cl_plane) && (cl_nout < 4'd8)) begin
+                            cl_f     <= 4'd0;
+                            sub_step <= 6'd40;
+                        end else begin
+                            sub_step <= 6'd50;
+                        end
+                    end else if (sub_step == 6'd40) begin
+                        cl_ram_we    <= 1'b1;
+                        cl_ram_waddr <= {~cl_bank, cl_nout[2:0], cl_f};
+                        cl_ram_wdata <= cvert_get(cl_cur_v, cl_f);
+                        if (cl_f == 4'd8) begin
+                            cl_nout  <= cl_nout + 4'd1;
+                            sub_step <= 6'd50;
+                        end else begin
+                            cl_f <= cl_f + 4'd1;
+                        end
+                    end else if (sub_step == 6'd50) begin
+                        cl_prv_v <= cl_cur_v;
+                        if (cl_i + 4'd1 >= cl_nin) begin
+                            if (cl_nout < 4'd3) begin
+                                if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
+                                    tri_idx <= 2'd1; state <= ST_TRI_SETUP;
+                                end else if (poly_flip_pass) begin
+                                    poly_flip_pass <= 1'b0; sub_step <= 6'd0; state <= ST_TX_FACE_NORM;
+                                end else begin
+                                    state <= ST_POLY_NEXT;
+                                end
+                            end else if (cl_plane == 3'd4) begin
+                                cl_bank  <= ~cl_bank;
+                                cl_nin   <= cl_nout;
+                                cl_i     <= 4'd0;
+                                sub_step <= 6'd0;
+                                state    <= ST_TRI_DIV;
                             end else begin
-                                cl_i <= cl_i + 2'd1;
+                                cl_bank  <= ~cl_bank;
+                                cl_nin   <= cl_nout;
+                                cl_plane <= cl_plane + 3'd1;
+                                cl_i     <= 4'd0;
+                                cl_nout  <= 4'd0;
+                                sub_step <= 6'd0;
                             end
                         end else begin
-                            sub_step <= (sub_step - 6'd48) + 6'd1;
+                            cl_i     <= cl_i + 4'd1;
+                            sub_step <= 6'd10;
                         end
                     end
                 end
 
+                // Perspective divide & viewport transform for all cl_nin verts (fast path bypasses M20K)
                 ST_TRI_DIV: begin
-                    if (cl_nout < 3'd3) begin
+                    if (cl_nin < 4'd3) begin
                         if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
                             tri_idx <= 2'd1; state <= ST_TRI_SETUP;
                         end else if (poly_flip_pass) begin
@@ -1837,34 +2071,182 @@ module r3d_geom
                         end else begin
                             state <= ST_POLY_NEXT;
                         end
-                    end else if (step[2:0] >= cl_nout) begin
-                        cl_emitted <= 2'd0;
+                    end else if (cl_i >= cl_nin) begin
+                        cl_emitted <= 4'd0;
+                        cl_ld_slot <= cl_fast ? 2'd3 : 2'd0;
+                        sub_step   <= 6'd0;
                         state      <= ST_TRI_EMIT;
                     end else begin
-                        logic [1:0] k;
-                        k = step[1:0];
+                        logic [1:0] fvi;
+                        fvi = tri_vmap(tri_idx[0], cl_i[1:0]);
                         case (sub_step)
-                            6'd0: begin sub_step <= 6'd1; call_fpu(FP32_RCP, cl_out[k].cw, 32'd0, ST_TRI_DIV); end
-                            6'd1: begin cl_out[k].cw <= fpu_res; sub_step <= 6'd2; call_fpu(FP32_MUL, cl_out[k].cx, fpu_res, ST_TRI_DIV); end
-                            6'd2: begin sub_step <= 6'd4; call_fpu(FP32_ADD, f32_exp_sub(fpu_res, 5'd1), F32_HALF, ST_TRI_DIV); end
-                            6'd4: begin sub_step <= 6'd5; call_fpu(FP32_MUL, fpu_res, vp_wf, ST_TRI_DIV); end
-                            6'd5: begin sub_step <= 6'd6; call_fpu(FP32_ADD, fpu_res, vp_xf, ST_TRI_DIV); end
-                            6'd6: begin cl_out[k].cx <= fpu_res; sub_step <= 6'd7; call_fpu(FP32_MUL, cl_out[k].cy, cl_out[k].cw, ST_TRI_DIV); end
-                            6'd7: begin sub_step <= 6'd9; call_fpu(FP32_ADD, f32_exp_sub(fpu_res, 5'd1), F32_HALF, ST_TRI_DIV); end
-                            6'd9: begin sub_step <= 6'd10; call_fpu(FP32_MUL, fpu_res, vp_hf, ST_TRI_DIV); end
-                            6'd10: begin sub_step <= 6'd11; call_fpu(FP32_ADD, fpu_res, vp_yf, ST_TRI_DIV); end
-                            6'd11: begin
-                                cl_out[k].cy <= fpu_res;
-                                sub_step     <= 6'd0;
-                                step         <= step + 6'd1;
+                            6'd0: begin
+                                if (cl_fast) begin
+                                    cl_cur_v.cx <= tv_cx[fvi];
+                                    cl_cur_v.cy <= tv_cy[fvi];
+                                    cl_cur_v.cw <= tv_cw[fvi];
+                                    sub_step    <= 6'd4;
+                                    call_fpu(FP32_RCP, tv_cw[fvi], 32'd0, ST_TRI_DIV);
+                                end else begin
+                                    sub_step <= 6'd1; // comb read field 0 (cx)
+                                end
                             end
-                            default: state <= ST_TRI_EMIT;
+                            6'd1:  begin cl_cur_v.cx <= cl_ram_rdata; sub_step <= 6'd2; end // comb read 1 (cy)
+                            6'd2:  begin cl_cur_v.cy <= cl_ram_rdata; sub_step <= 6'd3; end // comb read 2 (cw)
+                            6'd3:  begin cl_cur_v.cw <= cl_ram_rdata; sub_step <= 6'd4; call_fpu(FP32_RCP, cl_ram_rdata, 32'd0, ST_TRI_DIV); end
+                            6'd4:  begin cl_cur_v.cw <= fpu_res; sub_step <= 6'd5; call_fpu(FP32_MUL, cl_cur_v.cx, fpu_res, ST_TRI_DIV); end
+                            6'd5:  begin sub_step <= 6'd6; call_fpu(FP32_ADD, f32_exp_sub(fpu_res, 5'd1), F32_HALF, ST_TRI_DIV); end
+                            6'd6:  begin sub_step <= 6'd7; call_fpu(FP32_MUL, fpu_res, vp_wf, ST_TRI_DIV); end
+                            6'd7:  begin sub_step <= 6'd8; call_fpu(FP32_ADD, fpu_res, vp_xf, ST_TRI_DIV); end
+                            6'd8:  begin
+                                if (cl_fast) begin
+                                    case (cl_i[1:0])
+                                        2'd0:    tri_out.v0.sx <= fpu_res;
+                                        2'd1:    tri_out.v1.sx <= fpu_res;
+                                        default: tri_out.v2.sx <= fpu_res;
+                                    endcase
+                                end else begin
+                                    cl_ram_we    <= 1'b1;
+                                    cl_ram_waddr <= {cl_bank, cl_i[2:0], 4'd0};
+                                    cl_ram_wdata <= fpu_res;
+                                end
+                                sub_step <= 6'd9;
+                                call_fpu(FP32_MUL, cl_cur_v.cy, cl_cur_v.cw, ST_TRI_DIV);
+                            end
+                            6'd9:  begin sub_step <= 6'd10; call_fpu(FP32_ADD, f32_exp_sub(fpu_res, 5'd1), F32_HALF, ST_TRI_DIV); end
+                            6'd10: begin sub_step <= 6'd11; call_fpu(FP32_MUL, fpu_res, vp_hf, ST_TRI_DIV); end
+                            6'd11: begin sub_step <= 6'd12; call_fpu(FP32_ADD, fpu_res, vp_yf, ST_TRI_DIV); end
+                            6'd12: begin
+                                if (cl_fast) begin
+                                    case (cl_i[1:0])
+                                        2'd0: begin
+                                            tri_out.v0.sy       <= fpu_res;
+                                            tri_out.v0.inv_w    <= cl_cur_v.cw;
+                                            tri_out.v0.u        <= tv_u[fvi];
+                                            tri_out.v0.v        <= tv_v[fvi];
+                                            tri_out.v0.shade    <= tv_sh[fvi];
+                                            tri_out.v0.view_z   <= tv_vz[fvi];
+                                            tri_out.v0.face_dot <= tv_fd[fvi];
+                                            tri_out.v0.lod_base <= tv_lb[fvi];
+                                        end
+                                        2'd1: begin
+                                            tri_out.v1.sy       <= fpu_res;
+                                            tri_out.v1.inv_w    <= cl_cur_v.cw;
+                                            tri_out.v1.u        <= tv_u[fvi];
+                                            tri_out.v1.v        <= tv_v[fvi];
+                                            tri_out.v1.shade    <= tv_sh[fvi];
+                                            tri_out.v1.view_z   <= tv_vz[fvi];
+                                            tri_out.v1.face_dot <= tv_fd[fvi];
+                                            tri_out.v1.lod_base <= tv_lb[fvi];
+                                        end
+                                        default: begin
+                                            tri_out.v2.sy       <= fpu_res;
+                                            tri_out.v2.inv_w    <= cl_cur_v.cw;
+                                            tri_out.v2.u        <= tv_u[fvi];
+                                            tri_out.v2.v        <= tv_v[fvi];
+                                            tri_out.v2.shade    <= tv_sh[fvi];
+                                            tri_out.v2.view_z   <= tv_vz[fvi];
+                                            tri_out.v2.face_dot <= tv_fd[fvi];
+                                            tri_out.v2.lod_base <= tv_lb[fvi];
+                                        end
+                                    endcase
+                                    cl_i     <= cl_i + 4'd1;
+                                    sub_step <= 6'd0;
+                                end else begin
+                                    cl_ram_we    <= 1'b1;
+                                    cl_ram_waddr <= {cl_bank, cl_i[2:0], 4'd1};
+                                    cl_ram_wdata <= fpu_res;
+                                    sub_step     <= 6'd13;
+                                end
+                            end
+                            6'd13: begin
+                                cl_ram_we    <= 1'b1;
+                                cl_ram_waddr <= {cl_bank, cl_i[2:0], 4'd2};
+                                cl_ram_wdata <= cl_cur_v.cw;
+                                cl_i         <= cl_i + 4'd1;
+                                sub_step     <= 6'd0;
+                            end
+                            default: begin
+                                cl_emitted <= 4'd0;
+                                cl_ld_slot <= cl_fast ? 2'd3 : 2'd0;
+                                sub_step   <= 6'd0;
+                                state      <= ST_TRI_EMIT;
+                            end
                         endcase
                     end
                 end
 
+                // Stream triangle fan (0, k+1, k+2) for k = 0 .. cl_nin - 3 from cl_ram[cl_bank]
                 ST_TRI_EMIT: begin
-                    if (!tri_valid) begin
+                    if (cl_ld_slot != 2'd3) begin
+                        if (sub_step == 6'd0) begin
+                            sub_step <= 6'd1; // comb read field 0
+                        end else if (sub_step >= 6'd1 && sub_step <= 6'd9) begin
+                            case (cl_ld_slot)
+                                2'd0: case (sub_step)
+                                    6'd1: tri_out.v0.sx       <= cl_ram_rdata;
+                                    6'd2: tri_out.v0.sy       <= cl_ram_rdata;
+                                    6'd3: tri_out.v0.inv_w    <= cl_ram_rdata;
+                                    6'd4: tri_out.v0.view_z   <= cl_ram_rdata;
+                                    6'd5: tri_out.v0.u        <= cl_ram_rdata;
+                                    6'd6: tri_out.v0.v        <= cl_ram_rdata;
+                                    6'd7: tri_out.v0.shade    <= cl_ram_rdata;
+                                    6'd8: tri_out.v0.face_dot <= cl_ram_rdata;
+                                    default: tri_out.v0.lod_base <= cl_ram_rdata;
+                                endcase
+                                2'd1: case (sub_step)
+                                    6'd1: tri_out.v1.sx       <= cl_ram_rdata;
+                                    6'd2: tri_out.v1.sy       <= cl_ram_rdata;
+                                    6'd3: tri_out.v1.inv_w    <= cl_ram_rdata;
+                                    6'd4: tri_out.v1.view_z   <= cl_ram_rdata;
+                                    6'd5: tri_out.v1.u        <= cl_ram_rdata;
+                                    6'd6: tri_out.v1.v        <= cl_ram_rdata;
+                                    6'd7: tri_out.v1.shade    <= cl_ram_rdata;
+                                    6'd8: tri_out.v1.face_dot <= cl_ram_rdata;
+                                    default: tri_out.v1.lod_base <= cl_ram_rdata;
+                                endcase
+                                default: case (sub_step)
+                                    6'd1: tri_out.v2.sx       <= cl_ram_rdata;
+                                    6'd2: tri_out.v2.sy       <= cl_ram_rdata;
+                                    6'd3: tri_out.v2.inv_w    <= cl_ram_rdata;
+                                    6'd4: tri_out.v2.view_z   <= cl_ram_rdata;
+                                    6'd5: tri_out.v2.u        <= cl_ram_rdata;
+                                    6'd6: tri_out.v2.v        <= cl_ram_rdata;
+                                    6'd7: tri_out.v2.shade    <= cl_ram_rdata;
+                                    6'd8: tri_out.v2.face_dot <= cl_ram_rdata;
+                                    default: tri_out.v2.lod_base <= cl_ram_rdata;
+                                endcase
+                            endcase
+                            if (sub_step == 6'd9) begin
+                                sub_step <= 6'd0;
+                                if (cl_ld_slot == 2'd0)      cl_ld_slot <= 2'd1;
+                                else if (cl_ld_slot == 2'd1) cl_ld_slot <= 2'd2;
+                                else                         cl_ld_slot <= 2'd3;
+                            end else begin
+                                sub_step <= sub_step + 6'd1;
+                            end
+                        end
+                    end else if (!tri_valid &&
+                                 !tri_out.v0.face_dot[31] && (tri_out.v0.face_dot[30:23] != 8'd0) &&
+                                 !tri_out.v1.face_dot[31] && (tri_out.v1.face_dot[30:23] != 8'd0) &&
+                                 !tri_out.v2.face_dot[31] && (tri_out.v2.face_dot[30:23] != 8'd0)) begin
+                        // Post-clip backface cull (matches r3d_ref.cpp:1335).
+                        if (cl_emitted + 4'd3 < cl_nin) begin
+                            tri_out.v1 <= tri_out.v2;
+                            cl_emitted <= cl_emitted + 4'd1;
+                            cl_ld_slot <= 2'd2;
+                            sub_step   <= 6'd0;
+                        end else if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
+                            tri_idx <= 2'd1;
+                            state   <= ST_TRI_SETUP;
+                        end else if (poly_flip_pass) begin
+                            poly_flip_pass <= 1'b0;
+                            sub_step       <= 6'd0;
+                            state          <= ST_TX_FACE_NORM;
+                        end else begin
+                            state <= ST_POLY_NEXT;
+                        end
+                    end else if (!tri_valid) begin
                         logic [2:0] twc, thc;
                         logic [3:0] orig_f;
                         logic       at, smu, smv;
@@ -1878,14 +2260,6 @@ module r3d_geom
                         smu = at ? 1'b0 : poly_hdr[3][7];
                         smv = at ? 1'b0 : poly_hdr[3][6];
 
-                        begin
-                            logic [1:0] j1, j2;
-                            j1 = (cl_emitted == 2'd0) ? 2'd1 : 2'd2;
-                            j2 = (cl_emitted == 2'd0) ? 2'd2 : 2'd3;
-                            tri_out.v0 <= '{cl_out[0].cx,  cl_out[0].cy,  cl_out[0].cw,  cl_out[0].u,  cl_out[0].v,  cl_out[0].sh,  cl_out[0].vz,  cl_out[0].fd,  cl_out[0].lb};
-                            tri_out.v1 <= '{cl_out[j1].cx, cl_out[j1].cy, cl_out[j1].cw, cl_out[j1].u, cl_out[j1].v, cl_out[j1].sh, cl_out[j1].vz, cl_out[j1].fd, cl_out[j1].lb};
-                            tri_out.v2 <= '{cl_out[j2].cx, cl_out[j2].cy, cl_out[j2].cw, cl_out[j2].u, cl_out[j2].v, cl_out[j2].sh, cl_out[j2].vz, cl_out[j2].fd, cl_out[j2].lb};
-                        end
                         tri_out.textured       <= poly_hdr[6][10];
                         tri_out.alpha_test     <= at;
                         tri_out.trans_edge     <= poly_hdr[1][7];
@@ -1926,8 +2300,11 @@ module r3d_geom
                         dbg_tris_out           <= dbg_tris_out + 32'd1;
                     end else if (tri_ready) begin
                         tri_valid <= 1'b0;
-                        if (cl_nout == 3'd4 && cl_emitted == 2'd0) begin
-                            cl_emitted <= 2'd1;
+                        if (cl_emitted + 4'd3 < cl_nin) begin
+                            tri_out.v1 <= tri_out.v2;
+                            cl_emitted <= cl_emitted + 4'd1;
+                            cl_ld_slot <= 2'd2;
+                            sub_step   <= 6'd0;
                         end else if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
                             tri_idx <= 2'd1;
                             state   <= ST_TRI_SETUP;

@@ -27,6 +27,12 @@
 //                                (operates when running == 1, outside guest reset)
 //     0x44 (RW) : EEP_DATA     = [15:0] write data / captured readback data
 //     0x48 (R)  : CAP_DROPPED  = cap_dropped
+//     0x4C (R)  : DBG_LED      = {24'd0, dbg_led}
+//     0x50 (R)  : DBG_SRR0
+//     0x54 (R)  : DBG_SRR1
+//     0x58 (R)  : DBG_DAR
+//     0x5C (R)  : DBG_DSISR
+//     0x60 (R)  : DBG_LR
 
 module m3_de25_loader #(
     parameter int CLEAR_MAIN_BEATS = 262144,  // 8 MiB @ 32 B/beat (0x0000_0000..0x007F_FFFF)
@@ -83,6 +89,12 @@ module m3_de25_loader #(
     input  logic        dbg_ppc_int_n,
     input  logic        dbg_r3d_busy,
     input  logic        dbg_scsi_busy,
+    input  logic [7:0]  dbg_led,
+    input  logic [31:0] dbg_srr0,
+    input  logic [31:0] dbg_srr1,
+    input  logic [31:0] dbg_dar,
+    input  logic [31:0] dbg_dsisr,
+    input  logic [31:0] dbg_lr,
 
     // To m3_bankb_axi ldr_* port
     output logic        ldr_req,
@@ -303,6 +315,12 @@ module m3_de25_loader #(
                         8'h40: host_readdata <= {eep_ctrl_reg[31:16], eep_rdata_reg};
                         8'h44: host_readdata <= {16'd0, eep_rdata_reg};
                         8'h48: host_readdata <= cap_dropped;
+                        8'h4C: host_readdata <= {24'd0, dbg_led};
+                        8'h50: host_readdata <= dbg_srr0;
+                        8'h54: host_readdata <= dbg_srr1;
+                        8'h58: host_readdata <= dbg_dar;
+                        8'h5C: host_readdata <= dbg_dsisr;
+                        8'h60: host_readdata <= dbg_lr;
                         default: host_readdata <= 32'h0000_0000;
                     endcase
                 end else if (mem_blocked_wr) begin

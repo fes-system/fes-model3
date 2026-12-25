@@ -172,6 +172,8 @@ module m3_de25_system #(
     wire [31:0] dbg_pc, dbg_inst, dbg_nodes_visited, dbg_nodes_culled;
     wire [31:0] dbg_tris_out, dbg_px_tested, dbg_px_passed_z, dbg_px_shaded;
     wire [31:0] dbg_tc_hits, dbg_tc_misses;
+    wire [7:0]  dbg_led;
+    wire [31:0] dbg_srr0, dbg_srr1, dbg_dar, dbg_dsisr, dbg_lr;
     wire        midi_tx_valid;
     wire [7:0]  midi_tx_data;
 
@@ -282,7 +284,13 @@ module m3_de25_system #(
         .dbg_tc_misses     (dbg_tc_misses),
         .dbg_ppc_int_n     (dbg_ppc_int_n),
         .dbg_r3d_busy      (dbg_r3d_busy),
-        .dbg_scsi_busy     (dbg_scsi_busy)
+        .dbg_scsi_busy     (dbg_scsi_busy),
+        .dbg_led           (dbg_led),
+        .dbg_srr0          (dbg_srr0),
+        .dbg_srr1          (dbg_srr1),
+        .dbg_dar           (dbg_dar),
+        .dbg_dsisr         (dbg_dsisr),
+        .dbg_lr            (dbg_lr)
     );
 
     m3_bankb_axi u_bankb (
@@ -455,6 +463,12 @@ module m3_de25_system #(
         .dbg_ppc_int_n     (dbg_ppc_int_n),
         .dbg_r3d_busy      (dbg_r3d_busy),
         .dbg_scsi_busy     (dbg_scsi_busy),
+        .dbg_led           (dbg_led),
+        .dbg_srr0          (dbg_srr0),
+        .dbg_srr1          (dbg_srr1),
+        .dbg_dar           (dbg_dar),
+        .dbg_dsisr         (dbg_dsisr),
+        .dbg_lr            (dbg_lr),
         .ldr_req           (ldr_req),
         .ldr_we            (ldr_we),
         .ldr_clear_beat    (ldr_clear_beat),

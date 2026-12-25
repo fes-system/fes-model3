@@ -25,6 +25,8 @@ module ppc603e_spr
     output logic [31:0] ctr_o,
     output logic [31:0] srr0_o,
     output logic [31:0] srr1_o,
+    output logic [31:0] dar_o,
+    output logic [31:0] dsisr_o,
     output logic [31:0] hid0_o,
     output logic [31:0] iabr_o,
     output logic [31:0] ear_o,
@@ -101,6 +103,8 @@ module ppc603e_spr
     assign ctr_o         = ctr;
     assign srr0_o        = srr0;
     assign srr1_o        = srr1;
+    assign dar_o         = dar;
+    assign dsisr_o       = dsisr;
     assign hid0_o        = hid0;
     assign iabr_o        = iabr;
     assign ear_o         = ear;

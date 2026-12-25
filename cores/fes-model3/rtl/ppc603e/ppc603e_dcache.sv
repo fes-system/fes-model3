@@ -9,7 +9,9 @@
 //   - Supports dcbf (1), dcbst (2), dcbi (3), dcbz (4).
 //   - Combinational bypass in ST_IDLE when DCE=0 (or I=1) for normal accesses.
 
-module ppc603e_dcache (
+module ppc603e_dcache #(
+    parameter bit COHERENT_WT = 1'b0
+) (
     input  logic        clk,
     input  logic        rst,
 
@@ -20,6 +22,8 @@ module ppc603e_dcache (
     input  logic        ci_en,
     input  logic [31:0] ci_base,
     input  logic [31:0] ci_mask,
+    input  logic        snoop_inv_en,
+    input  logic [6:0]  snoop_inv_set,
 
     // LSU interface (held stable while cpu_req=1)
     input  logic        cpu_req,
@@ -80,8 +84,24 @@ module ppc603e_dcache (
     logic        op_aborted;
 
     // 128-cycle background clear state for reset and HID0[DCFI]
-    logic        inv_active;
-    logic [6:0]  inv_idx;
+    logic         inv_active;
+    logic [6:0]   inv_idx;
+    logic [127:0] snoop_pend;
+    logic         snoop_pend_any;
+    logic [6:0]   snoop_pick;
+
+    always_comb begin
+        snoop_pend_any = 1'b0;
+        snoop_pick     = 7'd0;
+        if (COHERENT_WT) begin
+            for (int i = 0; i < 128; i++) begin
+                if (!snoop_pend_any && snoop_pend[i]) begin
+                    snoop_pend_any = 1'b1;
+                    snoop_pick     = 7'(i);
+                end
+            end
+        end
+    end
 
     // Tag, data, and metadata ({valid[3:0], dirty[3:0], plru[2:0]}) block RAMs
     logic [6:0]  tag_raddr, meta_raddr, meta_waddr;
@@ -170,7 +190,7 @@ module ppc603e_dcache (
     assign cpu_i_eff  = cpu_wimg[2] || cpu_ci_hit;
 
     logic bypass_now;
-    assign bypass_now = (state == ST_IDLE) && (cpu_cmo == CMO_NONE) && (!dce || cpu_i_eff);
+    assign bypass_now = (state == ST_IDLE) && !snoop_pend_any && (cpu_cmo == CMO_NONE) && (!dce || cpu_i_eff);
 
     // Hit detection (valid in ST_TAG)
     logic [3:0] hit_vec;
@@ -202,7 +222,7 @@ module ppc603e_dcache (
         v_fill_next          = valid_q;
         v_fill_next[fill_way] = 1'b1;
         d_fill_next          = dirty_q;
-        d_fill_next[fill_way] = (state == ST_DCBZ_FILL) ? 1'b1 : req_we;
+        d_fill_next[fill_way] = (state == ST_DCBZ_FILL) ? !req_w_bit : (req_we && !req_w_bit);
     end
 
     // Combinational RAM / external bus control
@@ -231,6 +251,10 @@ module ppc603e_dcache (
                 if (inv_active) begin
                     meta_we    = 1'b1;
                     meta_waddr = inv_idx;
+                    meta_wdata = 11'd0;
+                end else if (!flash_inv && snoop_pend_any) begin
+                    meta_we    = 1'b1;
+                    meta_waddr = snoop_pick;
                     meta_wdata = 11'd0;
                 end else if (!flash_inv && !bypass_now && cpu_req) begin
                     ram_re     = 1'b1;
@@ -302,7 +326,22 @@ module ppc603e_dcache (
             end
 
             ST_DCBZ_FILL: begin
-                if (!op_aborted && !flash_inv) begin
+                if (req_w_bit) begin
+                    mem_req  = 1'b1;
+                    mem_we   = 1'b1;
+                    mem_addr = {req_ptag, req_set, fill_beat};
+                    mem_be   = 8'hFF;
+                    if (mem_ack && !op_aborted && !flash_inv) begin
+                        data_we[fill_way] = 1'b1;
+                        data_waddr        = {req_set, fill_beat};
+                        data_wdata        = 64'd0;
+                        if (fill_beat == 2'd3) begin
+                            tag_we[fill_way] = 1'b1;
+                            meta_we          = 1'b1;
+                            meta_wdata       = {v_fill_next, d_fill_next, next_plru(plru_q, fill_way)};
+                        end
+                    end
+                end else if (!op_aborted && !flash_inv) begin
                     data_we[fill_way] = 1'b1;
                     data_waddr        = {req_set, fill_beat};
                     data_wdata        = 64'd0;
@@ -332,6 +371,7 @@ module ppc603e_dcache (
     // Separate continuous assigns avoid false UNOPTFLAT loop through LSU's shared rotator.
     assign mem_wdata = (state == ST_WB_WR) ? data_q[wb_way] :
                        (state == ST_BYPASS) ? req_wdata :
+                       (state == ST_DCBZ_FILL) ? 64'd0 :
                        cpu_wdata;
     assign cpu_rdata = (state == ST_IDLE && bypass_now) ? mem_rdata : resp_data;
 
@@ -357,6 +397,7 @@ module ppc603e_dcache (
             op_aborted <= 1'b0;
             inv_active <= 1'b1;
             inv_idx    <= 7'd0;
+            snoop_pend <= 128'd0;
             stat_hit   <= 1'b0;
             stat_miss  <= 1'b0;
         end else begin
@@ -366,7 +407,12 @@ module ppc603e_dcache (
             if (flash_inv) begin
                 inv_active <= 1'b1;
                 inv_idx    <= 7'd0;
+                snoop_pend <= 128'd0;
                 if (state != ST_IDLE && state != ST_RESP)
+                    op_aborted <= 1'b1;
+            end else if (COHERENT_WT && snoop_inv_en) begin
+                snoop_pend[snoop_inv_set] <= 1'b1;
+                if (state != ST_IDLE && state != ST_RESP && req_set == snoop_inv_set)
                     op_aborted <= 1'b1;
             end
 
@@ -378,9 +424,12 @@ module ppc603e_dcache (
                             inv_active <= 1'b0;
                         else
                             inv_idx <= inv_idx + 7'd1;
+                    end else if (!flash_inv && snoop_pend_any) begin
+                        if (!(COHERENT_WT && snoop_inv_en && snoop_inv_set == snoop_pick))
+                            snoop_pend[snoop_pick] <= 1'b0;
                     end else if (!flash_inv && !bypass_now && cpu_req) begin
                         req_we    <= cpu_we;
-                        req_w_bit <= cpu_wimg[3];
+                        req_w_bit <= cpu_wimg[3] || COHERENT_WT;
                         req_cmo   <= cpu_cmo;
                         req_set   <= cpu_vaddr[11:5];
                         req_beat  <= cpu_vaddr[4:3];
@@ -509,10 +558,12 @@ module ppc603e_dcache (
                 end
 
                 ST_DCBZ_FILL: begin
-                    if (fill_beat == 2'd3)
-                        state <= ST_RESP;
-                    else
-                        fill_beat <= fill_beat + 2'd1;
+                    if (!req_w_bit || mem_ack) begin
+                        if (fill_beat == 2'd3)
+                            state <= ST_RESP;
+                        else
+                            fill_beat <= fill_beat + 2'd1;
+                    end
                 end
 
                 ST_BYPASS: begin

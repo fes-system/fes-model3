@@ -203,8 +203,23 @@ module r3d_top
         .tri_out           (g_tri_out),
         .dbg_nodes_visited (dbg_nodes_visited),
         .dbg_nodes_culled  (dbg_nodes_culled),
-        .dbg_tris_out      (dbg_tris_out)
+        /* verilator lint_off PINCONNECTEMPTY */
+        .dbg_tris_out      ()
+        /* verilator lint_on PINCONNECTEMPTY */
     );
+
+    // Accumulate emitted triangles across all priority/overlay/layered passes of a frame.
+    logic [31:0] frame_tris_out;
+    assign dbg_tris_out = frame_tris_out;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            frame_tris_out <= 32'd0;
+        end else if (state == ST_IDLE && frame_start) begin
+            frame_tris_out <= 32'd0;
+        end else if (r_tri_valid && r_tri_ready) begin
+            frame_tris_out <= frame_tris_out + 32'd1;
+        end
+    end
 
     // -------------------------------------------------------------------------
     // Texture cache & sampler
@@ -463,6 +478,28 @@ module r3d_top
         end
     end
 
+    function automatic logic [1:0] first_pri(input logic [3:0] seen);
+        if (seen[0])      first_pri = 2'd0;
+        else if (seen[1]) first_pri = 2'd1;
+        else if (seen[2]) first_pri = 2'd2;
+        else              first_pri = 2'd3;
+    endfunction
+    function automatic logic has_next_pri(input logic [3:0] seen, input logic [1:0] cur_p);
+        case (cur_p)
+            2'd0:    has_next_pri = |seen[3:1];
+            2'd1:    has_next_pri = |seen[3:2];
+            2'd2:    has_next_pri = seen[3];
+            default: has_next_pri = 1'b0;
+        endcase
+    endfunction
+    function automatic logic [1:0] pick_next_pri(input logic [3:0] seen, input logic [1:0] cur_p);
+        case (cur_p)
+            2'd0:    pick_next_pri = seen[1] ? 2'd1 : (seen[2] ? 2'd2 : 2'd3);
+            2'd1:    pick_next_pri = seen[2] ? 2'd2 : 2'd3;
+            default: pick_next_pri = 2'd3;
+        endcase
+    endfunction
+
     always_ff @(posedge clk) begin
         if (rst) begin
             state       <= ST_IDLE;
@@ -575,8 +612,11 @@ module r3d_top
                             r_famb       <= sfog_amb;
                             r_fog_rect   <= 1'b1;
                             state        <= ST_SCROLL_FOG;
+                        end else if (pri_seen == 4'd0) begin
+                            r_resolve <= 1'b1;
+                            state     <= ST_RESOLVE;
                         end else begin
-                            seq_pri    <= 2'd0;
+                            seq_pri    <= first_pri(pri_seen);
                             seq_ov     <= 1'b0;
                             seq_lay    <= 1'b0;
                             seen_ov    <= 1'b0;
@@ -662,8 +702,11 @@ module r3d_top
                             r_famb     <= sfog_amb;
                             r_fog_rect <= 1'b1;
                             state      <= ST_SCROLL_FOG;
+                        end else if (pri_seen == 4'd0) begin
+                            r_resolve <= 1'b1;
+                            state     <= ST_RESOLVE;
                         end else begin
-                            seq_pri    <= 2'd0;
+                            seq_pri    <= first_pri(pri_seen);
                             seq_ov     <= 1'b0;
                             seq_lay    <= 1'b0;
                             seen_ov    <= 1'b0;
@@ -676,13 +719,18 @@ module r3d_top
 
                 ST_SCROLL_FOG: begin
                     if (r_done) begin
-                        seq_pri    <= 2'd0;
-                        seq_ov     <= 1'b0;
-                        seq_lay    <= 1'b0;
-                        seen_ov    <= 1'b0;
-                        seen_lay   <= 1'b0;
-                        r_clear_ds <= 1'b1;
-                        state      <= ST_CLR_DS;
+                        if (pri_seen == 4'd0) begin
+                            r_resolve <= 1'b1;
+                            state     <= ST_RESOLVE;
+                        end else begin
+                            seq_pri    <= first_pri(pri_seen);
+                            seq_ov     <= 1'b0;
+                            seq_lay    <= 1'b0;
+                            seen_ov    <= 1'b0;
+                            seen_lay   <= 1'b0;
+                            r_clear_ds <= 1'b1;
+                            state      <= ST_CLR_DS;
+                        end
                     end
                 end
 
@@ -723,8 +771,8 @@ module r3d_top
                             seen_lay   <= 1'b0;
                             r_clear_ds <= 1'b1;
                             state      <= ST_CLR_DS;
-                        end else if (seq_pri < 2'd3) begin
-                            seq_pri    <= seq_pri + 2'd1;
+                        end else if (has_next_pri(pri_seen, seq_pri)) begin
+                            seq_pri    <= pick_next_pri(pri_seen, seq_pri);
                             seq_ov     <= 1'b0;
                             seq_lay    <= 1'b0;
                             seen_ov    <= 1'b0;
@@ -746,8 +794,8 @@ module r3d_top
                             seen_lay   <= 1'b0;
                             r_clear_ds <= 1'b1;
                             state      <= ST_CLR_DS;
-                        end else if (seq_pri < 2'd3) begin
-                            seq_pri    <= seq_pri + 2'd1;
+                        end else if (has_next_pri(pri_seen, seq_pri)) begin
+                            seq_pri    <= pick_next_pri(pri_seen, seq_pri);
                             seq_ov     <= 1'b0;
                             seq_lay    <= 1'b0;
                             seen_ov    <= 1'b0;

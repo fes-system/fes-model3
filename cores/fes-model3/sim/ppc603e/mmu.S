@@ -10,7 +10,7 @@
 #   - Direct-store segment (T=1) integer load, lwarx, stwcx. -> DSI; FP lfd -> align (0x0600)
 #   - No-execute segment (N=1) fetch -> ISI (0x0400) with SRR1[3]
 #   - tlbie invalidation triggers fresh miss
-#   - Page-crossing word & lfd under page translation -> align (0x0600); under BAT -> no trap
+#   - Page-crossing word & lfd under page translation re-translate page 2 (no 0x0600); under BAT -> no trap
 #   - Segment T-bit boundary crossing -> align (0x0600)
 
 .set MAILBOX,    0x00F00000
@@ -544,20 +544,50 @@ _start:
     lwz  4, 0(20); cmpwi 4, 0x0400; bne fail_9
     lwz  4, 8(20); andis. 4, 4, 0x1000; beq fail_9
 
-    # ---- Test 10: Page-crossing alignment under page translation vs BAT ----
-    # Note: 0x2000_4FFE crosses page 4 -> 5; restore r0=0 before clearing EXC_CODE.
+    # ---- Test 10: Page-crossing accesses under page translation vs BAT ----
+    # Note: 0x2000_4FFE crosses page 4 (PA 0x0082_0000) -> page 5 (PA 0x0082_1000).
+    # Populate distinct words at the end of PA 0x0082_0000 and start of PA 0x0082_1000 via identity DBAT0.
     li   0, 0
+    LI32 5, 0x00820FFC
+    LI32 6, 0x11223344
+    stw  6, 0(5)
+    LI32 5, 0x00821000
+    LI32 6, 0x55667788
+    stw  6, 0(5)
+    # Invalidate page 5 so lwz crossing 0x2000_4FFE -> 0x2000_5000 triggers cold DTLB miss (0x1100), NOT 0x0600!
+    LI32 10, 0x20005000
+    tlbie 10
+    isync
     LI32 10, 0x20004FFE
     stw  0, 0(20)
     lwz  6, 0(10)
-    lwz  4, 0(20); cmpwi 4, 0x0600; bne fail_10
-    lwz  4, 12(20); cmpw 4, 10; bne fail_10
+    lwz  4, 0(20); cmpwi 4, 0x1100; bne fail_10
+    lwz  4, (TLB_DMISS - EXC_CODE)(20); LI32 5, 0x20005000; cmpw 4, 5; bne fail_10
+    LI32 5, 0x33445566
+    cmpw 6, 5; bne fail_10
 
+    # With both pages warm, lwz across 0x2000_4FFE -> 0x2000_5000 completes with no trap
+    stw  0, 0(20)
+    lwz  6, 0(10)
+    lwz  4, 0(20); cmpwi 4, 0; bne fail_10
+    LI32 5, 0x33445566
+    cmpw 6, 5; bne fail_10
+
+    # stw across 0x2000_4FFE -> 0x2000_5000 updates both non-contiguous physical pages cleanly
+    stw  0, 0(20)
+    LI32 6, 0xAABBCCDD
+    stw  6, 0(10)
+    lwz  4, 0(20); cmpwi 4, 0; bne fail_10
+    LI32 5, 0x00820FFC; lwz 7, 0(5); LI32 8, 0x1122AABB; cmpw 7, 8; bne fail_10
+    LI32 5, 0x00821000; lwz 7, 0(5); LI32 8, 0xCCDD7788; cmpw 7, 8; bne fail_10
+
+    # stfd/lfd across 0x2000_4FFC -> 0x2000_5000 round-trips with no trap
     LI32 10, 0x20004FFC
     stw  0, 0(20)
-    lfd  1, 0(10)
-    lwz  4, 0(20); cmpwi 4, 0x0600; bne fail_10
-    lwz  4, 12(20); cmpw 4, 10; bne fail_10
+    stfd 1, 0(10)
+    lfd  2, 0(10)
+    lwz  4, 0(20); cmpwi 4, 0; bne fail_10
+    fcmpu 0, 1, 2; bne fail_10
 
     # Under BAT (0x4000_0FFE word, 0x4000_0FFC lfd) -> NO trap!
     LI32 10, 0x40000FFE

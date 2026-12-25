@@ -98,15 +98,22 @@ module ppc603e_ooc_top
         .d_addr     (d_addr_w),
         .d_be       (d_be_w),
         .d_wdata    (d_wdata_w),
-        .d_ack      (d_ack_q),
-        .d_rdata    (d_rdata_q),
-        .dbg_retire (dbg_retire_w),
+        .d_ack       (d_ack_q),
+        .d_rdata     (d_rdata_q),
+        .snoop_inv_en  (1'b0),
+        .snoop_inv_set (7'd0),
+        .dbg_retire  (dbg_retire_w),
         .dbg_pc      (dbg_pc_w),
         .dbg_inst    (dbg_inst_w),
         .dbg_ic_hit  (dbg_ic_hit_w),
         .dbg_ic_miss (dbg_ic_miss_w),
         .dbg_dc_hit  (dbg_dc_hit_w),
-        .dbg_dc_miss (dbg_dc_miss_w)
+        .dbg_dc_miss (dbg_dc_miss_w),
+        .dbg_srr0    (),
+        .dbg_srr1    (),
+        .dbg_dar     (),
+        .dbg_dsisr   (),
+        .dbg_lr      ()
     );
 
 endmodule

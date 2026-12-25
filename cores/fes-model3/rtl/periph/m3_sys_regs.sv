@@ -43,13 +43,17 @@ module m3_sys_regs (
     input  logic [7:0] tg_irq_ack_mask,
 
     // Output to PPC 603e external interrupt pin (active-low)
-    output logic       ppc_int_n
+    output logic       ppc_int_n,
+
+    // Debug latch of last write to 0xF010001C (board LEDs; reads back 0xFF)
+    output logic [7:0] dbg_led
 );
 
     logic [7:0] crom_bank_reg;
     logic [7:0] jtag_ctrl;
     logic [7:0] irq_en;
     logic [7:0] irq_pend_lat; // latched bits 7, 5:0; bit 6 is live usart_irq
+    logic [7:0] led_reg;
 
     wire [7:0] irq_pend = {irq_pend_lat[7], usart_irq, irq_pend_lat[5:0]};
 
@@ -59,6 +63,7 @@ module m3_sys_regs (
     assign jtag_tdi    = jtag_ctrl[5];
     assign jtag_tms    = jtag_ctrl[2];
     assign ppc_int_n   = !((((irq_pend & irq_en) != 8'd0) || scsi_irq));
+    assign dbg_led     = led_reg;
 
     always_comb begin
         case (reg_addr)
@@ -81,6 +86,7 @@ module m3_sys_regs (
             jtag_ctrl     <= 8'h80; // TRST# high (not in reset)
             irq_en        <= 8'h00;
             irq_pend_lat  <= 8'h00;
+            led_reg       <= 8'hFF;
         end else begin
             irq_pend_lat <= ((irq_pend_lat & ~(cpu_ack | tg_ack)) | irq_set) & 8'hBF;
 
@@ -89,6 +95,7 @@ module m3_sys_regs (
                     4'h2: crom_bank_reg <= reg_wdata;
                     4'h3: jtag_ctrl     <= reg_wdata;
                     4'h5: irq_en        <= reg_wdata;
+                    4'h7: led_reg       <= reg_wdata;
                     default: ;
                 endcase
             end

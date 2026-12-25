@@ -13,7 +13,8 @@ module ppc603e
     parameter logic [31:0] PVR_VAL = DEFAULT_PVR,
     parameter logic        CI_EN   = 1'b0,
     parameter logic [31:0] CI_BASE = 32'h0000_0000,
-    parameter logic [31:0] CI_MASK = 32'h0000_0000
+    parameter logic [31:0] CI_MASK = 32'h0000_0000,
+    parameter bit          COHERENT_WT = 1'b0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -38,6 +39,8 @@ module ppc603e
     output logic [63:0] d_wdata,
     input  logic        d_ack,
     input  logic [63:0] d_rdata,
+    input  logic        snoop_inv_en,
+    input  logic [6:0]  snoop_inv_set,
 
     // Debug / trace outputs (one pulse per retired instruction)
     output logic        dbg_retire,
@@ -46,13 +49,23 @@ module ppc603e
     output logic        dbg_ic_hit,
     output logic        dbg_ic_miss,
     output logic        dbg_dc_hit,
-    output logic        dbg_dc_miss
+    output logic        dbg_dc_miss,
+    output logic [31:0] dbg_srr0,
+    output logic [31:0] dbg_srr1,
+    output logic [31:0] dbg_dar,
+    output logic [31:0] dbg_dsisr,
+    output logic [31:0] dbg_lr
 );
 
     // -------------------------------------------------------------------------
     // Architectural state signals (from ppc603e_spr)
     // -------------------------------------------------------------------------
-    logic [31:0] msr, cr, xer, lr, ctr, srr0, srr1;
+    logic [31:0] msr, cr, xer, lr, ctr, srr0, srr1, dar, dsisr;
+    assign dbg_srr0  = srr0;
+    assign dbg_srr1  = srr1;
+    assign dbg_dar   = dar;
+    assign dbg_dsisr = dsisr;
+    assign dbg_lr    = lr;
     logic [31:0] hid0, iabr, ear, rpa, sdr1, dcmp, icmp;
     logic [3:0][31:0]  ibat_u, ibat_l, dbat_u, dbat_l;
     logic [15:0][31:0] sr_all;
@@ -623,15 +636,19 @@ module ppc603e
         .stat_miss (dbg_ic_miss)
     );
 
-    ppc603e_dcache u_dcache (
-        .clk       (clk),
-        .rst       (rst),
-        .dce       (hid0[HID0_DCE]),
-        .dlock     (hid0[HID0_DLOCK]),
-        .flash_inv (dcfi_pulse),
-        .ci_en     (CI_EN),
-        .ci_base   (CI_BASE),
-        .ci_mask   (CI_MASK),
+    ppc603e_dcache #(
+        .COHERENT_WT (COHERENT_WT)
+    ) u_dcache (
+        .clk           (clk),
+        .rst           (rst),
+        .dce           (hid0[HID0_DCE]),
+        .dlock         (hid0[HID0_DLOCK]),
+        .flash_inv     (dcfi_pulse),
+        .ci_en         (CI_EN),
+        .ci_base       (CI_BASE),
+        .ci_mask       (CI_MASK),
+        .snoop_inv_en  (snoop_inv_en),
+        .snoop_inv_set (snoop_inv_set),
         .cpu_req   (dc_cpu_req),
         .cpu_we    (dc_cpu_we),
         .cpu_cmo   (dc_cpu_cmo),
@@ -834,6 +851,8 @@ module ppc603e
         .ctr_o             (ctr),
         .srr0_o            (srr0),
         .srr1_o            (srr1),
+        .dar_o             (dar),
+        .dsisr_o           (dsisr),
         .hid0_o            (hid0),
         .iabr_o            (iabr),
         .ear_o             (ear),

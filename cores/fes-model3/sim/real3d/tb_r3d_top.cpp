@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
 
         uint64_t cycles = 0;
         bool done = false;
-        const uint64_t max_cyc = (sc.name == "perf_bench") ? 80000000ull : 40000000ull;
+        const uint64_t max_cyc = (sc.name == "perf_bench" || sc.name == "frustum_clip") ? 100000000ull : 40000000ull;
         while (cycles < max_cyc) {
             // Serve geometry read port
             top->geom_mem_ack = 0;
