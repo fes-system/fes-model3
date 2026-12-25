@@ -767,6 +767,12 @@ int main(int argc, char** argv) {
     top->cap_avm_waitrequest = 0;
     top->beacon_valid = 0;
     top->beacon_word = 0;
+    top->cap_rst = 0;
+    top->guest_hold = 0;
+    top->ext_sys_b0 = 0xFF;
+    top->ext_sys_b1 = 0xFF;
+    top->ext_p1 = 0xFF;
+    top->ext_p2 = 0xFF;
     for (int i = 0; i < 8; i++) sim.tick();
     top->rst = 0;
     top->memory_reset = 0;
@@ -968,6 +974,17 @@ int main(int argc, char** argv) {
     chk("fvc1_2d_fg_above_3d", is_mag(p_fg), p_fg);
     chk("fvc1_3d_red_triangle", is_red(p_3d), p_3d);
     chk("fvc1_2d_bg_below_3d", is_blu(p_bg), p_bg);
+
+    // 8b. Verify guest_hold halts running guest while keeping loader accessible
+    top->guest_hold = 1;
+    sim.tick();
+    sim.tick();
+    uint32_t st_hold = sim.host_read(REG_BASE + 0x04);
+    uint32_t id_hold = sim.host_read(REG_BASE + 0x00);
+    chk("guest_hold_halts_and_loader_ok", (st_hold & 0x02u) == 0u && id_hold == 0x4D334C31u, st_hold);
+    top->guest_hold = 0;
+    sim.tick();
+    sim.host_write(REG_BASE + 0x08, 0x52554E21u); // RUN! again for STOP test
 
     // 9. STOP command
     sim.host_write(REG_BASE + 0x08, 0x53544F50u); // STOP
