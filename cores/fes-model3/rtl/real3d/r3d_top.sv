@@ -165,7 +165,6 @@ module r3d_top
     logic        g_mem_req, g_mem_ack;
     logic [1:0]  g_mem_region;
     logic [22:0] g_mem_addr;
-    logic        g_vp_valid;
     r3d_vp_t     g_vp_cfg;
     logic        g_tri_valid, g_tri_ready;
     r3d_tri_t    g_tri_out;
@@ -195,7 +194,9 @@ module r3d_top
         .mem_addr          (g_mem_addr),
         .mem_ack           (g_mem_ack),
         .mem_rdata         (geom_mem_rdata),
-        .vp_valid          (g_vp_valid),
+        /* verilator lint_off PINCONNECTEMPTY */
+        .vp_valid          (),
+        /* verilator lint_on PINCONNECTEMPTY */
         .vp_cfg            (g_vp_cfg),
         .tri_valid         (g_tri_valid),
         .tri_ready         (g_tri_ready),
@@ -400,9 +401,8 @@ module r3d_top
     assign geom_mem_addr   = pre_active ? pre_mem_addr: g_mem_addr;
     assign g_mem_ack       = pre_active ? 1'b0        : geom_mem_ack;
 
-    // Safe viewport latch: hold latest vp_cfg from r3d_geom, load into r3d_raster
-    // immediately when a triangle is accepted (prevents clobbering active VP mid-tri).
-    r3d_vp_t pending_vp, fog_vp;
+    // Combinational viewport mux: u_geom holds g_vp_cfg stable while g_tri_valid=1,
+    // and sfog_* / los_*_tbl / r_los_pri are stable when r_fog_rect / r_los pulse.
     logic    tri_pass_active;
     assign tri_pass_active = (state == ST_RUN_GEOM);
     assign r_tri_valid     = tri_pass_active && g_tri_valid;
@@ -426,6 +426,25 @@ module r3d_top
     logic [7:0]  sfog_a, sfog_r, sfog_g, sfog_b, sfog_amb, sfog_att;
     logic [15:0] sfog_x, sfog_y, sfog_w, sfog_h;
 
+    always_comb begin
+        r_vp_load = 1'b0;
+        r_vp_in   = '0;
+        if (r_fog_rect) begin
+            r_vp_load    = 1'b1;
+            r_vp_in.vp_x = sfog_x;
+            r_vp_in.vp_y = sfog_y;
+            r_vp_in.vp_w = sfog_w;
+            r_vp_in.vp_h = sfog_h;
+        end else if (r_los) begin
+            r_vp_load     = 1'b1;
+            r_vp_in.los_x = los_x_tbl[r_los_pri];
+            r_vp_in.los_y = los_y_tbl[r_los_pri];
+        end else if (r_tri_valid && r_tri_ready) begin
+            r_vp_load = 1'b1;
+            r_vp_in   = g_vp_cfg;
+        end
+    end
+
     always_ff @(posedge clk) begin
         if (rst) begin
             state       <= ST_IDLE;
@@ -434,8 +453,6 @@ module r3d_top
             g_pri       <= 2'd0;
             g_ov        <= 1'b0;
             g_lay       <= 1'b0;
-            r_vp_load   <= 1'b0;
-            r_vp_in     <= '0;
             r_clear_ds  <= 1'b0;
             r_clear_fb  <= 1'b0;
             r_fog_rect  <= 1'b0;
@@ -445,8 +462,6 @@ module r3d_top
             r_fr <= 8'd0; r_fg <= 8'd0; r_fb <= 8'd0; r_fa <= 8'd0; r_fatt <= 8'd0; r_famb <= 8'd0;
             pre_mem_req <= 1'b0;
             pre_mem_addr<= 23'd0;
-            pending_vp  <= '0;
-            fog_vp      <= '0;
             seq_pri     <= 2'd0;
             seq_ov      <= 1'b0;
             seq_lay     <= 1'b0;
@@ -471,18 +486,11 @@ module r3d_top
         end else begin
             frame_done <= 1'b0;
             g_start    <= 1'b0;
-            r_vp_load  <= 1'b0;
             r_clear_ds <= 1'b0;
             r_clear_fb <= 1'b0;
             r_fog_rect <= 1'b0;
             r_los      <= 1'b0;
             r_resolve  <= 1'b0;
-
-            if (g_vp_valid) pending_vp <= g_vp_cfg;
-            if (r_tri_valid && r_tri_ready) begin
-                r_vp_in   <= pending_vp;
-                r_vp_load <= 1'b1;
-            end
 
             unique case (state)
                 ST_IDLE: begin
@@ -508,12 +516,6 @@ module r3d_top
                 ST_PRE_VP_RD: begin
                     if (pv_addr < 24'h80_0000 || pv_addr >= 24'h84_0000) begin
                         if (sfog_found) begin
-                            r_vp_in      <= '0;
-                            r_vp_in.vp_x <= sfog_x;
-                            r_vp_in.vp_y <= sfog_y;
-                            r_vp_in.vp_w <= sfog_w;
-                            r_vp_in.vp_h <= sfog_h;
-                            r_vp_load    <= 1'b1;
                             r_fr         <= sfog_r;
                             r_fg         <= sfog_g;
                             r_fb         <= sfog_b;
@@ -621,10 +623,6 @@ module r3d_top
                             g_start <= 1'b1;
                             state   <= ST_RUN_GEOM;
                         end else if (!seq_ov && (los_x_tbl[seq_pri] != 16'd0 || los_y_tbl[seq_pri] != 16'd0)) begin
-                            r_vp_in       <= '0;
-                            r_vp_in.los_x <= los_x_tbl[seq_pri];
-                            r_vp_in.los_y <= los_y_tbl[seq_pri];
-                            r_vp_load     <= 1'b1;
                             r_los_pri     <= seq_pri;
                             r_los         <= 1'b1;
                             state         <= ST_RUN_LOS;

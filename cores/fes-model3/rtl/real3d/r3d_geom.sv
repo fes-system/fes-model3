@@ -266,9 +266,9 @@ module r3d_geom
     logic [31:0] node_w [0:7];
     logic [31:0] lod_tbl [0:7]; // 4x {del_sz, blend_fac}
     logic [31:0] lod_ptrs [0:3];
-    logic [31:0] lod_scale, cull_r, blend_r, node_dist, node_alpha_val, saved_alpha_tmp;
+    logic [31:0] lod_scale, cull_r, blend_r, node_alpha_val, saved_alpha_tmp;
     logic [1:0]  mlod;
-    logic        frust_out, no_lod_tbl, is_inv_mat, mat_is_env, mat_to_reset;
+    logic        no_lod_tbl, is_inv_mat, mat_is_env, mat_to_reset;
     logic        lod_is_model;
     logic [23:0] lod_child_ptr;
 
@@ -308,7 +308,7 @@ module r3d_geom
 
     // Transformed 4 vertices of current polygon (view/clip space)
     logic [31:0] tv_cx [0:3], tv_cy [0:3], tv_cw [0:3];
-    logic [31:0] tv_vx [0:3], tv_vy [0:3], tv_vz [0:3];
+    logic [31:0] tvx, tvy, tv_vz [0:3];
     logic [31:0] tnx, tny, tnz;
     logic [31:0] tv_u  [0:3], tv_v  [0:3];
     logic [31:0] tv_fd [0:3], tv_lb [0:3], tv_sh [0:3];
@@ -326,8 +326,6 @@ module r3d_geom
 
     // Current viewport scratch
     logic [31:0] vp_cv, vp_cw, vp_io, vp_jo;
-    logic [31:0] vp_l, vp_r, vp_b, vp_t;
-    logic [31:0] vp_sx_sz, vp_sy_sz;
 
     // FP32 helper tasks
     task automatic call_fpu(
@@ -441,7 +439,6 @@ module r3d_geom
             vp_next_end       <= 1'b0;
             poly_flip_pass    <= 1'b0;
             poly_match_pass   <= 1'b0;
-            frust_out         <= 1'b0;
             no_lod_tbl        <= 1'b0;
             is_inv_mat        <= 1'b0;
             mat_is_env        <= 1'b0;
@@ -456,6 +453,8 @@ module r3d_geom
             cl_emitted        <= 2'd0;
             tri_idx           <= 2'd0;
             mlod              <= 2'd0;
+            tvx               <= 32'd0;
+            tvy               <= 32'd0;
             for (int i = 0; i < 16; i++) begin cur_mat[i] <= 32'd0; tmp_mat[i] <= 32'd0; arg_mat[i] <= 32'd0; end
             for (int i = 0; i < 9;  i++) coord_rot[i] <= 32'd0;
             for (int i = 0; i < 4;  i++) begin
@@ -1082,7 +1081,6 @@ module r3d_geom
                             cull_r     <= r3d_pf16_to_f32(node_w[7][15:0]);
                             blend_r    <= r3d_pf16_to_f32(node_w[7][31:16]);
                             no_lod_tbl <= (node_w[1][18:12] == 7'h7F);
-                            frust_out  <= 1'b0;
                             // Plane 0: tz*bnlu - tx*bnlv > cull_r
                             sub_step <= 6'd1; call_fpu(FP32_MUL, cur_mat[14], frust_p[0], ST_FRUST_CALC);
                         end
@@ -1608,14 +1606,14 @@ module r3d_geom
                         6'd3:  begin acc <= fpu_res; sub_step <= 6'd4;  call_fpu(FP32_MUL, cur_mat[8], vc_pz[vi], ST_TX_VERT); end
                         6'd4:  begin sub_step <= 6'd5;  call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
                         6'd5:  begin sub_step <= 6'd6;  call_fpu(FP32_ADD, fpu_res, cur_mat[12], ST_TX_VERT); end
-                        6'd6:  begin tv_vx[vi] <= fpu_res; sub_step <= 6'd7;  call_fpu(FP32_MUL, cur_mat[1], vc_px[vi], ST_TX_VERT); end
+                        6'd6:  begin tvx <= fpu_res; sub_step <= 6'd7;  call_fpu(FP32_MUL, cur_mat[1], vc_px[vi], ST_TX_VERT); end
                         // view_y
                         6'd7:  begin acc <= fpu_res; sub_step <= 6'd8;  call_fpu(FP32_MUL, cur_mat[5], vc_py[vi], ST_TX_VERT); end
                         6'd8:  begin sub_step <= 6'd9;  call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
                         6'd9:  begin acc <= fpu_res; sub_step <= 6'd10; call_fpu(FP32_MUL, cur_mat[9], vc_pz[vi], ST_TX_VERT); end
                         6'd10: begin sub_step <= 6'd11; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
                         6'd11: begin sub_step <= 6'd12; call_fpu(FP32_ADD, fpu_res, cur_mat[13], ST_TX_VERT); end
-                        6'd12: begin tv_vy[vi] <= fpu_res; sub_step <= 6'd13; call_fpu(FP32_MUL, cur_mat[2], vc_px[vi], ST_TX_VERT); end
+                        6'd12: begin tvy <= fpu_res; sub_step <= 6'd13; call_fpu(FP32_MUL, cur_mat[2], vc_px[vi], ST_TX_VERT); end
                         // view_z
                         6'd13: begin acc <= fpu_res; sub_step <= 6'd14; call_fpu(FP32_MUL, cur_mat[6], vc_py[vi], ST_TX_VERT); end
                         6'd14: begin sub_step <= 6'd15; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
@@ -1625,20 +1623,20 @@ module r3d_geom
                         6'd18: begin
                             tv_vz[vi] <= fpu_res;
                             tv_cw[vi] <= {~fpu_res[31], fpu_res[30:0]}; // clip_w = -view_z
-                            sub_step <= 6'd19; call_fpu(FP32_MUL, p00, tv_vx[vi], ST_TX_VERT);
+                            sub_step <= 6'd19; call_fpu(FP32_MUL, p00, tvx, ST_TX_VERT);
                         end
                         // clip_x = p00*vx + p02*vz, clip_y = p11*vy + p12*vz
                         6'd19: begin acc <= fpu_res; sub_step <= 6'd20; call_fpu(FP32_MUL, p02, tv_vz[vi], ST_TX_VERT); end
                         6'd20: begin sub_step <= 6'd21; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
-                        6'd21: begin tv_cx[vi] <= fpu_res; sub_step <= 6'd22; call_fpu(FP32_MUL, p11, tv_vy[vi], ST_TX_VERT); end
+                        6'd21: begin tv_cx[vi] <= fpu_res; sub_step <= 6'd22; call_fpu(FP32_MUL, p11, tvy, ST_TX_VERT); end
                         6'd22: begin acc <= fpu_res; sub_step <= 6'd23; call_fpu(FP32_MUL, p12, tv_vz[vi], ST_TX_VERT); end
                         6'd23: begin sub_step <= 6'd24; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
                         6'd24: begin
                             tv_cy[vi] <= fpu_res;
                             // face_dot = dot(vpos, vfnorm)
-                            sub_step <= 6'd25; call_fpu(FP32_MUL, tv_vx[vi], poly_vfnorm[0], ST_TX_VERT);
+                            sub_step <= 6'd25; call_fpu(FP32_MUL, tvx, poly_vfnorm[0], ST_TX_VERT);
                         end
-                        6'd25: begin acc <= fpu_res; sub_step <= 6'd26; call_fpu(FP32_MUL, tv_vy[vi], poly_vfnorm[1], ST_TX_VERT); end
+                        6'd25: begin acc <= fpu_res; sub_step <= 6'd26; call_fpu(FP32_MUL, tvy, poly_vfnorm[1], ST_TX_VERT); end
                         6'd26: begin sub_step <= 6'd27; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
                         6'd27: begin acc <= fpu_res; sub_step <= 6'd28; call_fpu(FP32_MUL, tv_vz[vi], poly_vfnorm[2], ST_TX_VERT); end
                         6'd28: begin sub_step <= 6'd29; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end

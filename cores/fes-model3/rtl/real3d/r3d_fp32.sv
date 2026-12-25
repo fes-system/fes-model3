@@ -178,10 +178,8 @@ module r3d_fp32
                 add_in_b = {~cur_tmp[31], cur_tmp[30:0]};
             end
             ST_RSQ_15M: begin
-                logic [31:0] half_p;
-                half_p   = fp32_scale_exp(cur_tmp[31], cur_tmp, -10'sd1);
                 add_in_a = 32'h3FC0_0000; // 1.5
-                add_in_b = {~half_p[31], half_p[30:0]};
+                add_in_b = {~cur_tmp[31], cur_tmp[30:0]};
             end
             default: ;
         endcase
@@ -200,6 +198,40 @@ module r3d_fp32
         endcase
     end
 
+    // Constant LUT for (27'd1 << sh) - 27'd1 to break ediff -> sub carry chain
+    function automatic logic [26:0] sticky_mask27(input logic [4:0] sh);
+        case (sh)
+            5'd0:    sticky_mask27 = 27'h000_0000;
+            5'd1:    sticky_mask27 = 27'h000_0001;
+            5'd2:    sticky_mask27 = 27'h000_0003;
+            5'd3:    sticky_mask27 = 27'h000_0007;
+            5'd4:    sticky_mask27 = 27'h000_000F;
+            5'd5:    sticky_mask27 = 27'h000_001F;
+            5'd6:    sticky_mask27 = 27'h000_003F;
+            5'd7:    sticky_mask27 = 27'h000_007F;
+            5'd8:    sticky_mask27 = 27'h000_00FF;
+            5'd9:    sticky_mask27 = 27'h000_01FF;
+            5'd10:   sticky_mask27 = 27'h000_03FF;
+            5'd11:   sticky_mask27 = 27'h000_07FF;
+            5'd12:   sticky_mask27 = 27'h000_0FFF;
+            5'd13:   sticky_mask27 = 27'h000_1FFF;
+            5'd14:   sticky_mask27 = 27'h000_3FFF;
+            5'd15:   sticky_mask27 = 27'h000_7FFF;
+            5'd16:   sticky_mask27 = 27'h000_FFFF;
+            5'd17:   sticky_mask27 = 27'h001_FFFF;
+            5'd18:   sticky_mask27 = 27'h003_FFFF;
+            5'd19:   sticky_mask27 = 27'h007_FFFF;
+            5'd20:   sticky_mask27 = 27'h00F_FFFF;
+            5'd21:   sticky_mask27 = 27'h01F_FFFF;
+            5'd22:   sticky_mask27 = 27'h03F_FFFF;
+            5'd23:   sticky_mask27 = 27'h07F_FFFF;
+            5'd24:   sticky_mask27 = 27'h0FF_FFFF;
+            5'd25:   sticky_mask27 = 27'h1FF_FFFF;
+            5'd26:   sticky_mask27 = 27'h3FF_FFFF;
+            default: sticky_mask27 = 27'h7FF_FFFF;
+        endcase
+    endfunction
+
     // ADD/SUB Stage 1 combinational (align + add/sub only)
     logic        a1_s_hi;
     logic [7:0]  a1_e_hi;
@@ -209,8 +241,9 @@ module r3d_fp32
 
     always_comb begin
         logic [31:0] xa, xb;
-        logic        sa, sb, s_lo, do_sub, sticky;
-        logic [7:0]  ea, eb, e_lo, ediff;
+        logic        sa, sb, s_lo, do_sub, sticky, a_ge_b;
+        logic [7:0]  ea, eb, ediff;
+        logic [8:0]  diff_ab, diff_ba;
         logic [23:0] ma, mb, m_hi, m_lo;
         logic [27:0] hi_ext, lo_ext;
 
@@ -222,8 +255,10 @@ module r3d_fp32
         sb = xb[31]; eb = xb[30:23]; mb = (eb == 8'd0) ? 24'd0 : {1'b1, xb[22:0]};
 
         m_hi         = 24'd0; m_lo   = 24'd0;
-        s_lo         = 1'b0;  e_lo   = 8'd0;
+        s_lo         = 1'b0;
         do_sub       = 1'b0;  ediff  = 8'd0;
+        diff_ab      = 9'd0;  diff_ba = 9'd0;
+        a_ge_b       = 1'b0;
         hi_ext       = 28'd0; lo_ext = 28'd0;
         sticky       = 1'b0;
         shifted      = 27'd0; dropped_mask = 27'd0;
@@ -249,26 +284,28 @@ module r3d_fp32
         end else if (eb == 8'd0) begin
             a1_special = 1'b1; a1_special_res = xa;
         end else begin
-            if ({ea, ma} >= {eb, mb}) begin
+            diff_ab = {1'b0, ea} - {1'b0, eb};
+            diff_ba = {1'b0, eb} - {1'b0, ea};
+            a_ge_b  = (!diff_ab[8]) && ((ea != eb) || (ma >= mb));
+            if (a_ge_b) begin
                 a1_s_hi = sa; a1_e_hi = ea; m_hi = ma;
-                s_lo    = sb; e_lo    = eb; m_lo = mb;
+                s_lo    = sb; m_lo    = mb; ediff = diff_ab[7:0];
             end else begin
                 a1_s_hi = sb; a1_e_hi = eb; m_hi = mb;
-                s_lo    = sa; e_lo    = ea; m_lo = ma;
+                s_lo    = sa; m_lo    = ma; ediff = diff_ba[7:0];
             end
             do_sub = (a1_s_hi != s_lo);
-            ediff  = a1_e_hi - e_lo;
             hi_ext = {1'b0, m_hi, 3'b000};
             if (ediff >= 8'd27) begin
                 lo_ext = 28'd0;
                 sticky = (m_lo != 24'd0);
             end else begin
                 shifted      = {m_lo, 3'b000} >> ediff;
-                dropped_mask = (27'd1 << ediff) - 27'd1;
+                dropped_mask = sticky_mask27(ediff[4:0]);
                 sticky       = (({m_lo, 3'b000} & dropped_mask) != 27'd0);
                 lo_ext       = {1'b0, shifted};
             end
-            if (do_sub) a1_sum_mag = hi_ext - lo_ext - {27'd0, sticky};
+            if (do_sub) a1_sum_mag = hi_ext + (~lo_ext) + {27'd0, ~sticky};
             else        a1_sum_mag = hi_ext + lo_ext;
             if (sticky) a1_sum_mag[0] = 1'b1;
         end
@@ -597,7 +634,7 @@ module r3d_fp32
                             end
                         end
                         DST_RSQ_AY:  begin cur_tmp <= mul_s2_res; state <= ST_RSQ_AYY; end
-                        DST_RSQ_AYY: begin cur_tmp <= mul_s2_res; state <= ST_RSQ_15M; end
+                        DST_RSQ_AYY: begin cur_tmp <= fp32_scale_exp(mul_s2_res[31], mul_s2_res, -10'sd1); state <= ST_RSQ_15M; end
                         DST_RSQ_Y: begin
                             if (!iter) begin
                                 cur_x <= mul_s2_res;

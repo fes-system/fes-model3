@@ -40,10 +40,11 @@ module r3d_tex_cache (
 
     state_t state;
 
-    // 64 sets x 2 ways of 128-bit cache lines in M20K
-    logic         way0_we, way1_we, ram_re;
+    // 64 sets x 2 ways of 128-bit cache lines + 26-bit tag pair in M20K
+    logic         way0_we, way1_we, tag_we, ram_re;
     logic [5:0]   ram_waddr, ram_raddr;
     logic [127:0] ram_wdata, way0_rdata, way1_rdata;
+    logic [25:0]  tag_wdata, tag_rdata;
 
     r3d_sdpram #(.WIDTH(128), .DEPTH(64)) u_way0 (
         .clk   (clk),
@@ -65,10 +66,19 @@ module r3d_tex_cache (
         .rdata (way1_rdata)
     );
 
-    // Compact tag/valid/LRU state in registers (64 sets x (2*14 + 1) = 1,856 FFs)
-    logic [12:0] tag0 [0:63];
-    logic [12:0] tag1 [0:63];
+    r3d_sdpram #(.WIDTH(26), .DEPTH(64)) u_tags (
+        .clk   (clk),
+        .we    (tag_we),
+        .waddr (ram_waddr),
+        .wdata (tag_wdata),
+        .re    (ram_re),
+        .raddr (ram_raddr),
+        .rdata (tag_rdata)
+    );
+
+    // Compact valid/LRU state in registers (64 sets x 3 = 192 FFs)
     logic [63:0] val0, val1, lru; // lru[s]=0 -> replace way0 next, 1 -> replace way1 next
+    logic [12:0] other_tag;
 
     logic        cur_page;
     logic [10:0] cur_x;
@@ -80,14 +90,21 @@ module r3d_tex_cache (
 
     wire [5:0]  req_set = {req_y[2:0], req_x[5:3]};
     wire [12:0] req_tag = {req_page, req_y[9:3], req_x[10:6]};
+    wire        refill_commit = !rst && !flush && (state == ST_REFILL) && mem_ack;
 
     assign ram_re    = (state == ST_IDLE) && req_valid && !flush;
     assign ram_raddr = req_set;
+    assign way0_we   = refill_commit && !repl_way;
+    assign way1_we   = refill_commit &&  repl_way;
+    assign tag_we    = refill_commit;
+    assign ram_waddr = cur_set;
+    assign ram_wdata = mem_rdata;
+    assign tag_wdata = repl_way ? {cur_tag, other_tag} : {other_tag, cur_tag};
     assign busy      = (state != ST_IDLE);
 
     logic hit0, hit1;
-    assign hit0 = val0[cur_set] && (tag0[cur_set] == cur_tag);
-    assign hit1 = val1[cur_set] && (tag1[cur_set] == cur_tag);
+    assign hit0 = val0[cur_set] && (tag_rdata[12:0]  == cur_tag);
+    assign hit1 = val1[cur_set] && (tag_rdata[25:13] == cur_tag);
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -95,10 +112,7 @@ module r3d_tex_cache (
             val0       <= 64'd0;
             val1       <= 64'd0;
             lru        <= 64'd0;
-            way0_we    <= 1'b0;
-            way1_we    <= 1'b0;
-            ram_waddr  <= 6'd0;
-            ram_wdata  <= 128'd0;
+            other_tag  <= 13'd0;
             resp_valid <= 1'b0;
             resp_texel <= 16'd0;
             mem_req    <= 1'b0;
@@ -112,14 +126,8 @@ module r3d_tex_cache (
             repl_way   <= 1'b0;
             dbg_hits   <= 32'd0;
             dbg_misses <= 32'd0;
-            for (int i = 0; i < 64; i++) begin
-                tag0[i] <= 13'd0;
-                tag1[i] <= 13'd0;
-            end
         end else begin
             resp_valid <= 1'b0;
-            way0_we    <= 1'b0;
-            way1_we    <= 1'b0;
 
             if (flush) begin
                 val0       <= 64'd0;
@@ -159,6 +167,7 @@ module r3d_tex_cache (
                             else if (!val1[cur_set]) w = 1'b1;
                             else                     w = lru[cur_set];
                             repl_way   <= w;
+                            other_tag  <= w ? tag_rdata[12:0] : tag_rdata[25:13];
                             mem_req    <= 1'b1;
                             mem_addr   <= {cur_page, cur_y, cur_x[10:3]};
                             dbg_misses <= dbg_misses + 32'd1;
@@ -168,17 +177,11 @@ module r3d_tex_cache (
 
                     ST_REFILL: begin
                         if (mem_ack) begin
-                            mem_req   <= 1'b0;
-                            ram_waddr <= cur_set;
-                            ram_wdata <= mem_rdata;
+                            mem_req <= 1'b0;
                             if (!repl_way) begin
-                                way0_we       <= 1'b1;
-                                tag0[cur_set] <= cur_tag;
                                 val0[cur_set] <= 1'b1;
                                 lru[cur_set]  <= 1'b1;
                             end else begin
-                                way1_we       <= 1'b1;
-                                tag1[cur_set] <= cur_tag;
                                 val1[cur_set] <= 1'b1;
                                 lru[cur_set]  <= 1'b0;
                             end
