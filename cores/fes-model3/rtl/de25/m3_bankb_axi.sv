@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Clean-room DE25-Nano LPDDR4 Bank B 256-bit AXI4 memory bridge & arbiter.
-// Serves all 9 model3_sys memory ports and the Avalon-MM host loader.
-// Display output flows through m3_fvc1_capture -> HPS DDR CPU-HDMI pipeline,
-// reserving 100% of LPDDR4 Bank B bandwidth for Model 3 compute & rendering.
+// M4c-1 upgrades:
+//   - Decoupled AXI4 Read (AR/R) and Write (AW/W/B) engines
+//   - 16-entry posted Write FIFO with per-class & per-slot RAW hazard guards
+//   - 4-slot lock-free double-buffered 3D framebuffer (0x01C0_0000..0x01FF_FFFF)
+//     plus separate depth/stencil/mark buffer (0x0180_0000..0x019F_FFFF)
+//   - 16-beat 256-bit bulk clear bursts (1,488 fb_col / 2,976 fb_ds bursts)
+//   - 16 KiB direct-mapped write-update fb_ds cache (4-beat burst refill)
+//   - 16-beat (128 px / 512 B) burst fb_scan read buffer (57.5 Hz scanout)
 //
 // Bank B 256 MiB address map (zero-extended to 30-bit EMIF address):
 //   0x0000_0000 (  8 MiB): Main RAM (sys_mem reg 0, BE64 <-> LE64 swapped)
@@ -10,7 +15,8 @@
 //   0x0100_0000 (128 KiB): Backup RAM (sys_mem reg 3, BE64 <-> LE64 swapped)
 //   0x0140_0000 (  1 MiB): Tilegen VRAM (tg_vram, LE32)
 //   0x0150_0000 (128 KiB): Tilegen Palette (tg_pal, LE32)
-//   0x0180_0000 (  4 MiB): Real3D Internal FB (16 B/px packed slot)
+//   0x0180_0000 (  2 MiB): Real3D Depth/Stencil/Mark (8 B/px = 4 px/beat)
+//   0x01C0_0000 (  4 MiB): Real3D Color FB x4 slots (4x1 MiB, 4 B/px = 8 px/beat)
 //   0x0200_0000 (  4 MiB): Real3D cull_lo (r3d_mem reg 0, LE32)
 //   0x0240_0000 (  1 MiB): Real3D cull_hi (r3d_mem reg 1, LE32)
 //   0x0280_0000 (  4 MiB): Real3D poly_ram (r3d_mem reg 2, LE32)
@@ -59,8 +65,9 @@ module m3_bankb_axi (
     output logic         tc_mem_ack,
     output logic [127:0] tc_mem_rdata,
 
-    // model3_sys: Real3D internal framebuffer R/W/scanout (16 B/px)
+    // model3_sys: Real3D internal framebuffer R/W/scanout/bulk-clear/sync
     input  logic         fb_rd_req,
+    input  logic         fb_rd_need_rgba,
     input  logic [17:0]  fb_rd_addr,
     output logic         fb_rd_ack,
     output logic [31:0]  fb_rd_rgba,
@@ -79,6 +86,14 @@ module m3_bankb_axi (
     input  logic         fb_wr_res_we,
     input  logic [31:0]  fb_wr_res_rgba,
     output logic         fb_wr_ack,
+
+    input  logic         fb_clr_req,
+    input  logic         fb_clr_is_fb,
+    output logic         fb_clr_ack,
+    input  logic         fb_frame_start,
+    input  logic         fb_frame_done,
+    input  logic         fb_frame_had_trans,
+    input  logic         fb_scan_sof,
 
     input  logic         fb_scan_req,
     input  logic [17:0]  fb_scan_addr,
@@ -139,7 +154,7 @@ module m3_bankb_axi (
 );
 
     // -------------------------------------------------------------------------
-    // Helper functions: BE64 <-> LE64 byte-lane swap
+    // Helper functions
     // -------------------------------------------------------------------------
     function automatic logic [63:0] swap64(input logic [63:0] v);
         swap64 = {v[7:0], v[15:8], v[23:16], v[31:24],
@@ -150,8 +165,48 @@ module m3_bankb_axi (
         swap8 = {b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]};
     endfunction
 
+    function automatic logic [63:0] ext_sys64(input logic [255:0] beat, input logic [1:0] lane);
+        ext_sys64 = swap64(beat[lane * 64 +: 64]);
+    endfunction
+
+    function automatic logic [31:0] ext_w32(input logic [255:0] beat, input logic [2:0] lane);
+        ext_w32 = beat[lane * 32 +: 32];
+    endfunction
+
+    function automatic logic [63:0] ext_ds64(input logic [255:0] beat, input logic [1:0] lane);
+        ext_ds64 = beat[lane * 64 +: 64];
+    endfunction
+
+    function automatic logic [1:0] pick_free_slot(
+        input logic [1:0] a,
+        input logic [1:0] b,
+        input logic [1:0] c
+    );
+        if (a != 2'd0 && b != 2'd0 && c != 2'd0)      pick_free_slot = 2'd0;
+        else if (a != 2'd1 && b != 2'd1 && c != 2'd1) pick_free_slot = 2'd1;
+        else if (a != 2'd2 && b != 2'd2 && c != 2'd2) pick_free_slot = 2'd2;
+        else                                          pick_free_slot = 2'd3;
+    endfunction
+
     // -------------------------------------------------------------------------
-    // Region address translation (pure bit concatenation)
+    // Write tracking classes
+    // -------------------------------------------------------------------------
+    localparam logic [2:0] CLS_SYS    = 3'd0;
+    localparam logic [2:0] CLS_R3D    = 3'd1;
+    localparam logic [2:0] CLS_TEX    = 3'd2;
+    localparam logic [2:0] CLS_FB_DS  = 3'd3;
+    localparam logic [2:0] CLS_FB_COL = 3'd4;
+    localparam logic [2:0] CLS_TGV    = 3'd5;
+    localparam logic [2:0] CLS_TGP    = 3'd6;
+    localparam logic [2:0] CLS_LDR    = 3'd7;
+
+    // -------------------------------------------------------------------------
+    // 4-slot lock-free double-buffered FB slot management
+    // -------------------------------------------------------------------------
+    logic [1:0] scan_slot, latest_slot, work_slot, res_slot;
+
+    // -------------------------------------------------------------------------
+    // Region address translation
     // -------------------------------------------------------------------------
     logic [27:0] sys_byte_addr;
     always_comb begin
@@ -176,95 +231,439 @@ module m3_bankb_axi (
     end
     wire r3d_ro = (r3d_mem_region == 3'd3);
 
-    wire [27:0] tex_byte_addr   = {5'b0011_0, tex_addr, 1'b0};
-    wire [27:0] tc_byte_addr    = {5'b0011_0, tc_mem_addr, 4'b0000};
-    wire [27:0] fb_rd_byte_addr = {6'b0001_10, fb_rd_addr, 4'b0000};
-    wire [27:0] fb_wr_byte_addr = {6'b0001_10, fb_wr_addr, 4'b0000};
-    wire [27:0] fb_sc_byte_addr = {6'b0001_10, fb_scan_addr, 4'b0000};
-    wire [27:0] tgv_byte_addr   = {8'b0001_0100, tg_vram_addr, 2'b00};
-    wire [27:0] tgp_byte_addr   = {11'b0001_0101_000, tg_pal_addr, 2'b00};
+    wire [27:0] tex_byte_addr      = {5'b0011_0, tex_addr, 1'b0};
+    wire [27:0] tc_byte_addr       = {5'b0011_0, tc_mem_addr, 4'b0000};
+    wire [27:0] fb_rd_ds_byte      = {7'b0001_100, fb_rd_addr, 3'b000};
+    wire [27:0] fb_rd_col_byte     = {6'b0001_11, work_slot, fb_rd_addr, 2'b00};
+    wire [27:0] fb_wr_ds_byte      = {7'b0001_100, fb_wr_addr, 3'b000};
+    wire [1:0]  fb_wr_col_slot     = fb_wr_res_we ? res_slot : work_slot;
+    wire [27:0] fb_wr_col_byte     = {6'b0001_11, fb_wr_col_slot, fb_wr_addr, 2'b00};
+    wire [27:0] fb_sc_burst_byte   = {6'b0001_11, scan_slot, fb_scan_addr[17:7], 9'd0};
+    wire [27:0] tgv_byte_addr      = {8'b0001_0100, tg_vram_addr, 2'b00};
+    wire [27:0] tgp_byte_addr      = {11'b0001_0101_000, tg_pal_addr, 2'b00};
 
     // -------------------------------------------------------------------------
     // 1-line (32-byte) coherent read-hit buffers
     // -------------------------------------------------------------------------
-    logic         sys_buf_v, r3d_buf_v, fbs_buf_v, tgv_buf_v, tgp_buf_v;
-    logic [27:5]  sys_buf_tag, r3d_buf_tag, fbs_buf_tag, tgv_buf_tag, tgp_buf_tag;
-    logic [255:0] sys_buf_data, r3d_buf_data, fbs_buf_data, tgv_buf_data, tgp_buf_data;
+    logic         sys_buf_v, r3d_buf_v, tgv_buf_v, fbc_buf_v;
+    logic [27:5]  sys_buf_tag, r3d_buf_tag, tgv_buf_tag, fbc_buf_tag;
+    logic [255:0] sys_buf_data, r3d_buf_data, tgv_buf_data, fbc_buf_data;
 
+    // -------------------------------------------------------------------------
+    // 8 KiB direct-mapped write-update fb_ds cache
+    // 256 sets x 4 px/beat x 64 b = 8 KiB (4 M20Ks data + 1 M20K tag)
+    // -------------------------------------------------------------------------
+    (* ramstyle = "M20K, no_rw_check" *) logic [63:0] fbds_d0 [0:255];
+    (* ramstyle = "M20K, no_rw_check" *) logic [63:0] fbds_d1 [0:255];
+    (* ramstyle = "M20K, no_rw_check" *) logic [63:0] fbds_d2 [0:255];
+    (* ramstyle = "M20K, no_rw_check" *) logic [63:0] fbds_d3 [0:255];
+    (* ramstyle = "M20K, no_rw_check" *) logic [7:0]  fbds_tag [0:255];
+    logic [255:0] fbds_valid;
+
+    logic [63:0] fbds_q0, fbds_q1, fbds_q2, fbds_q3;
+    logic [7:0]  fbds_tag_q;
+
+    logic        fbds_rd_en;
+    logic [7:0]  fbds_rd_set;
+    logic        fbds_wr_en0, fbds_wr_en1, fbds_wr_en2, fbds_wr_en3, fbds_wr_tag_en;
+    logic [7:0]  fbds_wr_set;
+    logic [7:0]  fbds_wr_tag_d;
+    logic [63:0] fbds_wr_d0, fbds_wr_d1, fbds_wr_d2, fbds_wr_d3;
+
+    always_ff @(posedge clk) begin
+        if (fbds_wr_en0)    fbds_d0[fbds_wr_set]  <= fbds_wr_d0;
+        if (fbds_wr_en1)    fbds_d1[fbds_wr_set]  <= fbds_wr_d1;
+        if (fbds_wr_en2)    fbds_d2[fbds_wr_set]  <= fbds_wr_d2;
+        if (fbds_wr_en3)    fbds_d3[fbds_wr_set]  <= fbds_wr_d3;
+        if (fbds_wr_tag_en) fbds_tag[fbds_wr_set] <= fbds_wr_tag_d;
+        if (fbds_rd_en) begin
+            fbds_q0    <= fbds_d0[fbds_rd_set];
+            fbds_q1    <= fbds_d1[fbds_rd_set];
+            fbds_q2    <= fbds_d2[fbds_rd_set];
+            fbds_q3    <= fbds_d3[fbds_rd_set];
+            fbds_tag_q <= fbds_tag[fbds_rd_set];
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // 16-beat (128 px / 512 B) burst fb_scan read buffer (2 M20Ks)
+    // -------------------------------------------------------------------------
+    (* ramstyle = "M20K, no_rw_check" *) logic [255:0] fbs_buf [0:15];
+    logic         fbs_valid;
+    logic [12:0]  fbs_tag; // {scan_slot[1:0], addr[17:7]}
+    logic [255:0] fbs_buf_q;
+    logic         fbs_we, fbs_re;
+    logic [3:0]   fbs_waddr, fbs_raddr;
+    logic [255:0] fbs_wdata;
+
+    always_ff @(posedge clk) begin
+        if (fbs_we) fbs_buf[fbs_waddr] <= fbs_wdata;
+        if (fbs_re) fbs_buf_q          <= fbs_buf[fbs_raddr];
+    end
+
+    // -------------------------------------------------------------------------
+    // 16-entry posted Write FIFO ({slot[1:0], cls[2:0], beat[27:5], wstrb[31:0], wdata[255:0]})
+    // -------------------------------------------------------------------------
+    (* ramstyle = "M20K, no_rw_check" *) logic [315:0] wf_mem [0:15];
+    logic [315:0] wf_q;
+    logic [3:0]   wf_wr_ptr, wf_rd_ptr;
+    logic [4:0]   wf_cnt;
+    logic         wf_q_valid;
+    logic         wf_push, wf_re;
+    logic [315:0] wf_push_data;
+
+    always_ff @(posedge clk) begin
+        if (wf_push) wf_mem[wf_wr_ptr] <= wf_push_data;
+        if (wf_re)   wf_q              <= wf_mem[wf_rd_ptr];
+    end
+
+    // -------------------------------------------------------------------------
+    // 32-entry B-response class FIFO ({is_bulk, slot[1:0], cls[2:0]})
+    // -------------------------------------------------------------------------
+    logic [5:0] b_fifo [0:31];
+    logic [4:0] b_wr_ptr, b_rd_ptr;
+    logic [5:0] b_cnt;
+
+    // Per-class (0..7) and per-FB-slot (0..3) outstanding write counters
+    logic [5:0] wr_cls_cnt  [0:7];
+    logic [5:0] slot_wr_cnt [0:3];
+
+    // -------------------------------------------------------------------------
+    // States
+    // -------------------------------------------------------------------------
     typedef enum logic [3:0] {
-        CL_SYS     = 4'd0,
-        CL_R3D     = 4'd1,
-        CL_TC      = 4'd2,
-        CL_TEX     = 4'd3,
-        CL_FB_RD   = 4'd4,
-        CL_FB_WR   = 4'd5,
-        CL_FB_SCAN = 4'd6,
-        CL_TGV     = 4'd7,
-        CL_TGP     = 4'd8,
-        CL_LDR     = 4'd9
-    } client_t;
+        RD_IDLE      = 4'd0,
+        RD_AR        = 4'd1,
+        RD_R         = 4'd2,
+        RD_FBDS_TAG  = 4'd3,
+        RD_FBDS_FILL = 4'd4,
+        RD_FBC_CHK   = 4'd5,
+        RD_FBC_AR    = 4'd6,
+        RD_FBC_R     = 4'd7,
+        RD_FBS_HIT   = 4'd8,
+        RD_FBS_FILL  = 4'd9
+    } rd_state_t;
 
     typedef enum logic [2:0] {
-        ST_IDLE  = 3'd0,
-        ST_WR    = 3'd1,
-        ST_WR_B  = 3'd2,
-        ST_RD_AR = 3'd3,
-        ST_RD_R  = 3'd4
-    } state_t;
+        WR_IDLE      = 3'd0,
+        WR_POP_WAIT  = 3'd1,
+        WR_ISSUE     = 3'd2,
+        WR_CLR_DRAIN = 3'd3,
+        WR_CLR_BURST = 3'd4,
+        WR_CLR_WAIT  = 3'd5
+    } wr_state_t;
 
-    state_t      state;
-    client_t     cur_client;
-    logic [3:0]  rr_ptr;
+    typedef enum logic [2:0] {
+        RCL_SYS    = 3'd0,
+        RCL_R3D    = 3'd1,
+        RCL_TC     = 3'd2,
+        RCL_FB_RD  = 3'd3,
+        RCL_FB_SCN = 3'd4,
+        RCL_TGV    = 3'd5,
+        RCL_TGP    = 3'd6,
+        RCL_LDR    = 3'd7
+    } rclient_t;
+
+    rd_state_t  rd_state;
+    wr_state_t  wr_state;
+    rclient_t   rd_client;
+    logic [2:0] rd_rr_ptr;
+    logic [2:0] wr_rr_ptr;
+
+    logic [27:5] rd_beat;
+    logic [2:0]  rd_sub;
+    logic [3:0]  rd_fill_cnt;
+    logic [17:0] rd_fb_addr_r;
+    logic        rd_fb_need_rgba_r;
+    logic [1:0]  rd_scan_slot_r;
+    logic [12:0] rd_scan_tag_r;
+
+    // Captured fb_ds data for fb_rd when need_rgba=1
+    logic [31:0] fbrd_depth_r;
+    logic [7:0]  fbrd_stencil_r;
+    logic        fbrd_mark_r;
+
+    // Write push helper latches (dual FB_COL+FB_DS write staging + fb_ds cache update)
+    logic        fb_ds_pend;
+    logic [17:0] fb_ds_pend_addr;
+    logic [63:0] fb_ds_pend_data;
+    logic        ds_upd_active;
+    logic [7:0]  ds_upd_set;
+    logic [7:0]  ds_upd_tag;
+    logic [1:0]  ds_upd_lane;
+    logic [63:0] ds_upd_data;
+
+    // Write issue state
     logic        aw_done, w_done;
-    logic [27:5] cur_beat;
-    logic [2:0]  cur_sub;
+    logic [2:0]  wr_cur_cls;
+    logic [1:0]  wr_cur_slot;
+    logic        wr_cur_is_ldr;
+    logic [3:0]  clr_beat_cnt;
+    logic [11:0] clr_burst_rem;
+    logic [27:5] clr_next_beat;
+    logic        clr_is_fb_r;
+    logic        clr_pending;
 
-    assign axi_idle  = (state == ST_IDLE);
-    assign axi_awlen = 8'd0;
-    assign axi_wlast = 1'b1;
-    assign axi_arlen = 8'd0;
+    // Loader read/write serialization flag
+    logic ldr_wr_inflight;
+    logic ldr_rd_inflight;
 
-    // Masked request signals (prevent double-accept while registered ack=1)
-    wire req_sys     = sys_mem_req && !sys_mem_ack;
-    wire req_r3d     = r3d_mem_req && !r3d_mem_ack;
-    wire req_tc      = tc_mem_req  && !tc_mem_ack;
-    wire req_tex     = tex_req     && !tex_ack;
-    wire req_fb_rd   = fb_rd_req   && !fb_rd_ack;
-    wire req_fb_wr   = fb_wr_req   && !fb_wr_ack;
-    wire req_fb_scan = fb_scan_req && !fb_scan_ack;
-    wire req_tgv     = tg_vram_req && !tg_vram_ack;
-    wire req_tgp     = tg_pal_req  && !tg_pal_ack;
-    wire req_ldr     = ldr_req     && !ldr_ack && !ldr_started;
+    assign axi_idle = (rd_state == RD_IDLE) &&
+                      (wr_state == WR_IDLE) &&
+                      (wf_cnt == 5'd0) &&
+                      (b_cnt == 6'd0) &&
+                      !fb_ds_pend &&
+                      !ds_upd_active &&
+                      !fb_clr_req &&
+                      !clr_pending &&
+                      !ldr_wr_inflight &&
+                      !ldr_rd_inflight;
 
-    wire [8:0] guest_reqv = {
-        req_tgp, req_tgv, req_fb_scan, req_fb_wr,
-        req_fb_rd, req_tex, req_tc, req_r3d, req_sys
+    // Masked request signals
+    wire req_sys_rd = sys_mem_req && !sys_mem_we && !sys_mem_ack;
+    wire req_sys_wr = sys_mem_req &&  sys_mem_we && !sys_mem_ack;
+    wire req_r3d_rd = r3d_mem_req && !r3d_mem_we && !r3d_mem_ack;
+    wire req_r3d_wr = r3d_mem_req &&  r3d_mem_we && !r3d_mem_ack;
+    wire req_tc     = tc_mem_req  && !tc_mem_ack;
+    wire req_tex    = tex_req     && !tex_ack;
+    wire req_fb_rd  = fb_rd_req   && !fb_rd_ack;
+    wire req_fb_wr  = fb_wr_req   && !fb_wr_ack && !fb_ds_pend && !ds_upd_active;
+    wire req_fb_scn = fb_scan_req && !fb_scan_ack;
+    wire req_tgv_rd = tg_vram_req && !tg_vram_we && !tg_vram_ack;
+    wire req_tgv_wr = tg_vram_req &&  tg_vram_we && !tg_vram_ack;
+    wire req_tgp_rd = tg_pal_req  && !tg_pal_we  && !tg_pal_ack;
+    wire req_tgp_wr = tg_pal_req  &&  tg_pal_we  && !tg_pal_ack;
+    wire req_ldr    = ldr_req     && !ldr_ack && !ldr_started;
+
+    // Per-client RAW-safe read eligibility
+    wire sys_rd_hit   = sys_buf_v && (sys_buf_tag == sys_byte_addr[27:5]);
+    wire r3d_rd_hit   = r3d_buf_v && (r3d_buf_tag == r3d_byte_addr[27:5]);
+    wire tgv_rd_hit   = tgv_buf_v && (tgv_buf_tag == tgv_byte_addr[27:5]);
+    wire fbs_rd_hit   = fbs_valid && (fbs_tag == {scan_slot, fb_scan_addr[17:7]});
+
+    wire sys_rd_elig  = req_sys_rd && (sys_ro || sys_rd_hit || (wr_cls_cnt[CLS_SYS] == 6'd0));
+    wire r3d_rd_elig  = req_r3d_rd && (r3d_ro || r3d_rd_hit || (wr_cls_cnt[CLS_R3D] == 6'd0));
+    wire tc_rd_elig   = req_tc     && (wr_cls_cnt[CLS_TEX] == 6'd0);
+    wire fb_rd_elig   = req_fb_rd  && !ds_upd_active && !fb_ds_pend;
+    wire fbs_rd_elig  = req_fb_scn && (fbs_rd_hit || (slot_wr_cnt[scan_slot] == 6'd0));
+    wire tgv_rd_elig  = req_tgv_rd && (tgv_rd_hit || (wr_cls_cnt[CLS_TGV] == 6'd0));
+    wire tgp_rd_elig  = req_tgp_rd && (wr_cls_cnt[CLS_TGP] == 6'd0);
+
+    wire [6:0] rd_elig_v = {
+        tgp_rd_elig, tgv_rd_elig, fbs_rd_elig, fb_rd_elig,
+        tc_rd_elig, r3d_rd_elig, sys_rd_elig
     };
 
-    logic       guest_found;
-    logic [3:0] guest_pick;
+    logic       rd_found;
+    logic [2:0] rd_pick;
     always_comb begin
-        guest_found = 1'b0;
-        guest_pick  = 4'd0;
-        for (int i = 0; i < 9; i++) begin
+        rd_found = 1'b0;
+        rd_pick  = 3'd0;
+        for (int i = 0; i < 7; i++) begin
             int idx;
-            idx = int'(rr_ptr) + i;
-            if (idx >= 9) idx = idx - 9;
-            if (!guest_found && guest_reqv[idx]) begin
-                guest_found = 1'b1;
-                guest_pick  = 4'(idx);
+            idx = int'(rd_rr_ptr) + i;
+            if (idx >= 7) idx = idx - 7;
+            if (!rd_found && rd_elig_v[idx]) begin
+                rd_found = 1'b1;
+                rd_pick  = 3'(idx);
             end
         end
     end
 
-    function automatic logic [63:0] ext_sys64(input logic [255:0] beat, input logic [1:0] lane);
-        ext_sys64 = swap64(beat[lane * 64 +: 64]);
-    endfunction
+    // Write-push arbiter (round-robin among 6 guest write clients)
+    wire [5:0] wr_reqv = {
+        req_tgp_wr, req_tgv_wr, req_fb_wr, req_tex, req_r3d_wr, req_sys_wr
+    };
 
-    function automatic logic [31:0] ext_w32(input logic [255:0] beat, input logic [2:0] lane);
-        ext_w32 = beat[lane * 32 +: 32];
-    endfunction
+    logic       wr_found;
+    logic [2:0] wr_pick;
+    always_comb begin
+        wr_found = 1'b0;
+        wr_pick  = 3'd0;
+        for (int i = 0; i < 6; i++) begin
+            int idx;
+            idx = int'(wr_rr_ptr) + i;
+            if (idx >= 6) idx = idx - 6;
+            if (!wr_found && wr_reqv[idx]) begin
+                wr_found = 1'b1;
+                wr_pick  = 3'(idx);
+            end
+        end
+    end
 
+    // Safe read-engine ownership check for fb_ds cache port
+    wire rd_using_fbds = (rd_state == RD_FBDS_TAG) ||
+                         (rd_state == RD_FBDS_FILL) ||
+                         ((rd_state == RD_AR) && (rd_client == RCL_FB_RD)) ||
+                         ((rd_state == RD_IDLE) && memory_ready && !guest_rst &&
+                          !req_ldr && !ldr_rd_inflight && !ldr_wr_inflight &&
+                          rd_found && (rd_pick == 3'd3));
+    wire can_push_wr   = memory_ready && !guest_rst && !req_ldr && !ldr_wr_inflight &&
+                         !ldr_rd_inflight && !fb_clr_req && !clr_pending &&
+                         (wr_state != WR_CLR_DRAIN) && (wr_state != WR_CLR_BURST) && (wr_state != WR_CLR_WAIT);
+
+    // Combinational drive for wf_push / wf_re / fbds_* / fbs_* RAM ports
+    logic       wf_push_c;
+    logic [2:0] wf_push_cls_c;
+    logic [1:0] wf_push_slot_c;
+    logic [315:0] wf_push_data_c;
+    wire [27:0] wf_dsa  = {7'b0001_100, fb_ds_pend_addr, 3'b000};
+    wire [31:0] wf_wpix = fb_wr_res_we ? fb_wr_res_rgba : fb_wr_rgba;
+    wire [63:0] wf_dsd  = {23'd0, fb_wr_mark, fb_wr_stencil, fb_wr_depth};
+
+    // Select write push source (fb_ds_pend takes priority so dual FB_WR finishes cleanly)
+    always_comb begin
+        wf_push_c      = 1'b0;
+        wf_push_cls_c  = CLS_SYS;
+        wf_push_slot_c = 2'd0;
+        wf_push_data_c = 316'd0;
+
+        if (fb_ds_pend && (wf_cnt < 5'd16)) begin
+            wf_push_c      = 1'b1;
+            wf_push_cls_c  = CLS_FB_DS;
+            wf_push_slot_c = 2'd0;
+            wf_push_data_c = {2'd0, CLS_FB_DS, wf_dsa[27:5],
+                              (32'h0000_00FF << {wf_dsa[4:3], 3'b000}),
+                              {4{fb_ds_pend_data}}};
+        end else if (can_push_wr && wr_found && (wf_cnt < 5'd16)) begin
+            unique case (wr_pick)
+                3'd0: begin // sys_wr
+                    if (!sys_ro) begin
+                        wf_push_c      = 1'b1;
+                        wf_push_cls_c  = CLS_SYS;
+                        wf_push_data_c = {2'd0, CLS_SYS, sys_byte_addr[27:5],
+                                          ({24'd0, swap8(sys_mem_be)} << {sys_byte_addr[4:3], 3'b000}),
+                                          {4{swap64(sys_mem_wdata)}}};
+                    end
+                end
+                3'd1: begin // r3d_wr
+                    if (!r3d_ro) begin
+                        wf_push_c      = 1'b1;
+                        wf_push_cls_c  = CLS_R3D;
+                        wf_push_data_c = {2'd0, CLS_R3D, r3d_byte_addr[27:5],
+                                          ({28'd0, r3d_mem_be} << {r3d_byte_addr[4:2], 2'b00}),
+                                          {8{r3d_mem_wdata}}};
+                    end
+                end
+                3'd2: begin // tex_wr
+                    wf_push_c      = 1'b1;
+                    wf_push_cls_c  = CLS_TEX;
+                    wf_push_data_c = {2'd0, CLS_TEX, tex_byte_addr[27:5],
+                                      ({30'd0, tex_be} << {tex_byte_addr[4:1], 1'b0}),
+                                      {16{tex_wdata}}};
+                end
+                3'd3: begin // fb_wr
+                    if (fb_wr_rgba_we || fb_wr_res_we) begin
+                        if (!(fb_wr_ds_we && wf_cnt >= 5'd15)) begin
+                            wf_push_c      = 1'b1;
+                            wf_push_cls_c  = CLS_FB_COL;
+                            wf_push_slot_c = fb_wr_col_slot;
+                            wf_push_data_c = {fb_wr_col_slot, CLS_FB_COL, fb_wr_col_byte[27:5],
+                                              (32'h0000_000F << {fb_wr_col_byte[4:2], 2'b00}),
+                                              {8{wf_wpix}}};
+                        end
+                    end else if (fb_wr_ds_we) begin
+                        wf_push_c      = 1'b1;
+                        wf_push_cls_c  = CLS_FB_DS;
+                        wf_push_data_c = {2'd0, CLS_FB_DS, fb_wr_ds_byte[27:5],
+                                          (32'h0000_00FF << {fb_wr_ds_byte[4:3], 3'b000}),
+                                          {4{wf_dsd}}};
+                    end
+                end
+                3'd4: begin // tgv_wr
+                    wf_push_c      = 1'b1;
+                    wf_push_cls_c  = CLS_TGV;
+                    wf_push_data_c = {2'd0, CLS_TGV, tgv_byte_addr[27:5],
+                                      ({28'd0, tg_vram_be} << {tgv_byte_addr[4:2], 2'b00}),
+                                      {8{tg_vram_wdata}}};
+                end
+                3'd5: begin // tgp_wr
+                    wf_push_c      = 1'b1;
+                    wf_push_cls_c  = CLS_TGP;
+                    wf_push_data_c = {2'd0, CLS_TGP, tgp_byte_addr[27:5],
+                                      ({28'd0, tg_pal_be} << {tgp_byte_addr[4:2], 2'b00}),
+                                      {8{tg_pal_wdata}}};
+                end
+                default: ;
+            endcase
+        end
+    end
+
+    // Never suppress wf_re on clr_pending or req_ldr: can_push_wr stops new guest
+    // writes while wf_mem strictly drains to zero before clear/loader runs.
+    assign wf_push      = wf_push_c;
+    assign wf_push_data = wf_push_data_c;
+    assign wf_re        = (wr_state == WR_IDLE) && (wf_cnt != 5'd0) && !wf_q_valid;
+
+    // fb_ds cache RAM control
+    always_comb begin
+        fbds_rd_en     = 1'b0;
+        fbds_rd_set    = 8'd0;
+        fbds_wr_en0    = 1'b0;
+        fbds_wr_en1    = 1'b0;
+        fbds_wr_en2    = 1'b0;
+        fbds_wr_en3    = 1'b0;
+        fbds_wr_tag_en = 1'b0;
+        fbds_wr_set    = 8'd0;
+        fbds_wr_tag_d  = 8'd0;
+        fbds_wr_d0     = 64'd0;
+        fbds_wr_d1     = 64'd0;
+        fbds_wr_d2     = 64'd0;
+        fbds_wr_d3     = 64'd0;
+
+        // Fill beat from AXI R channel
+        if (rd_state == RD_FBDS_FILL && axi_rvalid && axi_rready) begin
+            fbds_wr_en0    = 1'b1;
+            fbds_wr_en1    = 1'b1;
+            fbds_wr_en2    = 1'b1;
+            fbds_wr_en3    = 1'b1;
+            fbds_wr_tag_en = 1'b1;
+            fbds_wr_set    = {rd_fb_addr_r[9:4], rd_fill_cnt[1:0]};
+            fbds_wr_tag_d  = rd_fb_addr_r[17:10];
+            fbds_wr_d0     = axi_rdata[63:0];
+            fbds_wr_d1     = axi_rdata[127:64];
+            fbds_wr_d2     = axi_rdata[191:128];
+            fbds_wr_d3     = axi_rdata[255:192];
+        end else if (ds_upd_active && fbds_valid[ds_upd_set] && (fbds_tag_q == ds_upd_tag)) begin
+            // In-place write-update on cache hit for fb_wr_ds_we
+            fbds_wr_set = ds_upd_set;
+            fbds_wr_d0  = ds_upd_data;
+            fbds_wr_d1  = ds_upd_data;
+            fbds_wr_d2  = ds_upd_data;
+            fbds_wr_d3  = ds_upd_data;
+            case (ds_upd_lane)
+                2'd0:    fbds_wr_en0 = 1'b1;
+                2'd1:    fbds_wr_en1 = 1'b1;
+                2'd2:    fbds_wr_en2 = 1'b1;
+                default: fbds_wr_en3 = 1'b1;
+            endcase
+        end
+
+        // Read port: RD launch for fb_rd, or tag read for fb_wr_ds_we write-update
+        if (rd_state == RD_IDLE && memory_ready && !guest_rst && !req_ldr &&
+            !ldr_rd_inflight && !ldr_wr_inflight && rd_found && (rd_pick == 3'd3)) begin
+            fbds_rd_en  = 1'b1;
+            fbds_rd_set = fb_rd_addr[9:2];
+        end else if (!rd_using_fbds && !ds_upd_active &&
+                     ((fb_ds_pend && wf_cnt < 5'd16) ||
+                      (can_push_wr && wr_found && (wr_pick == 3'd3) && fb_wr_ds_we &&
+                       !(fb_wr_rgba_we || fb_wr_res_we)))) begin
+            fbds_rd_en  = 1'b1;
+            fbds_rd_set = fb_ds_pend ? fb_ds_pend_addr[9:2] : fb_wr_addr[9:2];
+        end
+    end
+
+    // fb_scan burst buffer RAM control
+    assign fbs_we    = (rd_state == RD_FBS_FILL) && axi_rvalid && axi_rready;
+    assign fbs_waddr = rd_fill_cnt;
+    assign fbs_wdata = axi_rdata;
+    assign fbs_re    = (rd_state == RD_IDLE) && memory_ready && !guest_rst && !req_ldr &&
+                       !ldr_rd_inflight && !ldr_wr_inflight && rd_found && (rd_pick == 3'd4) && fbs_rd_hit;
+    assign fbs_raddr = fb_scan_addr[6:3];
+
+    // -------------------------------------------------------------------------
+    // Main sequential logic
+    // -------------------------------------------------------------------------
     always_ff @(posedge clk) begin
         sys_mem_ack <= 1'b0;
         r3d_mem_ack <= 1'b0;
@@ -272,6 +671,7 @@ module m3_bankb_axi (
         tc_mem_ack  <= 1'b0;
         fb_rd_ack   <= 1'b0;
         fb_wr_ack   <= 1'b0;
+        fb_clr_ack  <= 1'b0;
         fb_scan_ack <= 1'b0;
         tg_vram_ack <= 1'b0;
         tg_pal_ack  <= 1'b0;
@@ -279,84 +679,311 @@ module m3_bankb_axi (
         ldr_ack     <= 1'b0;
 
         if (rst) begin
-            state         <= ST_IDLE;
-            cur_client    <= CL_SYS;
-            rr_ptr        <= 4'd0;
-            aw_done       <= 1'b0;
-            w_done        <= 1'b0;
-            cur_beat      <= 23'd0;
-            cur_sub       <= 3'd0;
-            axi_fault     <= 1'b0;
-            axi_awaddr    <= 28'd0;
-            axi_awvalid   <= 1'b0;
-            axi_wdata     <= 256'd0;
-            axi_wstrb     <= 32'd0;
-            axi_wvalid    <= 1'b0;
-            axi_bready    <= 1'b0;
-            axi_araddr    <= 28'd0;
-            axi_arvalid   <= 1'b0;
-            axi_rready    <= 1'b0;
-            sys_mem_rdata <= 64'd0;
-            r3d_mem_rdata <= 32'd0;
-            tc_mem_rdata  <= 128'd0;
-            fb_rd_rgba    <= 32'd0;
-            fb_rd_mark    <= 1'b0;
-            fb_rd_depth   <= 32'd0;
-            fb_rd_stencil <= 8'd0;
-            fb_scan_rgba  <= 32'd0;
-            tg_vram_rdata <= 32'd0;
-            tg_pal_rdata  <= 32'd0;
-            ldr_rdata     <= 32'd0;
-            sys_buf_v     <= 1'b0;
-            r3d_buf_v     <= 1'b0;
-            fbs_buf_v     <= 1'b0;
-            tgv_buf_v     <= 1'b0;
-            tgp_buf_v     <= 1'b0;
-            sys_buf_tag   <= 23'd0;
-            r3d_buf_tag   <= 23'd0;
-            fbs_buf_tag   <= 23'd0;
-            tgv_buf_tag   <= 23'd0;
-            tgp_buf_tag   <= 23'd0;
-            sys_buf_data  <= 256'd0;
-            r3d_buf_data  <= 256'd0;
-            fbs_buf_data  <= 256'd0;
-            tgv_buf_data  <= 256'd0;
-            tgp_buf_data  <= 256'd0;
+            rd_state          <= RD_IDLE;
+            wr_state          <= WR_IDLE;
+            rd_client         <= RCL_SYS;
+            rd_rr_ptr         <= 3'd0;
+            wr_rr_ptr         <= 3'd0;
+            rd_beat           <= 23'd0;
+            rd_sub            <= 3'd0;
+            rd_fill_cnt       <= 4'd0;
+            rd_fb_addr_r      <= 18'd0;
+            rd_fb_need_rgba_r <= 1'b0;
+            rd_scan_slot_r    <= 2'd0;
+            rd_scan_tag_r     <= 13'd0;
+            fbrd_depth_r      <= 32'd0;
+            fbrd_stencil_r    <= 8'd0;
+            fbrd_mark_r       <= 1'b0;
+            scan_slot         <= 2'd0;
+            latest_slot       <= 2'd0;
+            work_slot         <= 2'd1;
+            res_slot          <= 2'd2;
+            axi_fault         <= 1'b0;
+            axi_awaddr        <= 28'd0;
+            axi_awlen         <= 8'd0;
+            axi_awvalid       <= 1'b0;
+            axi_wdata         <= 256'd0;
+            axi_wstrb         <= 32'd0;
+            axi_wlast         <= 1'b1;
+            axi_wvalid        <= 1'b0;
+            axi_bready        <= 1'b1;
+            axi_araddr        <= 28'd0;
+            axi_arlen         <= 8'd0;
+            axi_arvalid       <= 1'b0;
+            axi_rready        <= 1'b0;
+            sys_mem_rdata     <= 64'd0;
+            r3d_mem_rdata     <= 32'd0;
+            tc_mem_rdata      <= 128'd0;
+            fb_rd_rgba        <= 32'd0;
+            fb_rd_mark        <= 1'b0;
+            fb_rd_depth       <= 32'd0;
+            fb_rd_stencil     <= 8'd0;
+            fb_scan_rgba      <= 32'd0;
+            tg_vram_rdata     <= 32'd0;
+            tg_pal_rdata      <= 32'd0;
+            ldr_rdata         <= 32'd0;
+            sys_buf_v         <= 1'b0;
+            r3d_buf_v         <= 1'b0;
+            tgv_buf_v         <= 1'b0;
+            fbc_buf_v         <= 1'b0;
+            sys_buf_tag       <= 23'd0;
+            r3d_buf_tag       <= 23'd0;
+            tgv_buf_tag       <= 23'd0;
+            fbc_buf_tag       <= 23'd0;
+            sys_buf_data      <= 256'd0;
+            r3d_buf_data      <= 256'd0;
+            tgv_buf_data      <= 256'd0;
+            fbc_buf_data      <= 256'd0;
+            fbds_valid        <= 256'd0;
+            fbs_valid         <= 1'b0;
+            fbs_tag           <= 13'd0;
+            wf_wr_ptr         <= 4'd0;
+            wf_rd_ptr         <= 4'd0;
+            wf_cnt            <= 5'd0;
+            wf_q_valid        <= 1'b0;
+            b_wr_ptr          <= 5'd0;
+            b_rd_ptr          <= 5'd0;
+            b_cnt             <= 6'd0;
+            for (int i = 0; i < 8; i++) wr_cls_cnt[i]  <= 6'd0;
+            for (int i = 0; i < 4; i++) slot_wr_cnt[i] <= 6'd0;
+            fb_ds_pend        <= 1'b0;
+            fb_ds_pend_addr   <= 18'd0;
+            fb_ds_pend_data   <= 64'd0;
+            ds_upd_active     <= 1'b0;
+            ds_upd_set        <= 8'd0;
+            ds_upd_tag        <= 8'd0;
+            ds_upd_lane       <= 2'd0;
+            ds_upd_data       <= 64'd0;
+            aw_done           <= 1'b0;
+            w_done            <= 1'b0;
+            wr_cur_cls        <= 3'd0;
+            wr_cur_slot       <= 2'd0;
+            wr_cur_is_ldr     <= 1'b0;
+            clr_beat_cnt      <= 4'd0;
+            clr_burst_rem     <= 12'd0;
+            clr_next_beat     <= 23'd0;
+            clr_is_fb_r       <= 1'b0;
+            clr_pending       <= 1'b0;
+            ldr_wr_inflight   <= 1'b0;
+            ldr_rd_inflight   <= 1'b0;
         end else begin
-            if (guest_rst || !memory_ready) begin
-                sys_buf_v <= 1'b0;
-                r3d_buf_v <= 1'b0;
-                fbs_buf_v <= 1'b0;
-                tgv_buf_v <= 1'b0;
-                tgp_buf_v <= 1'b0;
-            end
+            // Always accept B responses immediately
+            axi_bready <= 1'b1;
 
-            unique case (state)
-                ST_IDLE: begin
-                    axi_awvalid <= 1'b0;
-                    axi_wvalid  <= 1'b0;
-                    axi_bready  <= 1'b0;
-                    axi_arvalid <= 1'b0;
-                    axi_rready  <= 1'b0;
+            // Track B responses & decrement per-class / per-slot counters
+            begin
+                logic       wf_pop_l;
+                logic       b_hs;
+                logic [5:0] b_meta;
+                logic       b_is_ldr;
+                logic [2:0] b_cls;
+                logic [1:0] b_slot;
+                logic       push_b;
+                logic [5:0] push_b_meta;
+                logic       cnt_inc_cls, cnt_dec_cls;
+                logic [2:0] inc_cls, dec_cls;
+                logic [1:0] inc_slot, dec_slot;
 
-                    if (memory_ready) begin
-                        if (req_ldr) begin
-                            cur_client  <= CL_LDR;
-                            ldr_started <= 1'b1;
-                            cur_beat    <= ldr_addr[27:5];
-                            cur_sub     <= ldr_addr[4:2];
-                            if (ldr_we) begin
+                wf_pop_l    = 1'b0;
+                b_hs        = axi_bvalid && axi_bready && (b_cnt != 6'd0);
+                b_meta      = b_fifo[b_rd_ptr];
+                b_is_ldr    = b_meta[5];
+                b_slot      = b_meta[4:3];
+                b_cls       = b_meta[2:0];
+                push_b      = 1'b0;
+                push_b_meta = 6'd0;
+                cnt_inc_cls = 1'b0;
+                inc_cls     = 3'd0;
+                inc_slot    = 2'd0;
+                cnt_dec_cls = b_hs && !b_is_ldr;
+                dec_cls     = b_cls;
+                dec_slot    = b_slot;
+
+                if (b_hs) begin
+                    if (axi_bresp != 2'b00) axi_fault <= 1'b1;
+                    b_rd_ptr <= b_rd_ptr + 5'd1;
+                    if (b_is_ldr && (b_cls == CLS_LDR)) begin
+                        ldr_ack         <= 1'b1;
+                        ldr_wr_inflight <= 1'b0;
+                    end
+                end
+
+                // Reset guest caches/slots on guest_rst or !memory_ready
+                if (guest_rst || !memory_ready) begin
+                    sys_buf_v   <= 1'b0;
+                    r3d_buf_v   <= 1'b0;
+                    tgv_buf_v   <= 1'b0;
+                    fbc_buf_v   <= 1'b0;
+                    fbds_valid  <= 256'd0;
+                    fbs_valid   <= 1'b0;
+                    scan_slot   <= 2'd0;
+                    latest_slot <= 2'd0;
+                    work_slot   <= 2'd1;
+                    res_slot    <= 2'd2;
+                    fb_ds_pend  <= 1'b0;
+                    ds_upd_active <= 1'b0;
+                    clr_pending <= 1'b0;
+                end else begin
+                    // 4-slot lock-free double-buffer transitions
+                    logic [1:0] eff_latest, eff_scan;
+                    eff_latest = fb_frame_done ? (fb_frame_had_trans ? res_slot : work_slot) : latest_slot;
+                    eff_scan   = fb_scan_sof ? eff_latest : scan_slot;
+                    if (fb_frame_done) latest_slot <= eff_latest;
+                    if (fb_scan_sof) begin
+                        scan_slot <= eff_latest;
+                        fbs_valid <= 1'b0;
+                    end
+                    if (fb_frame_start) begin
+                        logic [1:0] w_s, r_s;
+                        w_s = pick_free_slot(eff_scan, eff_latest, eff_latest);
+                        r_s = pick_free_slot(eff_scan, eff_latest, w_s);
+                        work_slot <= w_s;
+                        res_slot  <= r_s;
+                        fbc_buf_v <= 1'b0;
+                    end
+                    if (fb_clr_req && !clr_pending && (wr_state != WR_CLR_DRAIN) &&
+                        (wr_state != WR_CLR_BURST) && (wr_state != WR_CLR_WAIT)) begin
+                        clr_pending <= 1'b1;
+                        clr_is_fb_r <= fb_clr_is_fb;
+                    end
+                end
+
+                // Clear ds_upd_active after 1-cycle write-update completes
+                if (ds_upd_active) ds_upd_active <= 1'b0;
+
+                // Guest Write Push -> Write FIFO
+                if (wf_push_c) begin
+                    wf_wr_ptr   <= wf_wr_ptr + 4'd1;
+                    cnt_inc_cls  = 1'b1;
+                    inc_cls      = wf_push_cls_c;
+                    inc_slot     = wf_push_slot_c;
+
+                    if (fb_ds_pend) begin
+                        // Second half of dual FB_COL + FB_DS write
+                        fb_ds_pend <= 1'b0;
+                        fb_wr_ack  <= 1'b1;
+                        if (!rd_using_fbds) begin
+                            ds_upd_active <= 1'b1;
+                            ds_upd_set    <= fb_ds_pend_addr[9:2];
+                            ds_upd_tag    <= fb_ds_pend_addr[17:10];
+                            ds_upd_lane   <= fb_ds_pend_addr[1:0];
+                            ds_upd_data   <= fb_ds_pend_data;
+                        end else begin
+                            fbds_valid[fb_ds_pend_addr[9:2]] <= 1'b0;
+                        end
+                    end else begin
+                        wr_rr_ptr <= (wr_pick == 3'd5) ? 3'd0 : (wr_pick + 3'd1);
+                        unique case (wr_pick)
+                            3'd0: begin
                                 sys_buf_v   <= 1'b0;
+                                sys_mem_ack <= 1'b1;
+                            end
+                            3'd1: begin
                                 r3d_buf_v   <= 1'b0;
-                                fbs_buf_v   <= 1'b0;
+                                r3d_mem_ack <= 1'b1;
+                            end
+                            3'd2: begin
+                                tex_ack <= 1'b1;
+                            end
+                            3'd3: begin
+                                fbc_buf_v <= 1'b0;
+                                if ((fb_wr_rgba_we || fb_wr_res_we) && fb_wr_ds_we) begin
+                                    fb_ds_pend      <= 1'b1;
+                                    fb_ds_pend_addr <= fb_wr_addr;
+                                    fb_ds_pend_data <= {23'd0, fb_wr_mark, fb_wr_stencil, fb_wr_depth};
+                                end else begin
+                                    fb_wr_ack <= 1'b1;
+                                    if (fb_wr_ds_we) begin
+                                        if (!rd_using_fbds) begin
+                                            ds_upd_active <= 1'b1;
+                                            ds_upd_set    <= fb_wr_addr[9:2];
+                                            ds_upd_tag    <= fb_wr_addr[17:10];
+                                            ds_upd_lane   <= fb_wr_addr[1:0];
+                                            ds_upd_data   <= {23'd0, fb_wr_mark, fb_wr_stencil, fb_wr_depth};
+                                        end else begin
+                                            fbds_valid[fb_wr_addr[9:2]] <= 1'b0;
+                                        end
+                                    end
+                                end
+                            end
+                            3'd4: begin
                                 tgv_buf_v   <= 1'b0;
-                                tgp_buf_v   <= 1'b0;
-                                axi_awaddr  <= {ldr_addr[27:5], 5'b00000};
-                                axi_awvalid <= 1'b1;
-                                axi_wvalid  <= 1'b1;
-                                axi_bready  <= 1'b1;
-                                aw_done     <= 1'b0;
-                                w_done      <= 1'b0;
+                                tg_vram_ack <= 1'b1;
+                            end
+                            3'd5: begin
+                                tg_pal_ack <= 1'b1;
+                            end
+                            default: ;
+                        endcase
+                    end
+                end else if (can_push_wr && wr_found &&
+                             ((wr_pick == 3'd0 && sys_ro) ||
+                              (wr_pick == 3'd1 && r3d_ro) ||
+                              (wr_pick == 3'd3 && !fb_wr_rgba_we && !fb_wr_res_we && !fb_wr_ds_we))) begin
+                    // Drop guest R/O writes or empty FB writes immediately
+                    wr_rr_ptr <= (wr_pick == 3'd5) ? 3'd0 : (wr_pick + 3'd1);
+                    if (wr_pick == 3'd0)      sys_mem_ack <= 1'b1;
+                    else if (wr_pick == 3'd1) r3d_mem_ack <= 1'b1;
+                    else                      fb_wr_ack   <= 1'b1;
+                end
+
+                // Read-side wf_mem prefetch flag
+                if (wf_re) wf_q_valid <= 1'b1;
+
+                // -------------------------------------------------------------
+                // AXI4 Write Engine (independent of Read Engine)
+                // -------------------------------------------------------------
+                unique case (wr_state)
+                    WR_IDLE: begin
+                        axi_awvalid <= 1'b0;
+                        axi_wvalid  <= 1'b0;
+                        axi_awlen   <= 8'd0;
+                        axi_wlast   <= 1'b1;
+
+                        if (memory_ready) begin
+                            // Strictly drain wf_mem BEFORE entering clear or loader paths.
+                            if (wf_q_valid && (b_cnt < 6'd16)) begin
+                                wr_cur_is_ldr  <= 1'b0;
+                                wr_cur_slot    <= wf_q[315:314];
+                                wr_cur_cls     <= wf_q[313:311];
+                                axi_awaddr     <= {wf_q[310:288], 5'b00000};
+                                axi_awlen      <= 8'd0;
+                                axi_awvalid    <= 1'b1;
+                                axi_wstrb      <= wf_q[287:256];
+                                axi_wdata      <= wf_q[255:0];
+                                axi_wlast      <= 1'b1;
+                                axi_wvalid     <= 1'b1;
+                                aw_done        <= 1'b0;
+                                w_done         <= 1'b0;
+                                wf_rd_ptr      <= wf_rd_ptr + 4'd1;
+                                wf_q_valid     <= 1'b0;
+                                wf_pop_l        = 1'b1;
+                                wr_state       <= WR_ISSUE;
+                            end else if (wf_re) begin
+                                wr_state <= WR_POP_WAIT;
+                            end else if (clr_pending && (wf_cnt == 5'd0) && !wf_q_valid &&
+                                         !fb_ds_pend && !ds_upd_active) begin
+                                wr_state <= WR_CLR_DRAIN;
+                            end else if (req_ldr && ldr_we && (wf_cnt == 5'd0) && !wf_q_valid &&
+                                         (b_cnt == 6'd0) && (rd_state == RD_IDLE) && !fb_ds_pend && !ds_upd_active) begin
+                                ldr_started     <= 1'b1;
+                                ldr_wr_inflight <= 1'b1;
+                                sys_buf_v       <= 1'b0;
+                                r3d_buf_v       <= 1'b0;
+                                tgv_buf_v       <= 1'b0;
+                                fbc_buf_v       <= 1'b0;
+                                fbds_valid      <= 256'd0;
+                                fbs_valid       <= 1'b0;
+                                wr_cur_is_ldr   <= 1'b1;
+                                wr_cur_cls      <= CLS_LDR;
+                                wr_cur_slot     <= 2'd0;
+                                axi_awaddr      <= {ldr_addr[27:5], 5'b00000};
+                                axi_awlen       <= 8'd0;
+                                axi_awvalid     <= 1'b1;
+                                axi_wvalid      <= 1'b1;
+                                axi_wlast       <= 1'b1;
+                                aw_done         <= 1'b0;
+                                w_done          <= 1'b0;
                                 if (ldr_clear_beat) begin
                                     axi_wdata <= 256'd0;
                                     axi_wstrb <= 32'hFFFF_FFFF;
@@ -364,299 +991,464 @@ module m3_bankb_axi (
                                     axi_wdata <= {8{ldr_wdata}};
                                     axi_wstrb <= {28'd0, ldr_be} << {ldr_addr[4:2], 2'b00};
                                 end
-                                state <= ST_WR;
-                            end else begin
-                                axi_araddr  <= {ldr_addr[27:5], 5'b00000};
-                                axi_arvalid <= 1'b1;
-                                state       <= ST_RD_AR;
+                                wr_state <= WR_ISSUE;
                             end
-                        end else if (!guest_rst && guest_found) begin
-                            rr_ptr     <= (guest_pick == 4'd8) ? 4'd0 : (guest_pick + 4'd1);
-                            cur_client <= client_t'(guest_pick);
+                        end
+                    end
 
-                            unique case (client_t'(guest_pick))
-                                CL_SYS: begin
-                                    cur_beat <= sys_byte_addr[27:5];
-                                    cur_sub  <= {1'b0, sys_byte_addr[4:3]};
-                                    if (sys_mem_we) begin
-                                        if (sys_ro) begin
-                                            sys_mem_ack <= 1'b1;
-                                        end else begin
-                                            sys_buf_v   <= 1'b0;
-                                            axi_awaddr  <= {sys_byte_addr[27:5], 5'b00000};
-                                            axi_awvalid <= 1'b1;
-                                            axi_wdata   <= {4{swap64(sys_mem_wdata)}};
-                                            axi_wstrb   <= {24'd0, swap8(sys_mem_be)} << {sys_byte_addr[4:3], 3'b000};
-                                            axi_wvalid  <= 1'b1;
-                                            axi_bready  <= 1'b1;
-                                            aw_done     <= 1'b0;
-                                            w_done      <= 1'b0;
-                                            state       <= ST_WR;
-                                        end
-                                    end else if (sys_buf_v && (sys_buf_tag == sys_byte_addr[27:5])) begin
+                    WR_POP_WAIT: begin
+                        if (wf_q_valid && (b_cnt < 6'd16)) begin
+                            wr_cur_is_ldr  <= 1'b0;
+                            wr_cur_slot    <= wf_q[315:314];
+                            wr_cur_cls     <= wf_q[313:311];
+                            axi_awaddr     <= {wf_q[310:288], 5'b00000};
+                            axi_awlen      <= 8'd0;
+                            axi_awvalid    <= 1'b1;
+                            axi_wstrb      <= wf_q[287:256];
+                            axi_wdata      <= wf_q[255:0];
+                            axi_wlast      <= 1'b1;
+                            axi_wvalid     <= 1'b1;
+                            aw_done        <= 1'b0;
+                            w_done         <= 1'b0;
+                            wf_rd_ptr      <= wf_rd_ptr + 4'd1;
+                            wf_q_valid     <= 1'b0;
+                            wf_pop_l        = 1'b1;
+                            wr_state       <= WR_ISSUE;
+                        end
+                    end
+
+                    WR_ISSUE: begin
+                        logic aw_ok, w_ok;
+                        aw_ok = aw_done || axi_awready;
+                        w_ok  = w_done  || axi_wready;
+                        if (axi_awvalid && axi_awready) begin
+                            axi_awvalid <= 1'b0;
+                            aw_done     <= 1'b1;
+                        end
+                        if (axi_wvalid && axi_wready) begin
+                            axi_wvalid <= 1'b0;
+                            w_done     <= 1'b1;
+                        end
+                        if (aw_ok && w_ok) begin
+                            push_b      = 1'b1;
+                            push_b_meta = {wr_cur_is_ldr, wr_cur_slot, wr_cur_cls};
+                            wr_state   <= WR_IDLE;
+                        end
+                    end
+
+                    WR_CLR_DRAIN: begin
+                        if ((wf_cnt == 5'd0) && !wf_q_valid && (b_cnt == 6'd0) && !fb_ds_pend && !ds_upd_active) begin
+                            clr_pending <= 1'b0;
+                            if (clr_is_fb_r) begin
+                                fbc_buf_v     <= 1'b0;
+                                clr_next_beat <= {6'b0001_11, work_slot, 15'd0};
+                                clr_burst_rem <= 12'd1488; // 1488 x 16 x 8 px = 190,464
+                            end else begin
+                                fbds_valid    <= 256'd0;
+                                clr_next_beat <= 23'h0C_0000; // 0x0180_0000 >> 5
+                                clr_burst_rem <= 12'd2976; // 2976 x 16 x 4 px = 190,464
+                            end
+                            wr_state <= WR_CLR_BURST;
+                        end
+                    end
+
+                    WR_CLR_BURST: begin
+                        if (!axi_awvalid && !axi_wvalid) begin
+                            if (clr_burst_rem == 12'd0) begin
+                                wr_state <= WR_CLR_WAIT;
+                            end else if (b_cnt < 6'd16) begin
+                                axi_awaddr    <= {clr_next_beat, 5'b00000};
+                                axi_awlen     <= 8'd15;
+                                axi_awvalid   <= 1'b1;
+                                axi_wdata     <= 256'd0;
+                                axi_wstrb     <= 32'hFFFF_FFFF;
+                                axi_wvalid    <= 1'b1;
+                                axi_wlast     <= 1'b0;
+                                aw_done       <= 1'b0;
+                                w_done        <= 1'b0;
+                                clr_beat_cnt  <= 4'd0;
+                                clr_next_beat <= clr_next_beat + 23'd16;
+                                clr_burst_rem <= clr_burst_rem - 12'd1;
+                            end
+                        end else begin
+                            logic aw_ok, last_hs;
+                            aw_ok   = aw_done || axi_awready;
+                            last_hs = 1'b0;
+                            if (axi_awvalid && axi_awready) begin
+                                axi_awvalid <= 1'b0;
+                                aw_done     <= 1'b1;
+                            end
+                            if (axi_wvalid && axi_wready) begin
+                                if (clr_beat_cnt == 4'd15) begin
+                                    axi_wvalid <= 1'b0;
+                                    axi_wlast  <= 1'b0;
+                                    last_hs     = 1'b1;
+                                end else begin
+                                    clr_beat_cnt <= clr_beat_cnt + 4'd1;
+                                    axi_wlast    <= (clr_beat_cnt == 4'd14);
+                                end
+                            end
+                            if (aw_ok && (last_hs || !axi_wvalid)) begin
+                                push_b      = 1'b1;
+                                // Bulk clear suppresses wr_cls_cnt decrement (bit 5=1) and ldr_ack (cls!=CLS_LDR).
+                                push_b_meta = {1'b1, 2'd0, CLS_SYS};
+                                aw_done     <= 1'b0;
+                            end
+                        end
+                    end
+
+                    WR_CLR_WAIT: begin
+                        if (b_cnt == 6'd0) begin
+                            fb_clr_ack <= 1'b1;
+                            wr_state   <= WR_IDLE;
+                        end
+                    end
+
+                    default: wr_state <= WR_IDLE;
+                endcase
+
+                // Maintain wf_cnt, b_cnt, wr_cls_cnt, slot_wr_cnt atomically
+                case ({wf_push_c, wf_pop_l})
+                    2'b10:   wf_cnt <= wf_cnt + 5'd1;
+                    2'b01:   wf_cnt <= wf_cnt - 5'd1;
+                    default: ;
+                endcase
+
+                if (push_b) begin
+                    b_fifo[b_wr_ptr] <= push_b_meta;
+                    b_wr_ptr         <= b_wr_ptr + 5'd1;
+                end
+                case ({push_b, b_hs})
+                    2'b10:   b_cnt <= b_cnt + 6'd1;
+                    2'b01:   b_cnt <= b_cnt - 6'd1;
+                    default: ;
+                endcase
+
+                for (int c = 0; c < 8; c++) begin
+                    logic ci, cd;
+                    ci = cnt_inc_cls && (inc_cls == 3'(c));
+                    cd = cnt_dec_cls && (dec_cls == 3'(c));
+                    case ({ci, cd})
+                        2'b10:   wr_cls_cnt[c] <= wr_cls_cnt[c] + 6'd1;
+                        2'b01:   wr_cls_cnt[c] <= wr_cls_cnt[c] - 6'd1;
+                        default: ;
+                    endcase
+                end
+
+                for (int s = 0; s < 4; s++) begin
+                    logic si, sd;
+                    si = cnt_inc_cls && (inc_cls == CLS_FB_COL) && (inc_slot == 2'(s));
+                    sd = cnt_dec_cls && (dec_cls == CLS_FB_COL) && (dec_slot == 2'(s));
+                    case ({si, sd})
+                        2'b10:   slot_wr_cnt[s] <= slot_wr_cnt[s] + 6'd1;
+                        2'b01:   slot_wr_cnt[s] <= slot_wr_cnt[s] - 6'd1;
+                        default: ;
+                    endcase
+                end
+            end
+
+            // -----------------------------------------------------------------
+            // AXI4 Read Engine (independent of Write Engine)
+            // -----------------------------------------------------------------
+            unique case (rd_state)
+                RD_IDLE: begin
+                    axi_arvalid <= 1'b0;
+                    axi_arlen   <= 8'd0;
+                    axi_rready  <= 1'b0;
+
+                    if (memory_ready) begin
+                        if (req_ldr && !ldr_we && (wf_cnt == 5'd0) && !wf_q_valid &&
+                            (b_cnt == 6'd0) && (wr_state == WR_IDLE) && !fb_ds_pend && !ds_upd_active) begin
+                            rd_client       <= RCL_LDR;
+                            ldr_started     <= 1'b1;
+                            ldr_rd_inflight <= 1'b1;
+                            rd_beat         <= ldr_addr[27:5];
+                            rd_sub          <= ldr_addr[4:2];
+                            axi_araddr      <= {ldr_addr[27:5], 5'b00000};
+                            axi_arlen       <= 8'd0;
+                            axi_arvalid     <= 1'b1;
+                            rd_state        <= RD_AR;
+                        end else if (!guest_rst && !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight && rd_found) begin
+                            rd_rr_ptr <= (rd_pick == 3'd6) ? 3'd0 : (rd_pick + 3'd1);
+                            unique case (rd_pick)
+                                3'd0: begin // sys_rd
+                                    rd_client <= RCL_SYS;
+                                    rd_beat   <= sys_byte_addr[27:5];
+                                    rd_sub    <= {1'b0, sys_byte_addr[4:3]};
+                                    if (sys_rd_hit) begin
                                         sys_mem_rdata <= ext_sys64(sys_buf_data, sys_byte_addr[4:3]);
                                         sys_mem_ack   <= 1'b1;
                                     end else begin
                                         axi_araddr  <= {sys_byte_addr[27:5], 5'b00000};
+                                        axi_arlen   <= 8'd0;
                                         axi_arvalid <= 1'b1;
-                                        state       <= ST_RD_AR;
+                                        rd_state    <= RD_AR;
                                     end
                                 end
-
-                                CL_R3D: begin
-                                    cur_beat <= r3d_byte_addr[27:5];
-                                    cur_sub  <= r3d_byte_addr[4:2];
-                                    if (r3d_mem_we) begin
-                                        if (r3d_ro) begin
-                                            r3d_mem_ack <= 1'b1;
-                                        end else begin
-                                            r3d_buf_v   <= 1'b0;
-                                            axi_awaddr  <= {r3d_byte_addr[27:5], 5'b00000};
-                                            axi_awvalid <= 1'b1;
-                                            axi_wdata   <= {8{r3d_mem_wdata}};
-                                            axi_wstrb   <= {28'd0, r3d_mem_be} << {r3d_byte_addr[4:2], 2'b00};
-                                            axi_wvalid  <= 1'b1;
-                                            axi_bready  <= 1'b1;
-                                            aw_done     <= 1'b0;
-                                            w_done      <= 1'b0;
-                                            state       <= ST_WR;
-                                        end
-                                    end else if (r3d_buf_v && (r3d_buf_tag == r3d_byte_addr[27:5])) begin
+                                3'd1: begin // r3d_rd
+                                    rd_client <= RCL_R3D;
+                                    rd_beat   <= r3d_byte_addr[27:5];
+                                    rd_sub    <= r3d_byte_addr[4:2];
+                                    if (r3d_rd_hit) begin
                                         r3d_mem_rdata <= ext_w32(r3d_buf_data, r3d_byte_addr[4:2]);
                                         r3d_mem_ack   <= 1'b1;
                                     end else begin
                                         axi_araddr  <= {r3d_byte_addr[27:5], 5'b00000};
+                                        axi_arlen   <= 8'd0;
                                         axi_arvalid <= 1'b1;
-                                        state       <= ST_RD_AR;
+                                        rd_state    <= RD_AR;
                                     end
                                 end
-
-                                CL_TC: begin
-                                    cur_beat    <= tc_byte_addr[27:5];
-                                    cur_sub     <= {2'b00, tc_byte_addr[4]};
+                                3'd2: begin // tc refill (128-bit)
+                                    rd_client   <= RCL_TC;
+                                    rd_beat     <= tc_byte_addr[27:5];
+                                    rd_sub      <= {2'b00, tc_byte_addr[4]};
                                     axi_araddr  <= {tc_byte_addr[27:5], 5'b00000};
+                                    axi_arlen   <= 8'd0;
                                     axi_arvalid <= 1'b1;
-                                    state       <= ST_RD_AR;
+                                    rd_state    <= RD_AR;
                                 end
-
-                                CL_TEX: begin
-                                    axi_awaddr  <= {tex_byte_addr[27:5], 5'b00000};
-                                    axi_awvalid <= 1'b1;
-                                    axi_wdata   <= {16{tex_wdata}};
-                                    axi_wstrb   <= {30'd0, tex_be} << {tex_byte_addr[4:1], 1'b0};
-                                    axi_wvalid  <= 1'b1;
-                                    axi_bready  <= 1'b1;
-                                    aw_done     <= 1'b0;
-                                    w_done      <= 1'b0;
-                                    state       <= ST_WR;
+                                3'd3: begin // fb_rd (fb_ds M20K tag lookup launched combinationally)
+                                    rd_client         <= RCL_FB_RD;
+                                    rd_fb_addr_r      <= fb_rd_addr;
+                                    rd_fb_need_rgba_r <= fb_rd_need_rgba;
+                                    rd_state          <= RD_FBDS_TAG;
                                 end
-
-                                CL_FB_RD: begin
-                                    cur_beat    <= fb_rd_byte_addr[27:5];
-                                    cur_sub     <= {2'b00, fb_rd_byte_addr[4]};
-                                    axi_araddr  <= {fb_rd_byte_addr[27:5], 5'b00000};
-                                    axi_arvalid <= 1'b1;
-                                    state       <= ST_RD_AR;
-                                end
-
-                                CL_FB_WR: begin
-                                    logic [127:0] slot_data;
-                                    logic [15:0]  slot_strb;
-                                    slot_data = {fb_wr_res_rgba, fb_wr_depth, 16'd0,
-                                                 7'd0, fb_wr_mark, fb_wr_stencil, fb_wr_rgba};
-                                    slot_strb = {{4{fb_wr_res_we}},
-                                                 {4{fb_wr_ds_we}},
-                                                 2'b00,
-                                                 fb_wr_rgba_we,
-                                                 fb_wr_ds_we,
-                                                 {4{fb_wr_rgba_we}}};
-                                    if (fb_wr_res_we) fbs_buf_v <= 1'b0;
-                                    axi_awaddr  <= {fb_wr_byte_addr[27:5], 5'b00000};
-                                    axi_awvalid <= 1'b1;
-                                    axi_wdata   <= {2{slot_data}};
-                                    axi_wstrb   <= fb_wr_byte_addr[4] ? {slot_strb, 16'd0} : {16'd0, slot_strb};
-                                    axi_wvalid  <= 1'b1;
-                                    axi_bready  <= 1'b1;
-                                    aw_done     <= 1'b0;
-                                    w_done      <= 1'b0;
-                                    state       <= ST_WR;
-                                end
-
-                                CL_FB_SCAN: begin
-                                    cur_beat <= fb_sc_byte_addr[27:5];
-                                    cur_sub  <= {2'b00, fb_sc_byte_addr[4]};
-                                    if (fbs_buf_v && (fbs_buf_tag == fb_sc_byte_addr[27:5])) begin
-                                        fb_scan_rgba <= fb_sc_byte_addr[4] ? fbs_buf_data[255:224]
-                                                                           : fbs_buf_data[127:96];
-                                        fb_scan_ack  <= 1'b1;
+                                3'd4: begin // fb_scan
+                                    rd_client      <= RCL_FB_SCN;
+                                    rd_fb_addr_r   <= fb_scan_addr;
+                                    rd_scan_slot_r <= scan_slot;
+                                    rd_scan_tag_r  <= {scan_slot, fb_scan_addr[17:7]};
+                                    if (fbs_rd_hit) begin
+                                        rd_state <= RD_FBS_HIT;
                                     end else begin
-                                        axi_araddr  <= {fb_sc_byte_addr[27:5], 5'b00000};
+                                        rd_fill_cnt <= 4'd0;
+                                        axi_araddr  <= fb_sc_burst_byte;
+                                        axi_arlen   <= 8'd15;
                                         axi_arvalid <= 1'b1;
-                                        state       <= ST_RD_AR;
+                                        rd_state    <= RD_AR;
                                     end
                                 end
-
-                                CL_TGV: begin
-                                    cur_beat <= tgv_byte_addr[27:5];
-                                    cur_sub  <= tgv_byte_addr[4:2];
-                                    if (tg_vram_we) begin
-                                        tgv_buf_v   <= 1'b0;
-                                        axi_awaddr  <= {tgv_byte_addr[27:5], 5'b00000};
-                                        axi_awvalid <= 1'b1;
-                                        axi_wdata   <= {8{tg_vram_wdata}};
-                                        axi_wstrb   <= {28'd0, tg_vram_be} << {tgv_byte_addr[4:2], 2'b00};
-                                        axi_wvalid  <= 1'b1;
-                                        axi_bready  <= 1'b1;
-                                        aw_done     <= 1'b0;
-                                        w_done      <= 1'b0;
-                                        state       <= ST_WR;
-                                    end else if (tgv_buf_v && (tgv_buf_tag == tgv_byte_addr[27:5])) begin
+                                3'd5: begin // tgv_rd
+                                    rd_client <= RCL_TGV;
+                                    rd_beat   <= tgv_byte_addr[27:5];
+                                    rd_sub    <= tgv_byte_addr[4:2];
+                                    if (tgv_rd_hit) begin
                                         tg_vram_rdata <= ext_w32(tgv_buf_data, tgv_byte_addr[4:2]);
                                         tg_vram_ack   <= 1'b1;
                                     end else begin
                                         axi_araddr  <= {tgv_byte_addr[27:5], 5'b00000};
+                                        axi_arlen   <= 8'd0;
                                         axi_arvalid <= 1'b1;
-                                        state       <= ST_RD_AR;
+                                        rd_state    <= RD_AR;
                                     end
                                 end
-
-                                CL_TGP: begin
-                                    cur_beat <= tgp_byte_addr[27:5];
-                                    cur_sub  <= tgp_byte_addr[4:2];
-                                    if (tg_pal_we) begin
-                                        tgp_buf_v   <= 1'b0;
-                                        axi_awaddr  <= {tgp_byte_addr[27:5], 5'b00000};
-                                        axi_awvalid <= 1'b1;
-                                        axi_wdata   <= {8{tg_pal_wdata}};
-                                        axi_wstrb   <= {28'd0, tg_pal_be} << {tgp_byte_addr[4:2], 2'b00};
-                                        axi_wvalid  <= 1'b1;
-                                        axi_bready  <= 1'b1;
-                                        aw_done     <= 1'b0;
-                                        w_done      <= 1'b0;
-                                        state       <= ST_WR;
-                                    end else if (tgp_buf_v && (tgp_buf_tag == tgp_byte_addr[27:5])) begin
-                                        tg_pal_rdata <= ext_w32(tgp_buf_data, tgp_byte_addr[4:2]);
-                                        tg_pal_ack   <= 1'b1;
-                                    end else begin
-                                        axi_araddr  <= {tgp_byte_addr[27:5], 5'b00000};
-                                        axi_arvalid <= 1'b1;
-                                        state       <= ST_RD_AR;
-                                    end
+                                3'd6: begin // tgp_rd (direct AXI read; hot path uses ONCHIP_TG_PAL)
+                                    rd_client   <= RCL_TGP;
+                                    rd_beat     <= tgp_byte_addr[27:5];
+                                    rd_sub      <= tgp_byte_addr[4:2];
+                                    axi_araddr  <= {tgp_byte_addr[27:5], 5'b00000};
+                                    axi_arlen   <= 8'd0;
+                                    axi_arvalid <= 1'b1;
+                                    rd_state    <= RD_AR;
                                 end
-
                                 default: ;
                             endcase
                         end
                     end
                 end
 
-                ST_WR: begin
-                    logic aw_ok, w_ok;
-                    aw_ok = aw_done || axi_awready;
-                    w_ok  = w_done  || axi_wready;
-                    if (axi_awvalid && axi_awready) begin
-                        axi_awvalid <= 1'b0;
-                        aw_done     <= 1'b1;
-                    end
-                    if (axi_wvalid && axi_wready) begin
-                        axi_wvalid <= 1'b0;
-                        w_done     <= 1'b1;
-                    end
-                    if (aw_ok && w_ok) begin
-                        state <= ST_WR_B;
-                    end
+                RD_FBS_HIT: begin
+                    fb_scan_rgba <= ext_w32(fbs_buf_q, rd_fb_addr_r[2:0]);
+                    fb_scan_ack  <= 1'b1;
+                    rd_state     <= RD_IDLE;
                 end
 
-                ST_WR_B: begin
-                    if (axi_bvalid) begin
-                        axi_bready <= 1'b0;
-                        if (axi_bresp != 2'b00) axi_fault <= 1'b1;
-                        unique case (cur_client)
-                            CL_SYS:   sys_mem_ack <= 1'b1;
-                            CL_R3D:   r3d_mem_ack <= 1'b1;
-                            CL_TEX:   tex_ack     <= 1'b1;
-                            CL_FB_WR: fb_wr_ack   <= 1'b1;
-                            CL_TGV:   tg_vram_ack <= 1'b1;
-                            CL_TGP:   tg_pal_ack  <= 1'b1;
-                            CL_LDR:   ldr_ack     <= 1'b1;
-                            default: ;
+                RD_FBDS_TAG: begin
+                    logic [7:0] dset;
+                    logic [7:0] dtag;
+                    dset = rd_fb_addr_r[9:2];
+                    dtag = rd_fb_addr_r[17:10];
+                    if (fbds_valid[dset] && (fbds_tag_q == dtag)) begin
+                        logic [63:0] dw;
+                        case (rd_fb_addr_r[1:0])
+                            2'd0:    dw = fbds_q0;
+                            2'd1:    dw = fbds_q1;
+                            2'd2:    dw = fbds_q2;
+                            default: dw = fbds_q3;
                         endcase
-                        state <= ST_IDLE;
+                        fbrd_depth_r   <= dw[31:0];
+                        fbrd_stencil_r <= dw[39:32];
+                        fbrd_mark_r    <= dw[40];
+                        if (!rd_fb_need_rgba_r) begin
+                            fb_rd_depth   <= dw[31:0];
+                            fb_rd_stencil <= dw[39:32];
+                            fb_rd_mark    <= dw[40];
+                            fb_rd_ack     <= 1'b1;
+                            rd_state      <= RD_IDLE;
+                        end else begin
+                            rd_state <= RD_FBC_CHK;
+                        end
+                    end else if (wr_cls_cnt[CLS_FB_DS] == 6'd0) begin
+                        // 4-beat 256-bit refill (128 B aligned -> never crosses 4 KiB)
+                        rd_fill_cnt <= 4'd0;
+                        axi_araddr  <= {7'b0001_100, rd_fb_addr_r[17:4], 7'd0};
+                        axi_arlen   <= 8'd3;
+                        axi_arvalid <= 1'b1;
+                        rd_state    <= RD_AR;
                     end
                 end
 
-                ST_RD_AR: begin
+                RD_AR: begin
                     if (axi_arready) begin
                         axi_arvalid <= 1'b0;
                         axi_rready  <= 1'b1;
-                        state       <= ST_RD_R;
+                        if (rd_client == RCL_FB_RD)       rd_state <= RD_FBDS_FILL;
+                        else if (rd_client == RCL_FB_SCN) rd_state <= RD_FBS_FILL;
+                        else                              rd_state <= RD_R;
                     end
                 end
 
-                ST_RD_R: begin
+                RD_R: begin
                     if (axi_rvalid) begin
                         if ((axi_rresp != 2'b00) || !axi_rlast) axi_fault <= 1'b1;
                         axi_rready <= 1'b0;
-                        unique case (cur_client)
-                            CL_SYS: begin
+                        unique case (rd_client)
+                            RCL_SYS: begin
                                 sys_buf_v     <= 1'b1;
-                                sys_buf_tag   <= cur_beat;
+                                sys_buf_tag   <= rd_beat;
                                 sys_buf_data  <= axi_rdata;
-                                sys_mem_rdata <= ext_sys64(axi_rdata, cur_sub[1:0]);
+                                sys_mem_rdata <= ext_sys64(axi_rdata, rd_sub[1:0]);
                                 sys_mem_ack   <= 1'b1;
                             end
-                            CL_R3D: begin
+                            RCL_R3D: begin
                                 r3d_buf_v     <= 1'b1;
-                                r3d_buf_tag   <= cur_beat;
+                                r3d_buf_tag   <= rd_beat;
                                 r3d_buf_data  <= axi_rdata;
-                                r3d_mem_rdata <= ext_w32(axi_rdata, cur_sub);
+                                r3d_mem_rdata <= ext_w32(axi_rdata, rd_sub);
                                 r3d_mem_ack   <= 1'b1;
                             end
-                            CL_TC: begin
-                                tc_mem_rdata <= cur_sub[0] ? axi_rdata[255:128] : axi_rdata[127:0];
+                            RCL_TC: begin
+                                tc_mem_rdata <= rd_sub[0] ? axi_rdata[255:128] : axi_rdata[127:0];
                                 tc_mem_ack   <= 1'b1;
                             end
-                            CL_FB_RD: begin
-                                logic [127:0] s;
-                                s = cur_sub[0] ? axi_rdata[255:128] : axi_rdata[127:0];
-                                fb_rd_rgba    <= s[31:0];
-                                fb_rd_stencil <= s[39:32];
-                                fb_rd_mark    <= s[40];
-                                fb_rd_depth   <= s[95:64];
-                                fb_rd_ack     <= 1'b1;
-                            end
-                            CL_FB_SCAN: begin
-                                fbs_buf_v    <= 1'b1;
-                                fbs_buf_tag  <= cur_beat;
-                                fbs_buf_data <= axi_rdata;
-                                fb_scan_rgba <= cur_sub[0] ? axi_rdata[255:224] : axi_rdata[127:96];
-                                fb_scan_ack  <= 1'b1;
-                            end
-                            CL_TGV: begin
+                            RCL_TGV: begin
                                 tgv_buf_v     <= 1'b1;
-                                tgv_buf_tag   <= cur_beat;
+                                tgv_buf_tag   <= rd_beat;
                                 tgv_buf_data  <= axi_rdata;
-                                tg_vram_rdata <= ext_w32(axi_rdata, cur_sub);
+                                tg_vram_rdata <= ext_w32(axi_rdata, rd_sub);
                                 tg_vram_ack   <= 1'b1;
                             end
-                            CL_TGP: begin
-                                tgp_buf_v    <= 1'b1;
-                                tgp_buf_tag  <= cur_beat;
-                                tgp_buf_data <= axi_rdata;
-                                tg_pal_rdata <= ext_w32(axi_rdata, cur_sub);
+                            RCL_TGP: begin
+                                tg_pal_rdata <= ext_w32(axi_rdata, rd_sub);
                                 tg_pal_ack   <= 1'b1;
                             end
-                            CL_LDR: begin
-                                ldr_rdata <= ext_w32(axi_rdata, cur_sub);
-                                ldr_ack   <= 1'b1;
+                            RCL_LDR: begin
+                                ldr_rdata       <= ext_w32(axi_rdata, rd_sub);
+                                ldr_ack         <= 1'b1;
+                                ldr_rd_inflight <= 1'b0;
                             end
                             default: ;
                         endcase
-                        state <= ST_IDLE;
+                        rd_state <= RD_IDLE;
                     end
                 end
 
-                default: state <= ST_IDLE;
+                RD_FBDS_FILL: begin
+                    if (axi_rvalid) begin
+                        logic [7:0] fset;
+                        fset = {rd_fb_addr_r[9:4], rd_fill_cnt[1:0]};
+                        fbds_valid[fset] <= 1'b1;
+                        if (rd_fill_cnt[1:0] == rd_fb_addr_r[3:2]) begin
+                            logic [63:0] dw;
+                            dw             = ext_ds64(axi_rdata, rd_fb_addr_r[1:0]);
+                            fbrd_depth_r   <= dw[31:0];
+                            fbrd_stencil_r <= dw[39:32];
+                            fbrd_mark_r    <= dw[40];
+                        end
+                        if (axi_rresp != 2'b00) axi_fault <= 1'b1;
+                        if (axi_rlast || rd_fill_cnt == 4'd3) begin
+                            if (!axi_rlast) axi_fault <= 1'b1;
+                            axi_rready <= 1'b0;
+                            if (!rd_fb_need_rgba_r) begin
+                                fb_rd_depth   <= (rd_fill_cnt[1:0] == rd_fb_addr_r[3:2]) ? axi_rdata[rd_fb_addr_r[1:0]*64 +: 32] : fbrd_depth_r;
+                                fb_rd_stencil <= (rd_fill_cnt[1:0] == rd_fb_addr_r[3:2]) ? axi_rdata[rd_fb_addr_r[1:0]*64 + 32 +: 8] : fbrd_stencil_r;
+                                fb_rd_mark    <= (rd_fill_cnt[1:0] == rd_fb_addr_r[3:2]) ? axi_rdata[rd_fb_addr_r[1:0]*64 + 40] : fbrd_mark_r;
+                                fb_rd_ack     <= 1'b1;
+                                rd_state      <= RD_IDLE;
+                            end else begin
+                                rd_state <= RD_FBC_CHK;
+                            end
+                        end else begin
+                            rd_fill_cnt <= rd_fill_cnt + 4'd1;
+                        end
+                    end
+                end
+
+                RD_FBC_CHK: begin
+                    logic [27:0] ca;
+                    ca = {6'b0001_11, work_slot, rd_fb_addr_r, 2'b00};
+                    if (fbc_buf_v && (fbc_buf_tag == ca[27:5])) begin
+                        fb_rd_rgba    <= ext_w32(fbc_buf_data, ca[4:2]);
+                        fb_rd_depth   <= fbrd_depth_r;
+                        fb_rd_stencil <= fbrd_stencil_r;
+                        fb_rd_mark    <= fbrd_mark_r;
+                        fb_rd_ack     <= 1'b1;
+                        rd_state      <= RD_IDLE;
+                    end else if (slot_wr_cnt[work_slot] == 6'd0) begin
+                        rd_beat     <= ca[27:5];
+                        rd_sub      <= ca[4:2];
+                        axi_araddr  <= {ca[27:5], 5'b00000};
+                        axi_arlen   <= 8'd0;
+                        axi_arvalid <= 1'b1;
+                        rd_state    <= RD_FBC_AR;
+                    end
+                end
+
+                RD_FBC_AR: begin
+                    if (axi_arready) begin
+                        axi_arvalid <= 1'b0;
+                        axi_rready  <= 1'b1;
+                        rd_state    <= RD_FBC_R;
+                    end
+                end
+
+                RD_FBC_R: begin
+                    if (axi_rvalid) begin
+                        if ((axi_rresp != 2'b00) || !axi_rlast) axi_fault <= 1'b1;
+                        axi_rready    <= 1'b0;
+                        fbc_buf_v     <= 1'b1;
+                        fbc_buf_tag   <= rd_beat;
+                        fbc_buf_data  <= axi_rdata;
+                        fb_rd_rgba    <= ext_w32(axi_rdata, rd_sub);
+                        fb_rd_depth   <= fbrd_depth_r;
+                        fb_rd_stencil <= fbrd_stencil_r;
+                        fb_rd_mark    <= fbrd_mark_r;
+                        fb_rd_ack     <= 1'b1;
+                        rd_state      <= RD_IDLE;
+                    end
+                end
+
+                RD_FBS_FILL: begin
+                    if (axi_rvalid) begin
+                        if (rd_fill_cnt == rd_fb_addr_r[6:3]) begin
+                            fb_scan_rgba <= ext_w32(axi_rdata, rd_fb_addr_r[2:0]);
+                        end
+                        if (axi_rresp != 2'b00) axi_fault <= 1'b1;
+                        if (axi_rlast || rd_fill_cnt == 4'd15) begin
+                            if (!axi_rlast) axi_fault <= 1'b1;
+                            axi_rready  <= 1'b0;
+                            fbs_valid   <= 1'b1;
+                            fbs_tag     <= rd_scan_tag_r;
+                            fb_scan_ack <= 1'b1;
+                            rd_state    <= RD_IDLE;
+                        end else begin
+                            rd_fill_cnt <= rd_fill_cnt + 4'd1;
+                        end
+                    end
+                end
+
+                default: rd_state <= RD_IDLE;
             endcase
         end
     end

@@ -128,10 +128,13 @@ module m3_de25_system #(
     wire [18:0] tc_mem_addr;
     wire [127:0] tc_mem_rdata;
 
-    wire        fb_rd_req, fb_rd_ack, fb_rd_mark;
+    wire        fb_rd_req, fb_rd_need_rgba, fb_rd_ack, fb_rd_mark;
     wire [17:0] fb_rd_addr;
     wire [31:0] fb_rd_rgba, fb_rd_depth;
     wire [7:0]  fb_rd_stencil;
+
+    wire        fb_clr_req, fb_clr_is_fb, fb_clr_ack;
+    wire        fb_frame_start, fb_frame_done, fb_frame_had_trans, fb_scan_sof;
 
     wire        fb_wr_req, fb_wr_ack, fb_wr_rgba_we, fb_wr_mark, fb_wr_ds_we, fb_wr_res_we;
     wire [17:0] fb_wr_addr;
@@ -178,10 +181,13 @@ module m3_de25_system #(
     wire [7:0]  midi_tx_data;
 
     model3_sys #(
-        .CYCLES_PER_LINE (CYCLES_PER_LINE),
-        .CYCLES_PER_SEC  (CYCLES_PER_SEC),
-        .USART_TX_CYCLES (USART_TX_CYCLES),
-        .PVR_VAL         (PVR_VAL)
+        .CYCLES_PER_LINE     (CYCLES_PER_LINE),
+        .CYCLES_PER_SEC      (CYCLES_PER_SEC),
+        .USART_TX_CYCLES     (USART_TX_CYCLES),
+        .PVR_VAL             (PVR_VAL),
+        .FAST_CLEAR          (1'b1),
+        .SKIP_OPAQUE_RESOLVE (1'b1),
+        .ONCHIP_TG_PAL       (1'b1)
     ) u_sys (
         .clk               (clk),
         .rst               (guest_rst),
@@ -228,12 +234,20 @@ module m3_de25_system #(
         .tc_mem_ack        (tc_mem_ack),
         .tc_mem_rdata      (tc_mem_rdata),
         .fb_rd_req         (fb_rd_req),
+        .fb_rd_need_rgba   (fb_rd_need_rgba),
         .fb_rd_addr        (fb_rd_addr),
         .fb_rd_ack         (fb_rd_ack),
         .fb_rd_rgba        (fb_rd_rgba),
         .fb_rd_mark        (fb_rd_mark),
         .fb_rd_depth       (fb_rd_depth),
         .fb_rd_stencil     (fb_rd_stencil),
+        .fb_clr_req        (fb_clr_req),
+        .fb_clr_is_fb      (fb_clr_is_fb),
+        .fb_clr_ack        (fb_clr_ack),
+        .fb_frame_start    (fb_frame_start),
+        .fb_frame_done     (fb_frame_done),
+        .fb_frame_had_trans(fb_frame_had_trans),
+        .fb_scan_sof       (fb_scan_sof),
         .fb_wr_req         (fb_wr_req),
         .fb_wr_addr        (fb_wr_addr),
         .fb_wr_rgba_we     (fb_wr_rgba_we),
@@ -325,24 +339,32 @@ module m3_de25_system #(
         .tc_mem_addr    (tc_mem_addr),
         .tc_mem_ack     (tc_mem_ack),
         .tc_mem_rdata   (tc_mem_rdata),
-        .fb_rd_req      (fb_rd_req),
-        .fb_rd_addr     (fb_rd_addr),
-        .fb_rd_ack      (fb_rd_ack),
-        .fb_rd_rgba     (fb_rd_rgba),
-        .fb_rd_mark     (fb_rd_mark),
-        .fb_rd_depth    (fb_rd_depth),
-        .fb_rd_stencil  (fb_rd_stencil),
-        .fb_wr_req      (fb_wr_req),
-        .fb_wr_addr     (fb_wr_addr),
-        .fb_wr_rgba_we  (fb_wr_rgba_we),
-        .fb_wr_rgba     (fb_wr_rgba),
-        .fb_wr_mark     (fb_wr_mark),
-        .fb_wr_ds_we    (fb_wr_ds_we),
-        .fb_wr_depth    (fb_wr_depth),
-        .fb_wr_stencil  (fb_wr_stencil),
-        .fb_wr_res_we   (fb_wr_res_we),
-        .fb_wr_res_rgba (fb_wr_res_rgba),
-        .fb_wr_ack      (fb_wr_ack),
+        .fb_rd_req         (fb_rd_req),
+        .fb_rd_need_rgba   (fb_rd_need_rgba),
+        .fb_rd_addr        (fb_rd_addr),
+        .fb_rd_ack         (fb_rd_ack),
+        .fb_rd_rgba        (fb_rd_rgba),
+        .fb_rd_mark        (fb_rd_mark),
+        .fb_rd_depth       (fb_rd_depth),
+        .fb_rd_stencil     (fb_rd_stencil),
+        .fb_wr_req         (fb_wr_req),
+        .fb_wr_addr        (fb_wr_addr),
+        .fb_wr_rgba_we     (fb_wr_rgba_we),
+        .fb_wr_rgba        (fb_wr_rgba),
+        .fb_wr_mark        (fb_wr_mark),
+        .fb_wr_ds_we       (fb_wr_ds_we),
+        .fb_wr_depth       (fb_wr_depth),
+        .fb_wr_stencil     (fb_wr_stencil),
+        .fb_wr_res_we      (fb_wr_res_we),
+        .fb_wr_res_rgba    (fb_wr_res_rgba),
+        .fb_wr_ack         (fb_wr_ack),
+        .fb_clr_req        (fb_clr_req),
+        .fb_clr_is_fb      (fb_clr_is_fb),
+        .fb_clr_ack        (fb_clr_ack),
+        .fb_frame_start    (fb_frame_start),
+        .fb_frame_done     (fb_frame_done),
+        .fb_frame_had_trans(fb_frame_had_trans),
+        .fb_scan_sof       (fb_scan_sof),
         .fb_scan_req    (fb_scan_req),
         .fb_scan_addr   (fb_scan_addr),
         .fb_scan_ack    (fb_scan_ack),

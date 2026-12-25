@@ -119,20 +119,19 @@ struct AxiBankB {
     uint32_t rng = 0x9E3779B9u;
     bool stall_en = true;
 
-    bool     aw_have = false;
-    uint32_t aw_addr = 0;
-    bool     w_have  = false;
-    std::array<uint8_t, 32> w_data{};
-    uint32_t w_strb  = 0;
-    int      b_delay = 0;
-    bool     b_pend  = false;
+    struct AwCmd { uint32_t addr; uint32_t len; };
+    struct WBeat { std::array<uint8_t, 32> data; uint32_t strb; bool last; };
+    std::vector<AwCmd> aw_q;
+    std::vector<WBeat> w_q;
+    uint32_t w_beat_idx = 0;
+    std::vector<int> b_delays;
 
     bool     ar_active = false;
     uint32_t ar_addr   = 0;
     int      ar_left   = 0;
     int      r_delay   = 0;
 
-    uint64_t aw_cnt = 0, ar_cnt = 0, r_beats = 0;
+    uint64_t aw_cnt = 0, ar_cnt = 0, w_beats = 0, r_beats = 0;
 
     AxiBankB() : mem(BANKB_SIZE, 0) {}
 
@@ -163,8 +162,8 @@ struct AxiBankB {
     }
 
     void drive_ready(Vm3_de25_system* top) {
-        bool aw_ok = !aw_have && !b_pend && (!stall_en || ((rnd() & 3u) != 0u));
-        bool w_ok  = !w_have  && !b_pend && (!stall_en || ((rnd() & 3u) != 0u));
+        bool aw_ok = (aw_q.size() < 16u) && (!stall_en || ((rnd() & 3u) != 0u));
+        bool w_ok  = (w_q.size()  < 32u) && (!stall_en || ((rnd() & 3u) != 0u));
         bool ar_ok = !ar_active          && (!stall_en || ((rnd() & 3u) != 0u));
         top->axi_awready = aw_ok ? 1 : 0;
         top->axi_wready  = w_ok  ? 1 : 0;
@@ -172,7 +171,7 @@ struct AxiBankB {
     }
 
     void drive_resp(Vm3_de25_system* top) {
-        top->axi_bvalid = (b_pend && b_delay == 0) ? 1 : 0;
+        top->axi_bvalid = (!b_delays.empty() && b_delays.front() == 0) ? 1 : 0;
         top->axi_bresp  = 0;
 
         if (ar_active && r_delay == 0) {
@@ -192,43 +191,57 @@ struct AxiBankB {
 
     // Call right after posedge clk (sample handshakes from previous values)
     void step_after_edge(Vm3_de25_system* top,
-                         bool aw_hs, uint32_t aw_a,
-                         bool w_hs,  const uint32_t* w_d, uint32_t w_s,
+                         bool aw_hs, uint32_t aw_a, uint32_t aw_l,
+                         bool w_hs,  const uint32_t* w_d, uint32_t w_s, bool w_last,
                          bool b_hs,
                          bool ar_hs, uint32_t ar_a, uint32_t ar_l,
                          bool r_hs) {
-        if (b_pend && b_delay > 0) b_delay--;
+        if (!b_delays.empty() && b_delays.front() > 0) b_delays.front()--;
         if (ar_active && r_delay > 0) r_delay--;
 
+        if (b_hs && !b_delays.empty()) {
+            b_delays.erase(b_delays.begin());
+        }
         if (aw_hs) {
-            aw_have = true;
-            aw_addr = aw_a & (BANKB_SIZE - 32u);
+            aw_q.push_back({aw_a & (BANKB_SIZE - 32u), aw_l});
             aw_cnt++;
         }
         if (w_hs) {
-            w_have = true;
-            w_strb = w_s;
+            WBeat wb{};
+            wb.strb = w_s;
+            wb.last = w_last;
             for (int i = 0; i < 8; i++) {
                 uint32_t v = w_d[i];
-                w_data[size_t(i * 4 + 0)] = uint8_t(v);
-                w_data[size_t(i * 4 + 1)] = uint8_t(v >> 8);
-                w_data[size_t(i * 4 + 2)] = uint8_t(v >> 16);
-                w_data[size_t(i * 4 + 3)] = uint8_t(v >> 24);
+                wb.data[size_t(i * 4 + 0)] = uint8_t(v);
+                wb.data[size_t(i * 4 + 1)] = uint8_t(v >> 8);
+                wb.data[size_t(i * 4 + 2)] = uint8_t(v >> 16);
+                wb.data[size_t(i * 4 + 3)] = uint8_t(v >> 24);
             }
+            w_q.push_back(wb);
+            w_beats++;
         }
-        if (aw_have && w_have && !b_pend) {
+        while (!aw_q.empty() && !w_q.empty() && b_delays.size() < 32u) {
+            AwCmd cmd = aw_q.front();
+            WBeat wb  = w_q.front();
+            w_q.erase(w_q.begin());
+            uint32_t addr = (cmd.addr + w_beat_idx * 32u) & (BANKB_SIZE - 32u);
             for (int b = 0; b < 32; b++) {
-                if ((w_strb >> b) & 1u) {
-                    mem[aw_addr + uint32_t(b)] = w_data[size_t(b)];
+                if ((wb.strb >> b) & 1u) {
+                    mem[addr + uint32_t(b)] = wb.data[size_t(b)];
                 }
             }
-            aw_have = false;
-            w_have  = false;
-            b_pend  = true;
-            b_delay = stall_en ? int(rnd() & 3u) : 0;
-        }
-        if (b_hs && b_pend) {
-            b_pend = false;
+            if (w_beat_idx == cmd.len || wb.last) {
+                if (w_beat_idx != cmd.len || !wb.last) {
+                    std::fprintf(stderr, "AXI4 write burst mismatch: idx=%u len=%u wlast=%d\n",
+                                 w_beat_idx, cmd.len, int(wb.last));
+                    std::exit(3);
+                }
+                aw_q.erase(aw_q.begin());
+                w_beat_idx = 0;
+                b_delays.push_back(stall_en ? int(rnd() & 3u) : 0);
+            } else {
+                w_beat_idx++;
+            }
         }
 
         if (ar_hs) {
@@ -345,10 +358,12 @@ struct Sim {
 
         bool aw_hs = top->axi_awvalid && top->axi_awready;
         uint32_t aw_a = top->axi_awaddr;
+        uint32_t aw_l = top->axi_awlen;
         bool w_hs  = top->axi_wvalid && top->axi_wready;
         uint32_t w_d[8];
         for (int i = 0; i < 8; i++) w_d[i] = top->axi_wdata[i];
         uint32_t w_s = top->axi_wstrb;
+        bool w_last = top->axi_wlast != 0;
         bool b_hs  = top->axi_bvalid && top->axi_bready;
         bool ar_hs = top->axi_arvalid && top->axi_arready;
         uint32_t ar_a = top->axi_araddr;
@@ -364,7 +379,7 @@ struct Sim {
 
         top->clk = 1;
         top->eval();
-        axi.step_after_edge(top, aw_hs, aw_a, w_hs, w_d, w_s, b_hs, ar_hs, ar_a, ar_l, r_hs);
+        axi.step_after_edge(top, aw_hs, aw_a, aw_l, w_hs, w_d, w_s, w_last, b_hs, ar_hs, ar_a, ar_l, r_hs);
         cap.step_after_edge(cap_hs, cap_a, cap_bc, cap_d, cap_be);
         cyc++;
         return host_accepted;
@@ -868,6 +883,15 @@ int main(int argc, char** argv) {
         sim.tick();
         if (!sentinel_hit && AxiBankB::be32(&sim.axi.mem[BACKUP_BASE + 0x00]) == 0xCAFEBABEu) {
             sentinel_hit = true;
+        }
+        if (sentinel_hit && (sim.cyc % 50000ull) == 12345ull) {
+            // Stress concurrent req_ldr Bank B read against active posted writes & fb_clr_req
+            uint32_t probe = sim.host_read(BACKUP_BASE + 0x00);
+            if (probe != 0xBEBAFECA) {
+                std::printf("  concurrent_ldr_readback        FAIL (got=0x%08X exp=0xBEBAFECA)\n", probe);
+                fails++;
+                break;
+            }
         }
         if ((sim.cyc & 0x3FFFu) == 0u) {
             uint32_t t_now = sim.host_read(REG_BASE + 0x28);

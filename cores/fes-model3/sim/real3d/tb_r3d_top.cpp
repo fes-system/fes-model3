@@ -36,7 +36,7 @@ int main(int argc, char** argv) {
     top->rst = 1;
     top->txup_start = 0; top->frame_start = 0; top->sun_clamp = 0;
     top->geom_mem_ack = 0; top->txup_vrom_ack = 0; top->tc_mem_ack = 0;
-    top->fb_rd_ack = 0; top->fb_wr_ack = 0;
+    top->fb_rd_ack = 0; top->fb_wr_ack = 0; top->fb_clr_ack = 0;
     for (int i = 0; i < 4; i++) { top->clk = 0; top->eval(); top->clk = 1; top->eval(); }
     top->rst = 0;
 
@@ -47,6 +47,14 @@ int main(int argc, char** argv) {
 
     std::printf("r3d_top end-to-end verification across %zu synthetic Step 1.0 scenes\n", scenes.size());
     for (const auto& sc : scenes) {
+        // Synthetic scenes mutate ref.tex_ram directly without going through r3d_tex_upload;
+        // reset before mip_micro so it does not read tex_formats's stale cached texels.
+        // Do NOT reset before perf_bench, which asserts LOS clears on frame_start.
+        if (sc.name == "mip_micro") {
+            top->rst = 1;
+            for (int i = 0; i < 2; i++) { top->clk = 0; top->eval(); top->clk = 1; top->eval(); }
+            top->rst = 0;
+        }
         ref.reset_memory();
         sc.build(ref);
         ref.render_frame(sc.sun_clamp, sc.block_culling);

@@ -179,6 +179,62 @@ int main(int argc, char** argv) {
     check("reg_data_noinc_rd", avs_read(0x0C) == 0x52554E21u, mem[reg_addr], 0x52554E21u);
     check("reg_still_same_addr", avs_read(0x04) == reg_addr, avs_read(0x04), reg_addr);
 
+    // Hardware timeout protection: stuck host_waitrequest=1 on write & read
+    avs_write(0x04, 0x00800000u);
+    host_stall = 100000;
+    bool wr_done = false;
+    top.avs_address = 0x08; top.avs_write = 1; top.avs_writedata = 0xCAFEBABEu; top.avs_byteenable = 0xF;
+    for (int i = 0; i < 70000; ++i) {
+        bool acc = top.avs_write && !top.avs_waitrequest;
+        tick();
+        if (acc) top.avs_write = 0;
+        if (top.avs_writeresponsevalid) { wr_done = true; break; }
+    }
+    top.avs_write = 0;
+    check("wr_timeout_completes", wr_done, wr_done ? 1u : 0u, 1u);
+    uint32_t st_to_w = avs_read(0x10);
+    check("wr_timeout_status_bit", (st_to_w & (1u << 5)) != 0u, st_to_w, 0x26u);
+
+    // Clear timed_out via ADDR write, then test read timeout with host_waitrequest=1
+    avs_write(0x04, 0x00800000u);
+    uint32_t st_clr = avs_read(0x10);
+    check("timeout_cleared_by_addr", (st_clr & (1u << 5)) == 0u, st_clr, 0x06u);
+
+    host_stall = 100000;
+    uint32_t rd_to = 0;
+    bool rd_done = false;
+    top.avs_address = 0x08; top.avs_read = 1;
+    for (int i = 0; i < 70000; ++i) {
+        bool acc = top.avs_read && !top.avs_waitrequest;
+        tick();
+        if (acc) top.avs_read = 0;
+        if (top.avs_readdatavalid) { rd_to = top.avs_readdata; rd_done = true; break; }
+    }
+    top.avs_read = 0;
+    check("rd_timeout_completes", rd_done, rd_done ? 1u : 0u, 1u);
+    check("rd_timeout_dead_baad", rd_to == 0xDEADBAADu, rd_to, 0xDEADBAADu);
+    uint32_t st_to_r = avs_read(0x10);
+    check("rd_timeout_status_bit", (st_to_r & (1u << 5)) != 0u, st_to_r, 0x26u);
+
+    // Clear timed_out again, then verify hung host_readdatavalid=0 times out in ST_RD_WAIT
+    avs_write(0x04, 0x00800000u);
+    host_stall = 0;
+    uint32_t rd_wait_to = 0;
+    bool rd_wait_done = false;
+    top.avs_address = 0x08; top.avs_read = 1;
+    for (int i = 0; i < 70000; ++i) {
+        bool acc = top.avs_read && !top.avs_waitrequest;
+        bool do_hr = top.host_read && !top.host_waitrequest;
+        top.host_readdatavalid = 0;
+        top.clk = 0; top.eval();
+        top.clk = 1; top.eval();
+        (void)do_hr;
+        if (acc) top.avs_read = 0;
+        if (top.avs_readdatavalid) { rd_wait_to = top.avs_readdata; rd_wait_done = true; break; }
+    }
+    top.avs_read = 0;
+    check("rd_wait_timeout_completes", rd_wait_done && rd_wait_to == 0xDEADBAADu, rd_wait_to, 0xDEADBAADu);
+
     if (failures == 0) {
         std::printf("PASS: m3_hps_loader_bridge (%d/%d checks, 0 failures)\n", checks, checks);
         return 0;
