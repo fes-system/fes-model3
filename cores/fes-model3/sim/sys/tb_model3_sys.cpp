@@ -18,6 +18,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -648,7 +649,7 @@ int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     std::string vf3_zip;
     std::string ppm_path;
-    uint64_t max_cycles = 12000000ull;
+    uint64_t max_cycles = 16000000ull;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--vf3-zip" && i + 1 < argc) vf3_zip = argv[++i];
@@ -686,6 +687,10 @@ int main(int argc, char** argv) {
     uint64_t scsi_busy_cyc = 0;
     uint64_t irq_low_cyc = 0;
     uint32_t max_tris_out = 0;
+    uint32_t cur_frame_px = 0;
+    uint32_t last_frame_px = 0;
+    int      last_frame_complete_rows = 0;
+    std::array<uint32_t, SCREEN_H> cur_row_px{};
     bool sentinel_hit = false;
     bool r3d_seen = false;
     uint64_t cyc = 0;
@@ -804,6 +809,8 @@ int main(int argc, char** argv) {
 
         if (top->vid_de && top->vid_x < SCREEN_W && top->vid_y < SCREEN_H) {
             if (top->vid_y > max_vid_y) max_vid_y = top->vid_y;
+            cur_frame_px++;
+            cur_row_px[top->vid_y]++;
             size_t p = (size_t(top->vid_y) * SCREEN_W + top->vid_x) * 3;
             m.vid_frame[p + 0] = uint8_t((top->vid_rgb >> 16) & 0xFF);
             m.vid_frame[p + 1] = uint8_t((top->vid_rgb >> 8)  & 0xFF);
@@ -811,6 +818,14 @@ int main(int argc, char** argv) {
         }
         if (top->vid_frame_done) {
             m.frames_captured++;
+            last_frame_px = cur_frame_px;
+            int complete_rows = 0;
+            for (int y = 0; y < SCREEN_H; y++) {
+                if (cur_row_px[y] == uint32_t(SCREEN_W)) complete_rows++;
+            }
+            last_frame_complete_rows = complete_rows;
+            cur_frame_px = 0;
+            cur_row_px.fill(0);
             if (vf3_mode) std::printf("  [cyc %llu] VF3 frame %u captured (tris=%u px=%u pc=0x%08X)\n",
                                       (unsigned long long)cyc, m.frames_captured, top->dbg_tris_out, top->dbg_px_shaded, last_pc);
         }
@@ -902,6 +917,9 @@ int main(int argc, char** argv) {
     chk("comp_2d_fg_above_3d", fg_ok, p_fg);
     chk("comp_3d_red_triangle", r3_ok, p_3d);
     chk("comp_2d_bg_below_3d", bg_ok, p_bg);
+    chk("vid_frame_384x496_complete",
+        m.frames_captured >= 1 && last_frame_px == uint32_t(SCREEN_W * SCREEN_H) &&
+        last_frame_complete_rows == SCREEN_H, last_frame_px);
 
     delete top;
     std::printf("%s: model3_sys (cyc=%llu, retired=%llu, last_pc=0x%08X, scsi_busy=%llu, irq_low=%llu, max_y=%u, frames=%u, %d failures)\n",

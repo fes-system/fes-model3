@@ -156,7 +156,7 @@ module model3_sys #(
     logic [26:0] rtc_div;
     logic        rtc_tick_1hz;
     logic [15:0] line_div;
-    logic        tg_line_tick, tg_line_tick_d;
+    logic        tg_line_tick;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -166,7 +166,6 @@ module model3_sys #(
             rtc_tick_1hz   <= 1'b0;
             line_div       <= 16'd0;
             tg_line_tick   <= 1'b0;
-            tg_line_tick_d <= 1'b0;
         end else begin
             tb_div  <= tb_div + 2'd1;
             tb_tick <= (tb_div == 2'd3);
@@ -186,7 +185,6 @@ module model3_sys #(
                 line_div     <= line_div + 16'd1;
                 tg_line_tick <= 1'b0;
             end
-            tg_line_tick_d <= tg_line_tick;
         end
     end
 
@@ -832,49 +830,65 @@ module model3_sys #(
     end
 
     // -------------------------------------------------------------------------
-    // Scanline compositor & video timing output (zero multiplier row_base)
+    // Complete-frame sequential scanline compositor (0..383 x 0..495, zero drop)
+    // Strictly separates Tilegen render, FB scanout, and compositor pipeline
+    // drain so tg_line_done can never collide with a new render or overwrite
+    // scan_y / row_base / line buffers while pixels are being read.
     // -------------------------------------------------------------------------
-    logic        scan_active;
-    logic        line_pend;
-    logic [8:0]  line_pend_y;
+    typedef enum logic [1:0] {
+        VID_IDLE       = 2'd0,
+        VID_WAIT_TG    = 2'd1,
+        VID_SCAN_ROW   = 2'd2,
+        VID_FLUSH_PIPE = 2'd3
+    } vid_state_t;
+
+    vid_state_t  vid_state;
+    logic        tg_in_active_prev;
+    logic        vid_frame_pend;
     logic [8:0]  scan_x, scan_y;
     logic [17:0] row_base;
     logic        comp_re_d1, comp_re_d2;
     logic [8:0]  comp_x_d1, comp_x_d2;
     logic [8:0]  scan_y_d1, scan_y_d2;
 
+    wire frame_trig = tg_in_active && !tg_in_active_prev;
+
     assign vid_de         = comp_re_d2;
     assign vid_x          = comp_x_d2;
     assign vid_y          = scan_y_d2;
     assign vid_rgb        = comp_rgb;
-    assign vid_hsync      = tg_line_tick;
-    assign vid_vsync      = tg_vblank;
+    assign vid_hsync      = (vid_state == VID_WAIT_TG) && tg_line_done;
+    assign vid_vsync      = (vid_state == VID_IDLE);
     assign vid_frame_done = comp_re_d2 && (comp_x_d2 == 9'd495) && (scan_y_d2 == 9'd383);
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            tg_line_start <= 1'b0;
-            tg_line_y     <= 9'd0;
-            scan_active   <= 1'b0;
-            line_pend     <= 1'b0;
-            line_pend_y   <= 9'd0;
-            scan_x        <= 9'd0;
-            scan_y        <= 9'd0;
-            row_base      <= 18'd0;
-            fb_scan_req   <= 1'b0;
-            fb_scan_addr  <= 18'd0;
-            comp_re       <= 1'b0;
-            comp_x        <= 9'd0;
-            comp_r3d_rgba <= 32'd0;
-            comp_re_d1    <= 1'b0;
-            comp_re_d2    <= 1'b0;
-            comp_x_d1     <= 9'd0;
-            comp_x_d2     <= 9'd0;
-            scan_y_d1     <= 9'd0;
-            scan_y_d2     <= 9'd0;
+            vid_state         <= VID_IDLE;
+            tg_in_active_prev <= 1'b0;
+            vid_frame_pend    <= 1'b0;
+            tg_line_start     <= 1'b0;
+            tg_line_y         <= 9'd0;
+            scan_x            <= 9'd0;
+            scan_y            <= 9'd0;
+            row_base          <= 18'd0;
+            fb_scan_req       <= 1'b0;
+            fb_scan_addr      <= 18'd0;
+            comp_re           <= 1'b0;
+            comp_x            <= 9'd0;
+            comp_r3d_rgba     <= 32'd0;
+            comp_re_d1        <= 1'b0;
+            comp_re_d2        <= 1'b0;
+            comp_x_d1         <= 9'd0;
+            comp_x_d2         <= 9'd0;
+            scan_y_d1         <= 9'd0;
+            scan_y_d2         <= 9'd0;
         end else begin
-            tg_line_start <= 1'b0;
-            comp_re       <= 1'b0;
+            tg_line_start     <= 1'b0;
+            comp_re           <= 1'b0;
+            tg_in_active_prev <= tg_in_active;
+
+            // Latch start-of-active-frame trigger from Tilegen's 424-line raster timer
+            if (frame_trig) vid_frame_pend <= 1'b1;
 
             // 2-cycle pipeline matching m3_tilegen M20K + compositor latency
             comp_re_d1 <= comp_re;
@@ -884,45 +898,60 @@ module model3_sys #(
             scan_y_d1  <= scan_y;
             scan_y_d2  <= scan_y_d1;
 
-            // Latch active scanline trigger so back-to-back lines (incl. line 383) are never dropped
-            if (tg_line_tick_d && tg_in_active) begin
-                line_pend   <= 1'b1;
-                line_pend_y <= tg_active_y;
-            end
-
-            // Trigger Tilegen line render when both tilegen and compositor are idle
-            if (!tg_line_busy && !scan_active && !tg_line_start &&
-                (line_pend || (tg_line_tick_d && tg_in_active))) begin
-                logic [8:0] ny;
-                ny            = line_pend ? line_pend_y : tg_active_y;
-                line_pend     <= 1'b0;
-                tg_line_start <= 1'b1;
-                tg_line_y     <= ny;
-                scan_y        <= ny;
-                if (ny == 9'd0)
-                    row_base <= 18'd0;
-                else
-                    row_base <= row_base + 18'd496;
-            end
-
-            // After Tilegen finishes line buffer, scan out 496 composited pixels
-            if (tg_line_done && !scan_active) begin
-                scan_active  <= 1'b1;
-                scan_x       <= 9'd0;
-                fb_scan_req  <= 1'b1;
-                fb_scan_addr <= row_base;
-            end else if (scan_active && fb_scan_ack) begin
-                comp_re       <= 1'b1;
-                comp_x        <= scan_x;
-                comp_r3d_rgba <= fb_scan_rgba;
-                if (scan_x == 9'd495) begin
-                    scan_active <= 1'b0;
+            unique case (vid_state)
+                VID_IDLE: begin
                     fb_scan_req <= 1'b0;
-                end else begin
-                    scan_x       <= scan_x + 9'd1;
-                    fb_scan_addr <= row_base + {9'd0, scan_x + 9'd1};
+                    if ((vid_frame_pend || frame_trig) && !tg_line_busy) begin
+                        vid_frame_pend <= 1'b0;
+                        scan_y         <= 9'd0;
+                        row_base       <= 18'd0;
+                        tg_line_start  <= 1'b1;
+                        tg_line_y      <= 9'd0;
+                        vid_state      <= VID_WAIT_TG;
+                    end
                 end
-            end
+
+                VID_WAIT_TG: begin
+                    if (tg_line_done) begin
+                        scan_x       <= 9'd0;
+                        fb_scan_req  <= 1'b1;
+                        fb_scan_addr <= row_base;
+                        vid_state    <= VID_SCAN_ROW;
+                    end
+                end
+
+                VID_SCAN_ROW: begin
+                    if (fb_scan_ack) begin
+                        comp_re       <= 1'b1;
+                        comp_x        <= scan_x;
+                        comp_r3d_rgba <= fb_scan_rgba;
+                        if (scan_x == 9'd495) begin
+                            fb_scan_req <= 1'b0;
+                            vid_state   <= VID_FLUSH_PIPE;
+                        end else begin
+                            scan_x       <= scan_x + 9'd1;
+                            fb_scan_addr <= row_base + {9'd0, scan_x + 9'd1};
+                        end
+                    end
+                end
+
+                VID_FLUSH_PIPE: begin
+                    // Drain registered compositor pipeline before starting next row
+                    if (!comp_re && !comp_re_d1 && !comp_re_d2) begin
+                        if (scan_y == 9'd383) begin
+                            vid_state <= VID_IDLE;
+                        end else begin
+                            scan_y        <= scan_y + 9'd1;
+                            row_base      <= row_base + 18'd496;
+                            tg_line_start <= 1'b1;
+                            tg_line_y     <= scan_y + 9'd1;
+                            vid_state     <= VID_WAIT_TG;
+                        end
+                    end
+                end
+
+                default: vid_state <= VID_IDLE;
+            endcase
         end
     end
 
