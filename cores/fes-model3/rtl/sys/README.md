@@ -1,0 +1,47 @@
+# Sega Model 3 Step 1.0 Mainboard System Core (`model3_sys`)
+
+Clean-room full mainboard integration (Milestone M3b) combining:
+
+- `ppc603e` (M1): PowerPC 603e integer + IEEE FP64 FPU + MMU + L1 caches
+- `r3d_top` (M2): Real3D Mercury Step 1.0 renderer
+- `m3_periph_top` (M3a): Tilegen + compositor, NCR 53C810A SCRIPTS DMA, MPC105
+  PCI bridge, 10-device Step 1.0 JTAG chain, `315-5649` I/O + `93C46` EEPROM,
+  RTC-72421, i8251 MIDI USART, and system/IRQ registers
+- `m3_r3d_host.sv`: Real3D status/LOS registers (`0x8400_0000`), command port
+  flush (`0x8800_0000`), 64-entry M20K VROM texture upload queue (`0x9000_0000`),
+  CPU Texture FIFO writer & packet drainer (`0x9400_0000` -> `r3d_mem` region 4
+  via dedicated `txup_src_fifo` select), config regs (`0x9C00_0000`), and
+  ping-pong / draw-frame / VBlank synchronization
+- `m3_bus.sv`: Rotating anti-starvation arbiter across PPC D-bus, PPC I-fetch,
+  and NCR 53C810A DMA; fast 64-bit BE `sys_mem` path (Main RAM, Fixed CROM,
+  16×8 MiB Banked CROM, Backup RAM); 64->32->8 splitter and byte-address-invariant
+  BE<->LE bridge (with mandatory 1-cycle wait state on `0xF8FF_F000` MPC105
+  direct writes and registered-ack masking in `ST_IDLE`)
+- `model3_sys.sv`: Top-level wiring, timebase/RTC/line-tick dividers,
+  `r3d_mem` (4-client) / `tg_vram` (2-client) / `tg_pal` (2-client) arbiters,
+  zero-multiplier scanline compositor pipeline, and 496×384 RGB888 video output
+
+All RTL and simulation code is original and licensed under `GPL-3.0-or-later`.
+No ROM data is included.
+
+## Simulation
+
+```sh
+cd cores/fes-model3/sim/sys
+make test
+```
+
+Runs Verilator `--lint-only -Wall` across all 45 modules (0 warnings) and
+executes `tb_model3_sys.cpp` (clean-room synthetic PPC 603e boot ROM testing all
+mainboard subsystems end-to-end, including 53C810A DMA, external interrupts,
+Real3D texture uploads + triangle render + LOS, Tilegen 2D foreground/background
+compositing, and 496×384 frame capture).
+
+Optional local-only ROM-zip smoke mode (not invoked by `make test`):
+
+```sh
+./build/sys/Vmodel3_sys --vf3-zip /path/to/vf3.zip --cycles 8000000 --ppm out.ppm
+```
+
+Out-of-context Agilex 5 fit results live in
+[`cores/fes-model3/fit/sys/RESULTS.md`](../../fit/sys/RESULTS.md).
