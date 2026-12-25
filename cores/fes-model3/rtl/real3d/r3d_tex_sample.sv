@@ -174,16 +174,21 @@ module r3d_tex_sample (
         f32_log2_q8 = {e_unb[7:0], 8'd0} + {8'd0, frac};
     endfunction
 
-    // Linear blend of two 8-bit channels with 8-bit weight t (0..255 -> ~0..1; 256 -> exact b)
+    // Linear blend of two 8-bit channels with 8-bit weight t (0..255; 256 -> exact b)
+    // Uses 1 signed 9x9 multiply instead of 2 unsigned 9x9 multiplies.
     function automatic logic [7:0] lerp8(input logic [7:0] a, input logic [7:0] b, input logic [8:0] t);
-        logic [16:0] inv_t;
-        logic [16:0] sum;
-        inv_t = 17'd256 - {8'd0, t};
-        sum   = ({9'd0, a} * inv_t) + ({9'd0, b} * {8'd0, t}) + 17'd128;
-        lerp8 = sum[15:8];
+        logic signed [9:0]  diff;
+        logic signed [19:0] prod;
+        logic signed [19:0] res;
+        diff = $signed({2'b00, b}) - $signed({2'b00, a});
+        prod = diff * $signed({1'b0, t}) + 20'sd128;
+        res  = $signed({12'd0, a}) + (prod >>> 8);
+        if (res < 20'sd0)        lerp8 = 8'd0;
+        else if (res > 20'sd255) lerp8 = 8'd255;
+        else                     lerp8 = res[7:0];
     endfunction
 
-    function automatic logic [31:0] lerp_rgba(input logic [31:0] c0, input logic [31:0] c1, input logic [8:0] t);
+    (* multstyle = "logic" *) function automatic logic [31:0] lerp_rgba(input logic [31:0] c0, input logic [31:0] c1, input logic [8:0] t);
         lerp_rgba = {
             lerp8(c0[31:24], c1[31:24], t),
             lerp8(c0[23:16], c1[23:16], t),
@@ -271,6 +276,8 @@ module r3d_tex_sample (
 
     // Pass state (pass 0 = base mip level, pass 1 = mip+1 or microtexture)
     logic        pass;
+    logic [1:0]  bilin_step;
+    logic [31:0] bilin_top, bilin_bot;
     logic        do_second;
     logic        second_is_micro;
     logic [3:0]  i_level;
@@ -321,6 +328,9 @@ module r3d_tex_sample (
             r_vq         <= 32'sd0;
             r_lod_q8     <= 16'sd0;
             pass         <= 1'b0;
+            bilin_step   <= 2'd0;
+            bilin_top    <= 32'd0;
+            bilin_bot    <= 32'd0;
             do_second    <= 1'b0;
             second_is_micro <= 1'b0;
             i_level      <= 4'd0;
@@ -483,7 +493,8 @@ module r3d_tex_sample (
                     if (tc_resp_valid) begin
                         taps[tap_idx] <= decode_texel(r_fmt, tc_resp_texel);
                         if (tap_idx == 2'd3) begin
-                            state <= ST_BILIN;
+                            bilin_step <= 2'd0;
+                            state      <= ST_BILIN;
                         end else begin
                             tap_idx <= tap_idx + 2'd1;
                             state   <= ST_REQ_TAP;
@@ -491,30 +502,44 @@ module r3d_tex_sample (
                     end
                 end
 
+                // Time-multiplexed single lerp_rgba (0 DSPs, short critical path)
                 ST_BILIN: begin
-                    logic [31:0] p00, p10, p01, p11, top, bot, res;
-                    p00 = taps[0]; p10 = taps[1]; p01 = taps[2]; p11 = taps[3];
-                    if (r_at) begin
-                        logic [31:0] q00, q10, q01, q11;
-                        q00 = dilate_rgb(p00, p10); q00 = dilate_rgb(q00, p01);
-                        q10 = dilate_rgb(p10, p00); q10 = dilate_rgb(q10, p11);
-                        q01 = dilate_rgb(p01, p00); q01 = dilate_rgb(q01, p11);
-                        q11 = dilate_rgb(p11, p10); q11 = dilate_rgb(q11, p01);
-                        p00 = q00; p10 = q10; p01 = q01; p11 = q11;
-                    end
-                    top = lerp_rgba(p00, p10, cur_fx);
-                    bot = lerp_rgba(p01, p11, cur_fx);
-                    res = lerp_rgba(top, bot, cur_fy);
-                    if (!pass && do_second) begin
-                        col_pass0 <= res;
-                        pass      <= 1'b1;
-                        state     <= ST_SETUP;
-                    end else begin
-                        logic [31:0] fin;
-                        fin = pass ? lerp_rgba(col_pass0, res, blend_t) : res;
-                        col_pass0 <= fin;
-                        state     <= ST_FINISH;
-                    end
+                    case (bilin_step)
+                        2'd0: begin
+                            logic [31:0] p00, p10, p01, p11;
+                            p00 = taps[0]; p10 = taps[1]; p01 = taps[2]; p11 = taps[3];
+                            if (r_at) begin
+                                logic [31:0] q00, q10, q01, q11;
+                                q00 = dilate_rgb(p00, p10); q00 = dilate_rgb(q00, p01);
+                                q10 = dilate_rgb(p10, p00); q10 = dilate_rgb(q10, p11);
+                                q01 = dilate_rgb(p01, p00); q01 = dilate_rgb(q01, p11);
+                                q11 = dilate_rgb(p11, p10); q11 = dilate_rgb(q11, p01);
+                                taps[0] <= q00; taps[1] <= q10; taps[2] <= q01; taps[3] <= q11;
+                                p00 = q00; p10 = q10;
+                            end
+                            bilin_top  <= lerp_rgba(p00, p10, cur_fx);
+                            bilin_step <= 2'd1;
+                        end
+                        2'd1: begin
+                            bilin_bot  <= lerp_rgba(taps[2], taps[3], cur_fx);
+                            bilin_step <= 2'd2;
+                        end
+                        2'd2: begin
+                            bilin_top  <= lerp_rgba(bilin_top, bilin_bot, cur_fy);
+                            bilin_step <= 2'd3;
+                        end
+                        default: begin
+                            bilin_step <= 2'd0;
+                            if (!pass && do_second) begin
+                                col_pass0 <= bilin_top;
+                                pass      <= 1'b1;
+                                state     <= ST_SETUP;
+                            end else begin
+                                col_pass0 <= pass ? lerp_rgba(col_pass0, bilin_top, blend_t) : bilin_top;
+                                state     <= ST_FINISH;
+                            end
+                        end
+                    endcase
                 end
 
                 ST_FINISH: begin

@@ -106,6 +106,57 @@ module r3d_top
     );
 
     // -------------------------------------------------------------------------
+    // Shared 2-stage pipelined FP32 ALU (1 DSP) + 2-client arbiter
+    // (client 0 = u_rast, client 1 = u_geom)
+    // -------------------------------------------------------------------------
+    logic         g_fpu_req, g_fpu_gnt, g_fpu_done;
+    r3d_fp32_op_t g_fpu_op;
+    logic [31:0]  g_fpu_a, g_fpu_b;
+    logic         r_fpu_req, r_fpu_gnt, r_fpu_done;
+    r3d_fp32_op_t r_fpu_op;
+    logic [31:0]  r_fpu_a, r_fpu_b;
+
+    logic         fpu_start, fpu_busy, fpu_done, fpu_done_next, fpu_active, fpu_owner;
+    r3d_fp32_op_t fpu_op;
+    logic [31:0]  fpu_a, fpu_b, fpu_res;
+    logic [3:0]   fpu_cmp;
+
+    assign fpu_start  = !fpu_active && !fpu_busy && !fpu_done && (r_fpu_req || g_fpu_req);
+    assign r_fpu_gnt  = fpu_start && r_fpu_req;
+    assign g_fpu_gnt  = fpu_start && !r_fpu_req && g_fpu_req;
+    assign fpu_op     = r_fpu_req ? r_fpu_op : g_fpu_op;
+    assign fpu_a      = r_fpu_req ? r_fpu_a  : g_fpu_a;
+    assign fpu_b      = r_fpu_req ? r_fpu_b  : g_fpu_b;
+    assign r_fpu_done = (fpu_done || fpu_done_next) && fpu_active && !fpu_owner;
+    assign g_fpu_done = (fpu_done || fpu_done_next) && fpu_active &&  fpu_owner;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            fpu_active <= 1'b0;
+            fpu_owner  <= 1'b0;
+        end else if (fpu_start) begin
+            fpu_active <= 1'b1;
+            fpu_owner  <= !r_fpu_req;
+        end else if (fpu_done || fpu_done_next) begin
+            fpu_active <= 1'b0;
+        end
+    end
+
+    r3d_fp32 u_fpu (
+        .clk       (clk),
+        .rst       (rst),
+        .start     (fpu_start),
+        .op        (fpu_op),
+        .a         (fpu_a),
+        .b         (fpu_b),
+        .busy      (fpu_busy),
+        .done      (fpu_done),
+        .done_next (fpu_done_next),
+        .res       (fpu_res),
+        .cmp_flags (fpu_cmp)
+    );
+
+    // -------------------------------------------------------------------------
     // Geometry engine
     // -------------------------------------------------------------------------
     logic        g_start, g_busy, g_done, g_found_ov, g_found_lay;
@@ -119,7 +170,7 @@ module r3d_top
     logic        g_tri_valid, g_tri_ready;
     r3d_tri_t    g_tri_out;
 
-    r3d_geom u_geom (
+    r3d_geom #(.EXT_FPU(1'b1)) u_geom (
         .clk               (clk),
         .rst               (rst),
         .start             (g_start),
@@ -131,6 +182,14 @@ module r3d_top
         .done              (g_done),
         .found_overlay     (g_found_ov),
         .found_layered     (g_found_lay),
+        .ext_fpu_req       (g_fpu_req),
+        .ext_fpu_op        (g_fpu_op),
+        .ext_fpu_a         (g_fpu_a),
+        .ext_fpu_b         (g_fpu_b),
+        .ext_fpu_gnt       (g_fpu_gnt),
+        .ext_fpu_done      (g_fpu_done),
+        .ext_fpu_res       (fpu_res),
+        .ext_fpu_cmp       (fpu_cmp),
         .mem_req           (g_mem_req),
         .mem_region        (g_mem_region),
         .mem_addr          (g_mem_addr),
@@ -231,9 +290,17 @@ module r3d_top
     logic [1:0]  r_los_pri;
     logic [7:0]  r_fr, r_fg, r_fb, r_fa, r_fatt, r_famb;
 
-    r3d_raster u_rast (
+    r3d_raster #(.EXT_FPU(1'b1)) u_rast (
         .clk              (clk),
         .rst              (rst),
+        .ext_fpu_req      (r_fpu_req),
+        .ext_fpu_op       (r_fpu_op),
+        .ext_fpu_a        (r_fpu_a),
+        .ext_fpu_b        (r_fpu_b),
+        .ext_fpu_gnt      (r_fpu_gnt),
+        .ext_fpu_done     (r_fpu_done),
+        .ext_fpu_res      (fpu_res),
+        .ext_fpu_cmp      (fpu_cmp),
         .vp_load          (r_vp_load),
         .vp_in            (r_vp_in),
         .tri_valid        (r_tri_valid),

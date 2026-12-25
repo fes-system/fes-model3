@@ -6,9 +6,21 @@
 
 module r3d_raster
     import r3d_pkg::*;
-(
-    input  logic        clk,
-    input  logic        rst,
+#(
+    parameter bit EXT_FPU = 1'b0
+) (
+    input  logic         clk,
+    input  logic         rst,
+
+    // Optional external shared FP32 ALU client port (active when EXT_FPU=1)
+    output logic         ext_fpu_req,
+    output r3d_fp32_op_t ext_fpu_op,
+    output logic [31:0]  ext_fpu_a,
+    output logic [31:0]  ext_fpu_b,
+    input  logic         ext_fpu_gnt,
+    input  logic         ext_fpu_done,
+    input  logic [31:0]  ext_fpu_res,
+    input  logic [3:0]   ext_fpu_cmp,
 
     // Active viewport config (latched before triangles of that viewport)
     input  logic        vp_load,
@@ -107,24 +119,43 @@ module r3d_raster
     localparam logic [31:0] F32_3P2     = 32'h404c_cccd; // 3.2
     localparam logic [31:0] F32_INV65536= 32'h3780_0000; // 1/65536
 
-    // Shared single-DSP FP32 ALU
-    logic         fpu_start, fpu_busy, fpu_done;
+    // Single-DSP FP32 ALU (internal when EXT_FPU=0, shared external when EXT_FPU=1)
+    logic         fpu_start, fpu_done, fpu_fin, fpu_gnt;
     r3d_fp32_op_t fpu_op;
     logic [31:0]  fpu_a, fpu_b, fpu_res;
     logic [3:0]   fpu_cmp;
 
-    r3d_fp32 u_fpu (
-        .clk       (clk),
-        .rst       (rst),
-        .start     (fpu_start),
-        .op        (fpu_op),
-        .a         (fpu_a),
-        .b         (fpu_b),
-        .busy      (fpu_busy),
-        .done      (fpu_done),
-        .res       (fpu_res),
-        .cmp_flags (fpu_cmp)
-    );
+    assign ext_fpu_req = EXT_FPU ? (state == ST_FPU_WAIT && fpu_start) : 1'b0;
+    assign ext_fpu_op  = fpu_op;
+    assign ext_fpu_a   = fpu_a;
+    assign ext_fpu_b   = fpu_b;
+
+    generate
+        if (!EXT_FPU) begin : g_int_fpu
+            logic int_busy, int_done_next;
+            r3d_fp32 u_fpu (
+                .clk       (clk),
+                .rst       (rst),
+                .start     (fpu_start),
+                .op        (fpu_op),
+                .a         (fpu_a),
+                .b         (fpu_b),
+                .busy      (int_busy),
+                .done      (fpu_done),
+                .done_next (int_done_next),
+                .res       (fpu_res),
+                .cmp_flags (fpu_cmp)
+            );
+            assign fpu_gnt = 1'b1;
+            assign fpu_fin = fpu_done || int_done_next;
+        end else begin : g_ext_fpu
+            assign fpu_gnt  = ext_fpu_gnt;
+            assign fpu_done = ext_fpu_done;
+            assign fpu_fin  = ext_fpu_done;
+            assign fpu_res  = ext_fpu_res;
+            assign fpu_cmp  = ext_fpu_cmp;
+        end
+    endgenerate
 
     // Helper: FP32 -> Q23.8 signed fixed point (1/256 px precision)
     function automatic logic signed [31:0] f32_to_q8(input logic [31:0] x);
@@ -260,6 +291,9 @@ module r3d_raster
     logic [31:0] u_iw[0:2], v_iw[0:2], sh_iw[0:2], vz_iw[0:2], fd_iw[0:2], lb_iw[0:2];
     logic signed [31:0] sx_q[0:2], sy_q[0:2];
     logic signed [47:0] e_row[0:2], e_cur[0:2], e_dx[0:2], e_dy[0:2];
+    logic signed [23:0] sm_a0, sm_b0, sm_a1, sm_b1;
+    logic signed [47:0] sm_p0, sm_p1;
+    logic [1:0]  sm_idx;
     logic        tl[0:2];
     logic [31:0] inv_area_f, z_bias_f;
     logic [31:0] tri_cr, tri_cg, tri_cb, tri_orig_a_f;
@@ -327,10 +361,11 @@ module r3d_raster
         div255_16 = (t[17:8] > 10'd255) ? 8'd255 : t[15:8];
     endfunction
 
-    // Fast division by n in 0..4 for 4-neighbour resolve
+    // Fast division by n in 0..4 for 4-neighbour resolve (shift-add, 0 DSPs)
     function automatic logic [7:0] div_n4(input logic [10:0] x, input logic [2:0] n);
-        logic [19:0] p3;
-        p3 = {9'd0, x} * 20'd171 + 20'd256;
+        logic [19:0] xv, p3;
+        xv = {9'd0, x};
+        p3 = (xv << 7) + (xv << 5) + (xv << 3) + (xv << 1) + xv + 20'd256; // x * 171 + 256
         case (n)
             3'd1:    div_n4 = x[7:0];
             3'd2:    div_n4 = x[8:1];
@@ -379,8 +414,8 @@ module r3d_raster
         endcase
     endfunction
 
-    // 8-bit integer over/mix helpers for exact fast resolve (zero dividers)
-    function automatic logic [31:0] over_u8(
+    // 8-bit integer over/mix helpers for exact fast resolve (zero dividers, logic mults)
+    (* multstyle = "logic" *) function automatic logic [31:0] over_u8(
         input logic [7:0] fr, input logic [7:0] fg, input logic [7:0] fb, input logic [7:0] fa,
         input logic [7:0] br, input logic [7:0] bg, input logic [7:0] bb, input logic [7:0] ba
     );
@@ -449,9 +484,9 @@ module r3d_raster
             spec_cnt <= 3'd0;
             los_pri_r <= 2'd0;
         end else begin
-            fpu_start    <= 1'b0;
             cmd_done     <= 1'b0;
             ts_req_valid <= 1'b0;
+            if (!EXT_FPU || state != ST_FPU_WAIT || fpu_gnt) fpu_start <= 1'b0;
             if (vp_load) vp <= vp_in;
 
             unique case (state)
@@ -512,7 +547,7 @@ module r3d_raster
                 end
 
                 ST_FPU_WAIT: begin
-                    if ((fpu_start && !(fpu_op inside {FP32_RCP, FP32_RSQRT, FP32_LOG2})) || fpu_done)
+                    if (fpu_fin)
                         state <= fpu_ret;
                 end
 
@@ -562,12 +597,23 @@ module r3d_raster
                 ST_TRI_SETUP: begin
                     case (step)
                         6'd0: begin
-                            logic signed [47:0] dx1, dy1, dx2, dy2, area_q16;
-                            dx1 = 48'(sx_q[1] - sx_q[0]);
-                            dy1 = 48'(sy_q[1] - sy_q[0]);
-                            dx2 = 48'(sx_q[2] - sx_q[0]);
-                            dy2 = 48'(sy_q[2] - sy_q[0]);
-                            area_q16 = dx1 * dy2 - dx2 * dy1;
+                            logic signed [31:0] dx1, dy1, dx2, dy2;
+                            dx1 = sx_q[1] - sx_q[0];
+                            dy1 = sy_q[1] - sy_q[0];
+                            dx2 = sx_q[2] - sx_q[0];
+                            dy2 = sy_q[2] - sy_q[0];
+                            sm_a0 <= dx1[23:0]; sm_b0 <= dy2[23:0];
+                            sm_a1 <= dx2[23:0]; sm_b1 <= dy1[23:0];
+                            step  <= 6'd40;
+                        end
+                        6'd40: begin
+                            sm_p0 <= $signed(sm_a0) * $signed(sm_b0);
+                            sm_p1 <= $signed(sm_a1) * $signed(sm_b1);
+                            step  <= 6'd41;
+                        end
+                        6'd41: begin
+                            logic signed [47:0] area_q16;
+                            area_q16 = sm_p0 - sm_p1;
                             if (area_q16 == 48'sd0) begin
                                 state <= ST_IDLE;
                             end else begin
@@ -583,8 +629,7 @@ module r3d_raster
                                     area_q16 = -area_q16;
                                 end
                                 reg_a <= area_q16[31:0];
-                                // Compute area in FP32 directly via sx_f/sy_f to avoid Q16 overflow
-                                step <= 6'd1;
+                                step  <= 6'd1;
                             end
                         end
                         6'd1: begin
@@ -613,10 +658,10 @@ module r3d_raster
                             if (bmnx > bmxx || bmny > bmxy) begin
                                 state <= ST_IDLE;
                             end else begin
+                                logic signed [31:0] dx0, dy0, rx0, ry0;
                                 min_x <= bmnx[9:0]; max_x <= bmxx[9:0];
                                 min_y <= bmny[9:0]; max_y <= bmxy[9:0];
                                 cur_x <= bmnx[9:0]; cur_y <= bmny[9:0];
-                                // Edge top-left flags and incremental Q16 deltas
                                 for (int e = 0; e < 3; e++) begin
                                     logic [1:0] ia, ib;
                                     logic signed [31:0] dx, dy;
@@ -624,12 +669,42 @@ module r3d_raster
                                     ib = (e == 0) ? 2'd2 : ((e == 1) ? 2'd0 : 2'd1);
                                     dx = sx_q[ib] - sx_q[ia];
                                     dy = sy_q[ib] - sy_q[ia];
-                                    tl[e]    <= (dy < 32'sd0) || (dy == 32'sd0 && dx > 32'sd0);
-                                    e_dx[e]  <= -(48'(dy) <<< 8);
-                                    e_dy[e]  <=  (48'(dx) <<< 8);
-                                    e_row[e] <= 48'(dx) * 48'(({20'd0, bmny[9:0], 8'h80}) - sy_q[ia]) -
-                                                48'(dy) * 48'(({20'd0, bmnx[9:0], 8'h80}) - sx_q[ia]);
+                                    tl[e]   <= (dy < 32'sd0) || (dy == 32'sd0 && dx > 32'sd0);
+                                    e_dx[e] <= -(48'(dy) <<< 8);
+                                    e_dy[e] <=  (48'(dx) <<< 8);
                                 end
+                                // Launch shared 24x24 multiply for edge 0..2 sequentially
+                                dx0 = sx_q[2] - sx_q[1];
+                                dy0 = sy_q[2] - sy_q[1];
+                                rx0 = ({14'd0, bmnx[9:0], 8'h80}) - sx_q[1];
+                                ry0 = ({14'd0, bmny[9:0], 8'h80}) - sy_q[1];
+                                sm_a0  <= dx0[23:0]; sm_b0 <= ry0[23:0];
+                                sm_a1  <= dy0[23:0]; sm_b1 <= rx0[23:0];
+                                sm_idx <= 2'd0;
+                                step   <= 6'd42;
+                            end
+                        end
+                        6'd42: begin
+                            sm_p0 <= $signed(sm_a0) * $signed(sm_b0);
+                            sm_p1 <= $signed(sm_a1) * $signed(sm_b1);
+                            step  <= 6'd43;
+                        end
+                        6'd43: begin
+                            e_row[sm_idx] <= sm_p0 - sm_p1;
+                            if (sm_idx < 2'd2) begin
+                                logic [1:0] ia, ib;
+                                logic signed [31:0] dxe, dye, rxe, rye;
+                                ia = (sm_idx == 2'd0) ? 2'd2 : 2'd0;
+                                ib = (sm_idx == 2'd0) ? 2'd0 : 2'd1;
+                                dxe = sx_q[ib] - sx_q[ia];
+                                dye = sy_q[ib] - sy_q[ia];
+                                rxe = ({14'd0, min_x, 8'h80}) - sx_q[ia];
+                                rye = ({14'd0, min_y, 8'h80}) - sy_q[ia];
+                                sm_a0  <= dxe[23:0]; sm_b0 <= rye[23:0];
+                                sm_a1  <= dye[23:0]; sm_b1 <= rxe[23:0];
+                                sm_idx <= sm_idx + 2'd1;
+                                step   <= 6'd42;
+                            end else begin
                                 step <= 6'd2;
                                 call_fpu(FP32_SUB, sx_f[1], sx_f[0], ST_TRI_SETUP);
                             end

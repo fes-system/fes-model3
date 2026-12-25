@@ -205,9 +205,9 @@ int main(int argc, char** argv) {
                 ok = false;
                 reason = "node visited/culled count mismatch";
             }
-            if (ok && sc.name == "perf_bench" && total_cyc >= 500000) {
+            if (ok && sc.name == "perf_bench" && total_cyc >= 650000) {
                 ok = false;
-                reason = "perf_bench exceeded 500k cycles";
+                reason = "perf_bench exceeded 650k cycles";
             }
             if (ok) {
                 std::printf("  %-14s PASS  tris=%zu  nod=%u/%u  max_pos=%.2e  max_attr=%.2e  cyc=%llu\n",
