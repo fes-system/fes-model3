@@ -358,6 +358,7 @@ def prepare(output: Path, vendor_archive: Path) -> None:
             shutil.copyfile(RTL_DIR / sub / n, output / n)
             rtl_files.append(n)
 
+    shutil.copyfile(RTL_DIR / "real3d" / "r3d_fp32_luts.svh", output / "r3d_fp32_luts.svh")
     shutil.copyfile(HERE / "fes_de25_top_reset.v", output / "fes_de25_top_reset.v")
     shutil.copyfile(HERE / "clocks.sdc", output / "clocks.sdc")
 
