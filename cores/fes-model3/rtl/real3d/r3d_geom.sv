@@ -360,9 +360,9 @@ module r3d_geom
     // Convert header and vertex words as the geometry port returns them.
     // The top 24 bits are exact binary fractions. The normal bytes use
     // (2*s+1)/255, except for unsigned fixed shade with specular enabled.
-    wire hdr_word = state == ST_POLY_HDR_RD;
+    wire hdr_word = state == ST_POLY_HDR_RD && mem_ack;
     wire tex_word = hdr_word && step == 6'd5;
-    wire attr_word = state == ST_POLY_VERT_CVT;
+    wire attr_word = state == ST_POLY_VERT_CVT && mem_ack;
     wire alpha_word = state == ST_POLY_VERT_RD && sub_step == 0 && sh_src == 0;
     wire [8:0] attr_byte = alpha_word ? {1'b0, poly_orig_a} :
         ((!poly_hdr[1][3] && poly_hdr[0][7]) ? {1'b0, mem_rdata[7:0]} :
@@ -692,8 +692,14 @@ module r3d_geom
         mem_req    <= 1'b1;
         mem_region <= reg_i;
         mem_addr   <= addr_i;
-        mem_ret    <= ret_i;
-        state      <= ST_MEM_WAIT;
+        // Polygon streams consume a word on the acknowledgement edge.
+        // Traversal requests still have a separate dispatch cycle.
+        if (ret_i == ST_POLY_HDR_RD || ret_i == ST_POLY_VERT_CVT) begin
+            state <= ret_i;
+        end else begin
+            mem_ret <= ret_i;
+            state <= ST_MEM_WAIT;
+        end
     endtask
 
     // FP32 compare helpers (active right after ST_FPU_WAIT of FP32_CMP)
@@ -1963,15 +1969,14 @@ module r3d_geom
                         call_mem((model_addr >= 24'h10_0000) ? 2'd3 : 2'd2, model_addr[22:0], ST_POLY_HDR_RD);
                 end
 
-                ST_POLY_HDR_RD: begin
+                ST_POLY_HDR_RD: if (mem_ack) begin
                     poly_hdr[step[2:0]] <= mem_rdata;
                     if (step == 6'd6) begin
+                        mem_req <= 1'b0;
                         state <= ST_POLY_HDR_EVAL;
                     end else begin
-                        logic [23:0] a;
-                        a = model_addr + poly_pos + {18'd0, step + 6'd1};
                         step <= step + 6'd1;
-                        call_mem(model_is_vrom ? 2'd3 : 2'd2, a[22:0], ST_POLY_HDR_RD);
+                        mem_addr <= mem_addr + 23'd1;
                     end
                 end
 
@@ -2056,16 +2061,15 @@ module r3d_geom
                     end
                 end
 
-                ST_POLY_VERT_CVT: begin
+                ST_POLY_VERT_CVT: if (mem_ack) begin
                     if (step == 3) begin
+                        mem_req <= 1'b0;
                         poly_vidx <= poly_vidx + 3'd1;
                         step <= 0;
                         state <= ST_POLY_VERT_RD;
                     end else begin
-                        logic [23:0] va;
-                        va = model_addr + poly_pos + 24'd7 + {19'd0, (poly_vidx - poly_nshared), 2'b00} + {22'd0, step[1:0] + 2'd1};
                         step <= step + 6'd1;
-                        call_mem(model_is_vrom ? 2'd3 : 2'd2, va[22:0], ST_POLY_VERT_CVT);
+                        mem_addr <= mem_addr + 23'd1;
                     end
                 end
 

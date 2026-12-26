@@ -801,20 +801,29 @@ module r3d_raster
     // A negative decreasing edge stays outside for the rest of the
     // row. Bound both operands to leave room for every remaining step
     // even for malformed coordinates. At most 495 * 2^29 < 2^38.
-    wire [2:0] past_span;
-    for (genvar i = 0; i < 3; ++i) begin : gen_row_end
+    wire [2:0] past_span, before_span;
+    for (genvar i = 0; i < 3; ++i) begin : gen_span
         assign past_span[i] = &e_cur[i][39:38] && &e_dx[i][39:29];
+        // For a negative edge, ~edge = -edge-1. Compare rounded-down
+        // distances in units of 8192. Strict inequality guarantees
+        // -edge-1 >= 8*dx even with the discarded bits. Nonnegative dx
+        // then leaves the edge strictly negative throughout the skip.
+        assign before_span[i] = e_cur[i][39] && !e_dx[i][39] &&
+            ({3'b0, ~e_cur[i][38:13]} > e_dx[i][38:10]);
     end
+    wire skip_eight = (|before_span) && (cur_x + 10'd8 <= max_x);
     wire adv_x_lt = (cur_x < max_x) && !(|past_span);
     wire adv_y_lt = (cur_y < max_y);
     wire signed [39:0] e_next[0:2];
     wire signed [39:0] blk_next[0:6];
     generate
         for (genvar ej = 0; ej < 3; ej++) begin : g_e_add
-            assign e_next[ej] = (adv_x_lt ? e_cur[ej] : e_row[ej]) + (adv_x_lt ? e_dx[ej] : e_dy[ej]);
+            wire signed [39:0] step_x = skip_eight ? e_dx[ej] <<< 3 : e_dx[ej];
+            assign e_next[ej] = (adv_x_lt ? e_cur[ej] : e_row[ej]) + (adv_x_lt ? step_x : e_dy[ej]);
         end
         for (genvar bk = 0; bk < 7; bk++) begin : g_blk_add
-            assign blk_next[bk] = (adv_x_lt ? blk_cur[bk] : blk_row[bk]) + (adv_x_lt ? blk_dx[bk] : blk_dy[bk]);
+            wire signed [39:0] step_x = skip_eight ? blk_dx[bk] <<< 3 : blk_dx[bk];
+            assign blk_next[bk] = (adv_x_lt ? blk_cur[bk] : blk_row[bk]) + (adv_x_lt ? step_x : blk_dy[bk]);
         end
     endgenerate
 
@@ -1491,7 +1500,7 @@ module r3d_raster
 
             if (advance) begin
                 if (adv_x_lt) begin
-                    cur_x <= cur_x + 10'd1;
+                    cur_x <= cur_x + (skip_eight ? 10'd8 : 10'd1);
                     for (int ej = 0; ej < 3; ej++) e_cur[ej]   <= e_next[ej];
                     for (int bk = 0; bk < 7; bk++) blk_cur[bk] <= blk_next[bk];
                 end else if (adv_y_lt) begin
