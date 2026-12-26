@@ -753,29 +753,38 @@ module m3_bankb_axi (
     assign fbs_raddr = fb_scan_addr[6:3];
 
     // -------------------------------------------------------------------------
-    // Marks belong to colour. A depth clear between viewport priorities
-    // must not erase the checkerboard of an earlier layer. Use eight
-    // independently writable bit lanes. A colour clear clears all eight
-    // marks per accepted AXI beat, including when W runs ahead of AW.
+    // Marks belong to colour. Keep a separate byte per eight pixels in
+    // each slot. A depth clear must preserve earlier viewport priorities.
+    // The scan slot is read-only. The work slot has a cycle between
+    // accepted colour writes (fb_wr_ack or fb_ds_pend), so use that cycle
+    // to commit a read-modify-write with no mixed-port RAM collisions.
     wire mark_clear = wr_state == WR_CLR_BURST && clr_is_fb_r && axi_wvalid && axi_wready;
     wire mark_write = wf_push_c && wf_push_cls_c == CLS_FB_COL;
-    wire [14:0] mark_idx = mark_clear ? {axi_awaddr[19:9], clr_beat_cnt} : fb_wr_addr[17:3];
-    // Three 24K-word pages. Only the upper address bits need addition.
-    function automatic logic [16:0] mark_addr(input logic [1:0] slot, input logic [14:0] idx);
-        logic [3:0] page;
-        page = {1'b0, slot, 1'b0} + {2'd0, slot} + {2'd0, idx[14:13]};
-        mark_addr = {page, idx[12:0]};
-    endfunction
-    wire [16:0] mark_waddr = mark_addr(work_slot, mark_idx);
-    wire [16:0] mark_raddr = mark_addr(scan_slot, fb_scan_addr[17:3]);
-    logic [7:0] mark_q;
+    wire [14:0] clear_word = {axi_awaddr[19:9], clr_beat_cnt};
+    logic [14:0] mark_addr_q;
+    logic [7:0] mark_mask_q;
+    logic mark_bit_q;
+    logic [7:0] mark_q [0:2];
     logic scan_has_frame, latest_valid;
-    for (genvar i = 0; i < 8; ++i) begin : gen_mark
-        (* ramstyle = "M20K, no_rw_check" *) logic bits [0:73727];
+
+    always_ff @(posedge clk) begin
+        mark_addr_q <= fb_wr_addr[17:3];
+        mark_mask_q <= 8'b1 << fb_wr_addr[2:0];
+        mark_bit_q  <= fb_wr_mark;
+    end
+    for (genvar i = 0; i < 3; ++i) begin : gen_mark
+        (* ramstyle = "M20K, no_rw_check" *) logic [7:0] bits [0:23807];
+        logic update;
+        wire patch = mark_write && work_slot == 2'(i);
+        wire clear = mark_clear && work_slot == 2'(i);
+        wire scan = req_fb_scn && scan_slot == 2'(i);
+        wire [7:0] changed = (mark_q[i] & ~mark_mask_q) | ({8{mark_bit_q}} & mark_mask_q);
         always_ff @(posedge clk) begin
-            if (mark_clear || (mark_write && fb_wr_addr[2:0] == 3'(i)))
-                bits[mark_waddr] <= !mark_clear && fb_wr_mark;
-            if (req_fb_scn) mark_q[i] <= bits[mark_raddr];
+            update <= !rst && !guest_rst && memory_ready && patch;
+            if (update || clear)
+                bits[clear ? clear_word : mark_addr_q] <= clear ? 8'd0 : changed;
+            if (patch || scan)
+                mark_q[i] <= bits[patch ? fb_wr_addr[17:3] : fb_scan_addr[17:3]];
         end
     end
     always_ff @(posedge clk) begin
@@ -787,7 +796,7 @@ module m3_bankb_axi (
             if (fb_scan_sof) scan_has_frame <= latest_valid || fb_frame_done;
         end
     end
-    assign fb_scan_mark = scan_has_frame && mark_q[fb_scan_addr[2:0]];
+    assign fb_scan_mark = scan_has_frame && mark_q[scan_slot][fb_scan_addr[2:0]];
 
     // -------------------------------------------------------------------------
     // Main sequential logic
