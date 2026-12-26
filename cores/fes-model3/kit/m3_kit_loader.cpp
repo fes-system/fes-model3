@@ -65,6 +65,10 @@ constexpr uint32_t kRegDbgSrr1   = kRegBase + 0x54;
 constexpr uint32_t kRegDbgDar    = kRegBase + 0x58;
 constexpr uint32_t kRegDbgDsisr  = kRegBase + 0x5C;
 constexpr uint32_t kRegDbgLr     = kRegBase + 0x60;
+constexpr uint32_t kRegSndPc     = kRegBase + 0x64;
+constexpr uint32_t kRegSndStat   = kRegBase + 0x68;
+constexpr uint32_t kRegSndAudio  = kRegBase + 0x6C;
+constexpr uint32_t kRegSndSample = kRegBase + 0x70;
 
 constexpr uint32_t kCmdRun      = 0x52554E21u; // "RUN!"
 constexpr uint32_t kCmdStop     = 0x53544F50u; // "STOP"
@@ -154,18 +158,26 @@ void print_probe(M3Bridge& b) {
     uint32_t dar = b.read32(kRegDbgDar);
     uint32_t dsi = b.read32(kRegDbgDsisr);
     uint32_t lr  = b.read32(kRegDbgLr);
+    uint32_t spc = b.read32(kRegSndPc);
+    uint32_t sst = b.read32(kRegSndStat);
+    uint32_t sau = b.read32(kRegSndAudio);
+    uint32_t ssp = b.read32(kRegSndSample);
     std::printf(
         "M3H1=0x%08X BR_STATUS=0x%08X (run=%u mem_rdy=%u grant=%u busy=%u hold=%u)\n"
         "M3L1=0x%08X STATUS=0x%08X (mem_rdy=%u run=%u axi_fault=%u checkstop=%u int=%u r3d=%u scsi=%u drop_any=%u)\n"
         "CLEAR_STATUS=0x%08X CAP_INFO=0x%08X (frames=%u slot=%u) CAP_SEQ=%u CAP_DROPPED=%u\n"
         "PC=0x%08X INST=0x%08X RETIRE=%u TRIS=%u PX=%u TC_HIT=%u TC_MISS=%u\n"
-        "EXC LED=0x%02X SRR0=0x%08X SRR1=0x%08X DAR=0x%08X DSISR=0x%08X LR=0x%08X\n",
+        "EXC LED=0x%02X SRR0=0x%08X SRR1=0x%08X DAR=0x%08X DSISR=0x%08X LR=0x%08X\n"
+        "SND boot=%u PC=0x%08X MIDI_RX=%u IRQ=%u SLOTS=%u PEAK_L=%u PEAK_R=%u SAMPLE=(%d,%d)\n",
         hid, hst, hst & 1, (hst >> 1) & 1, (hst >> 2) & 1, (hst >> 3) & 1, (hst >> 4) & 1,
         lid, lst, lst & 1, (lst >> 1) & 1, (lst >> 2) & 1, (lst >> 3) & 1,
         (lst >> 4) & 1, (lst >> 5) & 1, (lst >> 6) & 1, (lst >> 7) & 1,
         cst, cin, (cin >> 16) & 0xFFFFu, cin & 3u, csq, cdr,
         pc, ins, ret, tri, px, tch, tcm,
-        led & 0xFFu, sr0, sr1, dar, dsi, lr);
+        led & 0xFFu, sr0, sr1, dar, dsi, lr,
+        sst & 1u, spc, (sst >> 16) & 0xFFFFu, (sst >> 8) & 0xFFu, (sst >> 1) & 0x7Fu,
+        (sau >> 16) & 0xFFFFu, sau & 0xFFFFu,
+        int(int16_t(ssp >> 16)), int(int16_t(ssp & 0xFFFFu)));
 }
 
 int cmd_clear(M3Bridge& b) {
@@ -542,8 +554,12 @@ int main(int argc, char** argv) {
             uint32_t csq = b.read32(kRegCapSeq);
             uint32_t cdr = b.read32(kRegCapDrop);
             uint32_t lst = b.read32(kRegStatus);
-            std::printf("t=%4dms PC=0x%08X INST=0x%08X RET=%u TRI=%u PX=%u FRM=%u SEQ=%u DRP=%u ST=0x%02X\n",
-                        i * 250, pc, ins, ret, tri, px, (cin >> 16) & 0xFFFFu, csq, cdr, lst & 0xFFu);
+            uint32_t sst = b.read32(kRegSndStat);
+            uint32_t sau = b.read32(kRegSndAudio);
+            std::printf("t=%4dms PC=0x%08X INST=0x%08X RET=%u TRI=%u PX=%u FRM=%u SEQ=%u DRP=%u ST=0x%02X SND(b=%u m=%u q=%u sl=%u pk=%u/%u)\n",
+                        i * 250, pc, ins, ret, tri, px, (cin >> 16) & 0xFFFFu, csq, cdr, lst & 0xFFu,
+                        sst & 1u, (sst >> 16) & 0xFFFFu, (sst >> 8) & 0xFFu, (sst >> 1) & 0x7Fu,
+                        (sau >> 16) & 0xFFFFu, sau & 0xFFFFu);
             std::fflush(stdout);
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
         }

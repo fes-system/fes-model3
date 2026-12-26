@@ -16,6 +16,7 @@ module m3_de25_system #(
     parameter int          USART_TX_CYCLES  = 32000,
     parameter int          CLEAR_MAIN_BEATS = 262144,
     parameter int          CLEAR_GFX_BEATS  = 1179648,
+    parameter int          CLEAR_SND_BEATS  = 65536,
     parameter logic [31:0] PVR_VAL          = 32'h0007_1202
 ) (
     input  logic         clk,
@@ -81,12 +82,14 @@ module m3_de25_system #(
     input  logic [7:0]   ext_p1,
     input  logic [7:0]   ext_p2,
 
-    // Status LEDs / top-level diagnostics
+    // Status LEDs / top-level diagnostics & stereo 44.1 kHz audio output
     output logic         running,
     output logic         axi_fault,
     output logic [31:0]  cap_frame_count,
     output logic         cap_dropped_any,
-    output logic         checkstop
+    output logic         checkstop,
+    output logic signed [15:0] audio_left,
+    output logic signed [15:0] audio_right
 );
 
     wire guest_rst = rst || memory_reset || !memory_ready || !running || guest_hold;
@@ -182,8 +185,20 @@ module m3_de25_system #(
     wire [31:0] dbg_tc_hits, dbg_tc_misses;
     wire [7:0]  dbg_led;
     wire [31:0] dbg_srr0, dbg_srr1, dbg_dar, dbg_dsisr, dbg_lr;
-    wire        midi_tx_valid;
-    wire [7:0]  midi_tx_data;
+    wire        midi_tx_valid, midi_tx_ready, midi_rx_valid;
+    wire [7:0]  midi_tx_data, midi_rx_data;
+
+    // Sound board memory & telemetry wires
+    wire        snd_mem_req, snd_mem_we, snd_mem_ack;
+    wire [1:0]  snd_mem_region, snd_mem_be;
+    wire [23:1] snd_mem_addr;
+    wire [15:0] snd_mem_wdata, snd_mem_rdata;
+    wire        snd_audio_valid;
+    wire        dbg_snd_boot_valid;
+    wire [31:0] dbg_snd_pc;
+    wire [15:0] dbg_snd_midi_rx_cnt, dbg_snd_peak_l, dbg_snd_peak_r;
+    wire [7:0]  dbg_snd_irq_cnt;
+    wire [6:0]  dbg_snd_active_slots;
 
     model3_sys #(
         .CYCLES_PER_LINE     (CYCLES_PER_LINE),
@@ -210,9 +225,9 @@ module m3_de25_system #(
         .eep_host_rdata    (eep_host_rdata),
         .midi_tx_valid     (midi_tx_valid),
         .midi_tx_data      (midi_tx_data),
-        .midi_tx_ready     (1'b1),
-        .midi_rx_valid     (1'b0),
-        .midi_rx_data      (8'h00),
+        .midi_tx_ready     (midi_tx_ready),
+        .midi_rx_valid     (midi_rx_valid),
+        .midi_rx_data      (midi_rx_data),
         .sys_mem_req       (sys_mem_req),
         .sys_mem_we        (sys_mem_we),
         .sys_mem_region    (sys_mem_region),
@@ -316,6 +331,36 @@ module m3_de25_system #(
         .dbg_lr            (dbg_lr)
     );
 
+    m3_sound_board #(
+        .CLK_HZ (CYCLES_PER_SEC)
+    ) u_sound (
+        .clk              (clk),
+        .rst              (guest_rst),
+        .midi_in_valid    (midi_tx_valid),
+        .midi_in_data     (midi_tx_data),
+        .midi_in_ready    (midi_tx_ready),
+        .midi_out_valid   (midi_rx_valid),
+        .midi_out_data    (midi_rx_data),
+        .snd_mem_req      (snd_mem_req),
+        .snd_mem_we       (snd_mem_we),
+        .snd_mem_region   (snd_mem_region),
+        .snd_mem_addr     (snd_mem_addr),
+        .snd_mem_be       (snd_mem_be),
+        .snd_mem_wdata    (snd_mem_wdata),
+        .snd_mem_ack      (snd_mem_ack),
+        .snd_mem_rdata    (snd_mem_rdata),
+        .audio_left       (audio_left),
+        .audio_right      (audio_right),
+        .audio_valid      (snd_audio_valid),
+        .dbg_boot_valid   (dbg_snd_boot_valid),
+        .dbg_m68k_pc      (dbg_snd_pc),
+        .dbg_midi_rx_cnt  (dbg_snd_midi_rx_cnt),
+        .dbg_irq_cnt      (dbg_snd_irq_cnt),
+        .dbg_active_slots (dbg_snd_active_slots),
+        .dbg_peak_l       (dbg_snd_peak_l),
+        .dbg_peak_r       (dbg_snd_peak_r)
+    );
+
     m3_bankb_axi u_bankb (
         .clk            (clk),
         .rst            (rst || memory_reset),
@@ -396,6 +441,14 @@ module m3_de25_system #(
         .tg_pal_snoop_addr (tg_pal_snoop_addr),
         .tg_pal_snoop_be   (tg_pal_snoop_be),
         .tg_pal_snoop_wdata(tg_pal_snoop_wdata),
+        .snd_mem_req       (snd_mem_req),
+        .snd_mem_we        (snd_mem_we),
+        .snd_mem_region    (snd_mem_region),
+        .snd_mem_addr      (snd_mem_addr),
+        .snd_mem_be        (snd_mem_be),
+        .snd_mem_wdata     (snd_mem_wdata),
+        .snd_mem_ack       (snd_mem_ack),
+        .snd_mem_rdata     (snd_mem_rdata),
         .ldr_req        (ldr_req),
         .ldr_we         (ldr_we),
         .ldr_clear_beat (ldr_clear_beat),
@@ -453,7 +506,8 @@ module m3_de25_system #(
 
     m3_de25_loader #(
         .CLEAR_MAIN_BEATS (CLEAR_MAIN_BEATS),
-        .CLEAR_GFX_BEATS  (CLEAR_GFX_BEATS)
+        .CLEAR_GFX_BEATS  (CLEAR_GFX_BEATS),
+        .CLEAR_SND_BEATS  (CLEAR_SND_BEATS)
     ) u_loader (
         .clk               (clk),
         .rst               (rst),
@@ -504,6 +558,15 @@ module m3_de25_system #(
         .dbg_dar           (dbg_dar),
         .dbg_dsisr         (dbg_dsisr),
         .dbg_lr            (dbg_lr),
+        .dbg_snd_boot_valid  (dbg_snd_boot_valid),
+        .dbg_snd_pc          (dbg_snd_pc),
+        .dbg_snd_midi_rx_cnt (dbg_snd_midi_rx_cnt),
+        .dbg_snd_irq_cnt     (dbg_snd_irq_cnt),
+        .dbg_snd_active_slots(dbg_snd_active_slots),
+        .dbg_snd_peak_l      (dbg_snd_peak_l),
+        .dbg_snd_peak_r      (dbg_snd_peak_r),
+        .dbg_snd_audio_l     (audio_left),
+        .dbg_snd_audio_r     (audio_right),
         .ldr_req           (ldr_req),
         .ldr_we            (ldr_we),
         .ldr_clear_beat    (ldr_clear_beat),

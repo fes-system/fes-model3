@@ -1,12 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 VERILATOR ?= verilator
 BUILD     ?= build
+FES_ROOT  ?= ../../../../../fes-system-main
+FES_REF   ?= b34aa73e79bfabdc3e18f10a900860e1ce4596f8
 
 PPC_DIR    := ../../rtl/ppc603e
 R3D_DIR    := ../../rtl/real3d
 PERIPH_DIR := ../../rtl/periph
 SYS_DIR    := ../../rtl/sys
+SOUND_DIR  := ../../rtl/sound
 DE25_DIR   := ../../rtl/de25
+M68K_DIR   := $(BUILD)/m68000
+M68K_PATH  := sources/misteross/cores/fes-common/rtl/m68000
+M68K_NAMES := m68000_pkg.sv m68000_ucode.sv m68000_decode.sv m68000_alu.sv \
+              m68000_muldiv.sv m68000_bus.sv m68000.sv
+M68K_SRCS  := $(addprefix $(M68K_DIR)/,$(M68K_NAMES))
 
 PPC_SRCS := $(addprefix $(PPC_DIR)/, \
 	ppc603e_fp_cvt.sv ppc603e_pkg.sv ppc603e_mmu.sv ppc603e_sdpram.sv ppc603e_regfile.sv ppc603e_fpr.sv \
@@ -45,6 +53,14 @@ SYS_SRCS := \
 	$(SYS_DIR)/m3_bus.sv \
 	$(SYS_DIR)/model3_sys.sv
 
+SOUND_SRCS := \
+	$(SOUND_DIR)/m3_scsp_pkg.sv \
+	$(SOUND_DIR)/m3_scsp_sdpram.sv \
+	$(SOUND_DIR)/m3_scsp_timers.sv \
+	$(SOUND_DIR)/m3_scsp_dsp.sv \
+	$(SOUND_DIR)/m3_scsp_voice.sv \
+	$(SOUND_DIR)/m3_sound_board.sv
+
 DE25_SRCS := \
 	$(DE25_DIR)/m3_bankb_axi.sv \
 	$(DE25_DIR)/m3_fvc1_capture.sv \
@@ -52,15 +68,21 @@ DE25_SRCS := \
 	$(DE25_DIR)/m3_hps_loader_bridge.sv \
 	$(DE25_DIR)/m3_de25_system.sv
 
-ALL_SRCS := $(PPC_SRCS) $(R3D_SRCS) $(PERIPH_SRCS) $(SYS_SRCS) $(DE25_SRCS)
-INC_FLAGS := -I$(PPC_DIR) -I$(R3D_DIR) -I$(PERIPH_DIR) -I$(SYS_DIR) -I$(DE25_DIR)
-LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM $(INC_FLAGS)
+ALL_SRCS := $(PPC_SRCS) $(R3D_SRCS) $(PERIPH_SRCS) $(SYS_SRCS) $(M68K_SRCS) $(SOUND_SRCS) $(DE25_SRCS)
+INC_FLAGS := -I$(PPC_DIR) -I$(R3D_DIR) -I$(PERIPH_DIR) -I$(SYS_DIR) -I$(M68K_DIR) -I$(SOUND_DIR) -I$(DE25_DIR)
+LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM $(INC_FLAGS) ../sound/verilator.vlt
 
-.PHONY: all lint test test-fvc1 test-loader test-hps-bridge test-bankb-axi test-de25 clean
+.PHONY: all fetch-m68k lint test test-fvc1 test-loader test-hps-bridge test-bankb-axi test-de25 clean
 
 all: test
 
-lint:
+fetch-m68k:
+	@mkdir -p $(M68K_DIR)
+	@for f in $(M68K_NAMES); do \
+		git -C $(FES_ROOT) show $(FES_REF):$(M68K_PATH)/$$f > $(M68K_DIR)/$$f; \
+	done
+
+lint: fetch-m68k
 	@mkdir -p $(BUILD)
 	$(VERILATOR) --lint-only $(LINT_FLAGS) --top-module m3_de25_system $(ALL_SRCS)
 	@echo "PASS: lint (m3_de25_system, 0 warnings)"
@@ -78,7 +100,7 @@ test-loader:
 	@mkdir -p $(BUILD)/loader
 	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
 		$(LINT_FLAGS) --top-module m3_de25_loader \
-		-GCLEAR_MAIN_BEATS=8 -GCLEAR_GFX_BEATS=8 \
+		-GCLEAR_MAIN_BEATS=8 -GCLEAR_GFX_BEATS=8 -GCLEAR_SND_BEATS=8 \
 		-CFLAGS "-O2 -std=c++17" \
 		--Mdir $(BUILD)/loader $(DE25_DIR)/m3_de25_loader.sv $(CURDIR)/tb_m3_loader.cpp > $(BUILD)/loader.log \
 		|| { tail -40 $(BUILD)/loader.log; exit 1; }
@@ -102,11 +124,11 @@ test-bankb-axi:
 		|| { tail -40 $(BUILD)/bankb_axi.log; exit 1; }
 	./$(BUILD)/bankb_axi/Vm3_bankb_axi
 
-test-de25:
+test-de25: fetch-m68k
 	@mkdir -p $(BUILD)/de25
 	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
 		$(LINT_FLAGS) --top-module m3_de25_system \
-		-GCLEAR_MAIN_BEATS=128 -GCLEAR_GFX_BEATS=128 \
+		-GCLEAR_MAIN_BEATS=128 -GCLEAR_GFX_BEATS=128 -GCLEAR_SND_BEATS=128 \
 		-GCYCLES_PER_LINE=2706 -GCYCLES_PER_SEC=66000000 -GUSART_TX_CYCLES=21120 \
 		-CFLAGS "-O2 -std=c++17" -LDFLAGS "-lz" \
 		--Mdir $(BUILD)/de25 $(ALL_SRCS) $(CURDIR)/tb_m3_de25.cpp > $(BUILD)/de25.log \

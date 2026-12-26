@@ -33,10 +33,15 @@
 //     0x58 (R)  : DBG_DAR
 //     0x5C (R)  : DBG_DSISR
 //     0x60 (R)  : DBG_LR
+//     0x64 (R)  : DBG_SND_PC
+//     0x68 (R)  : DBG_SND_STAT   = {midi_rx_cnt[15:0], irq_cnt[7:0], active_slots[6:0], boot_valid}
+//     0x6C (R)  : DBG_SND_AUDIO  = {peak_l[15:0], peak_r[15:0]}
+//     0x70 (R)  : DBG_SND_SAMPLE = {audio_left[15:0], audio_right[15:0]}
 
 module m3_de25_loader #(
     parameter int CLEAR_MAIN_BEATS = 262144,  // 8 MiB @ 32 B/beat (0x0000_0000..0x007F_FFFF)
-    parameter int CLEAR_GFX_BEATS  = 1179648  // 36 MiB @ 32 B/beat (0x0140_0000..0x037F_FFFF)
+    parameter int CLEAR_GFX_BEATS  = 1179648, // 36 MiB @ 32 B/beat (0x0140_0000..0x037F_FFFF)
+    parameter int CLEAR_SND_BEATS  = 65536    // 2 MiB @ 32 B/beat (0x0600_0000..0x061F_FFFF)
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -96,6 +101,17 @@ module m3_de25_loader #(
     input  logic [31:0] dbg_dsisr,
     input  logic [31:0] dbg_lr,
 
+    // Sound board telemetry
+    input  logic        dbg_snd_boot_valid,
+    input  logic [31:0] dbg_snd_pc,
+    input  logic [15:0] dbg_snd_midi_rx_cnt,
+    input  logic [7:0]  dbg_snd_irq_cnt,
+    input  logic [6:0]  dbg_snd_active_slots,
+    input  logic [15:0] dbg_snd_peak_l,
+    input  logic [15:0] dbg_snd_peak_r,
+    input  logic signed [15:0] dbg_snd_audio_l,
+    input  logic signed [15:0] dbg_snd_audio_r,
+
     // To m3_bankb_axi ldr_* port
     output logic        ldr_req,
     output logic        ldr_we,
@@ -115,6 +131,7 @@ module m3_de25_loader #(
 
     localparam logic [22:0] MAIN_BASE_BEAT = 23'h00_0000;
     localparam logic [22:0] GFX_BASE_BEAT  = 23'h0A_0000;
+    localparam logic [22:0] SND_BASE_BEAT  = 23'h30_0000;
 
     typedef enum logic [1:0] {
         TR_IDLE     = 2'd0,
@@ -131,7 +148,7 @@ module m3_de25_loader #(
 
     transfer_t   transfer;
     clear_t      clear_status;
-    logic        clear_phase_gfx;
+    logic [1:0]  clear_phase; // 0=main, 1=gfx, 2=snd
     logic [20:0] clear_idx;
 
     logic [31:0] retire_cnt;
@@ -154,10 +171,12 @@ module m3_de25_loader #(
     wire stop_cmd   = cmd_write && (host_writedata == CMD_STOP);
     wire clear_cmd  = cmd_write && (host_writedata == CMD_CLR);
 
-    wire clear_last_main = (!clear_phase_gfx) && (clear_idx == 21'(CLEAR_MAIN_BEATS - 1));
-    wire clear_last_gfx  = clear_phase_gfx && (clear_idx == 21'(CLEAR_GFX_BEATS - 1));
-    wire [22:0] clear_beat_addr = clear_phase_gfx ? (GFX_BASE_BEAT + {2'd0, clear_idx})
-                                                  : (MAIN_BASE_BEAT + {2'd0, clear_idx});
+    wire clear_last_main = (clear_phase == 2'd0) && (clear_idx == 21'(CLEAR_MAIN_BEATS - 1));
+    wire clear_last_gfx  = (clear_phase == 2'd1) && (clear_idx == 21'(CLEAR_GFX_BEATS - 1));
+    wire clear_last_snd  = (clear_phase == 2'd2) && (clear_idx == 21'(CLEAR_SND_BEATS - 1));
+    wire [22:0] clear_beat_addr = (clear_phase == 2'd2) ? (SND_BASE_BEAT + {2'd0, clear_idx}) :
+                                  (clear_phase == 2'd1) ? (GFX_BASE_BEAT + {2'd0, clear_idx}) :
+                                                          (MAIN_BASE_BEAT + {2'd0, clear_idx});
 
     assign ldr_req        = !rst && !memory_reset && memory_ready && (transfer == TR_IDLE) &&
                             (clear_active ? !axi_fault : mem_allowed);
@@ -200,9 +219,9 @@ module m3_de25_loader #(
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            clear_status    <= CLR_IDLE;
-            clear_phase_gfx <= 1'b0;
-            clear_idx       <= 21'd0;
+            clear_status <= CLR_IDLE;
+            clear_phase  <= 2'd0;
+            clear_idx    <= 21'd0;
         end else if (!running && (clear_active || clear_status == CLR_DONE) &&
                      (memory_reset || !memory_ready || axi_fault)) begin
             clear_status <= CLR_FAILED;
@@ -210,12 +229,22 @@ module m3_de25_loader #(
             if ((transfer == TR_TRANSFER) && ldr_ack) begin
                 if (clear_last_main) begin
                     if (CLEAR_GFX_BEATS > 0) begin
-                        clear_phase_gfx <= 1'b1;
-                        clear_idx       <= 21'd0;
+                        clear_phase <= 2'd1;
+                        clear_idx   <= 21'd0;
+                    end else if (CLEAR_SND_BEATS > 0) begin
+                        clear_phase <= 2'd2;
+                        clear_idx   <= 21'd0;
                     end else begin
                         clear_status <= CLR_DONE;
                     end
                 end else if (clear_last_gfx) begin
+                    if (CLEAR_SND_BEATS > 0) begin
+                        clear_phase <= 2'd2;
+                        clear_idx   <= 21'd0;
+                    end else begin
+                        clear_status <= CLR_DONE;
+                    end
+                end else if (clear_last_snd) begin
                     clear_status <= CLR_DONE;
                 end else begin
                     clear_idx <= clear_idx + 21'd1;
@@ -223,9 +252,10 @@ module m3_de25_loader #(
             end
         end else if (clear_cmd && !running && !host_waitrequest && !memory_reset &&
                      memory_ready && !axi_fault && axi_idle && (transfer == TR_IDLE)) begin
-            clear_status    <= CLR_BUSY;
-            clear_phase_gfx <= (CLEAR_MAIN_BEATS == 0);
-            clear_idx       <= 21'd0;
+            clear_status <= CLR_BUSY;
+            clear_phase  <= (CLEAR_MAIN_BEATS > 0) ? 2'd0 :
+                            (CLEAR_GFX_BEATS  > 0) ? 2'd1 : 2'd2;
+            clear_idx    <= 21'd0;
         end
     end
 
@@ -321,6 +351,11 @@ module m3_de25_loader #(
                         8'h58: host_readdata <= dbg_dar;
                         8'h5C: host_readdata <= dbg_dsisr;
                         8'h60: host_readdata <= dbg_lr;
+                        8'h64: host_readdata <= dbg_snd_pc;
+                        8'h68: host_readdata <= {dbg_snd_midi_rx_cnt, dbg_snd_irq_cnt,
+                                                 dbg_snd_active_slots, dbg_snd_boot_valid};
+                        8'h6C: host_readdata <= {dbg_snd_peak_l, dbg_snd_peak_r};
+                        8'h70: host_readdata <= {dbg_snd_audio_l, dbg_snd_audio_r};
                         default: host_readdata <= 32'h0000_0000;
                     endcase
                 end else if (mem_blocked_wr) begin
