@@ -16,6 +16,7 @@ module ppc603e_fpu
     import ppc603e_fp_pkg::*;
 (
     input  logic        clk,
+    output logic [3:0]  meter,
     input  logic        rst,
 
     input  logic        start,
@@ -1214,4 +1215,5 @@ module ppc603e_fpu
         end
     end
 
+    assign meter = state;
 endmodule

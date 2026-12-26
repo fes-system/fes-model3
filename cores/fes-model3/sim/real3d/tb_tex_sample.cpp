@@ -356,7 +356,7 @@ int main(int argc, char** argv) {
         if (!run_sample(top, tex_ram, q, rng)) fails++;
         if (expected.size() >= quad_start) {
             unsigned x = unsigned(q.u * 32 - 0.5f), y = unsigned(q.v * 32 - 0.5f);
-            unsigned groups = (x % 16 == 15) ? 4 : (y % 16 == 15) ? 2 : 1;
+            unsigned groups = (1u + (x % 16 == 15)) * (1u + (y % 16 == 15));
             unsigned actual = top->dbg_hits + top->dbg_misses - before;
             if (actual != groups) {
                 std::fprintf(stderr, "footprint (%u,%u) used %u groups, expected %u\n", x, y, actual, groups);

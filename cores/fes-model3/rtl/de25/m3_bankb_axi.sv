@@ -38,6 +38,7 @@ module m3_bankb_axi (
     input  logic         memory_ready,
     output logic         axi_fault,
     output logic         axi_idle,
+    output logic [31:0] bus_trace,
 
     // model3_sys: 64-bit BE system memory
     input  logic         sys_mem_req,
@@ -2290,4 +2291,9 @@ module m3_bankb_axi (
         end
     end
 
+    always_ff @(posedge clk) bus_trace <= {
+         rd_state,rd_client,sys_mem_region,sys_mem_req,sys_mem_we,sys_mem_ack,
+         sys_first,sys_outstanding,sys_rd_hit,pf_hit,pf_miss,pf_lookup,pf_checked,
+         pf_eligible,safe_now[sys_group],sys_rd_elig,pf_can_read,axi_rvalid,axi_rready,
+         sys_left,sys_follow,wf_push_c};
 endmodule

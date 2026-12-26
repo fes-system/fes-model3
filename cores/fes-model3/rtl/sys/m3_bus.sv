@@ -278,6 +278,12 @@ module m3_bus (
         end
     end
 
+    // A data store hands off its complete payload to this bus on the
+    // grant. The caller has already seen d_ack, so its next request can
+    // arbitrate on the edge that retires the held write. Reads, line
+    // refills and DMA return a registered ack and must first release it.
+    wire retire_store = state == ST_SYS_MEM && owner == 2'd0 && sys_mem_we && sys_mem_ack;
+
     // Advance helper logic via local variables in always_ff
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -388,8 +394,11 @@ module m3_bus (
             sys_reg_req     <= 1'b0;
             sys_reg_we      <= 1'b0;
 
-            unique case (state)
+            unique case (retire_store ? ST_IDLE : state)
                 ST_IDLE: begin
+                    state <= ST_IDLE;
+                    sys_mem_req <= 1'b0;
+                    sys_mem_we <= 1'b0;
                     if (arb_valid) begin
                         logic [31:3] sa;
                         logic [7:0]  sbe;
@@ -469,7 +478,7 @@ module m3_bus (
                         sys_mem_we  <= 1'b0;
                         if (owner == 2'd0) begin
                             d_rdata <= sys_mem_rdata;
-                            d_ack   <= !sys_mem_we;
+                            d_ack   <= 1'b1;
                         end else if (owner == 2'd1) begin
                             i_rdata <= tx_dbe[7] ? sys_mem_rdata[63:32] : sys_mem_rdata[31:0];
                             i_ack   <= 1'b1;
