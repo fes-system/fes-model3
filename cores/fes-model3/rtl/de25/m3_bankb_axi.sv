@@ -880,12 +880,14 @@ module m3_bankb_axi (
         if (wf_push_c) headers[insert_at] <= {wf_push_data_c[316:288], accumulated};
         if (wf_re) wf_q[316:256] <= headers[wf_rd_ptr];
     end
+    // Every client repeats its payload at least four times. Only
+    // the byte strobes are lane-specific.
     for (genvar n = 0; n < 8; n++) begin : gen_wf_lane
         (* ramstyle = "M20K, no_rw_check" *) logic [31:0] data [0:15];
         assign lanes[n] = |next_mask[4*n +: 4];
         assign accumulated[4*n +: 4] = next_mask[4*n +: 4] | {4{prior_lanes[n]}};
         always_ff @(posedge clk) begin
-            if (wf_push_c && lanes[n]) data[insert_at] <= wf_push_data_c[32*n +: 32];
+            if (wf_push_c && lanes[n]) data[insert_at] <= wf_push_data_c[32*(n%2) +: 32];
             if (wf_re) wf_q[32*n +: 32] <= data[wf_rd_ptr];
         end
     end

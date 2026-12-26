@@ -422,31 +422,27 @@ module r3d_raster
     end
     wire [17:0] fb_idx_w = fb_idx(fb_x_sel, fb_y_sel);
 
-    // 4x shared div255_16 lanes (was 14x)
+    // Fog setup and compositing are mutually exclusive. Share the
+    // foreground colour multipliers, setting the background weight to
+    // zero during setup. Keep the sum at 17 bits until the division.
     logic [16:0] d255_in0, d255_in1, d255_in2, d255_in3;
     always_comb begin
         r3d_vp_t ve_d;
-        ve_d     = vp_load ? vp_in : vp;
-        d255_in0 = 17'd0; d255_in1 = 17'd0; d255_in2 = 17'd0; d255_in3 = 17'd0;
+        logic [7:0] r, g, b, fg, bg;
+        ve_d = vp_load ? vp_in : vp;
+        bg = 8'd0;
         case (state)
-            ST_IDLE: begin
-                d255_in0 = {1'b0, {8'd0, ve_d.fog_r} * {8'd0, ve_d.fog_ambient}};
-                d255_in1 = {1'b0, {8'd0, ve_d.fog_g} * {8'd0, ve_d.fog_ambient}};
-                d255_in2 = {1'b0, {8'd0, ve_d.fog_b} * {8'd0, ve_d.fog_ambient}};
-            end
-            ST_FOG_CALC: begin
-                d255_in0 = {1'b0, {8'd0, fog_rect_r} * {8'd0, fog_rect_amb}};
-                d255_in1 = {1'b0, {8'd0, fog_rect_g} * {8'd0, fog_rect_amb}};
-                d255_in2 = {1'b0, {8'd0, fog_rect_b} * {8'd0, fog_rect_amb}};
-            end
+            ST_FOG_CALC: {r, g, b, fg} = {fog_rect_r, fog_rect_g, fog_rect_b, fog_rect_amb};
             ST_FOG_LOOP: begin
-                d255_in0 = {1'b0, {8'd0, fog_amb_r} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fog_dst[31:24]} * {8'd0, fog_inva}};
-                d255_in1 = {1'b0, {8'd0, fog_amb_g} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fog_dst[23:16]} * {8'd0, fog_inva}};
-                d255_in2 = {1'b0, {8'd0, fog_amb_b} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fog_dst[15:8]}  * {8'd0, fog_inva}};
-                d255_in3 = {1'b0, {8'd0, fog_a_r}   * 16'd255}          + {1'b0, {8'd0, fog_dst[7:0]}   * {8'd0, fog_inva}};
+                {r, g, b, fg} = {fog_amb_r, fog_amb_g, fog_amb_b, fog_a_r};
+                bg = fog_inva;
             end
-            default: ;
+            default: {r, g, b, fg} = {ve_d.fog_r, ve_d.fog_g, ve_d.fog_b, ve_d.fog_ambient};
         endcase
+        d255_in0 = 17'(r) * 17'(fg) + 17'(fog_dst[31:24]) * 17'(bg);
+        d255_in1 = 17'(g) * 17'(fg) + 17'(fog_dst[23:16]) * 17'(bg);
+        d255_in2 = 17'(b) * 17'(fg) + 17'(fog_dst[15:8])  * 17'(bg);
+        d255_in3 = 17'(fog_a_r) * 17'd255 + 17'(fog_dst[7:0]) * 17'(fog_inva);
     end
     wire [7:0] d255_res0 = div255_16(d255_in0);
     wire [7:0] d255_res1 = div255_16(d255_in1);
