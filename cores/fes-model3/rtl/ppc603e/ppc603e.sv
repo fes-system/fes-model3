@@ -413,7 +413,7 @@ module ppc603e
     assign rf_re_s    = lsu_start || lsu_busy || rf_re_ab;
     assign rf_ra_addr = id_dec.ra;
     assign rf_rb_addr = id_dec.rb;
-    assign rf_rs_addr = ((lsu_start || lsu_busy) && !simple_mem) ? lsu_rf_raddr : id_dec.rs;
+    assign rf_rs_addr = ((lsu_start || (lsu_busy && !mem_ahead)) && !simple_mem) ? lsu_rf_raddr : id_dec.rs;
 
     // Single write port: LSU writes directly while serialised/stalled; else WB writes rd (or ra).
     // Note: if WB has both wr_rd and wr_ra (never happens for LSU here because LSU writes rd directly),
@@ -575,6 +575,10 @@ module ppc603e
     // LSU
     logic        lsu_started, lsu_last_ack;
     logic        lsu_start;
+    logic        mem_ahead;
+    wire wait_mem = mem_ahead && !lsu_last_ack;
+    wire mem_fault = mem_ahead && lsu_done &&
+                     (lsu_dtlb_miss_exc || lsu_dsi_exc || lsu_align_exc);
     logic [31:0] lsu_ea;
     logic        lsu_no_offset;
     assign lsu_no_offset = (id_ex_dec.lsu_op == LSU_LSWI) || (id_ex_dec.lsu_op == LSU_STSWI);
@@ -585,9 +589,9 @@ module ppc603e
         .clk         (clk),
         .rst         (rst),
         .start       (lsu_start),
-        .hold_fault  (!pipe_drained),
+        .hold_fault  (!prior_drained),
         .op          (id_ex_dec.lsu_op),
-        .inst        (id_ex_inst),
+        .inst        (mem_ahead ? ex_mem.inst : id_ex_inst),
         .ea          (lsu_ea),
         .mem_size    (id_ex_dec.mem_size),
         .mem_sign    (id_ex_dec.mem_sign),
@@ -698,9 +702,8 @@ module ppc603e
     // On the coherent Model 3 bus only main RAM accepts posted
     // writes. Leave MMIO, reservations and microsequences synchronous.
     logic store_pending;
-    wire post_ok = COHERENT_WT && !id_ex_dec.is_ext && dc_cpu_paddr[31:23] == 9'd0 &&
-                   (id_ex_dec.lsu_op == LSU_STORE || id_ex_dec.lsu_op == LSU_FSTORE ||
-                    id_ex_dec.lsu_op == LSU_STFIWX);
+    wire post_ok = COHERENT_WT && dc_cpu_paddr[31:23] == 9'd0 &&
+                   (mem_ahead || simple_mem);
 
     ppc603e_dcache #(
         .COHERENT_WT (COHERENT_WT)
@@ -798,7 +801,8 @@ module ppc603e
     // Exception & interrupt detection (strictly at clean boundary)
     // -------------------------------------------------------------------------
     logic pipe_drained;
-    assign pipe_drained = !ex_mem.valid && !mem_wb.valid && !fp_pending && !store_pending;
+    wire prior_drained = (!ex_mem.valid || mem_ahead) && !mem_wb.valid && !fp_pending && !store_pending;
+    assign pipe_drained = prior_drained && !mem_ahead;
 
     logic mcp_irq_pend;
     assign mcp_irq_pend = mcp_pend && hid0[HID0_EMCP] && msr[MSR_ME];
@@ -832,6 +836,10 @@ module ppc603e
         ex_exc = EXC_NONE;
         if (checkstop_r || checkstop_enter) begin
             ex_exc = EXC_NONE;
+        end else if (mem_fault) begin
+            if (lsu_dtlb_miss_exc) ex_exc = lsu_dtlb_miss_store ? EXC_DTLB_S : EXC_DTLB_L;
+            else if (lsu_dsi_exc)  ex_exc = EXC_DSI;
+            else                   ex_exc = EXC_ALIGN;
         end else if (at_exc_boundary && (async_irq_any || trace_pending)) begin
             if (sreset_pend)        ex_exc = EXC_SRESET;
             else if (mcp_irq_pend)  ex_exc = EXC_MCP;
@@ -885,11 +893,12 @@ module ppc603e
     end
 
     // Wait for pipeline drain before taking sync exception so all older writes commit.
-    assign ex_take_exc = (ex_exc != EXC_NONE) && pipe_drained && !checkstop_r;
+    assign ex_take_exc = (ex_exc != EXC_NONE) && (pipe_drained || (mem_fault && prior_drained)) &&
+                         !checkstop_r;
 
     ppc603e_except u_except (
         .exc           (ex_exc),
-        .cur_pc        (id_ex_pc),
+        .cur_pc        (mem_ahead ? ex_mem.pc : id_ex_pc),
         .alt_srr0      (id_ex_pc),
         .msr           (msr),
         .srr1_extra    (exc_srr1_extra),
@@ -1001,7 +1010,7 @@ module ppc603e
                        id_ex_dec.lsu_op == LSU_STFIWX);
     wire fp_may_trap = msr[MSR_FE0] || msr[MSR_FE1];
     logic ex_block_exec;
-    assign ex_block_exec = ex_take_exc || async_irq_ok || trace_pending ||
+    assign ex_block_exec = wait_mem || ex_take_exc || async_irq_ok || trace_pending ||
                            iabr_hit || power_halt || checkstop_r || checkstop_enter ||
                            (!sreset_pend && mcp_pend && hid0[HID0_EMCP] && !msr[MSR_ME]);
     assign md_start  = is_md  && !md_started  && !ex_block_exec;
@@ -1020,19 +1029,45 @@ module ppc603e
     wire lsu_fault = lsu_started && lsu_done &&
                      (lsu_dtlb_miss_exc || lsu_dsi_exc || lsu_align_exc);
 
+    // A scalar transfer can leave EX before acknowledgement. Keep its
+    // PC and opcode in MEM, including on translation faults. The next
+    // instruction can execute on the acknowledgement cycle only when
+    // it does not depend on the result. The following instruction
+    // receives that result on the normal LSU forwarding path.
+    wire mem_independent = id_ex_dec.lsu_op != LSU_LOAD ||
+                           (id_dec.ra != id_ex_dec.rd && id_dec.rb != id_ex_dec.rd &&
+                            id_dec.rs != id_ex_dec.rd);
+    wire successor_mem = id_dec.unit == UNIT_LSU && !id_dec.is_ext &&
+                         (id_dec.lsu_op == LSU_LOAD || id_dec.lsu_op == LSU_STORE ||
+                          id_dec.lsu_op == LSU_FLOAD || id_dec.lsu_op == LSU_FSTORE ||
+                          id_dec.lsu_op == LSU_STFIWX) &&
+                         !(id_ex_dec.lsu_op == LSU_FLOAD && id_dec.rd_fpr && id_dec.rs == id_ex_dec.rd);
+    wire mem_issue = lsu_start && simple_mem &&
+                     !msr[MSR_SE] && !id_ex_dec.wr_ra && !id_ex_dec.is_serial &&
+                     if_id_valid && !if_id_fault && !id_dec.is_serial && mem_independent &&
+                     (id_dec.unit == UNIT_ALU || id_dec.unit == UNIT_BR ||
+                      id_dec.unit == UNIT_CR || id_dec.unit == UNIT_MUL ||
+                      id_dec.unit == UNIT_DIV || successor_mem ||
+                      (id_dec.unit == UNIT_FPU && id_ex_dec.lsu_op != LSU_FLOAD));
+    always_ff @(posedge clk) begin
+        if (rst || ex_take_exc) mem_ahead <= 1'b0;
+        else if (mem_issue) mem_ahead <= 1'b1;
+        else if (lsu_last_ack) mem_ahead <= 1'b0;
+    end
+
     // Stall EX while waiting for sync exception drain, POW halt, muldiv, FPU, or LSU completion.
     logic ex_stall;
     assign ex_stall = (id_ex_valid && !ex_take_exc) && (
-        checkstop_r || checkstop_enter ||
+        wait_mem || checkstop_r || checkstop_enter ||
         (power_halt && !async_irq_ok) ||
         (((id_ex_dec.unit == UNIT_EXC) || (id_ex_dec.unit == UNIT_ALU && alu_trap) ||
           trace_pending || iabr_hit || lsu_fault) && !pipe_drained) ||
         (is_md  && !md_done) ||
         (is_fpu && !fp_issue && !(fpu_started && fpu_done)) ||
-        (is_lsu && !(lsu_started && (lsu_done || (simple_mem && lsu_last_ack))))
+        (is_lsu && !mem_issue && !(lsu_started && (lsu_done || (simple_mem && lsu_last_ack))))
     );
 
-    assign dbg_lsu_stall = ex_stall && is_lsu;
+    assign dbg_lsu_stall = (ex_stall && is_lsu) || wait_mem;
     assign dbg_fpu_stall = (ex_stall && is_fpu) || (!id_ex_valid && if_id_valid && fp_wait);
 
     // Stores wait in EX for their source. Keep a load to the pending
@@ -1046,7 +1081,7 @@ module ppc603e
     // Also hold ID while an MSR/SPR write is still propagating through MEM/WB so
     // decode observes the updated MSR and DEC/SPR state immediately.
     logic id_stall;
-    assign id_stall = ex_stall ||
+    assign id_stall = ex_stall || wait_mem ||
                       (ex_mem.valid && (ex_mem.wr_msr || ex_mem.wr_spr)) ||
                       (mem_wb.valid && (mem_wb.wr_msr || mem_wb.wr_spr)) ||
                       (if_id_valid && id_dec.is_serial && (id_ex_valid || ex_mem.valid || mem_wb.valid || store_pending)) ||
@@ -1445,6 +1480,12 @@ module ppc603e
             // Advance MEM -> WB and EX -> MEM.
             mem_wb <= ex_mem;
             ex_mem <= ex_out;
+            if (wait_mem) begin
+                mem_wb.valid <= 1'b0;
+                ex_mem.pc    <= ex_mem.pc;
+                ex_mem.inst  <= ex_mem.inst;
+                ex_mem.valid <= !ex_take_exc;
+            end
 
             // Multi-cycle start flags.
             if (md_start)  md_started  <= 1'b1;
