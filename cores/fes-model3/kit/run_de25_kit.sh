@@ -530,10 +530,12 @@ if [[ -n "$VF3_DIR" && -f "$VF3_DIR/fixed_crom.bin" && -f "$VF3_DIR/vrom.bin" &&
 
   # M5b: Capture 8s of live stereo 48 kHz network PCM2 audio (and physical HDMI I2S audio on J8G)
   log "VF3 live audio capture (network PCM2 stream, 8s)"
+  HDMI_AUDIO_EXPECTED=0
   curl --noproxy '*' -sS --max-time 12 -D "$RUN_DIR/out/vf3-network-audio-headers.txt" \
     "http://$API/api/v1/session/audio/stream?format=wav" \
     -o "$RUN_DIR/out/vf3-network-audio.wav" || true
   if [[ "$KIT_SHORT" = "J8G" && -e /proc/asound/S3 ]]; then
+    HDMI_AUDIO_EXPECTED=1
     log "VF3 physical HDMI I2S audio capture (ALSA hw:CARD=S3,DEV=0, 8s)"
     ffmpeg -nostdin -hide_banner -loglevel warning \
       -f alsa -ac 2 -ar 48000 -i hw:CARD=S3,DEV=0 -t 8 -c:a pcm_s16le -y \
@@ -541,7 +543,7 @@ if [[ -n "$VF3_DIR" && -f "$VF3_DIR/fixed_crom.bin" && -f "$VF3_DIR/vrom.bin" &&
   fi
   python3 - "$RUN_DIR/out/vf3-network-audio.wav" "$RUN_DIR/out/vf3-network-audio-headers.txt" \
     "$RUN_DIR/out/testB-audio-verify.json" "$RUN_DIR/out/vf3-hdmi-audio.wav" \
-    "$RUN_DIR/out/testB-hdmi-audio-verify.json" <<'PY' || true
+    "$RUN_DIR/out/testB-hdmi-audio-verify.json" "$HDMI_AUDIO_EXPECTED" <<'PY' || true
 import json, math, struct, sys
 from pathlib import Path
 
@@ -603,21 +605,26 @@ def analyze_wav(wav_path: Path):
     }
 
 net_wav, net_hdr, net_out, hdmi_wav, hdmi_out = map(Path, sys.argv[1:6])
+hdmi_expected = sys.argv[6] == "1"
 source = ""
 if net_hdr.is_file():
     for ln in net_hdr.read_text(errors="replace").splitlines():
         if ln.lower().startswith("x-fes-audio-source:"):
             source = ln.split(":", 1)[1].strip().lower()
 res = analyze_wav(net_wav)
+res["status"] = "checked"
 res["source"] = source
 res["ok"] = bool(res.get("ok")) and (source == "pcm2")
 net_out.write_text(json.dumps(res, indent=2) + "\n")
 print("NET_AUDIO:", json.dumps(res))
 
-if hdmi_wav.is_file():
+if hdmi_expected:
     hres = analyze_wav(hdmi_wav)
-    hdmi_out.write_text(json.dumps(hres, indent=2) + "\n")
-    print("HDMI_AUDIO:", json.dumps(hres))
+    hres["status"] = "checked"
+else:
+    hres = {"status": "skipped", "reason": "not J8G or /proc/asound/S3 absent", "ok": True}
+hdmi_out.write_text(json.dumps(hres, indent=2) + "\n")
+print("HDMI_AUDIO:", json.dumps(hres))
 PY
 
   log "Dumping VF3 Bank B diagnostic words at end of Test B"
@@ -634,22 +641,45 @@ curl --noproxy '*' -sS --max-time 15 -X POST \
   -d '{"action":"status"}' \
   "http://$API/api/v1/session/cpu-hdmi" > "$RUN_DIR/out/cpu-hdmi-status.json" 2>&1 || true
 
-python3 - "$RUN_DIR/out/test-summary.json" "$TESTA_OK" "$TESTB_RAN" "$RUN_DIR/out/testA-verify.json" \
+AUDIO_OK=1
+if [[ "$TESTB_RAN" = 1 ]]; then
+  if ! python3 - "$RUN_DIR/out/testB-audio-verify.json" "$RUN_DIR/out/testB-hdmi-audio-verify.json" <<'PY'
+import json, sys
+from pathlib import Path
+net_p, hdmi_p = Path(sys.argv[1]), Path(sys.argv[2])
+net_ok = net_p.is_file() and bool(json.loads(net_p.read_text()).get("ok"))
+hdmi_d = json.loads(hdmi_p.read_text()) if hdmi_p.is_file() else {"status": "missing", "ok": False}
+hdmi_ok = hdmi_d.get("status") == "skipped" or bool(hdmi_d.get("ok"))
+raise SystemExit(0 if (net_ok and hdmi_ok) else 1)
+PY
+  then
+    AUDIO_OK=0
+    log "TEST B AUDIO VERIFICATION FAILED"
+  else
+    log "TEST B AUDIO VERIFICATION PASSED"
+  fi
+fi
+
+python3 - "$RUN_DIR/out/test-summary.json" "$TESTA_OK" "$TESTB_RAN" "$AUDIO_OK" "$RUN_DIR/out/testA-verify.json" \
   "$RUN_DIR/out/testB-audio-verify.json" "$RUN_DIR/out/testB-hdmi-audio-verify.json" <<'PY'
 import json, sys
 from pathlib import Path
-out, ta, tb, ta_file, ab_file, hb_file = sys.argv[1:]
-doc = {"test_a_pass": ta == "1", "test_b_ran": tb == "1"}
+out, ta, tb, aok, ta_file, ab_file, hb_file = sys.argv[1:]
+doc = {"test_a_pass": ta == "1", "test_b_ran": tb == "1", "test_b_audio_pass": (tb != "1" or aok == "1")}
 if Path(ta_file).is_file():
     doc["test_a"] = json.loads(Path(ta_file).read_text())
 if Path(ab_file).is_file():
     doc["test_b_audio"] = json.loads(Path(ab_file).read_text())
+elif tb != "1":
+    doc["test_b_audio"] = {"status": "skipped", "reason": "test B did not run"}
 if Path(hb_file).is_file():
     doc["test_b_hdmi_audio"] = json.loads(Path(hb_file).read_text())
+elif tb != "1":
+    doc["test_b_hdmi_audio"] = {"status": "skipped", "reason": "test B did not run"}
 Path(out).write_text(json.dumps(doc, indent=2) + "\n")
 PY
 
-if [[ "$TESTA_OK" = 1 ]]; then
+if [[ "$TESTA_OK" = 1 && "$AUDIO_OK" = 1 ]]; then
   VERDICT="PASS"
   exit 0
 else
