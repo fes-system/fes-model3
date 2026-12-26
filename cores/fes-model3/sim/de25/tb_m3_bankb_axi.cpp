@@ -447,20 +447,23 @@ int main(int argc, char** argv) {
         for (int n = 0; n < 100 && !replied; ++n) {
             bool ar = top->axi_arvalid;
             unsigned addr = top->axi_araddr;
+            unsigned beats = 1u + top->axi_arlen;
             tick();
             ++cycles;
             replied = top->fb_rd_ack;
             if (!ar) continue;
             ++bursts;
             unsigned tile = (pixel / 496 / 8) * 62 + (pixel % 496 / 8);
-            correct &= addr == 0x01800000u + tile * 512 && top->axi_arlen == 15;
+            // The held B response for tile 1 prevents prefetching
+            // tile 13 during the tile 12 read (same write group).
+            correct &= addr == 0x01800000u + tile * 512 && beats == ((tile & 1) || tile == 12 ? 16u : 32u);
             for (int delay = 0; delay < 20; ++delay) { tick(); ++cycles; }
-            for (unsigned beat = 0; beat < 16; ++beat) {
+            for (unsigned beat = 0; beat < beats; ++beat) {
                 tick();
                 ++cycles;
                 for (unsigned lane = 0; lane < 4; ++lane) {
-                    unsigned p = (tile / 62 * 8 + beat / 2) * 496
-                               + tile % 62 * 8 + (beat % 2) * 4 + lane;
+                    unsigned p = (tile / 62 * 8 + beat % 16 / 2) * 496
+                               + (tile % 62 + beat / 16) * 8 + (beat % 2) * 4 + lane;
                     top->axi_rdata[2 * lane] = p ^ 0xabcdef00u;
                     top->axi_rdata[2 * lane + 1] = p & 511;
                 }
@@ -474,7 +477,7 @@ int main(int argc, char** argv) {
                 }
                 if (same_tile) correct &= !top->fb_wr_ack;
                 top->axi_rvalid = 1;
-                top->axi_rlast = beat == 15;
+                top->axi_rlast = beat + 1 == beats;
                 for (int n = 0; n < 8 && !top->axi_rready; ++n) {
                     refill_backpressure = true;
                     tick();
@@ -510,13 +513,13 @@ int main(int argc, char** argv) {
             for (unsigned x = 0; x < 64; ++x)
                 read_depth(y * 496 + x);
     std::printf("depth tile: 1024 reads, %u bursts, %u request cycles\n", bursts, cycles);
-    chk("depth_tile", correct && bursts == 8 && !top->axi_fault, bursts);
+    chk("depth_tile", correct && bursts == 4 && !top->axi_fault, bursts);
 
     // Replace a tile, then update a single lane through
     // both the depth-only and combined color/depth write paths.
     read_depth(16 * 496 + 37 * 8 + 7); // tile 161 hashes to the same set as tile 1
     read_depth(15);
-    chk("depth_tag_replacement", correct && bursts == 10, bursts);
+    chk("depth_tag_replacement", correct && bursts == 6, bursts);
     for (unsigned dual = 0; dual <= 1; ++dual) {
         top->fb_wr_addr = 15;
         top->fb_wr_depth = 0x12345678u + dual;
@@ -532,7 +535,7 @@ int main(int argc, char** argv) {
         read_depth(14);
         read_depth(0);
         chk(dual ? "dual_write_hit" : "depth_write_hit",
-            correct && bursts == 10 && !top->axi_fault, bursts);
+            correct && bursts == 6 && !top->axi_fault, bursts);
     }
 
     read_depth(96, 0, 97);
@@ -542,15 +545,15 @@ int main(int argc, char** argv) {
     tick();
     read_depth(97, 0x13572468);
     read_depth(96);
-    chk("dual_write_during_depth_refill", correct && bursts == 11 && !top->axi_fault, bursts);
+    chk("dual_write_during_depth_refill", correct && bursts == 7 && !top->axi_fault, bursts);
 
     // Use a resident line in another set and verify both sides of
     // the interleaved writes, including the stalled refill beat.
-    read_depth(104, 0, 15);
+    read_depth(136, 0, 15);
     read_depth(15, 0x13572468);
-    for (unsigned i = 0; i < 16; ++i) read_depth(104 + i / 2 * 496 + i % 2 * 4);
+    for (unsigned i = 0; i < 16; ++i) read_depth(136 + i / 2 * 496 + i % 2 * 4);
     chk("dual_write_other_set", correct && update_during_fill && refill_backpressure &&
-        bursts == 12 && !top->axi_fault, bursts);
+        bursts == 8 && !top->axi_fault, bursts);
 
     // Stream one more tile. Return the critical word, then hit a
     // different lane of the completed beat while AXI is paused.
@@ -1026,6 +1029,73 @@ int main(int argc, char** argv) {
         tick();
         chk(mode == 0 ? "ppc_follow_early" : mode == 1 ? "ppc_follow_late" : "ppc_follow_reset",
             ok && !top->axi_fault, accepted);
+    }
+
+    // Queue texture behind geometry and vice versa. Check the
+    // precise AR handover with and without a stall past RLAST.
+    // A guest reset while queued cancels publication of both replies.
+    for (unsigned mode = 0; mode < 6; ++mode) {
+        const bool first_geo = !(mode & 1), stall = mode / 2 == 1, cancel = mode / 2 == 2;
+        const unsigned geo = 0x02010000 + mode * 512, tex = 0x03080000 + mode * 512;
+        top->r3d_mem_addr = (geo - 0x02000000) / 4 + 29;
+        top->tc_mem_addr = (tex - 0x03000000) / 512;
+        top->r3d_mem_req = first_geo;
+        top->tc_mem_req = !first_geo;
+        top->axi_arready = 1;
+        for (int i = 0; i < 80 && !top->axi_arvalid; ++i) tick();
+        bool ok = top->axi_arvalid && top->axi_araddr == (first_geo ? geo : tex) &&
+                  top->axi_arlen == 15;
+        tick();
+        top->r3d_mem_req = top->tc_mem_req = 1;
+        top->axi_arready = !stall;
+        tick();
+        unsigned accepted = 0;
+        auto transfer = [&](bool is_geo, bool first) {
+            for (unsigned row = 0; row < 16; ++row) {
+                if (top->axi_arvalid) {
+                    ok &= first && top->axi_arlen == 15 &&
+                          top->axi_araddr == (first_geo ? tex : geo);
+                    accepted += top->axi_arready;
+                } else ok &= accepted == 1;
+                if (cancel && first && row == 3) {
+                    top->r3d_mem_req = top->tc_mem_req = 0;
+                    top->guest_rst = 1;
+                    tick();
+                    top->guest_rst = 0;
+                }
+                top->axi_rvalid = 1;
+                top->axi_rlast = row == 15;
+                for (unsigned i = 0; i < 8; ++i)
+                    top->axi_rdata[i] = (is_geo ? geo : tex) + row * 8 + i;
+                ok &= top->axi_rready;
+                tick();
+                top->axi_rvalid = 0;
+                ok &= !top->r3d_mem_ack;
+                if (!is_geo && (!cancel || (first && row < 3))) {
+                    ok &= top->tc_mem_ack && top->tc_mem_row == row &&
+                          top->tc_mem_rdata[7] == tex + row * 8 + 7;
+                } else ok &= !top->tc_mem_ack;
+            }
+            if (!is_geo) top->tc_mem_req = 0;
+            tick();
+            if (is_geo && !cancel) {
+                ok &= top->r3d_mem_ack && top->r3d_mem_rdata == geo + 29;
+                top->r3d_mem_req = 0;
+            } else ok &= !top->r3d_mem_ack;
+        };
+        transfer(first_geo, true);
+        if (stall) {
+            ok &= top->axi_arvalid && top->axi_araddr == (first_geo ? tex : geo) &&
+                  top->axi_arlen == 15 && !top->axi_rready && !top->axi_idle;
+            top->axi_arready = 1;
+            tick();
+            ++accepted;
+        }
+        transfer(!first_geo, false);
+        tick();
+        ok &= accepted == 1 && !top->axi_arvalid && !top->tc_mem_ack && !top->r3d_mem_ack;
+        chk(first_geo ? "texture_behind_geometry" : "geometry_behind_texture",
+            ok && !top->axi_fault, mode);
     }
 
     // Two posted stores to different words of the same line. A second
