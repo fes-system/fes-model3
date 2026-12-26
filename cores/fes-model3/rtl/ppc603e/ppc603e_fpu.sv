@@ -321,6 +321,39 @@ module ppc603e_fpu
         end
     endtask
 
+    // A normal single result below the overflow boundary can be
+    // rounded and widened directly. The increment carries across
+    // the fraction into the biased exponent on a rounding carry.
+    task automatic finish_single(
+        input logic negative,
+        input logic signed [13:0] pe,
+        input logic [108:85] pm,
+        input logic tail_bits
+    );
+        begin
+            logic increment, inexact;
+            logic [33:0] bits;
+            inexact = pm[85] || tail_bits;
+            case (cur_fpscr[1:0])
+                2'd0: increment = pm[85] && (pm[86] || tail_bits);
+                2'd1: increment = 1'b0;
+                2'd2: increment = !negative && inexact;
+                default: increment = negative && inexact;
+            endcase
+            bits = {11'(pe + 14'sd1023), pm[108:86]} + 34'(increment);
+            fin_res      <= {negative, bits, 29'd0};
+            fin_flags    <= 32'(inexact) << FPSCR_XX;
+            fin_fr       <= increment;
+            fin_fi       <= inexact;
+            fin_upd_frfi <= 1'b1;
+            fin_upd_fprf <= 1'b1;
+            fin_wr_fpr   <= 1'b1;
+            fin_wr_crf   <= 1'b0;
+            fin_is_cmp   <= 1'b0;
+            state        <= ST_FINISH;
+        end
+    endtask
+
     // The result and exception inputs are already registered. Use
     // them at the commit edge and accept a new operation on that
     // same edge. Moves leave FPSCR unchanged. Status instructions
@@ -851,31 +884,7 @@ module ppc603e_fpu
                             // multiplication. Only underflow needs more
                             // shifting before rounding.
                             if (cur_single && pe >= -14'sd126 && pe < 14'sd127) begin
-                                // A normal single product that cannot overflow
-                                // can finish in this stage. Incrementing the
-                                // concatenation carries directly from the
-                                // fraction into the biased exponent.
-                                logic increment, inexact, negative;
-                                logic [33:0] bits;
-                                negative = ps ^ cur_neg_all;
-                                inexact = |pm[85:0];
-                                case (cur_fpscr[1:0])
-                                    2'd0: increment = pm[85] && (pm[86] || |pm[84:0]);
-                                    2'd1: increment = 1'b0;
-                                    2'd2: increment = !negative && inexact;
-                                    default: increment = negative && inexact;
-                                endcase
-                                bits = {11'(pe + 14'sd1023), pm[108:86]} + 34'(increment);
-                                fin_res      <= {negative, bits, 29'd0};
-                                fin_flags    <= 32'(inexact) << FPSCR_XX;
-                                fin_fr       <= increment;
-                                fin_fi       <= inexact;
-                                fin_upd_frfi <= 1'b1;
-                                fin_upd_fprf <= 1'b1;
-                                fin_wr_fpr   <= 1'b1;
-                                fin_wr_crf   <= 1'b0;
-                                fin_is_cmp   <= 1'b0;
-                                state        <= ST_FINISH;
+                                finish_single(ps ^ cur_neg_all, pe, pm[108:85], |pm[84:0]);
                             end else if (pe >= norm_emin) begin
                                 rnd_is_zero     <= 1'b0;
                                 rnd_tiny_before <= 1'b0;
@@ -974,7 +983,11 @@ module ppc603e_fpu
                         rnd_r <= cur_single ? normalized[84] : normalized[55];
                         rnd_s <= acc_sticky || add_sum[0] ||
                                  (cur_single ? |normalized[83:0] : |normalized[54:0]);
-                        state <= ST_ROUND;
+                        if (cur_single && exp_b < 14'sd126) begin
+                            finish_single(sign_b, exp_b + 14'(add_sum[110]),
+                                normalized[108:85], acc_sticky || add_sum[0] ||
+                                |normalized[84:0]);
+                        end else state <= ST_ROUND;
                     end
                 end
 
