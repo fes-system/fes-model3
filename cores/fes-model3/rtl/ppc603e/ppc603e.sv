@@ -695,10 +695,18 @@ module ppc603e
                       (id_ex_dec.lsu_op == LSU_LOAD || id_ex_dec.lsu_op == LSU_FLOAD) &&
                       !(|(lsu_ea[2:0] & ((3'd1 << id_ex_dec.mem_size) - 3'd1)));
 
-    // On the coherent Model 3 bus only main RAM accepts posted
-    // writes. Leave MMIO, reservations and microsequences synchronous.
+    // The coherent Model 3 bus can post stores to RAM, including
+    // cache-inhibited graphics memory. Use the same physical aperture
+    // limits as m3_bus. Registers, FIFOs and command ports, reservations
+    // and multiword instructions still wait for their own response.
     logic store_pending;
-    wire post_ok = COHERENT_WT && !id_ex_dec.is_ext && dc_cpu_paddr[31:23] == 9'd0 &&
+    wire ram_store = dc_cpu_paddr[31:23] == 9'd0 ||        // main RAM
+                     dc_cpu_paddr[31:22] == 10'h230 ||    // low culling
+                     dc_cpu_paddr[31:20] == 12'h8E0 ||    // high culling
+                     dc_cpu_paddr[31:22] == 10'h260 ||    // polygons
+                     dc_cpu_paddr[31:20] == 12'hF10 ||    // Tilegen VRAM
+                     dc_cpu_paddr[31:17] == 15'h7888;     // palette
+    wire post_ok = COHERENT_WT && !id_ex_dec.is_ext && ram_store &&
                    (id_ex_dec.lsu_op == LSU_STORE || id_ex_dec.lsu_op == LSU_FSTORE ||
                     id_ex_dec.lsu_op == LSU_STFIWX);
 

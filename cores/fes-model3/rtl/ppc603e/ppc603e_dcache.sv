@@ -242,6 +242,11 @@ module ppc603e_dcache #(
     wire probe_hit = probed && !cpu_we && (cpu_cmo == CMO_NONE) &&
                      cpu_vaddr[11:3] == probe_q && any_hit;
     wire may_replace = !store_pending || mem_ack;
+    // A bypass store can launch directly. Latch it only if this
+    // cycle did not also complete it on the memory port. An ack
+    // for an older store can release its slot but never both writes.
+    wire post_bypass = bypass_now && cpu_req && post && may_replace &&
+                       !inv_active && !flash_inv;
 
     always_comb begin
         ram_re     = 1'b0;
@@ -298,6 +303,7 @@ module ppc603e_dcache #(
                     mem_be   = cpu_be;
                     cpu_ack  = mem_ack;
                 end
+                if (post_bypass) cpu_ack = 1'b1;
             end
 
             ST_TAG: begin
@@ -484,17 +490,18 @@ module ppc603e_dcache #(
                             snoop_pend[snoop_pick] <= 1'b0;
                     end else if (!flash_inv && !bypass_now && cpu_req && probe_hit) begin
                         stat_hit <= 1'b1;
-                    end else if (!flash_inv && !bypass_now && cpu_req && may_replace) begin
-                        store_pending <= post;
+                    end else if ((!flash_inv && !bypass_now && cpu_req && may_replace) ||
+                                 post_bypass) begin
+                        store_pending <= post && (!bypass_now || store_pending || !mem_ack);
                         req_we    <= cpu_we;
                         req_w_bit <= cpu_wimg[3] || COHERENT_WT;
                         req_cmo   <= cpu_cmo;
-                        req_set   <= cpu_vaddr[11:5];
-                        req_beat  <= cpu_vaddr[4:3];
+                        req_set   <= cpu_paddr[11:5];
+                        req_beat  <= cpu_paddr[4:3];
                         req_ptag  <= cpu_paddr[31:12];
                         req_be    <= cpu_be;
                         req_wdata <= cpu_wdata;
-                        state     <= ST_TAG;
+                        state     <= bypass_now ? ST_IDLE : ST_TAG;
                     end
                 end
 

@@ -150,5 +150,44 @@ int main() {
     d.mem_ack = d.cpu_req = d.cpu_wimg = 0;
     tick();
     check(!d.store_pending && !d.mem_req, "repeated store");
-    std::puts("PASS: posted stores, concurrent loads, snoop and bypass");
+    // Model cache-inhibited VRAM, then a different RAM address and
+    // a register write. Replace on the old ack, never before it.
+    constexpr uint32_t vram = 0xf1002410, poly = 0x98120028, cmd = 0x88000000;
+    d.cpu_wimg = 5;
+    store(vram);
+    for (int i = 0; i < 7; ++i) {
+        request(poly, true);
+        held(vram);
+        check(!d.cpu_ack, "bypass replaced stalled write");
+        tick();
+    }
+    d.mem_ack = 1;
+    held(vram);
+    check(d.cpu_ack, "lost bypass replacement");
+    tick();
+    d.mem_ack = 0;
+    request(cmd, true);
+    d.post_ok = 0;
+    held(poly);
+    check(!d.cpu_ack, "command overtook polygon write");
+    d.mem_ack = 1;
+    held(poly);
+    check(!d.cpu_ack, "command stole polygon ack");
+    tick();
+    d.mem_ack = 0;
+    d.eval();
+    check(!d.store_pending && !d.cpu_ack && d.mem_req && d.mem_we &&
+          d.mem_addr == cmd >> 3, "missing synchronous command");
+    d.mem_ack = 1;
+    d.eval();
+    check(d.cpu_ack, "command did not finish");
+    tick();
+    // An immediate RAM response completes both sides exactly once.
+    request(vram, true);
+    check(!d.store_pending && d.cpu_ack && d.mem_req && d.mem_we, "zero-wait store");
+    tick();
+    d.cpu_req = d.mem_ack = 0;
+    d.eval();
+    check(!d.store_pending && !d.mem_req, "repeated zero-wait write");
+    std::puts("PASS: posted stores, concurrent loads, snoop, bypass and command ordering");
 }
