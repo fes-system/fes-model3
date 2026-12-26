@@ -777,7 +777,7 @@ int main(int argc, char** argv) {
     top->sys_mem_req = 1;
     top->sys_mem_addr = 0x100;
     for (int i = 0; i < 80 && !top->axi_arvalid; ++i) tick();
-    bool ppc_ok = top->axi_arvalid && top->axi_araddr == 0x800 && top->axi_arlen == 7;
+    bool ppc_ok = top->axi_arvalid && top->axi_araddr == 0x800 && top->axi_arlen == 15;
     tick();
     top->axi_rvalid = 1; top->axi_rlast = 0;
     for (unsigned j = 0; j < 8; ++j) top->axi_rdata[j] = 0x03020100u + j * 0x04040404u;
@@ -790,9 +790,9 @@ int main(int argc, char** argv) {
     tick();
     // Remaining R beats fill the read-ahead buffer without
     // changing the critical line still in use by the PPC.
-    for (unsigned n = 1; n < 8; ++n) {
+    for (unsigned n = 1; n < 16; ++n) {
         top->axi_rvalid = 1;
-        top->axi_rlast = n == 7;
+        top->axi_rlast = n == 15;
         for (unsigned j = 0; j < 8; ++j) top->axi_rdata[j] = n * 256 + j;
         ppc_ok &= top->axi_rready;
         tick();
@@ -817,7 +817,7 @@ int main(int argc, char** argv) {
         tick();
     }
     chk("ppc_refill_during_ar_stall", ppc_ok && top->axi_arvalid, top->sys_mem_rdata);
-    for (unsigned n = 1; n < 8; ++n) {
+    for (unsigned n = 1; n < 16; ++n) {
         // The same M20K read port serves scanout first.
         top->sys_mem_req = top->fb_scan_req = 1;
         top->fb_scan_addr = n;
@@ -932,8 +932,8 @@ int main(int argc, char** argv) {
         top->axi_rvalid = 0;
         tick();
     };
-    prefetch(0x904, 7, false);
-    prefetch(0x104, 7, false);
+    prefetch(0x904, 15, false);
+    prefetch(0x104, 15, false);
     prefetch(0x10A, 1, true);
     b_delay = 2;
     chk("ppc_prefetch_respects_partial_store", pf_ok && !top->axi_fault, b_q.size());
@@ -1095,6 +1095,57 @@ int main(int argc, char** argv) {
         ok &= accepted == 1 && !top->axi_arvalid && !top->tc_mem_ack && !top->r3d_mem_ack;
         chk(first_geo ? "texture_behind_geometry" : "geometry_behind_texture",
             ok && !top->axi_fault, mode);
+    }
+
+    // A one-beat read keeps its lane and data when a CPU line
+    // or texture burst takes AR before the first R response. Also
+    // hold the second address across RLAST under AR backpressure.
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        const bool cpu = !(mode & 1), stall = mode >= 2;
+        const unsigned snd = 0x07012000 + mode * 32;
+        const unsigned next = cpu ? 0x5200 + mode * 32 : 0x03060000 + mode * 512;
+        top->snd_mem_req = 1;
+        top->snd_mem_region = 3;
+        top->snd_mem_addr = (snd - 0x07000000) / 2 + 15;
+        for (int i = 0; i < 80 && !top->axi_arvalid; ++i) tick();
+        bool ok = top->axi_arvalid && top->axi_araddr == snd && !top->axi_arlen;
+        tick();
+        top->sys_mem_addr = next / 8 + 3;
+        top->tc_mem_addr = (next & 0x7fffff) / 512;
+        top->sys_mem_req = cpu;
+        top->tc_mem_req = !cpu;
+        top->axi_arready = !stall;
+        for (int i = 0; i < 16 && !top->axi_arvalid; ++i) tick();
+        ok &= top->axi_arvalid && top->axi_araddr == next &&
+              top->axi_arlen == (cpu ? 0 : 15) && top->axi_rready;
+        tick();
+        top->axi_rvalid = top->axi_rlast = 1;
+        top->axi_rdata[7] = 0xcafe1234;
+        tick();
+        ok &= top->snd_mem_ack && top->snd_mem_rdata == 0xcafe &&
+              !top->sys_mem_ack && !top->tc_mem_ack && !top->axi_idle;
+        top->snd_mem_req = top->axi_rvalid = 0;
+        tick();
+        if (stall) {
+            ok &= top->axi_arvalid && top->axi_araddr == next &&
+                  top->axi_arlen == (cpu ? 0 : 15) && !top->axi_rready;
+            top->axi_arready = 1;
+            tick();
+        }
+        for (unsigned row = 0; row < (cpu ? 1u : 16u); ++row) {
+            ok &= !top->axi_arvalid && top->axi_rready;
+            top->axi_rvalid = 1;
+            top->axi_rlast = cpu || row == 15;
+            top->axi_rdata[6] = 0x1b1a1918;
+            top->axi_rdata[7] = 0x1f1e1d1c + row;
+            tick();
+            ok &= !top->snd_mem_ack && top->sys_mem_ack == cpu && top->tc_mem_ack == !cpu;
+            if (cpu) ok &= top->sys_mem_rdata == 0x18191a1b1c1d1e1full;
+            else ok &= top->tc_mem_row == row && top->tc_mem_rdata[7] == 0x1f1e1d1c + row;
+        }
+        top->sys_mem_req = top->tc_mem_req = top->axi_rvalid = 0;
+        tick();
+        chk(cpu ? "cpu_behind_single" : "texture_behind_single", ok && !top->axi_fault, mode);
     }
 
     // Two posted stores to different words of the same line. A second

@@ -116,6 +116,18 @@ int main(int argc, char** argv) {
         r.cull_hi[0x23] = 0x3d000000;
         r.cull_hi[0x25] = 0xb50000;
     }, nullptr});
+    // Tilt the near red quad so adjacent pixels require different fog
+    // products, including when write backpressure holds a previous colour.
+    // The far quad exercises both signs of delta with a factor above 1.
+    scenes.push_back({"fog_blend", false, false, [](r3d_ref::RefRenderer& r) {
+        r3d_ref::get_all_scenes()[6].build(r);
+        r.poly_ram[0x106] |= 31u << 11;
+        r.poly_ram[0x206] |= 31u << 11;
+        for (int v : {1, 2}) {
+            auto& z = r.poly_ram[0x100 + 7 + 4*v + 2];
+            z = (uint32_t(-5 * 128) << 8) | (z & 255u);
+        }
+    }, nullptr});
     int fails = 0;
 
     std::printf("r3d_top end-to-end verification across %zu synthetic Step 1.0 scenes\n", scenes.size());

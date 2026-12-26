@@ -670,12 +670,12 @@ module m3_bankb_axi (
     wire fbs_rd_hit   = fbs_valid && (fbs_tag == {scan_slot, fb_scan_addr[17:7]});
 
     // A 32-byte critical line is returned immediately. For aligned
-    // system reads, continue to the end of the enclosing 256-byte
+    // system reads, continue to the end of the enclosing 512-byte
     // block without crossing a page or a memory-region boundary.
     // A posted store may alias a later line, even when the demand
     // line is safe. Snapshot the eligible groups at AR allocation.
     // No new system writes can post until this response has drained.
-    localparam int PF_BITS = 3;
+    localparam int PF_BITS = 4;
     logic [PF_BITS-1:0] sys_left;
     logic [3:0] sys_safe;
     logic sys_first;
@@ -709,8 +709,12 @@ module m3_bankb_axi (
                        !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
     wire follow_tc = tc_rd_elig && rd_state != RD_TC_FILL;
     wire follow_geo = r3d_rd_elig && rd_state != RD_R3D_FILL;
-    wire allow_graphics = !followed && (stream_active ||
-                          (rd_state == RD_R && rd_client == RCL_SYS));
+    // A one-beat read keeps its own address and lane in rd_beat
+    // and rd_sub. Its response is ordered ahead of the follow-up,
+    // just as for a burst. Leave loader transfers exclusive.
+    wire ordinary_read = rd_state == RD_R && rd_client != RCL_LDR;
+    wire allow_graphics = !followed && (stream_active || ordinary_read);
+    wire allow_system = stream_active || (ordinary_read && rd_client != RCL_SYS);
     // A write can change the beat-valid mask in its tile tag.
     // Avoid same-address mixed-port accesses to either RAM.
     wire ds_collision = (ds_upd_active && ds_upd_set[9:4] == depth_index(ds_read)) ||
@@ -1770,7 +1774,7 @@ module m3_bankb_axi (
                     (rd_state == RD_AR && rd_client == RCL_TC))
                     tc_error <= 1'b1;
             end
-            if (stream_active && follow_slot && sys_rd_elig) begin
+            if (allow_system && follow_slot && sys_rd_elig) begin
                 queued      <= NEXT_SYS;
                 follow_lane <= sys_byte_addr[4:3];
                 sys_aborted <= 1'b0;
