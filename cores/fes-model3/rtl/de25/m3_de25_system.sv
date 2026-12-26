@@ -97,6 +97,10 @@ module m3_de25_system #(
 
     wire guest_rst = rst || memory_reset || !memory_ready || !running || guest_hold;
     wire axi_idle;
+    wire [9:0] dbg_meter;
+    wire [7:0] dbg_read;
+    logic [13:0] activity;
+    logic [31:0] sampled;
 
     // Monotonic 64-bit timestamp clock for FVC1 frame trailers
     logic [63:0] clocks;
@@ -334,6 +338,7 @@ module m3_de25_system #(
         .checkstop         (checkstop),
         .dbg_ic_hit, .dbg_ic_miss, .dbg_dc_hit, .dbg_dc_miss,
         .dbg_lsu_stall, .dbg_fpu_stall,
+        .dbg_meter,
         .dbg_ibus, .dbg_dbus, .dbg_render_busy, .dbg_draw, .dbg_vblank,
         .dbg_retire        (dbg_retire),
         .dbg_pc            (dbg_pc),
@@ -406,6 +411,7 @@ module m3_de25_system #(
         .guest_rst      (guest_rst),
         .memory_ready   (memory_ready),
         .axi_fault      (axi_fault),
+        .dbg_read,
         .axi_idle       (axi_idle),
         .sys_mem_req    (sys_mem_req),
         .sys_mem_we     (sys_mem_we),
@@ -521,6 +527,13 @@ module m3_de25_system #(
         .axi_rready     (axi_rready)
     );
 
+    always_ff @(posedge clk) begin
+        activity <= {axi_wvalid && axi_wready, axi_rvalid && axi_rready,
+                    dbg_render_busy, tg_vram_req, fb_scan_req, sys_mem_we,
+                    sys_mem_req, r3d_mem_req, tc_mem_ack, tc_mem_req,
+                    fb_wr_ack, fb_wr_req, fb_rd_ack, fb_rd_req};
+        sampled <= {activity[13:12], dbg_read, activity[11:0], dbg_meter};
+    end
     m3_fvc1_capture u_capture (
         .clk                (clk),
         .rst                (rst || cap_rst),
@@ -579,6 +592,7 @@ module m3_de25_system #(
         .memory_ready      (memory_ready),
         .guest_hold        (guest_hold),
         .axi_fault         (axi_fault),
+        .sampled,
         .axi_idle          (axi_idle),
         .host_address      (host_address),
         .host_byteenable   (host_byteenable),

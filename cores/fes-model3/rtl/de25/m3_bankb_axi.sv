@@ -37,6 +37,7 @@ module m3_bankb_axi (
     input  logic         guest_rst,
     input  logic         memory_ready,
     output logic         axi_fault,
+    output logic [7:0]   dbg_read,
     output logic         axi_idle,
 
     // model3_sys: 64-bit BE system memory
@@ -441,6 +442,7 @@ module m3_bankb_axi (
     rd_state_t  rd_state;
     wr_state_t  wr_state;
     rclient_t   rd_client;
+    always_ff @(posedge clk) dbg_read <= {rd_client, rd_state};
     // All reads use ARID zero. While receiving a graphics burst the
     // address channel can carry one more request. Keep its AR payload
     // stable through backpressure and accept its data only after RLAST.

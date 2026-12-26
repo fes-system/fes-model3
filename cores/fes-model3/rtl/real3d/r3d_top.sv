@@ -92,6 +92,7 @@ module r3d_top
     output logic [31:0]  dbg_nodes_visited,
     output logic [31:0]  dbg_nodes_culled,
     output logic [31:0]  dbg_tris_out,
+    output logic [9:0]  dbg_meter,
     output logic [31:0]  dbg_px_tested,
     output logic [31:0]  dbg_px_passed_z,
     output logic [31:0]  dbg_px_shaded,
@@ -417,6 +418,7 @@ module r3d_top
         .fb_wr_depth      (fb_wr_depth),
         .fb_wr_stencil    (fb_wr_stencil),
         .fb_wr_ack        (fb_wr_ack),
+        .dbg_meter,
         .dbg_px_tested    (dbg_px_tested),
         .dbg_px_passed_z  (dbg_px_passed_z),
         .dbg_px_shaded    (dbg_px_shaded)

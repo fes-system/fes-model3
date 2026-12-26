@@ -111,6 +111,7 @@ module r3d_raster
     input  logic        fb_wr_ack,
 
     // Telemetry
+    output logic [9:0]  dbg_meter,
     output logic [31:0] dbg_px_tested,
     output logic [31:0] dbg_px_passed_z,
     output logic [31:0] dbg_px_shaded
@@ -651,6 +652,7 @@ module r3d_raster
     wire issue = walking && &covered && face_ok &&
                  has_room && (!fb_rd_req || fb_rd_ack);
     wire advance = walking && (issue || !(&covered) || !face_ok);
+    always_ff @(posedge clk) dbg_meter <= {drawing, has_room, advance, issue, walking, state};
 
     // All six lanes now accept consecutive fragments. Coordinates and
     // unscaled attributes have the same fixed delay through the block
