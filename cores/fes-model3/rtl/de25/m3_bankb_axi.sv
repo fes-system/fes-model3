@@ -793,8 +793,8 @@ module m3_bankb_axi (
     // Reserve a B slot for the pair finishing in WR_ISSUE.
     wire write_sent = (aw_done || axi_awready) && (w_done || axi_wready);
     wire wf_issue = wf_q_valid && memory_ready &&
-                    ((wr_state == WR_IDLE && b_cnt < 6'd16) ||
-                     (wr_state == WR_ISSUE && !wr_cur_is_ldr && write_sent && b_cnt < 6'd15));
+                    ((wr_state == WR_IDLE && b_cnt < 6'd32) ||
+                     (wr_state == WR_ISSUE && !wr_cur_is_ldr && write_sent && b_cnt < 6'd31));
     assign wf_re = (!wf_q_valid || wf_issue) && wf_cnt > {4'd0, wf_q_valid};
 
     // A complete depth clear writes each tile once. Track subsequent
@@ -1363,7 +1363,7 @@ module m3_bankb_axi (
                         if (!axi_awvalid && !axi_wvalid) begin
                             if (clr_burst_rem == 12'd0) begin
                                 wr_state <= WR_CLR_WAIT;
-                            end else if (b_cnt < 6'd16) begin
+                            end else if (b_cnt < 6'd32) begin
                                 axi_awaddr    <= {clr_next_beat, 5'b00000};
                                 axi_awlen     <= 8'd15;
                                 axi_awvalid   <= 1'b1;
@@ -1601,7 +1601,8 @@ module m3_bankb_axi (
                             slow_ack <= 1'b1;
                             rd_state <= RD_IDLE;
                         end
-                    end else if (!fb_ds_pend && ds_wr_cnt[rd_ds_addr_r[7:6]] == 6'd0) begin
+                    end else if (!fb_ds_pend && ds_wr_cnt[rd_ds_addr_r[7:6]] == 6'd0 &&
+                                 (!ds_map_valid || (!ds_map_collision && ds_written_q))) begin
                         // One 512-byte depth/stencil tile, aligned like a texture tile
                         rd_fill_cnt <= 4'd0;
                         axi_araddr  <= {7'b0001_100, rd_ds_addr_r[17:6], 9'd0};

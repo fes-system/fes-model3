@@ -621,7 +621,7 @@ int main(int argc, char** argv) {
     unsigned queued = 0, aw = 0, w = 0, consecutive = 0;
     bool held_aw = false, held_w = false;
     b_fast = false;
-    b_delay = 35;  // exhaust the 16 outstanding-response slots
+    b_delay = 70;  // exhaust the 32 outstanding-response slots
     top->sys_mem_region = 0;
     top->sys_mem_be = 0xff;
     top->sys_mem_we = top->sys_mem_req = 1;

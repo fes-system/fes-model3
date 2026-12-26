@@ -160,7 +160,7 @@ module r3d_top
         end
     end
 
-    r3d_fp32 u_fpu (
+    r3d_fp32 #(.WITH_LOG2(1'b0)) u_fpu (
         .clk       (clk),
         .rst       (rst),
         .start     (fpu_start),
@@ -467,10 +467,21 @@ module r3d_top
     logic vp_pending;
     wire tri_empty = tri_wr == tri_rd;
     wire tri_full = (tri_wr[9] != tri_rd[9]) && (tri_wr[8:0] == tri_rd[8:0]);
-    wire tri_drained = tri_empty && !r_tri_valid && !r_busy;
-    assign g_tri_ready = state == ST_RUN_GEOM && !tri_full && (!vp_pending || tri_drained);
+    // During a depth clear only the write channel is active. Geometry
+    // can queue the next viewport, but rasterization must wait for the
+    // final write response, even if the whole list fits in the FIFO.
+    logic clearing;
+    always_ff @(posedge clk) begin
+        if (rst) clearing <= 1'b0;
+        else if (r_clear_ds) clearing <= 1'b1;
+        else if (r_done) clearing <= 1'b0;
+    end
+    wire no_triangles = tri_empty && !r_tri_valid;
+    wire tri_drained = no_triangles && !r_busy && !clearing;
+    wire vp_ready = no_triangles && (!r_busy || clearing);
+    assign g_tri_ready = state == ST_RUN_GEOM && !tri_full && (!vp_pending || vp_ready);
     wire tri_push = g_tri_valid && g_tri_ready;
-    wire tri_fetch = !tri_empty && (!r_tri_valid || r_tri_ready);
+    wire tri_fetch = !clearing && !tri_empty && (!r_tri_valid || r_tri_ready);
 
     r3d_sdpram #(.WIDTH($bits(r3d_tri_t)), .DEPTH(512), .RAM_STYLE("M20K, no_rw_check"))
     tri_fifo (
@@ -788,13 +799,11 @@ module r3d_top
                 end
 
                 ST_CLR_DS: begin
-                    if (r_done) begin
-                        g_pri   <= seq_pri;
-                        g_ov    <= seq_ov;
-                        g_lay   <= seq_lay;
-                        g_start <= 1'b1;
-                        state   <= ST_RUN_GEOM;
-                    end
+                    g_pri   <= seq_pri;
+                    g_ov    <= seq_ov;
+                    g_lay   <= seq_lay;
+                    g_start <= 1'b1;
+                    state   <= ST_RUN_GEOM;
                 end
 
                 ST_RUN_GEOM: begin

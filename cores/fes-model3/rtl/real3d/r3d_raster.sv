@@ -279,7 +279,6 @@ module r3d_raster
         ST_PX_COMB1   = 5'd12,
         ST_PX_COMB2   = 5'd13,
         ST_PX_COMB3   = 5'd14,
-        ST_PX_OUT     = 5'd15,
         ST_CLEAR_LOOP = 5'd17,
         ST_CLEAR_BULK = 5'd18,
         ST_FOG_CALC   = 5'd19,
@@ -744,11 +743,18 @@ module r3d_raster
     logic sample_pending, discard;
     logic [31:0] colour;
     wire translucent = !col_a_q[19] && col_a_q < 20'sd4092;
-    wire skip_pixel = translucent && (px_x[0] ^ px_y[0]) != tri_r.trans_layer;
-    // The previous pixel retires on this edge. Consume the next result
-    // concurrently, preserving the old address, colour and depth until ack.
-    wire write_slot = state == ST_PX_OUT && (skip_pixel || !fb_wr_req || fb_wr_ack);
-    wire take_sample = (state == ST_TRI_PX || write_slot) && sample_pending;
+    // Keep the combiner output until the write port is free. The next
+    // pixel may already be shading. Only its first colour operation
+    // needs to wait before overwriting col_*_q.
+    logic output_valid, output_parity;
+    logic [17:0] output_addr;
+    logic [31:0] output_depth;
+    wire skip_pixel = translucent && output_parity != tri_r.trans_layer;
+    wire write_slot = !fb_wr_req || fb_wr_ack;
+    wire output_ready = !output_valid || skip_pixel || write_slot;
+    wire finish_colour = state == ST_PX_COMB3 ||
+                         (state == ST_PX_COMB2 && (!tri_fog_en || col_a_q < 20'sd128));
+    wire take_sample = (state == ST_TRI_PX || finish_colour) && sample_pending;
     wire next_sample = (!sample_pending || take_sample) && shaded != received;
     wire enqueue = head_valid && pass_z && (sent + 4'd1) != shaded;
     wire dispatch = enqueue && (!tri_r.textured || !ts_busy);
@@ -870,6 +876,7 @@ module r3d_raster
             rd_ret          <= ST_IDLE;
             wr_ret          <= ST_IDLE;
             drawing <= 1'b0;
+            output_valid <= 1'b0;
             walking <= 1'b0;
             cmd_done        <= 1'b0;
             fb_rd_req       <= 1'b0;
@@ -931,6 +938,27 @@ module r3d_raster
                     fb_wr_req <= 1'b0;
                     fb_wr_rgba_we <= 1'b0;
                     fb_wr_ds_we <= 1'b0;
+                end
+                if (output_valid && output_ready) begin
+                    output_valid <= 1'b0;
+                    if (!skip_pixel) begin
+                        dbg_px_shaded <= dbg_px_shaded + 32'd1;
+                        fb_wr_req     <= 1'b1;
+                        fb_wr_addr    <= output_addr;
+                        fb_wr_rgba_we <= 1'b1;
+                        fb_wr_rgba    <= {q12_to_u8(col_r_q), q12_to_u8(col_g_q),
+                                          q12_to_u8(col_b_q), translucent ? q12_to_u8(col_a_q) : 8'd255};
+                        fb_wr_mark    <= translucent;
+                        fb_wr_ds_we   <= 1'b1;
+                        fb_wr_depth   <= output_depth;
+                        fb_wr_stencil <= tri_r.no_los_return ? 8'd0 : 8'h80;
+                    end
+                end
+                if (finish_colour) begin
+                    output_valid  <= state == ST_PX_COMB3 || col_a_q >= 20'sd128;
+                    output_addr   <= fb_idx(px_x, px_y);
+                    output_parity <= px_x[0] ^ px_y[0];
+                    output_depth  <= px_depth;
                 end
             end
             if (!EXT_FPU || state != ST_FPU_WAIT || fpu_gnt) fpu_start <= 1'b0;
@@ -1298,7 +1326,7 @@ module r3d_raster
                 // =============================================================
                 ST_TRI_PX: begin
                     if (!walking && consumed == reserved && !head_valid &&
-                                 !sample_pending && sent == shaded && !fb_wr_req) begin
+                                 !sample_pending && sent == shaded && !output_valid && !fb_wr_req) begin
                         drawing <= 1'b0;
                         state <= ST_IDLE;
                     end
@@ -1389,9 +1417,9 @@ module r3d_raster
                 end
 
                 // =============================================================
-                // 4-cycle fixed-point Q7.12 combiner + lighting + fog + write
+                // Q7.12 combiner, lighting and optional fog
                 // =============================================================
-                ST_PX_COMB1: begin
+                ST_PX_COMB1: if (output_ready) begin
                     logic signed [19:0] cr, cg, cb, ca, base_l;
                     if (tri_r.textured) begin
                         cr = mq0_res;
@@ -1431,7 +1459,7 @@ module r3d_raster
                             col_g_q <= clamp01_q12(col_g_q);
                             col_b_q <= clamp01_q12(col_b_q);
                         end
-                        state <= tri_fog_en ? ST_PX_COMB3 : ST_PX_OUT;
+                        state <= tri_fog_en ? ST_PX_COMB3 : ST_TRI_PX;
                     end
                 end
 
@@ -1439,29 +1467,7 @@ module r3d_raster
                     col_r_q <= col_r_q + mq0_res;
                     col_g_q <= col_g_q + mq1_res;
                     col_b_q <= col_b_q + mq2_res;
-                    state   <= ST_PX_OUT;
-                end
-
-                ST_PX_OUT: begin
-                    if (skip_pixel) begin
-                        state <= ST_TRI_PX;
-                    end else if (!fb_wr_req || fb_wr_ack) begin
-                        logic [7:0] ur, ug, ub, ua;
-                        ur = q12_to_u8(col_r_q);
-                        ug = q12_to_u8(col_g_q);
-                        ub = q12_to_u8(col_b_q);
-                        ua = translucent ? q12_to_u8(col_a_q) : 8'd255;
-                        dbg_px_shaded <= dbg_px_shaded + 32'd1;
-                        fb_wr_req     <= 1'b1;
-                        fb_wr_addr    <= fb_idx(px_x, px_y);
-                        fb_wr_rgba_we <= 1'b1;
-                        fb_wr_rgba    <= {ur, ug, ub, ua};
-                        fb_wr_mark    <= translucent;
-                        fb_wr_ds_we   <= 1'b1;
-                        fb_wr_depth   <= px_depth;
-                        fb_wr_stencil <= tri_r.no_los_return ? 8'd0 : 8'h80;
-                        state <= ST_TRI_PX;
-                    end
+                    state   <= ST_TRI_PX;
                 end
 
                 // =============================================================
