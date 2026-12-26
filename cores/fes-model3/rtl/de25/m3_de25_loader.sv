@@ -42,6 +42,8 @@
 //     0x7C (R)  : {Tilegen draw requests, VBlank entries}, modulo 65536
 //     0x80..8C  : PPC instruction hits/misses, data hits/misses
 //     0x90..98  : I/D bus request clocks, Real3D frame-busy clocks
+//     0x9C (RW) : INPUT_ADC_LO = in_adc[31:0]  (ch3..ch0, reset 0x8080_8080)
+//     0xA0 (RW) : INPUT_ADC_HI = in_adc[63:32] (ch7..ch4, reset 0x8080_8080)
 
 module m3_de25_loader #(
     parameter int CLEAR_MAIN_BEATS = 262144,  // 8 MiB @ 32 B/beat (0x0000_0000..0x007F_FFFF)
@@ -73,6 +75,7 @@ module m3_de25_loader #(
     output logic [7:0]  in_p1,
     output logic [7:0]  in_p2,
     output logic [7:0]  in_dsw,
+    output logic [63:0] in_adc,
     input  logic [7:0]  out_port_e,
     input  logic [7:0]  out_port_f,
 
@@ -353,6 +356,7 @@ module m3_de25_loader #(
             in_p1              <= 8'hFF;
             in_p2              <= 8'hFF;
             in_dsw             <= 8'hFF;
+            in_adc             <= 64'h8080_8080_8080_8080;
             eep_ctrl_reg       <= 32'd0;
             eep_wdata_reg      <= 16'd0;
             eep_rdata_reg      <= 16'd0;
@@ -391,6 +395,18 @@ module m3_de25_loader #(
                     8'h44: begin
                         if (host_byteenable[0]) eep_wdata_reg[7:0]  <= host_writedata[7:0];
                         if (host_byteenable[1]) eep_wdata_reg[15:8] <= host_writedata[15:8];
+                    end
+                    8'h9C: begin
+                        if (host_byteenable[0]) in_adc[7:0]   <= host_writedata[7:0];
+                        if (host_byteenable[1]) in_adc[15:8]  <= host_writedata[15:8];
+                        if (host_byteenable[2]) in_adc[23:16] <= host_writedata[23:16];
+                        if (host_byteenable[3]) in_adc[31:24] <= host_writedata[31:24];
+                    end
+                    8'hA0: begin
+                        if (host_byteenable[0]) in_adc[39:32] <= host_writedata[7:0];
+                        if (host_byteenable[1]) in_adc[47:40] <= host_writedata[15:8];
+                        if (host_byteenable[2]) in_adc[55:48] <= host_writedata[23:16];
+                        if (host_byteenable[3]) in_adc[63:56] <= host_writedata[31:24];
                     end
                     default: ;
                 endcase
@@ -442,6 +458,8 @@ module m3_de25_loader #(
                         8'h90: host_readdata <= ibus_count;
                         8'h94: host_readdata <= dbus_count;
                         8'h98: host_readdata <= render_busy_count;
+                        8'h9C: host_readdata <= in_adc[31:0];
+                        8'hA0: host_readdata <= in_adc[63:32];
                         default: host_readdata <= 32'h0000_0000;
                     endcase
                 end else if (mem_blocked_wr) begin

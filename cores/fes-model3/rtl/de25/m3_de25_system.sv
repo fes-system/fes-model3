@@ -107,6 +107,7 @@ module m3_de25_system #(
 
     // Board I/O & EEPROM wires
     wire [7:0]  in_sys_b0, in_sys_b1, in_p1, in_p2, in_dsw;
+    wire [63:0] in_adc;
     wire [7:0]  out_port_e, out_port_f;
     wire        eep_host_en, eep_host_we;
     wire [5:0]  eep_host_addr;
@@ -232,6 +233,7 @@ module m3_de25_system #(
         .in_p1             (in_p1 & ext_p1),
         .in_p2             (in_p2 & ext_p2),
         .in_dsw            (in_dsw),
+        .in_adc            (in_adc),
         .out_port_e        (out_port_e),
         .out_port_f        (out_port_f),
         .eep_host_en       (eep_host_en),
@@ -581,6 +583,7 @@ module m3_de25_system #(
         .in_p1             (in_p1),
         .in_p2             (in_p2),
         .in_dsw            (in_dsw),
+        .in_adc            (in_adc),
         .out_port_e        (out_port_e),
         .out_port_f        (out_port_f),
         .eep_host_en       (eep_host_en),

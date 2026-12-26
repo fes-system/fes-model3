@@ -22,6 +22,7 @@ module m3_io_5649 (
     input  logic [7:0]  in_p1,     // b0=P, b1=K, b2=G, b3=E, b4=D, b5=U, b6=R, b7=L
     input  logic [7:0]  in_p2,
     input  logic [7:0]  in_dsw,
+    input  logic [63:0] in_adc, // 8 x 8-bit ADC channels (ch0=[7:0]..ch7=[63:56])
 
     // Output latches
     output logic [7:0]  out_port_e, // billboard / drive board
@@ -97,7 +98,7 @@ module m3_io_5649 (
             4'h8:    reg_rdata = dir_reg;
             4'hD:    reg_rdata = 8'h0C; // RS-422 stub ready
             4'hE:    reg_rdata = mode_reg;
-            4'hF:    reg_rdata = 8'h00; // ADC stub
+            4'hF:    reg_rdata = in_adc[{adc_ch, 3'b000} +: 8];
             default: reg_rdata = 8'hFF;
         endcase
     end
