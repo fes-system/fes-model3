@@ -669,39 +669,54 @@ module m3_bankb_axi (
         end
     end
 
-    // 16 KiB direct-mapped M20K Sound Cache (512 x 32 B) shared across SCSP
-    // RAM and ROM. Hits bypass AXI AR completely so 64 voices and 2 DSPs never
-    // stall behind Real3D bursts. CLS_SND writes invalidate only the target
-    // line and fence only their 2-bit write group.
-    (* ramstyle = "M20K, no_rw_check" *) logic [255:0] snd_data [0:511];
-    (* ramstyle = "M20K, no_rw_check" *) logic [13:0]  snd_tag  [0:511];
-    logic [511:0] snd_valid;
-    logic [255:0] snd_q;
-    logic [13:0]  snd_tag_q;
-    logic [3:0]   snd_lane;
+    // 4 KiB direct-mapped M20K Sound Cache (128 x 32 B lines stored as
+    // 1024 x 32 b = 2 M20Ks) with MLAB tags (0 M20Ks) and an 8-cycle
+    // background fill buffer with direct forwarding. Hits bypass AXI AR
+    // completely so 64 voices and 2 DSPs never stall behind Real3D bursts.
+    // CLS_SND writes invalidate only the target line (and abort a matching
+    // background fill) and fence only their 2-bit write group.
+    (* ramstyle = "M20K, no_rw_check" *) logic [31:0] snd_data [0:1023];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] snd_tag  [0:127];
+    logic [127:0] snd_valid;
+    logic [31:0]  snd_q;
+    logic [15:0]  snd_tag_q;
+    logic         snd_half_q;
     logic         snd_checked, snd_valid_q;
-    wire [8:0]    snd_set    = snd_byte_addr[13:5];
-    wire [13:0]   snd_tag_in = snd_byte_addr[27:14];
-    wire          snd_fill   = (rd_state == RD_R) && (rd_client == RCL_SND) &&
-                               axi_rready && axi_rvalid && !guest_rst && memory_ready;
+    logic [255:0] snd_fill_buf;
+    logic [6:0]   snd_fill_set;
+    logic [15:0]  snd_fill_tag;
+    logic [2:0]   snd_fill_cnt;
+    logic         snd_fill_busy;
+    wire [6:0]    snd_set     = snd_byte_addr[11:5];
+    wire [15:0]   snd_tag_in  = snd_byte_addr[27:12];
+    wire [2:0]    snd_word_in = snd_byte_addr[4:2];
+    wire          snd_half_in = snd_byte_addr[1];
+    wire          snd_fill    = (rd_state == RD_R) && (rd_client == RCL_SND) &&
+                                axi_rready && axi_rvalid && !guest_rst && memory_ready;
     wire          snd_wr_hit_push = wf_push_c && (wf_push_cls_c == CLS_SND);
-    wire          snd_lookup = req_snd_rd && !snd_checked && !snd_fill && !snd_wr_hit_push &&
-                               memory_ready && !guest_rst && !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
-    wire          snd_rd_hit = snd_checked && snd_valid_q && (snd_tag_q == snd_tag_in) &&
-                               memory_ready && !guest_rst && !req_ldr && !ldr_wr_inflight &&
-                               !ldr_rd_inflight && !snd_wr_hit_push;
+    wire          snd_buf_hit = req_snd_rd && snd_fill_busy && !snd_wr_hit_push &&
+                                memory_ready && !guest_rst && !req_ldr && !ldr_wr_inflight &&
+                                !ldr_rd_inflight && (snd_byte_addr[27:5] == {snd_fill_tag, snd_fill_set});
+    wire          snd_fill_set_conflict = snd_fill_busy && (snd_set == snd_fill_set);
+    wire          snd_lookup  = req_snd_rd && !snd_checked && !snd_buf_hit && !snd_fill &&
+                                !snd_fill_set_conflict && !snd_wr_hit_push &&
+                                memory_ready && !guest_rst && !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
+    wire          snd_rd_hit  = snd_checked && snd_valid_q && (snd_tag_q == snd_tag_in) &&
+                                memory_ready && !guest_rst && !req_ldr && !ldr_wr_inflight &&
+                                !ldr_rd_inflight && !snd_wr_hit_push;
     always_ff @(posedge clk) begin
-        if (snd_fill && axi_rresp == 2'b00 && axi_rlast) begin
-            snd_data[rd_beat[13:5]] <= axi_rdata;
-            snd_tag[rd_beat[13:5]]  <= rd_beat[27:14];
+        if (snd_fill_busy) begin
+            snd_data[{snd_fill_set, snd_fill_cnt}] <= ext_w32(snd_fill_buf, snd_fill_cnt);
+            if (snd_fill_cnt == 3'd7)
+                snd_tag[snd_fill_set] <= snd_fill_tag;
         end
         if (snd_lookup) begin
-            snd_q       <= snd_data[snd_set];
+            snd_q       <= snd_data[{snd_set, snd_word_in}];
             snd_tag_q   <= snd_tag[snd_set];
             snd_valid_q <= snd_valid[snd_set];
-            snd_lane    <= snd_byte_addr[4:1];
+            snd_half_q  <= snd_half_in;
         end
-        if (rst || guest_rst || !memory_ready || !req_snd_rd || snd_rd_hit || snd_wr_hit_push ||
+        if (rst || guest_rst || !memory_ready || !req_snd_rd || snd_buf_hit || snd_rd_hit || snd_wr_hit_push ||
             req_ldr || ldr_wr_inflight || ldr_rd_inflight) begin
             snd_checked <= 1'b0;
         end else if (snd_lookup) begin
@@ -826,7 +841,8 @@ module m3_bankb_axi (
     wire tgv_rd_elig  = req_tgv_rd && tgv_checked && !tgv_rd_hit && (wr_cls_cnt[CLS_TGV] == 6'd0);
     wire tgp_rd_elig  = req_tgp_rd && (wr_cls_cnt[CLS_TGP] == 6'd0);
     wire snd_outstanding = (rd_state != RD_IDLE) && (rd_client == RCL_SND);
-    wire snd_rd_elig     = req_snd_rd && snd_checked && !snd_rd_hit && !snd_outstanding &&
+    wire snd_rd_elig     = req_snd_rd && snd_checked && !snd_rd_hit && !snd_buf_hit &&
+                           !snd_outstanding && !snd_fill_busy &&
                            (snd_ro || (snd_wr_cnt[snd_group] == 6'd0));
 
     // snd_rd_elig gets strict read priority in RD_IDLE ahead of rd_pick.
@@ -1300,6 +1316,11 @@ module m3_bankb_axi (
             geo_valid         <= 32'd0;
             fbc_buf_v         <= 1'b0;
             snd_valid         <= '0;
+            snd_fill_buf      <= 256'd0;
+            snd_fill_set      <= 7'd0;
+            snd_fill_tag      <= 16'd0;
+            snd_fill_cnt      <= 3'd0;
+            snd_fill_busy     <= 1'b0;
             sys_buf_tag       <= 23'd0;
             fbc_buf_tag       <= 23'd0;
             sys_buf_data      <= 256'd0;
@@ -1371,8 +1392,19 @@ module m3_bankb_axi (
                 sys_mem_ack   <= 1'b1;
             end
             if (geo_re) geo_ack_q <= 1'b1;
-            if (req_snd_rd && snd_rd_hit) begin
-                snd_mem_rdata <= ext_w16(snd_q, snd_lane);
+            if (snd_fill_busy) begin
+                if (snd_fill_cnt == 3'd7) begin
+                    snd_valid[snd_fill_set] <= 1'b1;
+                    snd_fill_busy           <= 1'b0;
+                end else begin
+                    snd_fill_cnt <= snd_fill_cnt + 3'd1;
+                end
+            end
+            if (snd_buf_hit) begin
+                snd_mem_rdata <= ext_w16(snd_fill_buf, snd_byte_addr[4:1]);
+                snd_mem_ack   <= 1'b1;
+            end else if (req_snd_rd && snd_rd_hit) begin
+                snd_mem_rdata <= snd_half_q ? snd_q[31:16] : snd_q[15:0];
                 snd_mem_ack   <= 1'b1;
             end
             fbs_hit_pending <= fbs_re;
@@ -1460,6 +1492,7 @@ module m3_bankb_axi (
                     geo_valid     <= 32'd0;
                     fbc_buf_v     <= 1'b0;
                     snd_valid     <= '0;
+                    snd_fill_busy <= 1'b0;
                     fbds_valid  <= 64'd0;
                     fbs_valid   <= 1'b0;
                     scan_slot   <= 2'd0;
@@ -1551,6 +1584,8 @@ module m3_bankb_axi (
                             end
                             3'd6: begin
                                 snd_valid[snd_set] <= 1'b0;
+                                if (snd_fill_busy && (snd_fill_set == snd_set))
+                                    snd_fill_busy <= 1'b0;
                                 snd_mem_ack        <= 1'b1;
                             end
                             default: ;
@@ -1597,6 +1632,7 @@ module m3_bankb_axi (
                                 geo_valid       <= 32'd0;
                                 fbc_buf_v       <= 1'b0;
                                 snd_valid       <= '0;
+                                snd_fill_busy   <= 1'b0;
                                 fbds_valid      <= 64'd0;
                                 fbs_valid       <= 1'b0;
                                 wr_cur_is_ldr   <= 1'b1;
@@ -2041,8 +2077,14 @@ module m3_bankb_axi (
                                 tg_pal_ack   <= 1'b1;
                             end
                             RCL_SND: if (!guest_rst && memory_ready) begin
-                                if (axi_rresp == 2'b00 && axi_rlast)
-                                    snd_valid[rd_beat[13:5]] <= 1'b1;
+                                if (axi_rresp == 2'b00 && axi_rlast) begin
+                                    snd_valid[rd_beat[11:5]] <= 1'b0;
+                                    snd_fill_buf             <= axi_rdata;
+                                    snd_fill_set             <= rd_beat[11:5];
+                                    snd_fill_tag             <= rd_beat[27:12];
+                                    snd_fill_cnt             <= 3'd0;
+                                    snd_fill_busy            <= 1'b1;
+                                end
                                 snd_mem_rdata <= ext_w16(axi_rdata, rd_sub);
                                 snd_mem_ack   <= 1'b1;
                             end

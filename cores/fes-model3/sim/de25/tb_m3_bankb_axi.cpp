@@ -1407,13 +1407,33 @@ int main(int argc, char** argv) {
             return ar_seen;
         };
 
-        // 1. Fill two different sound cache lines (RAM reg 0 & ROM reg 3), then hit both with 0 AXI ARs
+        // 1. Fill RAM reg 0, immediately hit via fill-buffer forwarding (snd_buf_hit, 0 ARs),
+        //    wait >8 cycles for background M20K drain, fill ROM reg 3 (wait drain), then verify
+        //    M20K hits on both RAM & ROM with 0 AXI ARs.
         int ar1 = snd_rd_miss(0, 0x0010, 0xAAAA1111u, 0x1111u);
+        int ar_fwd = snd_rd_miss(0, 0x0010, 0xDEAD0000u, 0x1111u, true);
+        for (int i = 0; i < 12; ++i) tick();
         int ar2 = snd_rd_miss(3, 0x0110, 0xBBBB2222u, 0x2222u);
+        for (int i = 0; i < 12; ++i) tick();
         int ar3 = snd_rd_miss(0, 0x0010, 0xDEAD0000u, 0x1111u, true);
         int ar4 = snd_rd_miss(3, 0x0110, 0xDEAD0000u, 0x2222u, true);
-        chk("snd_cache_ram_rom_hit", sc_ok && ar1 == 1 && ar2 == 1 && ar3 == 0 && ar4 == 0,
+        chk("snd_cache_ram_rom_hit", sc_ok && ar1 == 1 && ar_fwd == 0 && ar2 == 1 && ar3 == 0 && ar4 == 0,
             (ar1 << 12) | (ar2 << 8) | (ar3 << 4) | ar4);
+
+        // 1b. CLS_SND write during active background fill aborts fill & invalidates line
+        int ar_mid = snd_rd_miss(0, 0x0030, 0xEEEE6666u, 0x6666u);
+        top->snd_mem_req = 1; top->snd_mem_we = 1;
+        top->snd_mem_region = 0; top->snd_mem_addr = 0x0030;
+        top->snd_mem_be = 3; top->snd_mem_wdata = 0x7777u;
+        bool mid_wr_ok = false;
+        for (int i = 0; i < 16 && !top->snd_mem_ack; ++i) tick();
+        mid_wr_ok = (top->snd_mem_ack != 0);
+        top->snd_mem_req = 0; top->snd_mem_we = 0;
+        for (int i = 0; i < 16; ++i) tick();
+        int ar_mid_re = snd_rd_miss(0, 0x0030, 0xFFFF7777u, 0x7777u);
+        for (int i = 0; i < 12; ++i) tick();
+        chk("snd_cache_abort_fill_on_write", mid_wr_ok && ar_mid == 1 && ar_mid_re == 1,
+            (ar_mid << 4) | ar_mid_re);
 
         // 2. Write to RAM group 0 (0x0000..0x001F), hold B response -> invalidates line 0,
         //    blocks read to same group 0 while allowing hit/miss to group 1 (0x0020)!
@@ -1449,6 +1469,7 @@ int main(int argc, char** argv) {
         top->axi_bvalid = 1; top->axi_bresp = 0; tick(); top->axi_bvalid = 0; tick();
         // Re-reading 0x0010 MUST miss cache (invalidated by CLS_SND write)
         int ar_inv = snd_rd_miss(0, 0x0010, 0xDDDD55AAu, 0x55AAu);
+        for (int i = 0; i < 12; ++i) tick();
         chk("snd_cache_inv_and_group_fence", grp_ok && ar_inv == 1, ar_inv);
 
         // 3. Strict snd_rd_elig priority over sys_rd when both become eligible in RD_IDLE
