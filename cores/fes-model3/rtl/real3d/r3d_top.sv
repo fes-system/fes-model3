@@ -160,7 +160,7 @@ module r3d_top
         end
     end
 
-    r3d_fp32 u_fpu (
+    r3d_fp32 #(.WITH_LOG2(1'b0)) u_fpu (
         .clk       (clk),
         .rst       (rst),
         .start     (fpu_start),
@@ -245,7 +245,7 @@ module r3d_top
     logic        tc_req_valid, tc_req_page, tc_resp_valid, tc_busy;
     logic [10:0] tc_req_x;
     logic [9:0]  tc_req_y;
-    logic [15:0] tc_resp_texel, tc_resp_texel1;
+    logic [15:0] tc_resp_texel, tc_resp_texel1, tc_resp_texel2, tc_resp_texel3;
 
     logic        ts_req_valid, ts_busy, ts_resp_valid;
     logic        ts_tex_page, ts_alpha_test, ts_trans_edge, ts_texture_alpha;
@@ -270,6 +270,8 @@ module r3d_top
         .resp_valid (tc_resp_valid),
         .resp_texel (tc_resp_texel),
         .resp_texel1(tc_resp_texel1),
+        .resp_texel2(tc_resp_texel2),
+        .resp_texel3(tc_resp_texel3),
         .busy       (tc_busy),
         .mem_req    (tc_mem_req),
         .mem_addr   (tc_mem_addr),
@@ -312,6 +314,8 @@ module r3d_top
         .tc_resp_valid (tc_resp_valid),
         .tc_resp_texel (tc_resp_texel),
         .tc_resp_texel1(tc_resp_texel1),
+        .tc_resp_texel2(tc_resp_texel2),
+        .tc_resp_texel3(tc_resp_texel3),
         .resp_valid    (ts_resp_valid),
         .out_r         (ts_out_r),
         .out_g         (ts_out_g),
@@ -463,10 +467,21 @@ module r3d_top
     logic vp_pending;
     wire tri_empty = tri_wr == tri_rd;
     wire tri_full = (tri_wr[9] != tri_rd[9]) && (tri_wr[8:0] == tri_rd[8:0]);
-    wire tri_drained = tri_empty && !r_tri_valid && !r_busy;
-    assign g_tri_ready = state == ST_RUN_GEOM && !tri_full && (!vp_pending || tri_drained);
+    // During a depth clear only the write channel is active. Geometry
+    // can queue the next viewport, but rasterization must wait for the
+    // final write response, even if the whole list fits in the FIFO.
+    logic clearing;
+    always_ff @(posedge clk) begin
+        if (rst) clearing <= 1'b0;
+        else if (r_clear_ds) clearing <= 1'b1;
+        else if (r_done) clearing <= 1'b0;
+    end
+    wire no_triangles = tri_empty && !r_tri_valid;
+    wire tri_drained = no_triangles && !r_busy && !clearing;
+    wire vp_ready = no_triangles && (!r_busy || clearing);
+    assign g_tri_ready = state == ST_RUN_GEOM && !tri_full && (!vp_pending || vp_ready);
     wire tri_push = g_tri_valid && g_tri_ready;
-    wire tri_fetch = !tri_empty && (!r_tri_valid || r_tri_ready);
+    wire tri_fetch = !clearing && !tri_empty && (!r_tri_valid || r_tri_ready);
 
     r3d_sdpram #(.WIDTH($bits(r3d_tri_t)), .DEPTH(512), .RAM_STYLE("M20K, no_rw_check"))
     tri_fifo (
@@ -784,13 +799,11 @@ module r3d_top
                 end
 
                 ST_CLR_DS: begin
-                    if (r_done) begin
-                        g_pri   <= seq_pri;
-                        g_ov    <= seq_ov;
-                        g_lay   <= seq_lay;
-                        g_start <= 1'b1;
-                        state   <= ST_RUN_GEOM;
-                    end
+                    g_pri   <= seq_pri;
+                    g_ov    <= seq_ov;
+                    g_lay   <= seq_lay;
+                    g_start <= 1'b1;
+                    state   <= ST_RUN_GEOM;
                 end
 
                 ST_RUN_GEOM: begin

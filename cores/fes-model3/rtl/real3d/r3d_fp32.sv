@@ -329,7 +329,12 @@ endmodule
 module r3d_fp32
     import r3d_pkg::*;
     import r3d_float::*;
-(
+#(
+    // The texture sampler computes its own LOD. Geometry and raster
+    // commands never issue scalar LOG2, so omit the interpolation LUTs
+    // and fixed-point converter from their shared unit.
+    parameter bit WITH_LOG2 = 1'b1
+) (
     input  logic         clk,
     input  logic         rst,
     input  logic         start,
@@ -605,7 +610,13 @@ module r3d_fp32
                                 end
                             end
 
-                            FP32_LOG2: begin
+                            FP32_LOG2: if (!WITH_LOG2) begin
+                                res <= 32'h7FC0_0000;
+                                done <= 1'b1;
+`ifndef SYNTHESIS
+                                $fatal(1, "Scalar LOG2 disabled on this pipeline");
+`endif
+                            end else begin
                                 logic [31:0] xa;
                                 xa = fp32_ftz(a);
                                 if (fp32_is_nan(xa) || (xa[31] && !fp32_is_zero(xa))) begin

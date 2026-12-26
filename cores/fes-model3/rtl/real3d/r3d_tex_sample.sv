@@ -45,6 +45,8 @@ module r3d_tex_sample (
     input  logic        tc_resp_valid,
     input  logic [15:0] tc_resp_texel,
     input  logic [15:0] tc_resp_texel1,
+    input  logic [15:0] tc_resp_texel2,
+    input  logic [15:0] tc_resp_texel3,
 
     // Sample output
     output logic        resp_valid,
@@ -192,9 +194,8 @@ module r3d_tex_sample (
         diff = $signed({2'b00, b}) - $signed({2'b00, a});
         prod = diff * $signed({1'b0, t}) + 20'sd128;
         res  = $signed({12'd0, a}) + (prod >>> 8);
-        if (res < 20'sd0)        lerp8 = 8'd0;
-        else if (res > 20'sd255) lerp8 = 8'd255;
-        else                     lerp8 = res[7:0];
+        // A convex combination of two bytes stays in the byte range.
+        lerp8 = res[7:0];
     endfunction
 
     function automatic logic [31:0] lerp_rgba(input logic [31:0] c0, input logic [31:0] c1, input logic [8:0] t);
@@ -220,11 +221,7 @@ module r3d_tex_sample (
         logic signed [27:0] tc_s;
         logic signed [11:0] fl;
         logic [10:0] sz_mask;
-        logic signed [11:0] sz_m1;
-        logic signed [11:0] c0, c1;
-
         sz_mask = (11'd1 << log_sz) - 11'd1;
-        sz_m1   = {1'b0, sz_mask};
 
         if (wmode == 2'd2) begin
             // Mirror: odd integer flips frac
@@ -247,11 +244,10 @@ module r3d_tex_sample (
             i0 = fl[10:0] & sz_mask;
             i1 = (fl[10:0] + 11'd1) & sz_mask;
         end else begin
-            // Clamp to [0, size-1]
-            c0 = (fl < 12'sd0) ? 12'sd0 : ((fl > sz_m1) ? sz_m1 : fl);
-            c1 = ((fl + 12'sd1) < 12'sd0) ? 12'sd0 : (((fl + 12'sd1) > sz_m1) ? sz_m1 : (fl + 12'sd1));
-            i0 = c0[10:0];
-            i1 = c1[10:0];
+            // The wrapped coordinate is in [0,1]. After the half
+            // texel offset, floor is in [-1, size-1].
+            i0 = fl[11] ? 11'd0 : fl[10:0];
+            i1 = fl[10:0] == sz_mask ? sz_mask : fl[10:0] + 11'd1;
         end
     endtask
 
@@ -281,24 +277,22 @@ module r3d_tex_sample (
 
     // One bilinear group per level. The second group is either the
     // adjacent mip level or the detail texture, never both.
-    typedef enum logic [1:0] {ST_IDLE, ST_SETUP, ST_SETUP_V} state_t;
-    state_t state;
-    logic pass, do_second, second_is_micro;
+    logic setup_valid, pass, second_is_micro;
     logic [3:0] i_level;
-    logic [8:0] blend_t, fx;
+    logic [8:0] blend_t, fx, fy;
     logic [10:0] lx, i0, i1;
-    logic [9:0] ly;
+    logic [9:0] ly, j0, j1;
     logic page;
 
-    // Single shared calc_tex_loc across all 3 ST_SETUP branches and U/V axes (was 6x)
+    // Calculate U and V in parallel, once per level.
     logic [3:0]         st_num_lvls, st_min_dim_log, st_lvl_i, st_lvl2;
     logic signed [15:0] st_max_lod_q8, st_f_lvl;
     logic [8:0]         st_frac_l;
-    logic [1:0]         loc_wu, loc_wv, loc_w;
-    logic [3:0]         loc_lu, loc_lv, loc_l;
-    logic signed [31:0] loc_qu, loc_qv, loc_q;
-    logic [10:0]        loc_o0, loc_o1;
-    logic [8:0]         loc_f;
+    logic [1:0]         loc_wu, loc_wv;
+    logic [3:0]         loc_lu, loc_lv;
+    logic signed [31:0] loc_qu, loc_qv;
+    logic [10:0]        loc_o0, loc_o1, loc_p0, loc_p1;
+    logic [8:0]         loc_f, loc_g;
     logic [10:0]        st_cur_lx;
     logic [9:0]         st_cur_ly;
     logic               st_cur_page;
@@ -356,10 +350,8 @@ module r3d_tex_sample (
             st_cur_ly   = {1'b0, cfg.mid[2], cfg.mid[0], 7'd0};
         end
 
-        loc_w = (state == ST_SETUP_V) ? loc_wv : loc_wu;
-        loc_l = (state == ST_SETUP_V) ? loc_lv : loc_lu;
-        loc_q = (state == ST_SETUP_V) ? loc_qv : loc_qu;
-        calc_tex_loc(loc_w, loc_l, loc_q, loc_o0, loc_o1, loc_f);
+        calc_tex_loc(loc_wu, loc_lu, loc_qu, loc_o0, loc_o1, loc_f);
+        calc_tex_loc(loc_wv, loc_lv, loc_qv, loc_p0, loc_p1, loc_g);
     end
 
     function automatic logic [31:0] dilate_rgb(input logic [31:0] dst, input logic [31:0] src);
@@ -374,11 +366,15 @@ module r3d_tex_sample (
         filter_t filt;
         logic [3:0] fmt;
         logic [1:0] tap;
-        logic pair_ok;
+        logic pair_ok, quad_ok;
     } tap_t;
 
-    // Issue adjacent horizontal taps together when they are in the same
-    // cache row. A miss stalls subsequent lookups at the same tap.
+    // Fetch the whole footprint at once inside a tile. At tile
+    // boundaries and wrap seams, split into rows or individual taps.
+    // A miss stalls subsequent lookups at the same tap.
+    logic level_valid, level_pass, level_second;
+    logic [3:0] level_fmt;
+    logic [3:0] level_flags;
     logic issue_valid, issue_page;
     logic [1:0] issue_idx;
     logic [10:0] x0, x1;
@@ -386,20 +382,24 @@ module r3d_tex_sample (
     logic [3:0] issue_fmt;
     filter_t issue_filter;
     wire pair_ok = (x1 == x0 + 11'd1) && !(&x0[3:0]);
+    wire quad_ok = pair_ok && (y1 == y0 + 10'd1) && !(&y0[3:0]);
     assign tc_req_valid = issue_valid;
     assign tc_req_page = issue_page;
     assign tc_req_x = issue_idx[0] ? x1 : x0;
     assign tc_req_y = issue_idx[1] ? y1 : y0;
     wire advance_tap = issue_valid && !tc_busy;
-    wire last_tap = advance_tap && issue_idx[1] && (pair_ok || issue_idx[0]);
-    wire advance_level = state == ST_SETUP_V && (!issue_valid || last_tap);
-    wire last_level = advance_level && (pass || !do_second);
-    wire accept_pair = prep_valid && (state == ST_IDLE || last_level);
+    wire last_tap = advance_tap && (quad_ok || (issue_idx[1] && (pair_ok || issue_idx[0])));
+    wire advance_level = level_valid && (!issue_valid || last_tap);
+    wire advance_setup = setup_valid && (!level_valid || advance_level);
+    wire do_second = st_frac_l != 0 || (cfg.micro && r_lod_q8[15]);
+    wire last_level = advance_setup && (pass || !do_second);
+    wire accept_pair = prep_valid && (!setup_valid || last_level);
 
     always_ff @(posedge clk) begin
         if (rst) begin
             prep_valid <= 1'b0;
-            state <= ST_IDLE;
+            level_valid <= 1'b0;
+            setup_valid <= 1'b0;
             issue_valid <= 1'b0;
             issue_idx <= 0;
         end else begin
@@ -426,26 +426,29 @@ module r3d_tex_sample (
                 r_lod_q8 <= prep_bad ? 16'sd0 : -l_sum;
                 prep_valid <= 1'b0;
                 pass <= 1'b0;
-                state <= ST_SETUP;
-            end else if (advance_level) begin
+                setup_valid <= 1'b1;
+            end else if (advance_setup) begin
                 pass <= 1'b1;
-                state <= last_level ? ST_IDLE : ST_SETUP;
-            end else if (state == ST_SETUP) begin
+                setup_valid <= !last_level;
+            end
+            if (advance_setup) begin
+                level_valid <= 1'b1;
+                level_pass <= pass;
+                level_second <= do_second;
+                level_flags <= {cfg.at, cfg.te, cfg.ta, cfg.inv};
+                level_fmt <= cfg.fmt;
                 if (!pass) begin
                     i_level <= st_lvl_i;
                     if (st_frac_l != 0) begin
-                        do_second <= 1'b1;
                         second_is_micro <= 1'b0;
                         blend_t <= st_frac_l;
                     end else if (cfg.micro && r_lod_q8[15]) begin
                         logic [15:0] neg_lod, scaled;
                         neg_lod = 16'd0 - r_lod_q8;
                         scaled = neg_lod >> ({2'd0, cfg.mml} + 4'd1);
-                        do_second <= 1'b1;
                         second_is_micro <= 1'b1;
                         blend_t <= scaled > 128 ? 9'd128 : scaled[8:0];
                     end else begin
-                        do_second <= 1'b0;
                         second_is_micro <= 1'b0;
                         blend_t <= 0;
                     end
@@ -456,19 +459,23 @@ module r3d_tex_sample (
                 i0 <= loc_o0;
                 i1 <= loc_o1;
                 fx <= loc_f;
-                state <= ST_SETUP_V;
+                j0 <= loc_p0[9:0];
+                j1 <= loc_p1[9:0];
+                fy <= loc_g;
+            end else if (advance_level) begin
+                level_valid <= 1'b0;
             end
 
             if (advance_level) begin
                 issue_valid <= 1'b1;
                 issue_idx <= 0;
                 issue_page <= page;
-                issue_fmt <= cfg.fmt;
-                issue_filter <= {cfg.at, cfg.te, cfg.ta, cfg.inv, pass, do_second, fx, loc_f, blend_t};
+                issue_fmt <= level_fmt;
+                issue_filter <= {level_flags, level_pass, level_second, fx, fy, blend_t};
                 x0 <= lx + i0;
                 x1 <= lx + i1;
-                y0 <= ly + loc_o0[9:0];
-                y1 <= ly + loc_o1[9:0];
+                y0 <= ly + j0;
+                y1 <= ly + j1;
             end else if (advance_tap) begin
                 issue_valid <= !last_tap;
                 issue_idx <= issue_idx + (pair_ok ? 2'd2 : 2'd1);
@@ -483,13 +490,18 @@ module r3d_tex_sample (
     logic group_valid;
     filter_t group_filter;
     always_ff @(posedge clk) begin
-        if (advance_tap) lookup <= {issue_filter, issue_fmt, issue_idx, pair_ok};
+        if (advance_tap) lookup <= {issue_filter, issue_fmt, issue_idx, pair_ok, quad_ok};
         reply <= lookup;
-        group_valid <= !rst && tc_resp_valid && reply.tap[1] && (reply.pair_ok || reply.tap[0]);
+        group_valid <= !rst && tc_resp_valid &&
+                       (reply.quad_ok || (reply.tap[1] && (reply.pair_ok || reply.tap[0])));
         if (tc_resp_valid) begin
             taps[reply.tap] <= decode_texel(reply.fmt, tc_resp_texel);
             if (reply.pair_ok)
                 taps[{reply.tap[1], 1'b1}] <= decode_texel(reply.fmt, tc_resp_texel1);
+            if (reply.quad_ok) begin
+                taps[2] <= decode_texel(reply.fmt, tc_resp_texel2);
+                taps[3] <= decode_texel(reply.fmt, tc_resp_texel3);
+            end
             group_filter <= reply.filt;
         end
     end

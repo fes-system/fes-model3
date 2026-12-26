@@ -7,7 +7,8 @@ module r3d_tex_cache (
     input  logic         rst,
     input  logic         flush,
 
-    // Hold req_* until !busy. The second texel is the next one in this row.
+    // Hold req_* until !busy. Return a 2x2 group in row-major order.
+    // The client only uses neighbours within the same tile.
     input  logic         req_valid,
     input  logic         req_page,
     input  logic [10:0]  req_x,
@@ -15,6 +16,8 @@ module r3d_tex_cache (
     output logic         resp_valid,
     output logic [15:0]  resp_texel,
     output logic [15:0]  resp_texel1,
+    output logic [15:0]  resp_texel2,
+    output logic [15:0]  resp_texel3,
     output logic         busy,
 
     // Tile address {page, y[9:4], x[10:4]}. mem_ack qualifies one row.
@@ -42,7 +45,7 @@ module r3d_tex_cache (
     logic [3:0] row_q, x_q;
     logic [7:0] tag_q;
     logic replay_q;
-    logic [255:0] data_q;
+    logic [255:0] even_q, odd_q;
     wire [7:0] tag = {1'b1, mem_addr[13:12], mem_addr[6:2]};
     wire hit = (tag_q == tag);
     wire retry = state == ST_RETRY;
@@ -57,11 +60,21 @@ module r3d_tex_cache (
 
     // Lookup, refill and scrub cycles are mutually exclusive. ST_RETRY
     // deliberately re-reads after the last write (no mixed-port bypass).
-    r3d_sdpram #(.WIDTH(256), .DEPTH(2048), .RAM_STYLE("M20K, no_rw_check")) u_data (
-        .clk(clk),
-        .we(refill), .waddr({index_q, mem_row}), .wdata(mem_rdata),
-        .re(accept || retry), .raddr({rd_index, rd_row}), .rdata(data_q)
+    // Interleave even and odd rows to read both without duplicating
+    // storage. An odd starting row needs the next even row.
+    wire [2:0] even_row = rd_row[3:1] + {2'd0, rd_row[0]};
+    r3d_sdpram #(.WIDTH(256), .DEPTH(1024), .RAM_STYLE("M20K, no_rw_check")) u_even (
+        .clk, .we(refill && !mem_row[0]), .waddr({index_q, mem_row[3:1]}), .wdata(mem_rdata),
+        .re(accept || retry), .raddr({rd_index, even_row}), .rdata(even_q)
     );
+    r3d_sdpram #(.WIDTH(256), .DEPTH(1024), .RAM_STYLE("M20K, no_rw_check")) u_odd (
+        .clk, .we(refill && mem_row[0]), .waddr({index_q, mem_row[3:1]}), .wdata(mem_rdata),
+        .re(accept || retry), .raddr({rd_index, rd_row[3:1]}), .rdata(odd_q)
+    );
+    wire [15:0] e0 = even_q[{x_q, 4'd0} +: 16];
+    wire [15:0] e1 = even_q[{(x_q + 4'd1), 4'd0} +: 16];
+    wire [15:0] o0 = odd_q[{x_q, 4'd0} +: 16];
+    wire [15:0] o1 = odd_q[{(x_q + 4'd1), 4'd0} +: 16];
     r3d_sdpram #(.WIDTH(8), .DEPTH(128), .RAM_STYLE("M20K, no_rw_check")) u_tags (
         .clk(clk),
         .we(scrubbing || last), .waddr(scrubbing ? flush_idx : index_q),
@@ -83,6 +96,8 @@ module r3d_tex_cache (
             dbg_misses  <= '0;
             resp_texel  <= '0;
             resp_texel1 <= '0;
+            resp_texel2 <= '0;
+            resp_texel3 <= '0;
         end else begin
             replay_q <= retry;
             if (accept) begin
@@ -100,8 +115,10 @@ module r3d_tex_cache (
                 ST_LOOKUP: begin
                     if (hit) begin
                         resp_valid  <= 1'b1;
-                        resp_texel  <= data_q[{x_q, 4'd0} +: 16];
-                        resp_texel1 <= data_q[{(x_q + 4'd1), 4'd0} +: 16];
+                        resp_texel  <= row_q[0] ? o0 : e0;
+                        resp_texel1 <= row_q[0] ? o1 : e1;
+                        resp_texel2 <= row_q[0] ? e0 : o0;
+                        resp_texel3 <= row_q[0] ? e1 : o1;
                         if (!replay_q) dbg_hits <= dbg_hits + 32'd1;
                         state       <= accept ? ST_LOOKUP : ST_IDLE;
                     end else begin

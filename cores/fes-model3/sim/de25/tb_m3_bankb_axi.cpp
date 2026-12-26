@@ -237,11 +237,79 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 80000 && (i < 64 || !top->axi_idle); i++) tick();
     chk("ds_clr_exact_2976", ds_ack_seen && ds_clr_bursts == 2976u && fb_clr_bursts == 1488u, ds_clr_bursts);
 
+    // A cold tile can be represented by an empty mask after a full
+    // clear. Populate two lanes of one beat, then evict the tile. Only
+    // the read of the written tile after eviction may go to memory.
+    bool zero_ok = true;
+    unsigned zero_bursts = 0;
+    auto read_cold = [&](unsigned pixel, unsigned depth, unsigned stencil) {
+        top->fb_rd_req = 1;
+        top->fb_rd_addr = pixel;
+        for (unsigned i = 0; i < 80 && !top->fb_rd_ack; ++i) {
+            const bool ar = top->axi_arvalid;
+            if (ar) {
+                ++zero_bursts;
+                zero_ok &= top->axi_araddr == 0x01800200u && top->axi_arlen == 15;
+            }
+            tick();
+            if (!ar) continue;
+            for (int beat = 0; beat < 16; ++beat) {
+                for (int lane = 0; lane < 8; ++lane) top->axi_rdata[lane] = 0;
+                if (beat == 1) {
+                    top->axi_rdata[2] = 0x1234;
+                    top->axi_rdata[3] = 0x80;
+                    top->axi_rdata[6] = 0x5678;
+                    top->axi_rdata[7] = 0x42;
+                }
+                top->axi_rvalid = 1;
+                top->axi_rlast = beat == 15;
+                tick();
+            }
+            top->axi_rvalid = 0;
+        }
+        zero_ok &= top->fb_rd_ack && top->fb_rd_depth == depth && top->fb_rd_stencil == stencil;
+        tick();
+        top->fb_rd_req = 0;
+    };
+    auto write_cold = [&](unsigned pixel, unsigned depth, unsigned stencil) {
+        top->fb_wr_addr = pixel;
+        top->fb_wr_depth = depth;
+        top->fb_wr_stencil = stencil;
+        top->fb_wr_ds_we = top->fb_wr_req = 1;
+        for (unsigned n = 0; n < 100 && !top->fb_wr_ack; ++n) tick();
+        zero_ok &= top->fb_wr_ack;
+        tick();
+        top->fb_wr_req = 0;
+    };
+    read_cold(15, 0, 0);
+    write_cold(15, 0x5678, 0x42);
+    write_cold(13, 0x1234, 0x80);
+    read_cold(13, 0x1234, 0x80);
+    read_cold(14, 0, 0);
+    read_cold(15, 0x5678, 0x42);
+    read_cold(8, 0, 0);
+    read_cold(16 * 496 + 37 * 8 + 7, 0, 0); // evict tile 1 using tile 161
+    zero_ok &= zero_bursts == 0;
+    read_cold(15, 0x5678, 0x42);
+    read_cold(13, 0x1234, 0x80);
+    read_cold(14, 0, 0);
+    read_cold(190463, 0, 0);
+    chk("clear_then_partial_beat_and_evict", zero_ok && zero_bursts == 1 && !top->axi_fault, zero_bursts);
+
+    // From here on use a different, nonzero backing store. Reset must
+    // invalidate both the tile cache and the record of a previous clear.
+    top->guest_rst = 1;
+    tick();
+    top->guest_rst = 0;
+    tick();
+
     // Two passes over a 64x8 tile at the native 496-pixel pitch. Model
     // fixed read latency and gaps between beats, checking every returned lane.
     unsigned bursts = 0, cycles = 0;
     bool correct = true;
-    auto read_depth = [&](unsigned pixel, unsigned expected = 0, bool overlap = false) {
+    bool update_during_fill = false, refill_backpressure = false;
+    auto read_depth = [&](unsigned pixel, unsigned expected = 0, int write_pixel = -1) {
+        const bool same_tile = write_pixel >= 0 && unsigned(write_pixel) / 8 == pixel / 8;
         if (!expected) expected = pixel ^ 0xabcdef00u;
         top->fb_rd_addr = pixel;
         top->fb_rd_req = 1;
@@ -264,20 +332,33 @@ int main(int argc, char** argv) {
                     top->axi_rdata[2 * lane] = p ^ 0xabcdef00u;
                     top->axi_rdata[2 * lane + 1] = p & 511;
                 }
-                if (overlap && beat == 2) {
-                    // A previous fragment finishes shading while a younger
-                    // one misses in the same 8x8 depth tile.
-                    top->fb_wr_addr = pixel + 1;
+                // A previous fragment finishes shading during this refill.
+                // Writes to the same tile wait, other sets can interleave.
+                if (write_pixel >= 0 && beat == 2) {
+                    top->fb_wr_addr = write_pixel;
                     top->fb_wr_depth = 0x13572468;
-                    top->fb_wr_stencil = (pixel + 1) & 255;
+                    top->fb_wr_stencil = write_pixel & 255;
                     top->fb_wr_ds_we = top->fb_wr_rgba_we = top->fb_wr_req = 1;
                 }
-                if (overlap) correct &= !top->fb_wr_ack;
+                if (same_tile) correct &= !top->fb_wr_ack;
                 top->axi_rvalid = 1;
                 top->axi_rlast = beat == 15;
+                for (int n = 0; n < 8 && !top->axi_rready; ++n) {
+                    refill_backpressure = true;
+                    tick();
+                    ++cycles;
+                }
                 correct &= top->axi_rready;
                 tick();
                 ++cycles;
+                if (write_pixel >= 0 && !same_tile && top->fb_wr_ack) {
+                    update_during_fill = true;
+                    top->fb_wr_req = 0;
+                    // Clobber the client pins immediately after the ack.
+                    top->fb_wr_addr = 5;
+                    top->fb_wr_depth = 0;
+                    top->fb_wr_stencil = 0;
+                }
                 top->axi_rvalid = 0;
             }
         }
@@ -316,7 +397,7 @@ int main(int argc, char** argv) {
             correct && bursts == 10 && !top->axi_fault, bursts);
     }
 
-    read_depth(96, 0, true);
+    read_depth(96, 0, 97);
     for (int n = 0; n < 100 && !top->fb_wr_ack; ++n) tick();
     correct &= top->fb_wr_ack;
     top->fb_wr_req = 0;
@@ -324,6 +405,14 @@ int main(int argc, char** argv) {
     read_depth(97, 0x13572468);
     read_depth(96);
     chk("dual_write_during_depth_refill", correct && bursts == 11 && !top->axi_fault, bursts);
+
+    // Use a resident line in another set and verify both sides of
+    // the interleaved writes, including the stalled refill beat.
+    read_depth(104, 0, 15);
+    read_depth(15, 0x13572468);
+    for (unsigned i = 0; i < 16; ++i) read_depth(104 + i / 2 * 496 + i % 2 * 4);
+    chk("dual_write_other_set", correct && update_during_fill && refill_backpressure &&
+        bursts == 12 && !top->axi_fault, bursts);
 
     // A cached Z read must still complete in one RAM access if another
     // master is waiting on AXI. A simultaneous update of that same word
@@ -555,7 +644,7 @@ int main(int argc, char** argv) {
     unsigned queued = 0, aw = 0, w = 0, consecutive = 0;
     bool held_aw = false, held_w = false;
     b_fast = false;
-    b_delay = 35;  // exhaust the 16 outstanding-response slots
+    b_delay = 70;  // exhaust the 32 outstanding-response slots
     top->sys_mem_region = 0;
     top->sys_mem_be = 0xff;
     top->sys_mem_we = top->sys_mem_req = 1;
