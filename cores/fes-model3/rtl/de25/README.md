@@ -43,6 +43,25 @@ The posted write FIFO can issue one address/data pair per clock when both channe
 - `host_address[28] == 0`: 256 MiB Bank B aperture (R/W while `!running && !clear_active`; R/O while `running`).
 - `host_address[28] == 1`: Register page (`0x00` ID `"M3L1"`, `0x04` STATUS, `0x08` CMD `"RUN!"`/`"STOP"`/`"CLR!"`, `0x0C` CLEAR_STATUS, `0x10` CAP_INFO, `0x14` CAP_SEQ, `0x18..0x30` telemetry, `0x34..0x3C` I/O, `0x40..0x44` 93C46 EEPROM, `0x48` CAP_DROPPED). Note: `EEP_CTRL`/`EEP_DATA` operates when `running == 1` (outside `guest_rst`).
 
+## Display timing
+
+At 100 MHz the guest takes at least 4,100 × 424 clocks per frame, or
+57.52 Hz at full speed. Its interrupts, timebase and Real3D commands
+stay on this schedule. The DE25 display requests a scan on line 352 of
+each 60 Hz output raster. The standard shell produces that line marker
+in the machine clock domain even with no monitor attached. This leaves
+time to publish the first FVC1 stripes before the next top of frame.
+
+A scan latches the latest completed 3D buffer and composites Tilegen
+rows over it. If the guest has no new buffer, the display reads the
+previous one again. A late scan finishes before a pending scan starts.
+The standalone system bench uses the guest raster without the shell.
+
+Each Tilegen row page has an 8-bit generation. The compositor treats
+a different tag as transparent. A page is cleared on first use and
+before a generation repeats. VRAM requests stay stable until a reply.
+A waiting CPU or DMA access gets the next grant between pattern words.
+
 ## Frame counters
 
 The loader exposes two wrapping 16-bit counters at offset `0x74`. The low half counts Real3D frame completions (`RENDER`). The high half counts scan starts with at least one new completion since the previous scan (`FRESH`), including a completion on the same clock. A repeated 3D layer can still contain new Tilegen pixels. Use the separate FVC1 sequence (`SEQ`) to measure completed composite captures. None of these counters measures physical HDMI output.

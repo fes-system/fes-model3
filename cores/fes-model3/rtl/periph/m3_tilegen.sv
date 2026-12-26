@@ -3,7 +3,7 @@
 // 2D/3D compositor.
 //
 // Internal word endianness: 32-bit little-endian (PPC BE writes are swapped).
-// Line buffers: two double-buffered 512 x 25-bit M20K ({opaque, R8, G8, B8}).
+// Each layer uses two 512 x 32-bit pages in M20K ({generation, R8, G8, B8}).
 //
 // VRAM word offsets (inside 1 MiB Tilegen VRAM, 18-bit word address):
 //   0x00000..0x3D7FF: Tile patterns (4bpp=8 words/tile, 8bpp=16 words/tile)
@@ -110,13 +110,18 @@ module m3_tilegen #(
     endfunction
 
     // -------------------------------------------------------------------------
-    // Even and odd rows of both 512 x 25-bit M20K line buffers: {opaque, R8, G8, B8}
+    // Use spare M20K width for an opaque pixel's generation. Each
+    // page advances independently. Tag zero is always transparent.
+    // Scrub both layers on the first row after reset and before a tag
+    // is reused. Other rows need no 496-cycle clear pass.
     // -------------------------------------------------------------------------
     logic        bot_we, top_we;
     logic [9:0]  buf_waddr;
-    logic [24:0] buf_wdata, bot_rdata, top_rdata;
+    logic [31:0] buf_wdata, bot_rdata, top_rdata;
+    logic [7:0] page_tag [0:1];
+    logic [7:0] read_tag;
 
-    m3_sdpram #(.WIDTH(25), .DEPTH(1024)) u_bot_buf (
+    m3_sdpram #(.WIDTH(32), .DEPTH(1024)) u_bot_buf (
         .clk   (clk),
         .we    (bot_we),
         .waddr (buf_waddr),
@@ -126,7 +131,7 @@ module m3_tilegen #(
         .rdata (bot_rdata)
     );
 
-    m3_sdpram #(.WIDTH(25), .DEPTH(1024)) u_top_buf (
+    m3_sdpram #(.WIDTH(32), .DEPTH(1024)) u_top_buf (
         .clk   (clk),
         .we    (top_we),
         .waddr (buf_waddr),
@@ -144,17 +149,21 @@ module m3_tilegen #(
         if (rst) begin
             comp_r3d_d <= 32'd0;
             comp_re_d  <= 1'b0;
+            read_tag   <= 8'd0;
             comp_rgb   <= 24'd0;
         end else begin
             comp_re_d <= comp_re;
-            if (comp_re) comp_r3d_d <= r3d_rgba;
+            if (comp_re) begin
+                comp_r3d_d <= r3d_rgba;
+                read_tag   <= page_tag[comp_page];
+            end
             if (comp_re_d) begin
                 logic [23:0] bg, mid;
                 logic [7:0]  a3, ia3;
-                bg  = bot_rdata[24] ? bot_rdata[23:0] : 24'd0;
+                bg  = read_tag != 0 && bot_rdata[31:24] == read_tag ? bot_rdata[23:0] : 24'd0;
                 a3  = comp_r3d_d[7:0];
                 ia3 = 8'd255 - a3;
-                if (top_rdata[24]) begin
+                if (read_tag != 0 && top_rdata[31:24] == read_tag) begin
                     comp_rgb <= top_rdata[23:0];
                 end else if (a3 == 8'd255) begin
                     comp_rgb <= comp_r3d_d[31:8];
@@ -223,6 +232,18 @@ module m3_tilegen #(
         mask_at = pmask[4'd15 - px[8:5]];
     endfunction
 
+    // One name word covers two adjacent tiles. Each row consumes
+    // one pattern word per 4-bit tile, or two per 8-bit tile.
+    function automatic logic [17:0] pattern_addr(
+        input logic [31:0] names, input logic [1:0] idx,
+        input logic [2:0] row, input logic narrow
+    );
+        logic [15:0] sel;
+        sel = (narrow ? idx[0] : idx[1]) ? names[15:0] : names[31:16];
+        pattern_addr = narrow ? {sel[13:0], sel[15], row}
+                              : {sel[13:0], row, idx[0]};
+    endfunction
+
     wire [1:0]  prim_idx  = cur_pair ? 2'd0 : 2'd2;
     wire [15:0] cur_pmask = cur_pair ? mask_word[31:16] : mask_word[15:0];
     wire [15:0] cur_tile  = h_cur[3] ? nt_word[15:0] : nt_word[31:16];
@@ -246,7 +267,9 @@ module m3_tilegen #(
             bot_we           <= 1'b0;
             top_we           <= 1'b0;
             buf_waddr        <= 10'd0;
-            buf_wdata        <= 25'd0;
+            buf_wdata        <= 32'd0;
+            page_tag[0]      <= 8'd0;
+            page_tag[1]      <= 8'd0;
             cur_y            <= 9'd0;
             cur_x            <= 10'd0;
             cur_pair         <= 1'b0;
@@ -282,7 +305,7 @@ module m3_tilegen #(
             if (pal_ack && (STREAM_PALETTE || state == ST_PX_WAIT) &&
                 !pal_rdata[15] && pal_x < 9'd496) begin
                 buf_waddr <= {cur_y[0], pal_x};
-                buf_wdata <= {1'b1,
+                buf_wdata <= {page_tag[cur_y[0]],
                     expand_ch(pal_rdata[4:0],   col_off_chan(pal_pb, 2'd0)),
                     expand_ch(pal_rdata[9:5],   col_off_chan(pal_pb, 2'd1)),
                     expand_ch(pal_rdata[14:10], col_off_chan(pal_pb, 2'd2))};
@@ -324,7 +347,15 @@ module m3_tilegen #(
                     if (line_start) begin
                         cur_y <= line_y;
                         cur_x <= 10'd0;
-                        state <= ST_CLEAR;
+                        if (page_tag[line_y[0]] == 0 || &page_tag[line_y[0]]) begin
+                            page_tag[line_y[0]] <= 8'd1;
+                            state <= ST_CLEAR;
+                        end else begin
+                            page_tag[line_y[0]] <= page_tag[line_y[0]] + 8'd1;
+                            vram_req  <= 1'b1;
+                            vram_addr <= 18'h3DC00 + {9'd0, line_y};
+                            state     <= ST_RD_MASK;
+                        end
                     end
                 end
 
@@ -332,7 +363,7 @@ module m3_tilegen #(
                     bot_we    <= 1'b1;
                     top_we    <= 1'b1;
                     buf_waddr <= {cur_y[0], cur_x[8:0]};
-                    buf_wdata <= 25'd0;
+                    buf_wdata <= 32'd0;
                     if (cur_x == 10'd495) begin
                         cur_x    <= 10'd0;
                         vram_req <= 1'b1;
@@ -431,37 +462,27 @@ module m3_tilegen #(
                     end
                 end
 
+                // Keep req asserted across words. Only advance the
+                // address on ack, including the name-to-pattern turn.
                 ST_RD_NT: begin
                     if (vram_ack) begin
-                        vram_req <= 1'b0;
-                        nt_word  <= vram_rdata;
-                        pat_idx  <= 2'd0;
-                        state    <= ST_RD_PAT;
+                        nt_word   <= vram_rdata;
+                        pat_idx   <= 2'd0;
+                        vram_addr <= pattern_addr(vram_rdata, 2'd0, v_fine, is4bit[layer_idx]);
+                        state     <= ST_RD_PAT;
                     end
                 end
 
                 ST_RD_PAT: begin
-                    if (!vram_req) begin
-                        logic [15:0] tsel;
-                        logic [14:0] pidx4;
-                        logic [13:0] pidx8;
-                        vram_req <= 1'b1;
-                        if (is4bit[layer_idx]) begin
-                            tsel      = pat_idx[0] ? nt_word[15:0] : nt_word[31:16];
-                            pidx4     = {tsel[13:0], tsel[15]};
-                            vram_addr <= {pidx4, v_fine};
-                        end else begin
-                            tsel      = pat_idx[1] ? nt_word[15:0] : nt_word[31:16];
-                            pidx8     = tsel[13:0];
-                            vram_addr <= {pidx8, v_fine, pat_idx[0]};
-                        end
-                    end else if (vram_ack) begin
-                        vram_req       <= 1'b0;
+                    if (vram_ack) begin
                         pat_w[pat_idx] <= vram_rdata;
-                        if ((is4bit[layer_idx] && pat_idx == 2'd1) || (!is4bit[layer_idx] && pat_idx == 2'd3)) begin
-                            state <= ST_PX_PAL;
+                        if (pat_idx == (is4bit[layer_idx] ? 2'd1 : 2'd3)) begin
+                            vram_req <= 1'b0;
+                            state    <= ST_PX_PAL;
                         end else begin
-                            pat_idx <= pat_idx + 2'd1;
+                            pat_idx   <= pat_idx + 2'd1;
+                            vram_addr <= pattern_addr(nt_word, pat_idx + 2'd1,
+                                                      v_fine, is4bit[layer_idx]);
                         end
                     end
                 end

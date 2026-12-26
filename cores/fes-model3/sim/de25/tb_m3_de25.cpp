@@ -362,6 +362,8 @@ struct Sim {
     AxiBankB axi;
     Fvc1CaptureWin cap;
     uint64_t cyc = 0;
+    uint32_t scan_ticks = 0;
+    uint64_t last_scan_tick = 0;
 
     explicit Sim(Vm3_de25_system* t) : top(t) {}
 
@@ -370,9 +372,18 @@ struct Sim {
         axi.drive_resp(top);
         cap.drive_wait(top);
 
-        // Inject synthetic HDMI RAST beacon periodically
-        if (cyc == 500000ull) {
-            cap.beacon_sent = 0x00010123u;
+        // 66 MHz / 60 Hz, deliberately independent of the guest's
+        // 2706 x 424 raster. Omit the first line 352 so that the
+        // guest crosses a frame boundary without a capture request.
+        // Early lines and VSYNC alone must not trigger the display.
+        const unsigned phase = cyc % 1100000ull;
+        if ((phase == 500000 && cyc >= 1100000ull) || phase == 200000 || phase == 1040000) {
+            unsigned line = phase == 500000 ? 352 : phase == 200000 ? 144 : 725;
+            if (line == 352) {
+                ++scan_ticks;
+                last_scan_tick = cyc;
+            }
+            cap.beacon_sent = (uint32_t(1 + cyc / 1100000ull) << 10) | line;
             top->beacon_valid = 1;
             top->beacon_word  = cap.beacon_sent;
         } else {
@@ -907,6 +918,8 @@ int main(int argc, char** argv) {
     uint32_t max_tris_out = 0;
     uint32_t fc_at_r3d_done = 0;
     uint32_t fc_after_r3d = 0;
+    uint32_t observed = 0;
+    bool scan_timing_ok = true;
     bool done = false;
     while (sim.cyc < max_cycles) {
         sim.tick();
@@ -930,11 +943,22 @@ int main(int argc, char** argv) {
                 uint32_t px = sim.host_read(REG_BASE + 0x24);
                 uint32_t ci = sim.host_read(REG_BASE + 0x10);
                 uint32_t fc = ci >> 16;
+                if (fc != observed) {
+                    // The trailer records the first pixel time, in machine
+                    // clocks, before the rest of the 384 rows are written.
+                    uint32_t trailer = (ci & 3u) * CAP_SLOT_BYTES + CAP_SLOT_BYTES - 64u;
+                    uint64_t first = uint64_t(sim.cap.rd32(trailer + 8)) |
+                                     (uint64_t(sim.cap.rd32(trailer + 12)) << 32);
+                    scan_timing_ok &= fc == observed + 1 && fc == sim.scan_ticks &&
+                                      first >= sim.last_scan_tick &&
+                                      first - sim.last_scan_tick < 65536;
+                    observed = fc;
+                }
                 if (!r3d_done_seen && px > 1000 && ((st & 0x20u) == 0u)) {
                     r3d_done_seen = true;
                     fc_at_r3d_done = fc;
                 }
-                if (r3d_done_seen && fc >= (fc_at_r3d_done + 2u) && fc >= 2u) {
+                if (r3d_done_seen && fc >= (fc_at_r3d_done + 2u) && fc >= 3u) {
                     fc_after_r3d = fc;
                     done = true;
                     break;
@@ -1014,6 +1038,7 @@ int main(int argc, char** argv) {
                      (sim.cap.page_violations == 0) && (sim.cap.range_violations == 0);
     const uint32_t frames = sim.host_read(REG_BASE + 0x74);
     chk("one_render_and_one_fresh_scan", frames == 0x00010001u, frames);
+    chk("one_capture_per_raster", scan_timing_ok && fc_after_r3d == sim.scan_ticks, observed);
     chk("fvc1_rast_beacon", beacon_ok, s0_bval);
     chk("fvc1_slot_committed", slot_ok, t_magic);
     chk("fvc1_slot_rotation", fc_after_r3d >= 2u && (ci_end >> 16) >= 2u, ci_end);
