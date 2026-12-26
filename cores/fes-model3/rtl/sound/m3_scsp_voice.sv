@@ -2,10 +2,11 @@
 // Clean-room Time-Multiplexed 64-Slot Dual-SCSP Voice & Mixer Engine.
 //   Slots  0..31 = Master SCSP (chip 0)
 //   Slots 32..63 = Slave SCSP  (chip 1)
-// Stores slot registers, voice state, FM ring buffer, and attenuation LUT in M20Ks.
-// Supports 8/16-bit PCM, SBCTL XOR, SSCTL noise/zero, all 4 loop modes, AEG + KRS +
-// LPSLNK + EGHOLD, pitch/amp LFO + 17-bit LFSR, 5-slot-delayed FM stack, stereo pan,
-// DSP MIXS send & EFREG wet mix, DAC18B/MVOL, and Master+Slave stereo downmix.
+// All slot registers, voice state, monitor RAM, FM ring buffers, and attenuation
+// LUT use M20K RAMs via m3_scsp_sdpram (zero FF-exploded arrays, zero Warning 14496).
+// Dual even/odd slot register banks load 2 words/cycle (7 cycles/slot = 448 cyc/sample).
+// Empty EFREG channels (EFSDL == 0) skip wet mix multiplies (64 cyc idle).
+// MVOL uses a 46-bit signed product before >>> 14 and saturation clamp.
 
 module m3_scsp_voice
     import m3_scsp_pkg::*;
@@ -75,77 +76,42 @@ module m3_scsp_voice
     `include "m3_scsp_att_lut.svh"
 
     // -------------------------------------------------------------------------
-    // M20K / MLAB RAMs
-    // -------------------------------------------------------------------------
-    // Slot registers: 64 slots x 16 words x 16 bits = 1024 words (1 M20K)
-    (* ramstyle = "M20K, no_rw_check" *) logic [15:0] slot_regs [0:1023];
-    // Per-slot runtime state (64 entries)
-    (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] st_cur_addr [0:63];
-    (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] st_nxt_addr [0:63];
-    // {active[39], back[38], eg_state[37:36], eg_att[35:26], lfo_cnt[25:18], lfo_tcnt[17:2], pad[1:0]}
-    (* ramstyle = "MLAB, no_rw_check" *) logic [39:0] st_misc     [0:63];
-    // Slot monitor shadow for instant 0x408 readback
-    (* ramstyle = "MLAB, no_rw_check" *) logic [10:0] mon_ram     [0:63];
-    // Sound stack ring buffer: 2 chips x 64 words
-    (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] ringbuf     [0:127];
-
-    // 1024x13-bit Q12 attenuation ROM (0 -> 4096, 1023 -> 0)
-    (* romstyle = "M20K" *) logic [12:0] att_rom [0:1023];
-    initial begin
-        for (int i = 0; i < 1024; i++)
-            att_rom[i] = scsp_att_rom_init(10'(i));
-    end
-    logic [9:0]  att_raddr;
-    logic [12:0] att_rq;
-    always_ff @(posedge clk) att_rq <= att_rom[att_raddr];
-
-    // Per-chip FM delay pipeline (5 slots) & noise LFSR
-    logic signed [15:0] delaybuf   [0:1][0:SCSP_FM_DELAY-1];
-    logic               delayvalid [0:1][0:SCSP_FM_DELAY-1];
-    logic [2:0]         delayptr   [0:1];
-    logic [5:0]         bufptr     [0:1];
-    logic [16:0]        lfsr       [0:1];
-
-    // Monitor shadow readback
-    assign mon_data = mon_ram[{mon_chip, mon_slot}];
-
-    // -------------------------------------------------------------------------
-    // FSM states
+    // FSM states & core latches
     // -------------------------------------------------------------------------
     typedef enum logic [4:0] {
-        ST_IDLE       = 5'd0,
-        ST_INIT       = 5'd1,
+        ST_INIT       = 5'd0,
+        ST_IDLE       = 5'd1,
         ST_CPU_RD     = 5'd2,
         ST_CPU_WR     = 5'd3,
         ST_KEX_RD     = 5'd4,
         ST_KEX_EVAL   = 5'd5,
         ST_SL_LD      = 5'd6,
-        ST_SL_EG_LFO  = 5'd8,
-        ST_SL_FM_RD   = 5'd9,
-        ST_SL_MEM1    = 5'd10,
-        ST_SL_MEM2    = 5'd11,
-        ST_SL_INTERP  = 5'd12,
-        ST_SL_ATT_EG  = 5'd13,
-        ST_SL_STACK   = 5'd14,
-        ST_SL_MIXS    = 5'd15,
-        ST_SL_DIR_L   = 5'd16,
-        ST_SL_DIR_R   = 5'd17,
-        ST_SL_STORE   = 5'd18,
-        ST_DSP0_WAIT  = 5'd19,
-        ST_DSP1_WAIT  = 5'd20,
-        ST_EF_RD      = 5'd21,
-        ST_EF_L       = 5'd22,
-        ST_EF_R       = 5'd23,
-        ST_MVOL_0     = 5'd24,
-        ST_MVOL_1     = 5'd25,
-        ST_OUTPUT     = 5'd26
+        ST_SL_EG_LFO  = 5'd7,
+        ST_SL_FM_RD   = 5'd8,
+        ST_SL_MEM1    = 5'd9,
+        ST_SL_MEM2    = 5'd10,
+        ST_SL_INTERP  = 5'd11,
+        ST_SL_ATT_EG  = 5'd12,
+        ST_SL_STACK   = 5'd13,
+        ST_SL_MIXS    = 5'd14,
+        ST_SL_DIR_L   = 5'd15,
+        ST_SL_DIR_R   = 5'd16,
+        ST_SL_STORE   = 5'd17,
+        ST_DSP0_WAIT  = 5'd18,
+        ST_DSP1_WAIT  = 5'd19,
+        ST_EF_RD      = 5'd20,
+        ST_EF_L       = 5'd21,
+        ST_EF_R       = 5'd22,
+        ST_MVOL_0     = 5'd23,
+        ST_MVOL_1     = 5'd24,
+        ST_OUTPUT     = 5'd25
     } state_t;
 
-    state_t state;
+    state_t      state;
     logic        sample_pend;
     logic [31:0] cur_sc;
     logic [31:0] cur_scxc;
-    logic [5:0]  init_idx;
+    logic [6:0]  init_idx; // 0..127 (clears ringbuf 0..127 and slots 0..63)
 
     // CPU request latch
     logic        cpu_chip_l, cpu_is_ring_l, cpu_we_l;
@@ -158,15 +124,16 @@ module m3_scsp_voice
     assign reg_rdata = cpu_rdata_q;
 
     // KEYONEX scan state
-    logic       kex_chip;
-    logic [4:0] kex_slot;
-    logic [2:0] kex_word;
+    logic        kex_chip;
+    logic [4:0]  kex_slot;
+    logic [1:0]  kex_word;
     logic [15:0] kex_r0, kex_r4, kex_r5, kex_r8;
+    logic [39:0] kex_misc;
 
     // Active slot working registers
     logic [5:0]  cur_slot;
     logic        cur_chip;
-    logic [3:0]  ld_idx;
+    logic [2:0]  ld_idx; // 0..6 (reads 2 words/cycle -> 12 words in 7 cycles)
     logic [15:0] sr [0:11];
     logic [31:0] cur_addr_r, nxt_addr_r;
     logic        active_r, back_r;
@@ -177,13 +144,12 @@ module m3_scsp_voice
     logic signed [15:0] plfo_r;
     logic [9:0]  alfo_r;
     logic [15:0] noise_r;
-    logic signed [10:0] fm_shift_r;
     logic [19:0] mem_baddr1, mem_baddr2;
     logic signed [15:0] pcm_p1, pcm_p2;
     logic signed [15:0] smp_raw_r;
     logic signed [15:0] smp_eg_r;
     logic signed [15:0] stack_val_r;
-    logic [1:0]  att_wait;
+    logic        att_wait;
 
     // EFREG loop & mix accumulators
     logic        ef_loop_chip;
@@ -195,6 +161,55 @@ module m3_scsp_voice
     logic signed [15:0] final_l [0:1];
     logic signed [15:0] final_r [0:1];
     logic [6:0]  active_cnt;
+
+    // Per-chip FM delay pipeline (5 slots) & noise LFSR
+    logic signed [15:0] delaybuf   [0:1][0:SCSP_FM_DELAY-1];
+    logic               delayvalid [0:1][0:SCSP_FM_DELAY-1];
+    logic [2:0]         delayptr   [0:1];
+    logic [5:0]         bufptr     [0:1];
+    logic [16:0]        lfsr       [0:1];
+
+    // -------------------------------------------------------------------------
+    // M20K RAM instances (single write port + single read port each)
+    // -------------------------------------------------------------------------
+    // Dual even/odd slot register banks (512 x 16-bit each -> 2 words/cycle!)
+    logic        sreg_e_we, sreg_o_we;
+    logic [8:0]  sreg_waddr, sreg_e_raddr, sreg_o_raddr;
+    logic [15:0] sreg_wdata, sreg_e_q, sreg_o_q;
+    m3_scsp_sdpram #(.ADDR_W(9), .DATA_W(16)) u_sreg_e (.clk(clk), .we(sreg_e_we), .waddr(sreg_waddr), .wdata(sreg_wdata), .raddr(sreg_e_raddr), .rdata(sreg_e_q));
+    m3_scsp_sdpram #(.ADDR_W(9), .DATA_W(16)) u_sreg_o (.clk(clk), .we(sreg_o_we), .waddr(sreg_waddr), .wdata(sreg_wdata), .raddr(sreg_o_raddr), .rdata(sreg_o_q));
+
+    // Per-slot runtime state (64 entries)
+    logic        st_we;
+    logic [5:0]  st_waddr, st_raddr;
+    logic [31:0] st_cur_wd, st_cur_q, st_nxt_wd, st_nxt_q;
+    logic [39:0] st_misc_wd, st_misc_q;
+    m3_scsp_sdpram #(.ADDR_W(6), .DATA_W(32)) u_st_cur  (.clk(clk), .we(st_we), .waddr(st_waddr), .wdata(st_cur_wd),  .raddr(st_raddr), .rdata(st_cur_q));
+    m3_scsp_sdpram #(.ADDR_W(6), .DATA_W(32)) u_st_nxt  (.clk(clk), .we(st_we), .waddr(st_waddr), .wdata(st_nxt_wd),  .raddr(st_raddr), .rdata(st_nxt_q));
+    m3_scsp_sdpram #(.ADDR_W(6), .DATA_W(40)) u_st_misc (.clk(clk), .we(st_we), .waddr(st_waddr), .wdata(st_misc_wd), .raddr(st_raddr), .rdata(st_misc_q));
+
+    // Slot monitor shadow (64 x 11-bit)
+    logic        mon_we;
+    logic [5:0]  mon_waddr;
+    logic [10:0] mon_wd;
+    m3_scsp_sdpram #(.ADDR_W(6), .DATA_W(11)) u_mon (.clk(clk), .we(mon_we), .waddr(mon_waddr), .wdata(mon_wd), .raddr({mon_chip, mon_slot}), .rdata(mon_data));
+
+    // Twin mirror FM ring buffers (128 x 16-bit each -> simultaneous MDXSL & MDYSL read!)
+    logic        ring_we;
+    logic [6:0]  ring_waddr, ring_x_raddr, ring_y_raddr;
+    logic [15:0] ring_wd, ring_x_q, ring_y_q;
+    m3_scsp_sdpram #(.ADDR_W(7), .DATA_W(16)) u_ring_x (.clk(clk), .we(ring_we), .waddr(ring_waddr), .wdata(ring_wd), .raddr(ring_x_raddr), .rdata(ring_x_q));
+    m3_scsp_sdpram #(.ADDR_W(7), .DATA_W(16)) u_ring_y (.clk(clk), .we(ring_we), .waddr(ring_waddr), .wdata(ring_wd), .raddr(ring_y_raddr), .rdata(ring_y_q));
+
+    // 1024x13-bit Q12 attenuation ROM (0 -> 4096, 1023 -> 0)
+    (* romstyle = "M20K" *) logic [12:0] att_rom [0:1023];
+    initial begin
+        for (int i = 0; i < 1024; i++)
+            att_rom[i] = scsp_att_rom_init(10'(i));
+    end
+    logic [9:0]  att_raddr;
+    logic [12:0] att_rq;
+    always_ff @(posedge clk) att_rq <= att_rom[att_raddr];
 
     // Slot register field decoders (from latched sr[0..11])
     wire        s_keyonb = sr[0][11];
@@ -238,27 +253,7 @@ module m3_scsp_voice
     wire [9:0]  eg_lvl_c = (eg_state_r == EG_ATTACK && s_eghold) ? 10'd0 : eg_att_r;
     wire [7:0]  tl_eff_c = s_sdir ? 8'd0 : s_tl;
 
-    // Synchronous read port for slot_regs
-    logic [9:0]  slot_raddr;
-    logic [15:0] slot_rq;
-    always_comb begin
-        slot_raddr = {cur_slot, (ld_idx < 4'd12) ? ld_idx : 4'd11};
-        if (state == ST_IDLE && reg_req && !reg_is_ring)
-            slot_raddr = {reg_chip, reg_addr};
-        else if (state == ST_KEX_RD) begin
-            case (kex_word)
-                3'd0:    slot_raddr = {kex_chip, kex_slot, 4'd0};
-                3'd1:    slot_raddr = {kex_chip, kex_slot, 4'd4};
-                3'd2:    slot_raddr = {kex_chip, kex_slot, 4'd5};
-                default: slot_raddr = {kex_chip, kex_slot, 4'd8};
-            endcase
-        end else if (state == ST_EF_RD) begin
-            slot_raddr = {ef_loop_chip, 1'b0, ef_loop_idx, 4'd11};
-        end
-    end
-    always_ff @(posedge clk) slot_rq <= slot_regs[slot_raddr];
-
-    // Helper: compute Key Rate Scaling (0..15)
+    // Helpers
     function automatic logic [4:0] calc_ks(input logic [3:0] krs, input logic [3:0] oct);
         int signed s;
         if (krs == 4'hF) begin
@@ -271,7 +266,6 @@ module m3_scsp_voice
         end
     endfunction
 
-    // Helper: compute pan attenuation (0..1023)
     function automatic logic [9:0] pan_att(input logic [4:0] pan, input logic is_left);
         logic [3:0] mag;
         logic       atten_side;
@@ -279,16 +273,14 @@ module m3_scsp_voice
         atten_side = is_left ? !pan[4] : pan[4];
         if (!atten_side)       pan_att = 10'd0;
         else if (mag == 4'hF)  pan_att = 10'h3FF;
-        else                   pan_att = {1'b0, mag, 5'd0}; // 3 dB/step = 32 steps
+        else                   pan_att = {1'b0, mag, 5'd0};
     endfunction
 
-    // Helper: SDL attenuation (0..7 -> mute, 36, 30, 24, 18, 12, 6, 0 dB)
     function automatic logic [9:0] sdl_att(input logic [2:0] sdl);
         if (sdl == 3'd0) sdl_att = 10'h3FF;
-        else             sdl_att = {1'b0, (3'd7 - sdl), 6'd0}; // 6 dB/step = 64 steps
+        else             sdl_att = {1'b0, (3'd7 - sdl), 6'd0};
     endfunction
 
-    // Helper: decode 8/16-bit PCM word & apply SBCTL XOR
     function automatic logic signed [15:0] decode_pcm(
         input logic [15:0] rdata,
         input logic        is8b,
@@ -301,7 +293,6 @@ module m3_scsp_voice
         decode_pcm = $signed(raw ^ xval);
     endfunction
 
-    // Helper: apply LPCTL loop update to a 32-bit 18.14 address
     task automatic apply_loop(
         input  logic [1:0]  lpctl,
         input  logic [15:0] lsa,
@@ -316,14 +307,8 @@ module m3_scsp_voice
         lsa32 = {2'b00, lsa, 14'd0};
         lea32 = {2'b00, lea, 14'd0};
         unique case (lpctl)
-            2'd0: begin
-                if ((ap >= {2'b00, lsa}) && (ap >= {2'b00, lea}))
-                    act = 1'b0;
-            end
-            2'd1: begin
-                if (ap >= {2'b00, lea})
-                    a = lsa32 + (a - lea32);
-            end
+            2'd0: if ((ap >= {2'b00, lsa}) && (ap >= {2'b00, lea})) act = 1'b0;
+            2'd1: if (ap >= {2'b00, lea}) a = lsa32 + (a - lea32);
             2'd2: begin
                 if ((ap >= {2'b00, lsa}) && !bk) begin
                     a  = lea32 - (a - lsa32);
@@ -344,7 +329,147 @@ module m3_scsp_voice
         endcase
     endtask
 
-    // Combinational attenuation LUT address mux
+    // Hoisted temporaries
+    logic [2:0]         sreg_pair_ld;
+    logic [15:0]        cpu_sreg_old;
+    logic [15:0]        cpu_sreg_merged;
+    logic [15:0]        cpu_ring_merged;
+    logic [2:0]         oldest_p_c;
+    logic [2:0]         next_dp_c;
+    logic [31:0]        step_c;
+    logic [10:0]        fns_plfo_c;
+    logic signed [16:0] fm_sum_c;
+    logic signed [31:0] fm_shf_c;
+    logic signed [31:0] interp_num_c;
+    logic signed [31:0] att_mul_c;
+
+    always_comb begin
+        sreg_pair_ld    = (ld_idx < 3'd6) ? ld_idx : 3'd5;
+        cpu_sreg_old    = cpu_addr_l[1] ? sreg_o_q : sreg_e_q;
+        cpu_sreg_merged = {cpu_be_l[1] ? cpu_wdata_l[15:8] : cpu_sreg_old[15:8],
+                           cpu_be_l[0] ? cpu_wdata_l[7:0]  : cpu_sreg_old[7:0]};
+        cpu_ring_merged = {cpu_be_l[1] ? cpu_wdata_l[15:8] : ring_x_q[15:8],
+                           cpu_be_l[0] ? cpu_wdata_l[7:0]  : ring_x_q[7:0]};
+        oldest_p_c      = (delayptr[cur_chip] == 3'd4) ? 3'd0 : (delayptr[cur_chip] + 3'd1);
+        next_dp_c       = oldest_p_c;
+
+        fns_plfo_c   = 11'({1'b0, 1'b1, s_fns}) + plfo_r[10:0];
+        step_c       = ({21'd0, fns_plfo_c} << (s_oct ^ 4'd8)) >> 4;
+        fm_sum_c     = $signed({ring_x_q[15], ring_x_q}) + $signed({ring_y_q[15], ring_y_q});
+        fm_shf_c     = $signed({{16{fm_sum_c[16]}}, fm_sum_c[16:1]}) <<< 10;
+        interp_num_c = 32'($signed(pcm_p1) * $signed({1'b0, 15'd16384 - {1'b0, cur_addr_r[13:0]}})
+                         + $signed(pcm_p2) * $signed({2'b00, cur_addr_r[13:0]}));
+        att_mul_c    = 32'sd0;
+        if (state == ST_SL_ATT_EG)     att_mul_c = $signed(smp_raw_r)  * $signed({1'b0, att_rq});
+        else if (state == ST_SL_STACK) att_mul_c = $signed(smp_eg_r)   * $signed({1'b0, att_rq});
+        else if (state == ST_SL_MIXS)  att_mul_c = $signed(smp_eg_r)   * $signed({1'b0, att_rq});
+        else if (state == ST_SL_DIR_L || state == ST_SL_DIR_R)
+                                       att_mul_c = $signed(smp_eg_r)   * $signed({1'b0, att_rq});
+        else if (state == ST_EF_L || state == ST_EF_R)
+                                       att_mul_c = $signed(ef_val_lat) * $signed({1'b0, att_rq});
+    end
+
+    // Read address muxes (1 read port per M20K)
+    always_comb begin
+        sreg_e_raddr = {cur_slot, sreg_pair_ld};
+        sreg_o_raddr = {cur_slot, sreg_pair_ld};
+        st_raddr     = cur_slot;
+        ring_x_raddr = {cur_chip, 6'(bufptr[cur_chip] + s_mdxsl)};
+        ring_y_raddr = {cur_chip, 6'(bufptr[cur_chip] + s_mdysl)};
+
+        if (state == ST_IDLE && reg_req && !cpu_ready_q) begin
+            sreg_e_raddr = {reg_chip, reg_addr[9:2]};
+            sreg_o_raddr = {reg_chip, reg_addr[9:2]};
+            ring_x_raddr = {reg_chip, reg_addr[6:1]};
+        end else if (state == ST_KEX_RD) begin
+            st_raddr = {kex_chip, kex_slot};
+            case (kex_word)
+                2'd0:    begin sreg_e_raddr = {kex_chip, kex_slot, 3'd0}; sreg_o_raddr = {kex_chip, kex_slot, 3'd0}; end
+                2'd1:    begin sreg_e_raddr = {kex_chip, kex_slot, 3'd2}; sreg_o_raddr = {kex_chip, kex_slot, 3'd2}; end
+                default: begin sreg_e_raddr = {kex_chip, kex_slot, 3'd4}; sreg_o_raddr = {kex_chip, kex_slot, 3'd4}; end
+            endcase
+        end else if (state == ST_EF_RD) begin
+            sreg_o_raddr = {ef_loop_chip, 1'b0, ef_loop_idx, 3'd5}; // word 11
+        end
+    end
+
+    // Write port muxes (1 write port per M20K — eliminates Warning 14496)
+    logic [4:0] kex_ks_c;
+    logic [9:0] kex_start_att_c;
+    always_comb begin
+        kex_ks_c        = calc_ks(kex_r5[13:10], kex_r8[14:11]);
+        kex_start_att_c = (({1'b0, kex_r4[4:0]} + {1'b0, kex_ks_c}) >= 6'd32) ? 10'd0 : 10'h280;
+
+        sreg_e_we  = 1'b0;
+        sreg_o_we  = 1'b0;
+        sreg_waddr = {cpu_chip_l, cpu_addr_l[9:2]};
+        sreg_wdata = ((cpu_addr_l[4:1] == 4'd0) && cpu_be_l[1] && cpu_wdata_l[12])
+                     ? (cpu_sreg_merged & 16'hEFFF) : cpu_sreg_merged;
+        if (state == ST_CPU_WR && !cpu_is_ring_l) begin
+            if (cpu_addr_l[1]) sreg_o_we = 1'b1;
+            else               sreg_e_we = 1'b1;
+        end
+
+        st_we      = 1'b0;
+        st_waddr   = cur_slot;
+        st_cur_wd  = cur_addr_r;
+        st_nxt_wd  = nxt_addr_r;
+        st_misc_wd = {active_r, back_r, eg_state_r, eg_att_r, lfo_cnt_r, lfo_tcnt_r, 2'd0};
+        if (state == ST_INIT && !init_idx[6]) begin
+            st_we      = 1'b1;
+            st_waddr   = init_idx[5:0];
+            st_cur_wd  = 32'd0;
+            st_nxt_wd  = 32'd0;
+            st_misc_wd = {1'b0, 1'b0, EG_RELEASE, 10'h3FF, 8'd0, 16'd1, 2'd0};
+        end else if (state == ST_KEX_EVAL) begin
+            st_waddr = {kex_chip, kex_slot};
+            if (kex_r0[11]) begin
+                if (kex_misc[37:36] == EG_RELEASE) begin
+                    st_we      = 1'b1;
+                    st_cur_wd  = 32'd0;
+                    st_nxt_wd  = 32'h0000_4000;
+                    st_misc_wd = {1'b1, 1'b0, EG_ATTACK, kex_start_att_c, kex_misc[25:0]};
+                end
+            end else begin
+                st_we      = 1'b1;
+                st_cur_wd  = st_cur_q;
+                st_nxt_wd  = st_nxt_q;
+                st_misc_wd = {kex_misc[39:38], EG_RELEASE, kex_misc[35:0]};
+            end
+        end else if (state == ST_SL_STORE) begin
+            st_we = 1'b1;
+        end
+
+        mon_we    = 1'b0;
+        mon_waddr = cur_slot;
+        mon_wd    = {cur_addr_r[29:26], eg_state_r, eg_lvl_c[9:5]};
+        if (state == ST_INIT && !init_idx[6]) begin
+            mon_we    = 1'b1;
+            mon_waddr = init_idx[5:0];
+            mon_wd    = {4'd0, EG_RELEASE, 5'h1F};
+        end else if (state == ST_SL_STORE) begin
+            mon_we = 1'b1;
+        end
+
+        ring_we    = 1'b0;
+        ring_waddr = init_idx;
+        ring_wd    = 16'd0;
+        if (state == ST_INIT) begin
+            ring_we    = 1'b1;
+            ring_waddr = init_idx;
+            ring_wd    = 16'd0;
+        end else if (state == ST_CPU_WR && cpu_is_ring_l) begin
+            ring_we    = 1'b1;
+            ring_waddr = {cpu_chip_l, cpu_addr_l[6:1]};
+            ring_wd    = cpu_ring_merged;
+        end else if (state == ST_SL_STORE && delayvalid[cur_chip][oldest_p_c]) begin
+            ring_we    = 1'b1;
+            ring_waddr = {cur_chip, 6'(bufptr[cur_chip] + 6'd60)};
+            ring_wd    = delaybuf[cur_chip][oldest_p_c];
+        end
+    end
+
+    // Attenuation LUT address mux
     always_comb begin
         att_raddr = 10'd0;
         unique case (state)
@@ -366,34 +491,6 @@ module m3_scsp_voice
     assign dsp_rbl_out = dsp_rbl[dsp_chip];
     assign dsp_rbp_out = dsp_rbp[dsp_chip];
 
-    // Hoisted temporaries for Verilator warning cleanliness
-    logic [31:0] step_c;
-    logic [10:0] fns_plfo_c;
-    logic signed [16:0] fm_sum_c;
-    logic signed [31:0] fm_shf_c;
-    logic signed [31:0] interp_num_c;
-    logic signed [31:0] att_mul_c;
-
-    always_comb begin
-        fns_plfo_c = 11'({1'b0, 1'b1, s_fns}) + plfo_r[10:0];
-        step_c     = ({21'd0, fns_plfo_c} << (s_oct ^ 4'd8)) >> 4;
-        fm_sum_c   = $signed({ringbuf[{cur_chip, 6'(bufptr[cur_chip] + s_mdxsl)}][15],
-                              ringbuf[{cur_chip, 6'(bufptr[cur_chip] + s_mdxsl)}]}) +
-                     $signed({ringbuf[{cur_chip, 6'(bufptr[cur_chip] + s_mdysl)}][15],
-                              ringbuf[{cur_chip, 6'(bufptr[cur_chip] + s_mdysl)}]});
-        fm_shf_c   = $signed({{16{fm_sum_c[16]}}, fm_sum_c[16:1]}) <<< 10;
-        interp_num_c = 32'($signed(pcm_p1) * $signed({1'b0, 15'd16384 - {1'b0, cur_addr_r[13:0]}})
-                         + $signed(pcm_p2) * $signed({2'b00, cur_addr_r[13:0]}));
-        att_mul_c  = 32'sd0;
-        if (state == ST_SL_ATT_EG)     att_mul_c = $signed(smp_raw_r) * $signed({1'b0, att_rq});
-        else if (state == ST_SL_STACK) att_mul_c = $signed(smp_eg_r)  * $signed({1'b0, att_rq});
-        else if (state == ST_SL_MIXS)  att_mul_c = $signed(smp_eg_r)  * $signed({1'b0, att_rq});
-        else if (state == ST_SL_DIR_L || state == ST_SL_DIR_R)
-                                       att_mul_c = $signed(smp_eg_r)  * $signed({1'b0, att_rq});
-        else if (state == ST_EF_L || state == ST_EF_R)
-                                       att_mul_c = $signed(ef_val_lat) * $signed({1'b0, att_rq});
-    end
-
     // Main sequential FSM
     always_ff @(posedge clk) begin
         dsp_start   <= 1'b0;
@@ -403,13 +500,13 @@ module m3_scsp_voice
 
         if (rst) begin
             state            <= ST_INIT;
-            init_idx         <= 6'd0;
+            init_idx         <= 7'd0;
             sample_pend      <= 1'b0;
             cur_sc           <= 32'd0;
             cur_scxc         <= 32'd0;
             cur_slot         <= 6'd0;
             cur_chip         <= 1'b0;
-            ld_idx           <= 4'd0;
+            ld_idx           <= 3'd0;
             active_r         <= 1'b0;
             back_r           <= 1'b0;
             eg_state_r       <= EG_RELEASE;
@@ -421,7 +518,6 @@ module m3_scsp_voice
             plfo_r           <= 16'sd0;
             alfo_r           <= 10'd0;
             noise_r          <= 16'd0;
-            fm_shift_r       <= 11'sd0;
             mem_baddr1       <= 20'd0;
             mem_baddr2       <= 20'd0;
             pcm_p1           <= 16'sd0;
@@ -429,7 +525,7 @@ module m3_scsp_voice
             smp_raw_r        <= 16'sd0;
             smp_eg_r         <= 16'sd0;
             stack_val_r      <= 16'sd0;
-            att_wait         <= 2'd0;
+            att_wait         <= 1'b0;
             mem_req          <= 1'b0;
             mem_chip         <= 1'b0;
             mem_addr         <= 19'd0;
@@ -456,11 +552,12 @@ module m3_scsp_voice
             cpu_rdata_q      <= 16'd0;
             kex_chip         <= 1'b0;
             kex_slot         <= 5'd0;
-            kex_word         <= 3'd0;
+            kex_word         <= 2'd0;
             kex_r0           <= 16'd0;
             kex_r4           <= 16'd0;
             kex_r5           <= 16'd0;
             kex_r8           <= 16'd0;
+            kex_misc         <= 40'd0;
             for (int c = 0; c < 2; c++) begin
                 out_l[c]    <= 32'sd0;
                 out_r[c]    <= 32'sd0;
@@ -476,7 +573,6 @@ module m3_scsp_voice
             end
             for (int w = 0; w < 12; w++) sr[w] <= 16'd0;
         end else begin
-            // Latch incoming 44.1 kHz sample ticks
             if (sample_tick) begin
                 sample_pend <= 1'b1;
                 cur_sc      <= sample_cnt;
@@ -485,15 +581,8 @@ module m3_scsp_voice
 
             unique case (state)
                 ST_INIT: begin
-                    // Initialize all 64 slots to RELEASE, att=0x3FF, lfo_tcnt=1
-                    st_cur_addr[init_idx] <= 32'd0;
-                    st_nxt_addr[init_idx] <= 32'd0;
-                    st_misc[init_idx]     <= {1'b0, 1'b0, EG_RELEASE, 10'h3FF, 8'd0, 16'd1, 2'd0};
-                    mon_ram[init_idx]     <= {4'd0, EG_RELEASE, 5'h1F};
-                    ringbuf[{init_idx[5], init_idx[4:0], 1'b0}] <= 16'd0;
-                    ringbuf[{init_idx[5], init_idx[4:0], 1'b1}] <= 16'd0;
-                    if (init_idx == 6'd63) state <= ST_IDLE;
-                    else                   init_idx <= init_idx + 6'd1;
+                    if (init_idx == 7'd127) state <= ST_IDLE;
+                    else                    init_idx <= init_idx + 7'd1;
                 end
 
                 ST_IDLE: begin
@@ -515,116 +604,76 @@ module m3_scsp_voice
                         active_cnt  <= 7'd0;
                         cur_slot    <= 6'd0;
                         cur_chip    <= 1'b0;
-                        ld_idx      <= 4'd0;
+                        ld_idx      <= 3'd0;
                         state       <= ST_SL_LD;
                     end
                 end
 
                 ST_CPU_RD: begin
-                    if (cpu_is_ring_l)
-                        cpu_rdata_q <= ringbuf[{cpu_chip_l, cpu_addr_l[6:1]}];
-                    else
-                        cpu_rdata_q <= slot_rq;
+                    cpu_rdata_q <= cpu_is_ring_l ? ring_x_q : cpu_sreg_old;
                     cpu_ready_q <= 1'b1;
                     state       <= ST_IDLE;
                 end
 
                 ST_CPU_WR: begin
-                    if (cpu_is_ring_l) begin
-                        logic [15:0] old_r;
-                        old_r = ringbuf[{cpu_chip_l, cpu_addr_l[6:1]}];
-                        ringbuf[{cpu_chip_l, cpu_addr_l[6:1]}] <= {
-                            cpu_be_l[1] ? cpu_wdata_l[15:8] : old_r[15:8],
-                            cpu_be_l[0] ? cpu_wdata_l[7:0]  : old_r[7:0]
-                        };
+                    if (!cpu_is_ring_l && (cpu_addr_l[4:1] == 4'd0) && cpu_be_l[1] && cpu_wdata_l[12]) begin
+                        // KEYONEX self-clears and runs a 32-slot scan
+                        kex_chip <= cpu_chip_l;
+                        kex_slot <= 5'd0;
+                        kex_word <= 2'd0;
+                        state    <= ST_KEX_RD;
+                    end else begin
                         cpu_ready_q <= 1'b1;
                         state       <= ST_IDLE;
-                    end else begin
-                        logic [15:0] merged;
-                        merged = {
-                            cpu_be_l[1] ? cpu_wdata_l[15:8] : slot_rq[15:8],
-                            cpu_be_l[0] ? cpu_wdata_l[7:0]  : slot_rq[7:0]
-                        };
-                        // KEYONEX clears itself and triggers a 32-slot key-on/off scan
-                        if ((cpu_addr_l[4:1] == 4'd0) && cpu_be_l[1] && cpu_wdata_l[12]) begin
-                            slot_regs[{cpu_chip_l, cpu_addr_l}] <= merged & 16'hEFFF;
-                            kex_chip <= cpu_chip_l;
-                            kex_slot <= 5'd0;
-                            kex_word <= 3'd0;
-                            state    <= ST_KEX_RD;
-                        end else begin
-                            slot_regs[{cpu_chip_l, cpu_addr_l}] <= merged;
-                            cpu_ready_q <= 1'b1;
-                            state       <= ST_IDLE;
-                        end
                     end
                 end
 
                 ST_KEX_RD: begin
-                    if (kex_word == 3'd0) begin
-                        kex_word <= 3'd1;
-                    end else if (kex_word == 3'd1) begin
-                        kex_r0   <= slot_rq;
-                        kex_word <= 3'd2;
-                    end else if (kex_word == 3'd2) begin
-                        kex_r4   <= slot_rq;
-                        kex_word <= 3'd3;
-                    end else if (kex_word == 3'd3) begin
-                        kex_r5   <= slot_rq;
-                        kex_word <= 3'd4;
+                    if (kex_word == 2'd0) begin
+                        kex_word <= 2'd1;
+                    end else if (kex_word == 2'd1) begin
+                        kex_r0   <= sreg_e_q;
+                        kex_misc <= st_misc_q;
+                        kex_word <= 2'd2;
+                    end else if (kex_word == 2'd2) begin
+                        kex_r4   <= sreg_e_q;
+                        kex_r5   <= sreg_o_q;
+                        kex_word <= 2'd3;
                     end else begin
-                        kex_r8 <= slot_rq;
+                        kex_r8 <= sreg_e_q;
                         state  <= ST_KEX_EVAL;
                     end
                 end
 
                 ST_KEX_EVAL: begin
-                    logic [39:0] misc;
-                    logic [1:0]  es;
-                    logic [4:0]  ks;
-                    misc = st_misc[{kex_chip, kex_slot}];
-                    es   = misc[37:36];
-                    ks   = calc_ks(kex_r5[13:10], kex_r8[14:11]);
-                    if (kex_r0[11]) begin
-                        if (es == EG_RELEASE) begin
-                            logic [9:0] start_att;
-                            start_att = (({1'b0, kex_r4[4:0]} + {1'b0, ks}) >= 6'd32) ? 10'd0 : 10'h280;
-                            st_cur_addr[{kex_chip, kex_slot}] <= 32'd0;
-                            st_nxt_addr[{kex_chip, kex_slot}] <= 32'h0000_4000;
-                            st_misc[{kex_chip, kex_slot}]     <= {1'b1, 1'b0, EG_ATTACK, start_att, misc[25:0]};
-                        end
-                    end else begin
-                        // Key off: transition to RELEASE
-                        st_misc[{kex_chip, kex_slot}] <= {misc[39:38], EG_RELEASE, misc[35:0]};
-                    end
                     if (kex_slot == 5'd31) begin
                         cpu_ready_q <= 1'b1;
                         state       <= ST_IDLE;
                     end else begin
                         kex_slot <= kex_slot + 5'd1;
-                        kex_word <= 3'd0;
+                        kex_word <= 2'd0;
                         state    <= ST_KEX_RD;
                     end
                 end
 
                 ST_SL_LD: begin
-                    // Pipelined 1-cycle/word read: cycle k issues addr k and captures word k-1
-                    if (ld_idx != 4'd0)
-                        sr[ld_idx - 4'd1] <= slot_rq;
-                    if (ld_idx == 4'd12) begin
-                        logic [39:0] misc;
-                        misc       = st_misc[cur_slot];
-                        cur_addr_r <= st_cur_addr[cur_slot];
-                        nxt_addr_r <= st_nxt_addr[cur_slot];
-                        active_r   <= misc[39];
-                        back_r     <= misc[38];
-                        eg_state_r <= misc[37:36];
-                        eg_att_r   <= misc[35:26];
-                        lfo_cnt_r  <= misc[25:18];
-                        lfo_tcnt_r <= misc[17:2];
+                    // Pipelined dual-bank load: 2 words/cycle -> 7 cycles/slot
+                    if (ld_idx != 3'd0) begin
+                        sr[{ld_idx - 3'd1, 1'b0}] <= sreg_e_q;
+                        sr[{ld_idx - 3'd1, 1'b1}] <= sreg_o_q;
+                    end
+                    if (ld_idx == 3'd6) begin
+                        cur_addr_r <= st_cur_q;
+                        nxt_addr_r <= st_nxt_q;
+                        active_r   <= st_misc_q[39];
+                        back_r     <= st_misc_q[38];
+                        eg_state_r <= st_misc_q[37:36];
+                        eg_att_r   <= st_misc_q[35:26];
+                        lfo_cnt_r  <= st_misc_q[25:18];
+                        lfo_tcnt_r <= st_misc_q[17:2];
                         state      <= ST_SL_EG_LFO;
                     end else begin
-                        ld_idx <= ld_idx + 4'd1;
+                        ld_idx <= ld_idx + 3'd1;
                     end
                 end
 
@@ -643,38 +692,35 @@ module m3_scsp_voice
                     logic [15:0] ltcnt_n;
                     logic [16:0] lfsr_n;
 
-                    // Active cutoff at 0x3C0
                     act_n = (eg_att_r >= 10'h3C0) ? 1'b0 : active_r;
 
-                    // EG_Run
                     unique case (eg_state_r)
-                        EG_ATTACK:  rate_ns = s_ar;
-                        EG_DECAY1:  rate_ns = s_d1r;
-                        EG_DECAY2:  rate_ns = s_d2r;
-                        default:    rate_ns = s_rr;
+                        EG_ATTACK: rate_ns = s_ar;
+                        EG_DECAY1: rate_ns = s_d1r;
+                        EG_DECAY2: rate_ns = s_d2r;
+                        default:   rate_ns = s_rr;
                     endcase
-                    ks       = calc_ks(s_krs, s_oct);
-                    rate_sum = {1'b0, rate_ns} + {1'b0, ks};
-                    rate     = (rate_sum > 6'd31) ? 5'd31 : rate_sum[4:0];
+                    ks         = calc_ks(s_krs, s_oct);
+                    rate_sum   = {1'b0, rate_ns} + {1'b0, ks};
+                    rate       = (rate_sum > 6'd31) ? 5'd31 : rate_sum[4:0];
                     rate_min18 = (rate > 5'd24) ? 5'd24 : rate;
-                    rate_wbt = (5'd24 - rate_min18) >> 1;
-                    shf_adj  = (rate < 5'd24) && rate[0];
-                    eg_clk   = ((((cur_scxc | (shf_adj ? (cur_scxc >> 1) : 32'd0)) >> (rate_wbt + {4'd0, shf_adj})) & 32'd1) != 32'd0)
-                               && (rate_ns != 5'd0)
-                               && !(eg_state_r == EG_ATTACK && rate_sum >= 6'd32);
-                    ermaxo   = (rate < 5'd24) ? 5'd24 : ((rate > 5'd30) ? 5'd30 : rate);
-                    srac     = 3'((6'd32 - {1'b0, ermaxo}) >> 1) + ((ermaxo[0] && ((cur_sc >> (rate_wbt + 5'd1)) & 32'd1) != 0) ? 3'd1 : 3'd0);
-                    inc_b    = (eg_state_r == EG_ATTACK) ? ~{2'b00, eg_att_r} : 12'sd16;
-                    inc_s    = inc_b >>> srac;
-                    new_lvl  = $signed({3'b000, eg_att_r}) + $signed({inc_s[11], inc_s});
-                    ega_n    = eg_clk ? (new_lvl < 13'sd0 ? 10'd0 : (new_lvl > 13'sd1023 ? 10'h3FF : new_lvl[9:0])) : eg_att_r;
-                    egs_n    = eg_state_r;
+                    rate_wbt   = (5'd24 - rate_min18) >> 1;
+                    shf_adj    = (rate < 5'd24) && rate[0];
+                    eg_clk     = ((((cur_scxc | (shf_adj ? (cur_scxc >> 1) : 32'd0)) >> (rate_wbt + {4'd0, shf_adj})) & 32'd1) != 32'd0)
+                                 && (rate_ns != 5'd0)
+                                 && !(eg_state_r == EG_ATTACK && rate_sum >= 6'd32);
+                    ermaxo     = (rate < 5'd24) ? 5'd24 : ((rate > 5'd30) ? 5'd30 : rate);
+                    srac       = 3'((6'd32 - {1'b0, ermaxo}) >> 1) + ((ermaxo[0] && ((cur_sc >> (rate_wbt + 5'd1)) & 32'd1) != 0) ? 3'd1 : 3'd0);
+                    inc_b      = (eg_state_r == EG_ATTACK) ? ~{2'b00, eg_att_r} : 12'sd16;
+                    inc_s      = inc_b >>> srac;
+                    new_lvl    = $signed({3'b000, eg_att_r}) + $signed({inc_s[11], inc_s});
+                    ega_n      = eg_clk ? (new_lvl < 13'sd0 ? 10'd0 : (new_lvl > 13'sd1023 ? 10'h3FF : new_lvl[9:0])) : eg_att_r;
+                    egs_n      = eg_state_r;
                     if (eg_state_r == EG_DECAY1 && (eg_att_r[9:5] == s_dl))
                         egs_n = EG_DECAY2;
                     else if (eg_state_r == EG_ATTACK && !s_lpslnk && eg_att_r == 10'd0)
                         egs_n = EG_DECAY1;
 
-                    // LFO_Run + LFSR advance (PLFO/noise before step, ALFO after)
                     plfo_r  <= scsp_plfo(lfo_cnt_r, s_plfows, s_plfos, s_fns, lfsr[cur_chip]);
                     noise_r <= {lfsr[cur_chip][7:0], 8'h00};
                     if (lfo_tcnt_r <= 16'd1) begin
@@ -685,20 +731,20 @@ module m3_scsp_voice
                         ltcnt_n = lfo_tcnt_r - 16'd1;
                     end
                     if (s_lfore) lcnt_n = 8'd0;
-                    lfsr_n = scsp_lfsr_next(lfsr[cur_chip]);
+                    lfsr_n         = scsp_lfsr_next(lfsr[cur_chip]);
                     lfsr[cur_chip] <= lfsr_n;
-                    alfo_r  <= scsp_alfo(lcnt_n, s_alfows, s_alfos, lfsr_n);
+                    alfo_r         <= scsp_alfo(lcnt_n, s_alfows, s_alfos, lfsr_n);
 
-                    active_r   <= act_n;
-                    eg_state_r <= egs_n;
-                    eg_att_r   <= ega_n;
-                    lfo_cnt_r  <= lcnt_n;
-                    lfo_tcnt_r <= ltcnt_n;
+                    active_r    <= act_n;
+                    eg_state_r  <= egs_n;
+                    eg_att_r    <= ega_n;
+                    lfo_cnt_r   <= lcnt_n;
+                    lfo_tcnt_r  <= ltcnt_n;
                     stack_val_r <= 16'sd0;
 
                     if (act_n) begin
                         active_cnt <= active_cnt + 7'd1;
-                        state      <= ST_SL_FM_RD;
+                        state      <= ST_SL_FM_RD; // ring_x_q/ring_y_q already valid!
                     end else begin
                         state      <= ST_SL_STORE;
                     end
@@ -706,8 +752,7 @@ module m3_scsp_voice
 
                 ST_SL_FM_RD: begin
                     logic signed [10:0] fms;
-                    logic [19:0] start_b;
-                    logic [19:0] b1, b2;
+                    logic [19:0] start_b, b1, b2;
                     if (s_mdl >= 4'd5) begin
                         logic signed [31:0] s2;
                         s2  = fm_shf_c >>> (5'd25 - {1'b0, s_mdl});
@@ -715,7 +760,6 @@ module m3_scsp_voice
                     end else begin
                         fms = 11'sd0;
                     end
-                    fm_shift_r <= fms;
                     start_b = s_pcm8b ? s_sa : {s_sa[19:1], 1'b0};
                     if (s_pcm8b) begin
                         b1 = start_b + {2'b00, cur_addr_r[31:14]} + {{9{fms[10]}}, fms};
@@ -783,51 +827,50 @@ module m3_scsp_voice
                     nxt_addr_r <= na;
                     back_r     <= bk;
                     active_r   <= act;
-                    att_wait   <= 2'd0;
+                    att_wait   <= 1'b0;
                     state      <= ST_SL_ATT_EG;
                 end
 
                 ST_SL_ATT_EG: begin
-                    if (att_wait == 2'd0) begin
-                        att_wait <= 2'd1;
+                    if (!att_wait) begin
+                        att_wait <= 1'b1;
                     end else begin
-                        att_wait <= 2'd0;
-                        if (s_sdir) smp_eg_r <= smp_raw_r;
-                        else        smp_eg_r <= $signed(att_mul_c[27:12]);
-                        state <= ST_SL_STACK;
+                        att_wait <= 1'b0;
+                        smp_eg_r <= s_sdir ? smp_raw_r : $signed(att_mul_c[27:12]);
+                        state    <= ST_SL_STACK;
                     end
                 end
 
                 ST_SL_STACK: begin
-                    if (att_wait == 2'd0) begin
-                        att_wait <= 2'd1;
+                    if (!att_wait) begin
+                        att_wait <= 1'b1;
                     end else begin
-                        att_wait    <= 2'd0;
+                        att_wait    <= 1'b0;
                         stack_val_r <= scsp_clamp16(att_mul_c >>> 12);
                         state       <= ST_SL_MIXS;
                     end
                 end
 
                 ST_SL_MIXS: begin
-                    if (att_wait == 2'd0) begin
-                        att_wait <= 2'd1;
+                    if (!att_wait) begin
+                        att_wait <= 1'b1;
                     end else begin
-                        att_wait <= 2'd0;
+                        att_wait <= 1'b0;
                         if (s_imxl != 3'd0) begin
                             mixs_we   <= 1'b1;
                             mixs_chip <= cur_chip;
                             mixs_sel  <= s_isel;
-                            mixs_add  <= att_mul_c[27:8]; // 16x scale for 20-bit MIXS
+                            mixs_add  <= att_mul_c[27:8];
                         end
                         state <= ST_SL_DIR_L;
                     end
                 end
 
                 ST_SL_DIR_L: begin
-                    if (att_wait == 2'd0) begin
-                        att_wait <= 2'd1;
+                    if (!att_wait) begin
+                        att_wait <= 1'b1;
                     end else begin
-                        att_wait <= 2'd0;
+                        att_wait <= 1'b0;
                         if (s_disdl != 3'd0)
                             out_l[cur_chip] <= out_l[cur_chip] + (att_mul_c >>> 10);
                         state <= ST_SL_DIR_R;
@@ -835,10 +878,10 @@ module m3_scsp_voice
                 end
 
                 ST_SL_DIR_R: begin
-                    if (att_wait == 2'd0) begin
-                        att_wait <= 2'd1;
+                    if (!att_wait) begin
+                        att_wait <= 1'b1;
                     end else begin
-                        att_wait <= 2'd0;
+                        att_wait <= 1'b0;
                         if (s_disdl != 3'd0)
                             out_r[cur_chip] <= out_r[cur_chip] + (att_mul_c >>> 10);
                         state <= ST_SL_STORE;
@@ -846,21 +889,10 @@ module m3_scsp_voice
                 end
 
                 ST_SL_STORE: begin
-                    logic [2:0] oldest_p;
-                    logic [2:0] next_dp;
-                    st_cur_addr[cur_slot] <= cur_addr_r;
-                    st_nxt_addr[cur_slot] <= nxt_addr_r;
-                    st_misc[cur_slot]     <= {active_r, back_r, eg_state_r, eg_att_r, lfo_cnt_r, lfo_tcnt_r, 2'd0};
-                    mon_ram[cur_slot]     <= {cur_addr_r[29:26], eg_state_r, eg_lvl_c[9:5]};
-
-                    // Push sound stack through 5-slot delay pipeline (STWINH skips write)
-                    oldest_p = (delayptr[cur_chip] == 3'd4) ? 3'd0 : (delayptr[cur_chip] + 3'd1);
-                    if (delayvalid[cur_chip][oldest_p])
-                        ringbuf[{cur_chip, 6'(bufptr[cur_chip] + 6'd60)}] <= delaybuf[cur_chip][oldest_p];
+                    // st_* / mon / ringbuf writes handled by single-port write muxes
                     delaybuf[cur_chip][delayptr[cur_chip]]   <= stack_val_r;
                     delayvalid[cur_chip][delayptr[cur_chip]] <= !s_stwinh;
-                    next_dp = (delayptr[cur_chip] == 3'd4) ? 3'd0 : (delayptr[cur_chip] + 3'd1);
-                    delayptr[cur_chip] <= next_dp;
+                    delayptr[cur_chip] <= next_dp_c;
                     bufptr[cur_chip]   <= bufptr[cur_chip] + 6'd1;
 
                     if (cur_slot == 6'd63) begin
@@ -870,7 +902,7 @@ module m3_scsp_voice
                     end else begin
                         cur_slot <= cur_slot + 6'd1;
                         cur_chip <= (cur_slot == 6'd31) ? 1'b1 : cur_chip;
-                        ld_idx   <= 4'd0;
+                        ld_idx   <= 3'd0;
                         state    <= ST_SL_LD;
                     end
                 end
@@ -887,40 +919,52 @@ module m3_scsp_voice
                     if (dsp_done) begin
                         ef_loop_chip <= 1'b0;
                         ef_loop_idx  <= 4'd0;
-                        att_wait     <= 2'd0;
+                        att_wait     <= 1'b0;
                         state        <= ST_EF_RD;
                     end
                 end
 
                 ST_EF_RD: begin
-                    if (att_wait == 2'd0) begin
-                        att_wait <= 2'd1;
+                    if (!att_wait) begin
+                        att_wait <= 1'b1;
                     end else begin
-                        att_wait   <= 2'd0;
-                        ef_sr11    <= slot_rq;
-                        ef_val_lat <= $signed(ef_val);
-                        state      <= ST_EF_L;
+                        att_wait <= 1'b0;
+                        if (sreg_o_q[7:5] == 3'd0) begin
+                            // Skip empty EFREG channel (saves 4 cycles/slot)
+                            if (ef_loop_idx == 4'd15) begin
+                                if (ef_loop_chip == 1'b0) begin
+                                    ef_loop_chip <= 1'b1;
+                                    ef_loop_idx  <= 4'd0;
+                                end else begin
+                                    state <= ST_MVOL_0;
+                                end
+                            end else begin
+                                ef_loop_idx <= ef_loop_idx + 4'd1;
+                            end
+                        end else begin
+                            ef_sr11    <= sreg_o_q;
+                            ef_val_lat <= $signed(ef_val);
+                            state      <= ST_EF_L;
+                        end
                     end
                 end
 
                 ST_EF_L: begin
-                    if (att_wait == 2'd0) begin
-                        att_wait <= 2'd1;
+                    if (!att_wait) begin
+                        att_wait <= 1'b1;
                     end else begin
-                        att_wait <= 2'd0;
-                        if (s_efsdl != 3'd0)
-                            out_l[ef_loop_chip] <= out_l[ef_loop_chip] + (att_mul_c >>> 10);
+                        att_wait <= 1'b0;
+                        out_l[ef_loop_chip] <= out_l[ef_loop_chip] + (att_mul_c >>> 10);
                         state <= ST_EF_R;
                     end
                 end
 
                 ST_EF_R: begin
-                    if (att_wait == 2'd0) begin
-                        att_wait <= 2'd1;
+                    if (!att_wait) begin
+                        att_wait <= 1'b1;
                     end else begin
-                        att_wait <= 2'd0;
-                        if (s_efsdl != 3'd0)
-                            out_r[ef_loop_chip] <= out_r[ef_loop_chip] + (att_mul_c >>> 10);
+                        att_wait <= 1'b0;
+                        out_r[ef_loop_chip] <= out_r[ef_loop_chip] + (att_mul_c >>> 10);
                         if (ef_loop_idx == 4'd15) begin
                             if (ef_loop_chip == 1'b0) begin
                                 ef_loop_chip <= 1'b1;
@@ -937,30 +981,31 @@ module m3_scsp_voice
                 end
 
                 ST_MVOL_0: begin
-                    if (att_wait == 2'd0) begin
-                        att_wait <= 2'd1;
+                    if (!att_wait) begin
+                        att_wait <= 1'b1;
                     end else begin
-                        logic signed [31:0] sl, sr_v;
-                        att_wait <= 2'd0;
-                        sl = (out_l[0] * $signed({1'b0, att_rq})) >>> 14;
-                        sr_v = (out_r[0] * $signed({1'b0, att_rq})) >>> 14;
-                        final_l[0] <= scsp_clamp16(sl);
-                        final_r[0] <= scsp_clamp16(sr_v);
-                        state <= ST_MVOL_1;
+                        // 46-bit signed product prevents overflow before >>> 14 clamp (Codex P2 #3)
+                        logic signed [45:0] sl_w, sr_w;
+                        att_wait   <= 1'b0;
+                        sl_w        = $signed({{14{out_l[0][31]}}, out_l[0]}) * $signed({33'd0, att_rq});
+                        sr_w        = $signed({{14{out_r[0][31]}}, out_r[0]}) * $signed({33'd0, att_rq});
+                        final_l[0] <= scsp_clamp16(sl_w[45:14]);
+                        final_r[0] <= scsp_clamp16(sr_w[45:14]);
+                        state      <= ST_MVOL_1;
                     end
                 end
 
                 ST_MVOL_1: begin
-                    if (att_wait == 2'd0) begin
-                        att_wait <= 2'd1;
+                    if (!att_wait) begin
+                        att_wait <= 1'b1;
                     end else begin
-                        logic signed [31:0] sl, sr_v;
-                        att_wait <= 2'd0;
-                        sl = (out_l[1] * $signed({1'b0, att_rq})) >>> 14;
-                        sr_v = (out_r[1] * $signed({1'b0, att_rq})) >>> 14;
-                        final_l[1] <= scsp_clamp16(sl);
-                        final_r[1] <= scsp_clamp16(sr_v);
-                        state <= ST_OUTPUT;
+                        logic signed [45:0] sl_w, sr_w;
+                        att_wait   <= 1'b0;
+                        sl_w        = $signed({{14{out_l[1][31]}}, out_l[1]}) * $signed({33'd0, att_rq});
+                        sr_w        = $signed({{14{out_r[1][31]}}, out_r[1]}) * $signed({33'd0, att_rq});
+                        final_l[1] <= scsp_clamp16(sl_w[45:14]);
+                        final_r[1] <= scsp_clamp16(sr_w[45:14]);
+                        state      <= ST_OUTPUT;
                     end
                 end
 

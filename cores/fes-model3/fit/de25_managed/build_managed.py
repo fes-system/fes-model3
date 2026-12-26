@@ -71,7 +71,7 @@ M68K_SRCS = (
     "m68000_alu.sv", "m68000_muldiv.sv", "m68000_bus.sv", "m68000.sv",
 )
 SOUND_SRCS = (
-    "m3_scsp_pkg.sv", "m3_scsp_timers.sv", "m3_scsp_dsp.sv",
+    "m3_scsp_pkg.sv", "m3_scsp_sdpram.sv", "m3_scsp_timers.sv", "m3_scsp_dsp.sv",
     "m3_scsp_voice.sv", "m3_sound_board.sv",
 )
 DE25_CORE_SRCS = (

@@ -419,6 +419,8 @@ module m3_sound_board
     assign scsp_v_be      = scsp_cli_be;
     assign scsp_v_wdata   = scsp_cli_wdata;
 
+    logic scsp_t_fired;
+
     assign scsp_t_req     = scsp_cli_req && sel_scsp_t && !scsp_t_fired;
     assign scsp_t_we      = scsp_cli_we;
     assign scsp_t_chip    = scsp_cli_chip;
@@ -438,7 +440,6 @@ module m3_sound_board
     wire [15:0] scsp_cli_rdata = sel_scsp_v ? scsp_v_rdata :
                                  sel_scsp_t ? scsp_t_rdata :
                                  sel_scsp_d ? scsp_d_rdata : 16'h0000;
-    logic scsp_t_fired;
 
     // -------------------------------------------------------------------------
     // Internal 5-client Sound Memory Arbiter -> single 16-bit external port

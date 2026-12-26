@@ -423,6 +423,37 @@ void test_dma_and_dsp(Harness& h) {
     std::printf("PASS: test_dma_and_dsp (peak_l=%d peak_r=%d)\n", h.peak_l, h.peak_r);
 }
 
+void test_mvol_sat_and_bf0_race(Harness& h) {
+    h.mem.clear();
+    M68kAsm a;
+    a.move_sr(0x2700);
+    a.move_w_imm_abs(0x000F, 0x100400); // MVOL=15
+    // Configure 6 full-scale positive constant voices (SSCTL=2, SBCTL=1 -> +32767)
+    for (int s = 0; s < 6; s++) {
+        uint32_t base = 0x100000u + uint32_t(s) * 0x20u;
+        a.move_w_imm_abs(0x001F, base + 0x08); // instant attack
+        a.move_w_imm_abs(0x0100, base + 0x0C); // SDIR=1, TL=0
+        a.move_w_imm_abs(0xE000, base + 0x16); // DISDL=7, center
+        a.move_w_imm_abs(s == 5 ? 0x1B00 : 0x0B00, base + 0x00); // KEYONB (+ KEYONEX on last)
+    }
+    // Hammer 0xBF0 repeatedly to stress dsp_start vs ST_SCAN/ST_CPU_RMW collision
+    a.move_w_imm_abs(0x0000, 0x100BF0);
+    a.move_w_imm_abs(0x0000, 0x100BF0);
+    a.move_w_imm_abs(0x0000, 0x100BF0);
+    a.move_w_imm_abs(0x0000, 0x100BF0);
+    a.bra_self();
+    a.load_into(h.mem);
+
+    h.reset();
+    h.wait_samples(16);
+    check(h.audio_samples >= 16, "no deadlock on 0xBF0 during active playback");
+    // Last sample must be +32767 on both L & R (must NOT wrap negative!)
+    check(!h.cap_l.empty() && h.cap_l.back() == 32767, "6x full-scale positive L clamps to +32767");
+    check(!h.cap_r.empty() && h.cap_r.back() == 32767, "6x full-scale positive R clamps to +32767");
+    std::printf("PASS: test_mvol_sat_and_bf0_race (last=%d/%d samples=%llu)\n",
+                h.cap_l.back(), h.cap_r.back(), (unsigned long long)h.audio_samples);
+}
+
 void test_vf3_rom(Harness& h, const std::string& dir) {
     auto load_le16 = [](const std::string& path, std::vector<uint16_t>& dst) -> long {
         FILE* f = std::fopen(path.c_str(), "rb");
@@ -494,6 +525,7 @@ int main(int argc, char** argv) {
     test_midi_timers_irq(h);
     test_voices_loops_fm_stereo(h);
     test_dma_and_dsp(h);
+    test_mvol_sat_and_bf0_race(h);
     if (!vf3_dir.empty()) {
         test_vf3_rom(h, vf3_dir);
     }

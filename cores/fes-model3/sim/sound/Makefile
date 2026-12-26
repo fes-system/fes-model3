@@ -13,6 +13,7 @@ M68K_SRCS := $(addprefix $(M68K_DIR)/,$(M68K_NAMES))
 
 SOUND_SRCS := \
 	$(SOUND_DIR)/m3_scsp_pkg.sv \
+	$(SOUND_DIR)/m3_scsp_sdpram.sv \
 	$(SOUND_DIR)/m3_scsp_timers.sv \
 	$(SOUND_DIR)/m3_scsp_dsp.sv \
 	$(SOUND_DIR)/m3_scsp_voice.sv \
