@@ -820,8 +820,10 @@ module ppc603e_fpu
                             pe = ea + ec;
                             pm = {mul_prod[104:0], 5'd0};
                         end
-                        if (cur_is_mul) begin
-                            sign_a     <= ps;
+                        // A nonzero product plus signed zero needs just
+                        // one rounding, including negated fused forms.
+                        if (cur_is_mul || (b_zero && !a_zero && !c_zero)) begin
+                            sign_a     <= ps ^ cur_neg_all;
                             exp_a      <= pe;
                             acc_a      <= {2'b00, pm};
                             acc_sticky <= 1'b0;
@@ -843,7 +845,14 @@ module ppc603e_fpu
                             sign_b <= sb ^ cur_is_sub ^ cur_neg_all;
                             exp_b  <= b_zero ? -14'sd4096 : eb;
                             acc_b  <= b_zero ? 112'd0 : {2'b00, mb, 57'd0};
-                            state  <= ST_ALIGN;
+                            // If both terms add with the same exponent,
+                            // their order cannot affect the magnitude.
+                            if (!a_zero && !c_zero && pe == eb &&
+                                ps == (sb ^ cur_is_sub)) begin
+                                acc_sticky <= 1'b0;
+                                al_sub     <= 1'b0;
+                                state      <= ST_ADD;
+                            end else state <= ST_ALIGN;
                         end
                     end
                 end
@@ -891,17 +900,17 @@ module ppc603e_fpu
                         exp_b  <= exp_a;
                         sign_b <= sign_a;
                         // The fused product has at least four trailing
-                        // zero bits and the addend has 57. Fold alignment
-                        // by one bit into operand selection without loss.
-                        acc_a  <= diff[0] ? {1'b0, acc_b[111:1]} : acc_b;
-                        sh_rem <= {diff[13:1], 1'b0};
-                        state  <= (diff < 14'd2) ? ST_ADD : ST_SHIFT_R;
+                        // zero bits and the addend has 57. Fold up to
+                        // three shifts into ordering without losing bits.
+                        acc_a  <= acc_b >> diff[1:0];
+                        sh_rem <= {diff[13:2], 2'b00};
+                        state  <= (diff < 14'd4) ? ST_ADD : ST_SHIFT_R;
                     end else begin
                         logic [13:0] diff;
                         diff   = exp_b - exp_a;
-                        if (diff[0]) acc_a <= {1'b0, acc_a[111:1]};
-                        sh_rem <= {diff[13:1], 1'b0};
-                        state  <= (diff < 14'd2) ? ST_ADD : ST_SHIFT_R;
+                        acc_a  <= acc_a >> diff[1:0];
+                        sh_rem <= {diff[13:2], 2'b00};
+                        state  <= (diff < 14'd4) ? ST_ADD : ST_SHIFT_R;
                     end
                 end
 
@@ -923,13 +932,6 @@ module ppc603e_fpu
                         acc_a      <= {4'd0, acc_a[111:4]};
                         sh_rem     <= sh_rem - 14'd4;
                         if (sh_rem == 14'd4) state <= sh_ret;
-                    end else if (sh_rem >= 14'd2) begin
-                        // Alignment already consumed the low bit, leaving
-                        // an even remainder. Other users can still shift one.
-                        acc_sticky <= acc_sticky | (|acc_a[1:0]);
-                        acc_a      <= {2'd0, acc_a[111:2]};
-                        sh_rem     <= sh_rem - 14'd2;
-                        if (sh_rem == 14'd2) state <= sh_ret;
                     end else begin
                         acc_sticky <= acc_sticky | acc_a[0];
                         acc_a      <= {1'b0, acc_a[111:1]};
