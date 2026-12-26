@@ -268,11 +268,8 @@ module r3d_geom
         ST_VP_SPOT       = 7'd7,
         ST_VP_MAT_INIT   = 7'd8,
         ST_MAT_RD        = 7'd9,
-        ST_MAT_BUILD     = 7'd10,
         ST_MAT_INV_CALC  = 7'd11,
         ST_MM_STEP       = 7'd12,
-        ST_MM_MUL_DONE   = 7'd13,
-        ST_MM_ADD_DONE   = 7'd14,
         ST_NODE_ENTER    = 7'd15,
         ST_NODE_RD       = 7'd16,
         ST_NODE_DISPATCH = 7'd17,
@@ -319,7 +316,15 @@ module r3d_geom
 
     // Scratch registers for sequencing
     logic [5:0]  step, sub_step;
-    logic [1:0]  mm_i, mm_j, mm_k;
+    logic [1:0]  mm_i;
+    logic [6:0] mm_cycle;
+    logic [31:0] mm_product, mm_first, mm_sum;
+    // One term per edge. Start each dot with its exact first product,
+    // including signed zero, then round each of the three additions.
+    r3d_fp32_lane #(.MUL(1)) mm_mul (.clk, .a(mram_a_rdata), .b(mram_b_rdata), .q(mm_product));
+    always_ff @(posedge clk) mm_first <= mm_product;
+    r3d_fp32_lane mm_add (.clk, .a(mm_cycle[1:0] == 0 ? mm_first : mm_sum),
+                          .b(mm_product), .q(mm_sum));
     logic [31:0] acc, reg_a, reg_b, reg_c, reg_d;
     logic [31:0] vp_raw [0:1];
     logic [23:0] cur_vp_addr, cur_node_addr, cur_plist_addr;
@@ -355,9 +360,9 @@ module r3d_geom
     // Convert header and vertex words as the geometry port returns them.
     // The top 24 bits are exact binary fractions. The normal bytes use
     // (2*s+1)/255, except for unsigned fixed shade with specular enabled.
-    wire hdr_word = state == ST_POLY_HDR_RD;
+    wire hdr_word = state == ST_POLY_HDR_RD && mem_ack;
     wire tex_word = hdr_word && step == 6'd5;
-    wire attr_word = state == ST_POLY_VERT_CVT;
+    wire attr_word = state == ST_POLY_VERT_CVT && mem_ack;
     wire alpha_word = state == ST_POLY_VERT_RD && sub_step == 0 && sh_src == 0;
     wire [8:0] attr_byte = alpha_word ? {1'b0, poly_orig_a} :
         ((!poly_hdr[1][3] && poly_hdr[0][7]) ? {1'b0, mem_rdata[7:0]} :
@@ -687,8 +692,14 @@ module r3d_geom
         mem_req    <= 1'b1;
         mem_region <= reg_i;
         mem_addr   <= addr_i;
-        mem_ret    <= ret_i;
-        state      <= ST_MEM_WAIT;
+        // Polygon streams consume a word on the acknowledgement edge.
+        // Traversal requests still have a separate dispatch cycle.
+        if (ret_i == ST_POLY_HDR_RD || ret_i == ST_POLY_VERT_CVT) begin
+            state <= ret_i;
+        end else begin
+            mem_ret <= ret_i;
+            state <= ST_MEM_WAIT;
+        end
     endtask
 
     // FP32 compare helpers (active right after ST_FPU_WAIT of FP32_CMP)
@@ -806,8 +817,7 @@ module r3d_geom
             step              <= 6'd0;
             sub_step          <= 6'd0;
             mm_i              <= 2'd0;
-            mm_j              <= 2'd0;
-            mm_k              <= 2'd0;
+            mm_cycle          <= 7'd0;
             acc               <= 32'd0;
             reg_a             <= 32'd0;
             reg_b             <= 32'd0;
@@ -1227,7 +1237,7 @@ module r3d_geom
                         if (step == 6'd15) begin
                             step <= 6'd0;
                             if (!is_inv_mat) begin
-                                mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0; acc <= F32_ZERO;
+                                mm_i <= 2'd0; mm_cycle <= 7'd0; acc <= F32_ZERO;
                                 sub_step <= 6'd0;
                                 mm_ret <= mat_is_env ? ST_VP_NEXT : (mat_to_reset ? ST_RESET_MAT : ST_FRUST_CALC);
                                 state  <= ST_MM_STEP;
@@ -1239,10 +1249,6 @@ module r3d_geom
                             step <= step + 6'd1;
                         end
                     end
-                end
-
-                ST_MAT_BUILD: begin
-                    state <= ST_MM_STEP;
                 end
 
                 ST_MAT_INV_CALC: begin
@@ -1270,7 +1276,7 @@ module r3d_geom
                         6'd14: begin sub_step <= 6'd15; call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
                         6'd15: begin
                             mram_b_we <= 1'b1; mram_b_waddr <= 5'd14; mram_b_wdata <= {~fpu_res[31], fpu_res[30:0]};
-                            mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0; acc <= F32_ZERO;
+                            mm_i <= 2'd0; mm_cycle <= 7'd0; acc <= F32_ZERO;
                             sub_step <= 6'd0;
                             mm_ret <= ST_VP_NEXT;
                             state  <= ST_MM_STEP;
@@ -1279,43 +1285,24 @@ module r3d_geom
                     endcase
                 end
 
-                // Shared 4x4 matrix multiply: u_mram_a[~mat_bank] = u_mram_a[mat_bank] * u_mram_b
+                // Scanning {column,row,k} issues 64 reads. The registered
+                // address, M20K read, multiply and add take four clocks.
+                // Write a result into the other matrix page every four
+                // clocks starting with cell (0,0) at clock 7.
                 ST_MM_STEP: begin
-                    call_fpu_m(FP32_MUL, SRC_MA, 32'd0, SRC_MB, 32'd0,
-                               {1'b0, mat_bank, mm_k, mm_i}, {1'b0, mm_j, mm_k}, ST_MM_MUL_DONE);
-                end
-                ST_MM_MUL_DONE: begin
-                    if (mm_k == 2'd0) begin
-                        acc   <= fpu_res;
-                        mm_k  <= 2'd1;
-                        state <= ST_MM_STEP;
-                    end else begin
-                        call_fpu(FP32_ADD, acc, fpu_res, ST_MM_ADD_DONE);
+                    mm_cycle <= mm_cycle + 7'd1;
+                    mram_a_re <= !mm_cycle[6];
+                    mram_b_re <= !mm_cycle[6];
+                    mram_a_raddr <= {1'b0, mat_bank, mm_cycle[1:0], mm_cycle[3:2]};
+                    mram_b_raddr <= {1'b0, mm_cycle[5:4], mm_cycle[1:0]};
+                    if (mm_cycle >= 7 && mm_cycle[1:0] == 3) begin
+                        mram_a_we <= 1'b1;
+                        mram_a_waddr <= {1'b0, ~mat_bank, mm_cycle[5:2] - 4'd1};
+                        mram_a_wdata <= mm_sum;
                     end
-                end
-                ST_MM_ADD_DONE: begin
-                    if (mm_k == 2'd3) begin
-                        mram_a_we    <= 1'b1;
-                        mram_a_waddr <= {1'b0, ~mat_bank, mm_j, mm_i};
-                        mram_a_wdata <= fpu_res;
-                        mm_k <= 2'd0;
-                        if (mm_i == 2'd3) begin
-                            mm_i <= 2'd0;
-                            if (mm_j == 2'd3) begin
-                                mat_bank <= ~mat_bank;
-                                state    <= mm_ret;
-                            end else begin
-                                mm_j  <= mm_j + 2'd1;
-                                state <= ST_MM_STEP;
-                            end
-                        end else begin
-                            mm_i  <= mm_i + 2'd1;
-                            state <= ST_MM_STEP;
-                        end
-                    end else begin
-                        acc   <= fpu_res;
-                        mm_k  <= mm_k + 2'd1;
-                        state <= ST_MM_STEP;
+                    if (mm_cycle == 7'd67) begin
+                        mat_bank <= ~mat_bank;
+                        state <= mm_ret;
                     end
                 end
 
@@ -1515,7 +1502,7 @@ module r3d_geom
                         if (step == 6'd15) begin
                             step     <= 6'd0;
                             sub_step <= 6'd0;
-                            mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0;
+                            mm_i <= 2'd0; mm_cycle <= 7'd0;
                             mm_ret <= mat_to_reset ? ST_RESET_MAT : ST_FRUST_CALC;
                             state  <= ST_MM_STEP;
                         end else begin
@@ -1597,7 +1584,7 @@ module r3d_geom
                             if (mm_i == 2'd2) begin
                                 step     <= 6'd0;
                                 sub_step <= 6'd15;
-                                mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0;
+                                mm_i <= 2'd0; mm_cycle <= 7'd0;
                                 mm_ret <= ST_RESET_MAT;
                                 state  <= ST_MM_STEP;
                             end else begin
@@ -1633,7 +1620,7 @@ module r3d_geom
                             if (step == 6'd8) begin
                                 step     <= 6'd0;
                                 sub_step <= 6'd0;
-                                mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0;
+                                mm_i <= 2'd0; mm_cycle <= 7'd0;
                                 mm_ret <= ST_FRUST_CALC;
                                 state  <= ST_MM_STEP;
                             end else begin
@@ -1982,15 +1969,14 @@ module r3d_geom
                         call_mem((model_addr >= 24'h10_0000) ? 2'd3 : 2'd2, model_addr[22:0], ST_POLY_HDR_RD);
                 end
 
-                ST_POLY_HDR_RD: begin
+                ST_POLY_HDR_RD: if (mem_ack) begin
                     poly_hdr[step[2:0]] <= mem_rdata;
                     if (step == 6'd6) begin
+                        mem_req <= 1'b0;
                         state <= ST_POLY_HDR_EVAL;
                     end else begin
-                        logic [23:0] a;
-                        a = model_addr + poly_pos + {18'd0, step + 6'd1};
                         step <= step + 6'd1;
-                        call_mem(model_is_vrom ? 2'd3 : 2'd2, a[22:0], ST_POLY_HDR_RD);
+                        mem_addr <= mem_addr + 23'd1;
                     end
                 end
 
@@ -2075,16 +2061,15 @@ module r3d_geom
                     end
                 end
 
-                ST_POLY_VERT_CVT: begin
+                ST_POLY_VERT_CVT: if (mem_ack) begin
                     if (step == 3) begin
+                        mem_req <= 1'b0;
                         poly_vidx <= poly_vidx + 3'd1;
                         step <= 0;
                         state <= ST_POLY_VERT_RD;
                     end else begin
-                        logic [23:0] va;
-                        va = model_addr + poly_pos + 24'd7 + {19'd0, (poly_vidx - poly_nshared), 2'b00} + {22'd0, step[1:0] + 2'd1};
                         step <= step + 6'd1;
-                        call_mem(model_is_vrom ? 2'd3 : 2'd2, va[22:0], ST_POLY_VERT_CVT);
+                        mem_addr <= mem_addr + 23'd1;
                     end
                 end
 

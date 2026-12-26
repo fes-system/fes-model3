@@ -31,9 +31,15 @@ The refill port holds `tc_mem_req` and the tile number `{page, y[9:4], x[10:4]}`
 
 ## Rendering and scanout
 
+The geometry engine queues up to 512 triangles in block RAM. A new viewport waits until the previous triangles have drained, including the one being rasterised. This keeps the queue entries independent of viewport state.
+
 At model entry the geometry engine loads the active affine matrix from the matrix stack. Position, texture scale and normal decoding overlap the reads of each polygon. The vertex buffer stores one field per RAM so a shared vertex takes one clock to copy. Three dot products transform the position and normal on successive clocks. The projection stage accepts one vertex per clock and uses a seven-stage reciprocal with the same two Newton iterations as the scalar ALU. Every product and addition rounds independently in the scalar evaluation order. The Quartus build uses registered Agilex FP32 DSP operations. Other builds use the integer FP32 model in `r3d_fp32.sv`.
 
-The rasteriser computes the signed area and its reciprocal alongside integer edge setup. It computes a 40-bit plane for each perspective attribute every three clocks after the pipeline fills. When an edge is negative and decreasing and cannot wrap by the end of the row, the rasteriser advances to the next row.
+The rasteriser computes the signed area and its reciprocal alongside integer edge setup. It computes a 40-bit plane for each perspective attribute every three clocks after the pipeline fills. The block-to-float converter splits a signed plane value into two exactly representable 20-bit parts. The sum rounds once to FP32 before an exponent adjustment. The walker skips eight adjacent samples if an edge excludes them and the remaining row is wide enough. When an edge is negative and decreasing and cannot wrap by the end of the row, the rasteriser advances to the next row.
+
+A triangle visits each covered pixel once. The rasteriser issues a depth read alongside perspective correction and joins both results in issue order. Only passing fragments reach the texture sampler. A second queue holds the fragment position and lighting data until the matching filtered colour is available. The walker reserves space before issue and all outstanding writes drain at the triangle boundary, so overlapping triangles still see each other’s depth changes. A framebuffer write that arrives during a depth refill waits for its last beat.
+
+The sampler accepts a request on `req_valid && !busy`. It can accept later samples while earlier ones are in the cache or filter. Each response has one `resp_valid` pulse, in order. The cache keeps one lookup in flight during a miss. The sampler delays its tap number, format and blend weights through the corresponding lookup and result registers. Dilation order and separate rounding of the horizontal, vertical and level blends are preserved.
 
 Frame completion publishes raw colour plus one checkerboard mark per pixel. The scanner can read the previous frame while rendering proceeds. A depth-only clear preserves colour and marks across viewport priorities. On DE25 the scan slot stays fixed until the next scan starts.
 
@@ -50,13 +56,14 @@ make test
 ```
 
 Targets:
-- `ref`: C++ golden software reference across 12 synthetic Step 1.0 scenes (`496×384 @ 57.52 Hz`).
+- `ref`: C++ golden software reference across 13 synthetic Step 1.0 scenes (`496×384 @ 57.52 Hz`).
 - `lint`: `verilator --lint-only -Wall` across all top modules (0 warnings).
 - `test-fp32`: 100k vectors per op (`ADD`/`SUB`/`MUL`/`ITOF` `max_ulp=0`), and back-to-back reciprocal results checked against the scalar unit.
+- `test-blk-to-f32` checks continuous conversions, sign, rounding, saturation and underflow against the host integer-to-float conversion.
 - `test-tex-upload`: 9 bit-exact upload cases across the full 8 MiB `tex_ram`.
-- `test-geom`: 12 synthetic scenes vs golden reference (`ClippedTriRef`), including a strip with shared vertices and changing shading modes.
-- `test-tex-sample`: 22 cases covering all 12 formats, wrapping, mip/micro, invert, contour, and dilation.
-- `test-top`: end-to-end `r3d_top` across all 12 scenes (`bad_px <= 0.5%`, `los=OK`).
+- `test-geom`: 13 synthetic scenes vs golden reference (`ClippedTriRef`), including a strip with shared vertices and changing shading modes and two viewports at the same priority.
+- `test-tex-sample`: 29 individual cases and 232 ordered stream samples covering all 12 formats, wrapping, mip/micro, invert, contour, and dilation.
+- `test-top`: end-to-end `r3d_top` across all 13 scenes (`bad_px <= 0.5%`, `los=OK`). The synthetic `perf_bench` must fit in 1,738,400 clocks with immediate memory responses. Set `R3D_STALL_DEPTH=1` for independent depth-read and framebuffer-write delays.
 
 Out-of-context Agilex 5 fit results live in
 [`cores/fes-model3/fit/real3d/RESULTS.md`](../../fit/real3d/RESULTS.md).

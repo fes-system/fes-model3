@@ -318,9 +318,12 @@ module m3_bankb_axi (
     logic [127:0] fbds_valid;
 
     logic [63:0] fbds_q0, fbds_q1, fbds_q2, fbds_q3;
-    logic [4:0]  fbds_tag_q;
+    logic [4:0]  fbds_tag_q, fbds_update_tag_q;
+    // The second registered tag read port lets a posted write check its
+    // resident line in parallel with a new fragment's depth lookup.
+    logic [6:0]  fbds_update_index;
 
-    logic        fbds_rd_en;
+    logic        fbds_rd_en, fbds_checked, fbds_line_valid;
     logic [10:0] fbds_rd_set;
     logic        fbds_wr_en0, fbds_wr_en1, fbds_wr_en2, fbds_wr_en3, fbds_wr_tag_en;
     logic [10:0] fbds_wr_set;
@@ -333,6 +336,7 @@ module m3_bankb_axi (
         if (fbds_wr_en2)    fbds_d2[fbds_wr_set]  <= fbds_wr_d2;
         if (fbds_wr_en3)    fbds_d3[fbds_wr_set]  <= fbds_wr_d3;
         if (fbds_wr_tag_en) fbds_tag[fbds_wr_set[10:4]] <= fbds_wr_tag_d;
+        fbds_update_tag_q <= fbds_tag[fbds_update_index];
         if (fbds_rd_en) begin
             fbds_q0    <= fbds_d0[fbds_rd_set];
             fbds_q1    <= fbds_d1[fbds_rd_set];
@@ -404,7 +408,6 @@ module m3_bankb_axi (
 
     typedef enum logic [2:0] {
         WR_IDLE      = 3'd0,
-        WR_POP_WAIT  = 3'd1,
         WR_ISSUE     = 3'd2,
         WR_CLR_DRAIN = 3'd3,
         WR_CLR_BURST = 3'd4,
@@ -470,7 +473,7 @@ module m3_bankb_axi (
     logic [2:0]  pal_clr_idx;
     logic        ldr_wr_b_pend;
 
-    assign axi_idle = (rd_state == RD_IDLE) && !fbs_hit_pending &&
+    assign axi_idle = (rd_state == RD_IDLE) && !fbs_hit_pending && !fbds_checked &&
                       (wr_state == WR_IDLE) &&
                       (wf_cnt == 5'd0) &&
                       (b_cnt == 6'd0) &&
@@ -492,7 +495,12 @@ module m3_bankb_axi (
     wire req_tc     = tc_mem_req  && !tc_mem_ack;
     wire req_tex    = tex_req     && !tex_ack;
     wire req_fb_rd  = fb_rd_req   && !fb_rd_ack;
-    wire req_fb_wr  = fb_wr_req   && !fb_wr_ack && !fb_ds_pend && !ds_upd_active;
+    // A previous fragment can complete while the next depth read is
+    // pending. Never write into a tile being filled from older DDR data.
+    wire depth_locked = (rd_state == RD_FBDS_TAG) || (rd_state == RD_FBDS_FILL) ||
+                        ((rd_state == RD_AR) && rd_client == RCL_FB_RD) ||
+                        rd_state == RD_FBC_CHK || rd_state == RD_FBC_AR || rd_state == RD_FBC_R;
+    wire req_fb_wr  = fb_wr_req && !fb_wr_ack && !fb_ds_pend && !ds_upd_active && !depth_locked;
     wire req_fb_scn = fb_scan_req && !fb_scan_ack;
     wire req_tgv_rd = tg_vram_req && !tg_vram_we && !tg_vram_ack;
     wire req_tgv_wr = tg_vram_req &&  tg_vram_we && !tg_vram_ack;
@@ -576,10 +584,34 @@ module m3_bankb_axi (
                                : (snd_ram_buf_v && (snd_ram_buf_tag == snd_byte_addr[27:5]));
     wire fbs_rd_hit   = fbs_valid && (fbs_tag == {scan_slot, fb_scan_addr[17:7]});
 
-    wire sys_rd_elig  = req_sys_rd && (sys_ro || sys_rd_hit || (wr_cls_cnt[CLS_SYS] == 6'd0));
+    wire sys_rd_elig  = req_sys_rd && !sys_rd_hit && (sys_ro || (wr_cls_cnt[CLS_SYS] == 6'd0));
     wire r3d_rd_elig  = req_r3d_rd && !r3d_rd_hit && (r3d_ro || (wr_cls_cnt[CLS_R3D] == 6'd0));
     wire tc_rd_elig   = req_tc     && (wr_cls_cnt[CLS_TEX] == 6'd0);
-    wire fb_rd_elig   = req_fb_rd  && !ds_upd_active && !fb_ds_pend;
+    // A hit touches one 256-bit physical beat. Only serialize the
+    // same-pixel RAW hazards and the undefined mixed-port RAM collision.
+    wire ds_collision = (ds_upd_active && ds_upd_set == depth_beat(ds_read)) ||
+                        (fb_ds_pend && fb_ds_pend_addr == ds_read) ||
+                        (req_fb_wr && ds_write == ds_read);
+    // Check the tag and data before competing for AXI. A pure
+    // depth hit can finish while unrelated bursts continue.
+    wire fbds_hit = fbds_line_valid && fbds_tag_q == ds_read[17:13];
+    // The client holds its request until ack. Return the registered
+    // synchronous RAM output directly on hits, avoiding a response bubble.
+    logic slow_ack;
+    logic [31:0] held_depth;
+    logic [7:0] held_stencil;
+    wire [63:0] fbds_data = ext_ds64({fbds_q3, fbds_q2, fbds_q1, fbds_q0}, fb_rd_addr[1:0]);
+    wire fast_depth = fbds_checked && fbds_hit && !fb_rd_need_rgba && !guest_rst && memory_ready;
+    assign fb_rd_ack = fast_depth || slow_ack;
+    assign fb_rd_depth = fast_depth ? fbds_data[31:0] : held_depth;
+    assign fb_rd_stencil = fast_depth ? fbds_data[39:32] : held_stencil;
+    wire fb_rd_elig   = req_fb_rd && fbds_checked && (!fbds_hit || fb_rd_need_rgba);
+
+    always_ff @(posedge clk) begin
+        if (rst || guest_rst || !memory_ready || !req_fb_rd) fbds_checked <= 1'b0;
+        else if (fbds_rd_en) fbds_checked <= 1'b1;
+        if (fbds_rd_en) fbds_line_valid <= fbds_valid[depth_index(ds_read)];
+    end
     wire fbs_rd_elig  = req_fb_scn && !fbs_rd_hit && !fbs_hit_pending && (slot_wr_cnt[scan_slot] == 6'd0);
     wire tgv_rd_elig  = req_tgv_rd && tgv_checked && !tgv_rd_hit && (wr_cls_cnt[CLS_TGV] == 6'd0);
     wire tgp_rd_elig  = req_tgp_rd && (wr_cls_cnt[CLS_TGP] == 6'd0);
@@ -626,13 +658,6 @@ module m3_bankb_axi (
         end
     end
 
-    // Safe read-engine ownership check for fb_ds cache port
-    wire rd_using_fbds = (rd_state == RD_FBDS_TAG) ||
-                         (rd_state == RD_FBDS_FILL) ||
-                         ((rd_state == RD_AR) && (rd_client == RCL_FB_RD)) ||
-                         ((rd_state == RD_IDLE) && memory_ready && !guest_rst &&
-                          !req_ldr && !ldr_rd_inflight && !ldr_wr_inflight &&
-                          rd_found && (rd_pick == 3'd3));
     wire can_push_wr   = memory_ready && !guest_rst && !req_ldr && !ldr_wr_inflight &&
                          !ldr_rd_inflight && !fb_clr_req && !clr_pending &&
                          (wr_state != WR_CLR_DRAIN) && (wr_state != WR_CLR_BURST) && (wr_state != WR_CLR_WAIT);
@@ -736,7 +761,15 @@ module m3_bankb_axi (
     // writes while wf_mem strictly drains to zero before clear/loader runs.
     assign wf_push      = wf_push_c;
     assign wf_push_data = wf_push_data_c;
-    assign wf_re        = (wr_state == WR_IDLE) && (wf_cnt != 5'd0) && !wf_q_valid;
+    // wf_cnt includes the registered RAM output until it moves to AW/W.
+    // The read pointer already points at the next unread entry. Prefetch
+    // it on issue, so a ready bus accepts consecutive queued writes.
+    // Reserve a B slot for the pair finishing in WR_ISSUE.
+    wire write_sent = (aw_done || axi_awready) && (w_done || axi_wready);
+    wire wf_issue = wf_q_valid && memory_ready &&
+                    ((wr_state == WR_IDLE && b_cnt < 6'd16) ||
+                     (wr_state == WR_ISSUE && !wr_cur_is_ldr && write_sent && b_cnt < 6'd15));
+    assign wf_re = (!wf_q_valid || wf_issue) && wf_cnt > {4'd0, wf_q_valid};
 
     // fb_ds cache RAM control
     always_comb begin
@@ -767,7 +800,7 @@ module m3_bankb_axi (
             fbds_wr_d1     = axi_rdata[127:64];
             fbds_wr_d2     = axi_rdata[191:128];
             fbds_wr_d3     = axi_rdata[255:192];
-        end else if (ds_upd_active && fbds_valid[ds_upd_set[10:4]] && (fbds_tag_q == ds_upd_tag)) begin
+        end else if (ds_upd_active && fbds_valid[ds_upd_set[10:4]] && (fbds_update_tag_q == ds_upd_tag)) begin
             // In-place write-update on cache hit for fb_wr_ds_we
             fbds_wr_set = ds_upd_set;
             fbds_wr_d0  = ds_upd_data;
@@ -782,17 +815,11 @@ module m3_bankb_axi (
             endcase
         end
 
-        // Read port: RD launch for fb_rd, or tag read for fb_wr_ds_we write-update
-        if (rd_state == RD_IDLE && memory_ready && !guest_rst && !req_ldr &&
-            !ldr_rd_inflight && !ldr_wr_inflight && rd_found && (rd_pick == 3'd3)) begin
+        fbds_update_index = fb_ds_pend ? depth_index(fb_ds_pend_addr) : depth_index(ds_write);
+        if (req_fb_rd && !fbds_checked && !ds_collision && !depth_locked &&
+            memory_ready && !guest_rst && !req_ldr && !ldr_rd_inflight && !ldr_wr_inflight) begin
             fbds_rd_en  = 1'b1;
             fbds_rd_set = depth_beat(ds_read);
-        end else if (!rd_using_fbds && !ds_upd_active &&
-                     ((fb_ds_pend && wf_cnt < 5'd16) ||
-                      (can_push_wr && wr_found && (wr_pick == 3'd3) && fb_wr_ds_we &&
-                       !fb_wr_rgba_we))) begin
-            fbds_rd_en  = 1'b1;
-            fbds_rd_set = fb_ds_pend ? depth_beat(fb_ds_pend_addr) : depth_beat(ds_write);
         end
     end
 
@@ -860,7 +887,7 @@ module m3_bankb_axi (
         r3d_mem_ack <= 1'b0;
         tex_ack     <= 1'b0;
         tc_mem_ack  <= 1'b0;
-        fb_rd_ack   <= 1'b0;
+        slow_ack   <= 1'b0;
         fb_wr_ack   <= 1'b0;
         fb_clr_ack  <= 1'b0;
         fb_scan_ack <= 1'b0;
@@ -909,8 +936,8 @@ module m3_bankb_axi (
             tc_mem_rdata      <= 256'd0;
             tc_error          <= 1'b0;
             fb_rd_rgba        <= 32'd0;
-            fb_rd_depth       <= 32'd0;
-            fb_rd_stencil     <= 8'd0;
+            held_depth       <= 32'd0;
+            held_stencil     <= 8'd0;
             fb_scan_rgba      <= 32'd0;
             tg_vram_rdata     <= 32'd0;
             tg_pal_rdata      <= 32'd0;
@@ -970,6 +997,19 @@ module m3_bankb_axi (
             tg_pal_snoop_be   <= 2'b00;
             tg_pal_snoop_wdata <= 16'd0;
         end else begin
+            // A LOS query uses the stencil and depth on different
+            // clocks after ack. Retain the last response on both paths.
+            if (fast_depth) begin
+                held_depth   <= fbds_data[31:0];
+                held_stencil <= fbds_data[39:32];
+            end
+            // A 32-byte PPC line refill repeats accesses to one beat.
+            // Buffer hits use no AR bandwidth and can run beside a burst.
+            if (req_sys_rd && sys_rd_hit && !guest_rst && memory_ready &&
+                !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight) begin
+                sys_mem_rdata <= ext_sys64(sys_buf_data, sys_byte_addr[4:3]);
+                sys_mem_ack   <= 1'b1;
+            end
             if (geo_re) r3d_mem_ack <= 1'b1;
             fbs_hit_pending <= fbs_re;
             if (fbs_hit_pending && !guest_rst && memory_ready) begin
@@ -987,7 +1027,6 @@ module m3_bankb_axi (
 
             // Track B responses & decrement per-class / per-slot counters
             begin
-                logic       wf_pop_l;
                 logic       b_hs;
                 logic [6:0] b_meta;
                 logic       b_is_ldr;
@@ -1001,7 +1040,6 @@ module m3_bankb_axi (
                 logic       ldr_b_arrived;
                 logic       pal_clr_done;
 
-                wf_pop_l    = 1'b0;
                 b_hs        = axi_bvalid && axi_bready && (b_cnt != 6'd0);
                 b_meta      = b_fifo[b_rd_ptr];
                 b_is_ldr    = b_meta[6];
@@ -1102,15 +1140,11 @@ module m3_bankb_axi (
                         // Second half of dual FB_COL + FB_DS write
                         fb_ds_pend <= 1'b0;
                         fb_wr_ack  <= 1'b1;
-                        if (!rd_using_fbds) begin
-                            ds_upd_active <= 1'b1;
-                            ds_upd_set    <= depth_beat(fb_ds_pend_addr);
-                            ds_upd_tag    <= fb_ds_pend_addr[17:13];
-                            ds_upd_lane   <= fb_ds_pend_addr[1:0];
-                            ds_upd_data   <= fb_ds_pend_data;
-                        end else begin
-                            fbds_valid[depth_index(fb_ds_pend_addr)] <= 1'b0;
-                        end
+                        ds_upd_active <= 1'b1;
+                        ds_upd_set    <= depth_beat(fb_ds_pend_addr);
+                        ds_upd_tag    <= fb_ds_pend_addr[17:13];
+                        ds_upd_lane   <= fb_ds_pend_addr[1:0];
+                        ds_upd_data   <= fb_ds_pend_data;
                     end else begin
                         wr_rr_ptr <= (wr_pick == 3'd6) ? 3'd0 : (wr_pick + 3'd1);
                         unique case (wr_pick)
@@ -1134,15 +1168,11 @@ module m3_bankb_axi (
                                 end else begin
                                     fb_wr_ack <= 1'b1;
                                     if (fb_wr_ds_we) begin
-                                        if (!rd_using_fbds) begin
-                                            ds_upd_active <= 1'b1;
-                                            ds_upd_set    <= depth_beat(ds_write);
-                                            ds_upd_tag    <= ds_write[17:13];
-                                            ds_upd_lane   <= fb_wr_addr[1:0];
-                                            ds_upd_data   <= {24'd0, fb_wr_stencil, fb_wr_depth};
-                                        end else begin
-                                            fbds_valid[depth_index(ds_write)] <= 1'b0;
-                                        end
+                                        ds_upd_active <= 1'b1;
+                                        ds_upd_set    <= depth_beat(ds_write);
+                                        ds_upd_tag    <= ds_write[17:13];
+                                        ds_upd_lane   <= fb_wr_addr[1:0];
+                                        ds_upd_data   <= {24'd0, fb_wr_stencil, fb_wr_depth};
                                     end
                                 end
                             end
@@ -1173,7 +1203,8 @@ module m3_bankb_axi (
                 end
 
                 // Read-side wf_mem prefetch flag
-                if (wf_re) wf_q_valid <= 1'b1;
+                if (wf_re) wf_rd_ptr <= wf_rd_ptr + 4'd1;
+                if (wf_re || wf_issue) wf_q_valid <= wf_re;
 
                 // -------------------------------------------------------------
                 // AXI4 Write Engine (independent of Read Engine)
@@ -1187,26 +1218,7 @@ module m3_bankb_axi (
 
                         if (memory_ready) begin
                             // Strictly drain wf_mem BEFORE entering clear or loader paths.
-                            if (wf_q_valid && (b_cnt < 6'd16)) begin
-                                wr_cur_is_ldr  <= 1'b0;
-                                wr_cur_slot    <= wf_q[316:315];
-                                wr_cur_cls     <= wf_q[314:311];
-                                axi_awaddr     <= {wf_q[310:288], 5'b00000};
-                                axi_awlen      <= 8'd0;
-                                axi_awvalid    <= 1'b1;
-                                axi_wstrb      <= wf_q[287:256];
-                                axi_wdata      <= wf_q[255:0];
-                                axi_wlast      <= 1'b1;
-                                axi_wvalid     <= 1'b1;
-                                aw_done        <= 1'b0;
-                                w_done         <= 1'b0;
-                                wf_rd_ptr      <= wf_rd_ptr + 4'd1;
-                                wf_q_valid     <= 1'b0;
-                                wf_pop_l        = 1'b1;
-                                wr_state       <= WR_ISSUE;
-                            end else if (wf_re) begin
-                                wr_state <= WR_POP_WAIT;
-                            end else if (clr_pending && (wf_cnt == 5'd0) && !wf_q_valid &&
+                            if (clr_pending && (wf_cnt == 5'd0) && !wf_q_valid &&
                                          !fb_ds_pend && !ds_upd_active) begin
                                 wr_state <= WR_CLR_DRAIN;
                             end else if (req_ldr && ldr_we && (wf_cnt == 5'd0) && !wf_q_valid &&
@@ -1255,31 +1267,7 @@ module m3_bankb_axi (
                         end
                     end
 
-                    WR_POP_WAIT: begin
-                        if (wf_q_valid && (b_cnt < 6'd16)) begin
-                            wr_cur_is_ldr  <= 1'b0;
-                            wr_cur_slot    <= wf_q[316:315];
-                            wr_cur_cls     <= wf_q[314:311];
-                            axi_awaddr     <= {wf_q[310:288], 5'b00000};
-                            axi_awlen      <= 8'd0;
-                            axi_awvalid    <= 1'b1;
-                            axi_wstrb      <= wf_q[287:256];
-                            axi_wdata      <= wf_q[255:0];
-                            axi_wlast      <= 1'b1;
-                            axi_wvalid     <= 1'b1;
-                            aw_done        <= 1'b0;
-                            w_done         <= 1'b0;
-                            wf_rd_ptr      <= wf_rd_ptr + 4'd1;
-                            wf_q_valid     <= 1'b0;
-                            wf_pop_l        = 1'b1;
-                            wr_state       <= WR_ISSUE;
-                        end
-                    end
-
                     WR_ISSUE: begin
-                        logic aw_ok, w_ok;
-                        aw_ok = aw_done || axi_awready;
-                        w_ok  = w_done  || axi_wready;
                         if (axi_awvalid && axi_awready) begin
                             axi_awvalid <= 1'b0;
                             aw_done     <= 1'b1;
@@ -1288,7 +1276,7 @@ module m3_bankb_axi (
                             axi_wvalid <= 1'b0;
                             w_done     <= 1'b1;
                         end
-                        if (aw_ok && w_ok) begin
+                        if (write_sent) begin
                             push_b      = 1'b1;
                             push_b_meta = {wr_cur_is_ldr, wr_cur_slot, wr_cur_cls};
                             wr_state   <= WR_IDLE;
@@ -1366,8 +1354,26 @@ module m3_bankb_axi (
                     default: wr_state <= WR_IDLE;
                 endcase
 
+                // Reload the output registers only once both halves of any
+                // previous AXI transaction have been accepted.
+                if (wf_issue) begin
+                    wr_cur_is_ldr  <= 1'b0;
+                    wr_cur_slot    <= wf_q[316:315];
+                    wr_cur_cls     <= wf_q[314:311];
+                    axi_awaddr     <= {wf_q[310:288], 5'b00000};
+                    axi_awlen      <= 8'd0;
+                    axi_awvalid    <= 1'b1;
+                    axi_wstrb      <= wf_q[287:256];
+                    axi_wdata      <= wf_q[255:0];
+                    axi_wlast      <= 1'b1;
+                    axi_wvalid     <= 1'b1;
+                    aw_done        <= 1'b0;
+                    w_done         <= 1'b0;
+                    wr_state       <= WR_ISSUE;
+                end
+
                 // Maintain wf_cnt, b_cnt, wr_cls_cnt, slot_wr_cnt atomically
-                case ({wf_push_c, wf_pop_l})
+                case ({wf_push_c, wf_issue})
                     2'b10:   wf_cnt <= wf_cnt + 5'd1;
                     2'b01:   wf_cnt <= wf_cnt - 5'd1;
                     default: ;
@@ -1435,15 +1441,10 @@ module m3_bankb_axi (
                                     rd_client <= RCL_SYS;
                                     rd_beat   <= sys_byte_addr[27:5];
                                     rd_sub    <= {2'b00, sys_byte_addr[4:3]};
-                                    if (sys_rd_hit) begin
-                                        sys_mem_rdata <= ext_sys64(sys_buf_data, sys_byte_addr[4:3]);
-                                        sys_mem_ack   <= 1'b1;
-                                    end else begin
-                                        axi_araddr  <= {sys_byte_addr[27:5], 5'b00000};
-                                        axi_arlen   <= 8'd0;
-                                        axi_arvalid <= 1'b1;
-                                        rd_state    <= RD_AR;
-                                    end
+                                    axi_araddr  <= {sys_byte_addr[27:5], 5'b00000};
+                                    axi_arlen   <= 8'd0;
+                                    axi_arvalid <= 1'b1;
+                                    rd_state    <= RD_AR;
                                 end
                                 3'd1: begin // geometry or upload data
                                     rd_client          <= RCL_R3D;
@@ -1465,7 +1466,7 @@ module m3_bankb_axi (
                                     axi_arvalid <= 1'b1;
                                     rd_state    <= RD_AR;
                                 end
-                                3'd3: begin // fb_rd (fb_ds M20K tag lookup launched combinationally)
+                                3'd3: begin // fb_rd (depth miss or colour requested)
                                     rd_client         <= RCL_FB_RD;
                                     rd_fb_addr_r      <= fb_rd_addr;
                                     rd_ds_addr_r      <= ds_read;
@@ -1522,29 +1523,13 @@ module m3_bankb_axi (
                 end
 
                 RD_FBDS_TAG: begin
-                    logic [6:0] dset;
-                    logic [4:0] dtag;
-                    dset = depth_index(rd_ds_addr_r);
-                    dtag = rd_ds_addr_r[17:13];
-                    if (fbds_valid[dset] && (fbds_tag_q == dtag)) begin
+                    if (fbds_hit) begin
                         logic [63:0] dw;
-                        case (rd_fb_addr_r[1:0])
-                            2'd0:    dw = fbds_q0;
-                            2'd1:    dw = fbds_q1;
-                            2'd2:    dw = fbds_q2;
-                            default: dw = fbds_q3;
-                        endcase
+                        dw = ext_ds64({fbds_q3, fbds_q2, fbds_q1, fbds_q0}, rd_fb_addr_r[1:0]);
                         fbrd_depth_r   <= dw[31:0];
                         fbrd_stencil_r <= dw[39:32];
-                        if (!rd_fb_need_rgba_r) begin
-                            fb_rd_depth   <= dw[31:0];
-                            fb_rd_stencil <= dw[39:32];
-                            fb_rd_ack     <= 1'b1;
-                            rd_state      <= RD_IDLE;
-                        end else begin
-                            rd_state <= RD_FBC_CHK;
-                        end
-                    end else if (wr_cls_cnt[CLS_FB_DS] == 6'd0) begin
+                        rd_state <= RD_FBC_CHK;
+                    end else if (!fb_ds_pend && wr_cls_cnt[CLS_FB_DS] == 6'd0) begin
                         // One 512-byte depth/stencil tile, aligned like a texture tile
                         rd_fill_cnt <= 4'd0;
                         axi_araddr  <= {7'b0001_100, rd_ds_addr_r[17:6], 9'd0};
@@ -1667,9 +1652,9 @@ module m3_bankb_axi (
                         if (axi_rlast || rd_fill_cnt == 4'd15) begin
                             axi_rready <= 1'b0;
                             if (!rd_fb_need_rgba_r) begin
-                                fb_rd_depth   <= (rd_fill_cnt == rd_ds_addr_r[5:2]) ? axi_rdata[rd_fb_addr_r[1:0]*64 +: 32] : fbrd_depth_r;
-                                fb_rd_stencil <= (rd_fill_cnt == rd_ds_addr_r[5:2]) ? axi_rdata[rd_fb_addr_r[1:0]*64 + 32 +: 8] : fbrd_stencil_r;
-                                fb_rd_ack     <= 1'b1;
+                                held_depth   <= (rd_fill_cnt == rd_ds_addr_r[5:2]) ? axi_rdata[rd_fb_addr_r[1:0]*64 +: 32] : fbrd_depth_r;
+                                held_stencil <= (rd_fill_cnt == rd_ds_addr_r[5:2]) ? axi_rdata[rd_fb_addr_r[1:0]*64 + 32 +: 8] : fbrd_stencil_r;
+                                slow_ack     <= 1'b1;
                                 rd_state      <= RD_IDLE;
                             end else begin
                                 rd_state <= RD_FBC_CHK;
@@ -1685,9 +1670,9 @@ module m3_bankb_axi (
                     ca = {6'b0001_11, work_slot, rd_fb_addr_r, 2'b00};
                     if (fbc_buf_v && (fbc_buf_tag == ca[27:5])) begin
                         fb_rd_rgba    <= ext_w32(fbc_buf_data, ca[4:2]);
-                        fb_rd_depth   <= fbrd_depth_r;
-                        fb_rd_stencil <= fbrd_stencil_r;
-                        fb_rd_ack     <= 1'b1;
+                        held_depth   <= fbrd_depth_r;
+                        held_stencil <= fbrd_stencil_r;
+                        slow_ack     <= 1'b1;
                         rd_state      <= RD_IDLE;
                     end else if (slot_wr_cnt[work_slot] == 6'd0) begin
                         rd_beat     <= ca[27:5];
@@ -1715,9 +1700,9 @@ module m3_bankb_axi (
                         fbc_buf_tag   <= rd_beat;
                         fbc_buf_data  <= axi_rdata;
                         fb_rd_rgba    <= ext_w32(axi_rdata, rd_sub[2:0]);
-                        fb_rd_depth   <= fbrd_depth_r;
-                        fb_rd_stencil <= fbrd_stencil_r;
-                        fb_rd_ack     <= 1'b1;
+                        held_depth   <= fbrd_depth_r;
+                        held_stencil <= fbrd_stencil_r;
+                        slow_ack     <= 1'b1;
                         rd_state      <= RD_IDLE;
                     end
                 end

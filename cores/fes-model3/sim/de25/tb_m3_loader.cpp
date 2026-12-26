@@ -47,6 +47,10 @@ struct LoaderTB {
         top.cap_last_seq = 0;
         top.cap_dropped = 0;
         top.checkstop = 0;
+        top.beacon_valid = top.beacon_frame = 0;
+        top.dbg_ic_hit = top.dbg_ic_miss = top.dbg_dc_hit = top.dbg_dc_miss = 0;
+        top.dbg_ibus = top.dbg_dbus = top.dbg_render_busy = 0;
+        top.dbg_draw = top.dbg_vblank = 0;
         top.dbg_retire = 0;
         top.fb_frame_done = 0;
         top.fb_scan_sof = 0;
@@ -186,12 +190,47 @@ int main(int argc, char** argv) {
     uint32_t counts = tb.read_reg(kRegBase + 0x74);
     tb.check("fresh_vs_rendered", counts == 0x20003, counts, 0x20003);
 
+    // VBlank is a level, draw requests are pulses, and the beacon
+    // remains live across STOP. Use distinct counts to catch a port swap.
+    tb.top.beacon_valid = 1;
+    tb.top.beacon_frame = 0x3ffffe;
+    for (unsigned i = 0; i < 7; ++i) {
+        tb.top.dbg_vblank = i == 1 || i == 2 || i == 5;
+        tb.top.dbg_draw = i % 2;
+        tb.top.dbg_ic_hit = i < 1;
+        tb.top.dbg_ic_miss = i < 2;
+        tb.top.dbg_dc_hit = i < 3;
+        tb.top.dbg_dc_miss = i < 4;
+        tb.top.dbg_ibus = i < 5;
+        tb.top.dbg_dbus = i < 6;
+        tb.top.dbg_render_busy = i < 7;
+        tb.tick();
+        tb.top.beacon_valid = 0;
+        tb.top.beacon_frame = 1;
+    }
+    tb.top.dbg_render_busy = 0;
+    uint32_t raster = tb.read_reg(kRegBase + 0x78);
+    tb.check("beacon_hold", raster == 0x3ffffe, raster, 0x3ffffe);
+    uint32_t events = tb.read_reg(kRegBase + 0x7C);
+    tb.check("draw_vblank", events == 0x30002, events, 0x30002);
+    for (unsigned i = 0; i < 7; ++i) {
+        uint32_t n = tb.read_reg(kRegBase + 0x80 + 4*i);
+        tb.check("performance_event", n == i + 1, n, i + 1);
+    }
+
     tb.top.axi_idle = 0;
     tb.write_reg(kRegCmd, kCmdStop);
     tb.check("stopped_with_axi_busy", tb.top.running == 0, tb.top.running, 0);
 
     counts = tb.read_reg(kRegBase + 0x74);
     tb.check("stop_clears_frames", counts == 0, counts, 0);
+
+    for (unsigned offset = 0x7C; offset <= 0x98; offset += 4) {
+        uint32_t n = tb.read_reg(kRegBase + offset);
+        tb.check("stop_clears_events", n == 0, n, 0);
+    }
+    raster = tb.read_reg(kRegBase + 0x78);
+    tb.check("beacon_survives_stop", raster == 0x3ffffe, raster, 0x3ffffe);
 
     // Issue CLR! while axi_idle == 0: host_waitrequest MUST stay 1 for 10 cycles
     tb.top.host_address = kRegCmd;

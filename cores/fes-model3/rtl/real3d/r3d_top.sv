@@ -184,7 +184,7 @@ module r3d_top
     logic [1:0]  g_mem_region;
     logic [22:0] g_mem_addr;
     r3d_vp_t     g_vp_cfg;
-    logic        g_tri_valid, g_tri_ready;
+    logic        g_tri_valid, g_tri_ready, g_vp_valid;
     r3d_tri_t    g_tri_out;
 
     r3d_geom #(.EXT_FPU(1'b1)) u_geom (
@@ -213,7 +213,7 @@ module r3d_top
         .mem_ack           (g_mem_ack),
         .mem_rdata         (geom_mem_rdata),
         /* verilator lint_off PINCONNECTEMPTY */
-        .vp_valid          (),
+        .vp_valid          (g_vp_valid),
         /* verilator lint_on PINCONNECTEMPTY */
         .vp_cfg            (g_vp_cfg),
         .tri_valid         (g_tri_valid),
@@ -325,6 +325,7 @@ module r3d_top
     // -------------------------------------------------------------------------
     logic        r_vp_load, r_tri_valid, r_tri_ready, r_busy, r_done;
     r3d_vp_t     r_vp_in;
+    r3d_tri_t    r_tri_in;
     logic        r_clear_ds, r_clear_fb, r_fog_rect, r_los;
     logic [1:0]  r_los_pri;
     logic [7:0]  r_fr, r_fg, r_fb, r_fa, r_fatt, r_famb;
@@ -347,7 +348,7 @@ module r3d_top
         .vp_in            (r_vp_in),
         .tri_valid        (r_tri_valid),
         .tri_ready        (r_tri_ready),
-        .tri_in           (g_tri_out),
+        .tri_in           (r_tri_in),
         .cmd_clear_ds     (r_clear_ds),
         .cmd_clear_fb     (r_clear_fb),
         .cmd_fog_rect     (r_fog_rect),
@@ -363,6 +364,7 @@ module r3d_top
         .cmd_done         (r_done),
         .los_val          (los_val),
         .ts_req_valid     (ts_req_valid),
+        .ts_busy          (ts_busy),
         .ts_tex_page      (ts_tex_page),
         .ts_tex_x         (ts_tex_x),
         .ts_tex_y         (ts_tex_y),
@@ -453,12 +455,39 @@ module r3d_top
     assign geom_mem_addr   = pre_active ? pre_mem_addr   : g_mem_addr;
     assign g_mem_ack       = pre_active ? 1'b0           : geom_mem_ack;
 
-    // Combinational viewport mux: u_geom holds g_vp_cfg stable while g_tri_valid=1,
-    // and sfog_* / los_*_tbl / r_los_pri are stable when r_fog_rect / r_los pulse.
-    logic    tri_pass_active;
-    assign tri_pass_active = (state == ST_RUN_GEOM);
-    assign r_tri_valid     = tri_pass_active && g_tri_valid;
-    assign g_tri_ready     = tri_pass_active && r_tri_ready;
+    // Geometry can continue walking the display list while the rasterizer
+    // draws a large triangle. The output register counts as another entry.
+    // Keep a single viewport in the rasterizer: a viewport change fences the
+    // first triangle of the next viewport until the previous one has drained.
+    logic [9:0] tri_wr, tri_rd;
+    logic vp_pending;
+    wire tri_empty = tri_wr == tri_rd;
+    wire tri_full = (tri_wr[9] != tri_rd[9]) && (tri_wr[8:0] == tri_rd[8:0]);
+    wire tri_drained = tri_empty && !r_tri_valid && !r_busy;
+    assign g_tri_ready = state == ST_RUN_GEOM && !tri_full && (!vp_pending || tri_drained);
+    wire tri_push = g_tri_valid && g_tri_ready;
+    wire tri_fetch = !tri_empty && (!r_tri_valid || r_tri_ready);
+
+    r3d_sdpram #(.WIDTH($bits(r3d_tri_t)), .DEPTH(512), .RAM_STYLE("M20K, no_rw_check"))
+    tri_fifo (
+        .clk, .we(tri_push), .waddr(tri_wr[8:0]), .wdata(g_tri_out),
+        .re(tri_fetch), .raddr(tri_rd[8:0]), .rdata(r_tri_in)
+    );
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            tri_wr      <= '0;
+            tri_rd      <= '0;
+            r_tri_valid <= 1'b0;
+            vp_pending  <= 1'b1;
+        end else begin
+            if (tri_push) tri_wr <= tri_wr + 1'b1;
+            if (tri_fetch) tri_rd <= tri_rd + 1'b1;
+            if (tri_fetch || r_tri_ready) r_tri_valid <= tri_fetch;
+            if (g_start || g_vp_valid) vp_pending <= 1'b1;
+            else if (tri_push) vp_pending <= 1'b0;
+        end
+    end
 
     // Sequencer state
     logic [1:0]  seq_pri;
@@ -497,7 +526,7 @@ module r3d_top
             r_vp_load     = 1'b1;
             r_vp_in.los_x = los_x_tbl[r_los_pri];
             r_vp_in.los_y = los_y_tbl[r_los_pri];
-        end else if (r_tri_valid && r_tri_ready) begin
+        end else if (tri_push && vp_pending) begin
             r_vp_load = 1'b1;
             r_vp_in   = g_vp_cfg;
         end
@@ -773,7 +802,7 @@ module r3d_top
                 end
 
                 ST_WAIT_RAST: begin
-                    if (!r_busy) begin
+                    if (tri_drained) begin
                         if (!seq_lay && seen_lay) begin
                             seq_lay <= 1'b1;
                             g_pri   <= seq_pri;

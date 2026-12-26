@@ -805,6 +805,44 @@ bool check_frustum_clip(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// Two viewports in one pass. Geometry reaches the second viewport while
+// the first quad is still drawing and its second triangle is queued.
+void build_viewport_queue(RefRenderer& r) {
+    write_base_matrix(r, 0x1000, 0);
+    for (int side = 0; side < 2; ++side) {
+        PolyCfg p;
+        p.is_quad = true;
+        p.r = side ? 0 : 240;
+        p.g = side ? 240 : 0;
+        p.b = 0;
+        p.v[0] = { -3, -3, -5, 0,0,127, 0,0,0 };
+        p.v[1] = {  3, -3, -5, 0,0,127, 0,0,0 };
+        p.v[2] = {  3,  3, -5, 0,0,127, 0,0,0 };
+        p.v[3] = { -3,  3, -5, 0,0,127, 0,0,0 };
+        const uint32_t addr = 0x100 + side * 0x100;
+        write_poly(r, addr, p);
+
+        VpCfg vp;
+        vp.w = SCREEN_W / 2;
+        vp.x = side * vp.w;
+        vp.child = 0x100 + side * 0x20;
+        if (!side) vp.next = 0x800040u;
+        write_cull_node(r, vp.child, 0x01000000u | addr);
+        write_viewport(r, side * 0x40, vp);
+    }
+}
+bool check_viewport_queue(const RefRenderer& r, std::string& msg) {
+    for (int dx : {-30, 30}) {
+        const auto left = r.get_resolved_pixel(SCREEN_W / 4 + dx, SCREEN_H / 2);
+        const auto right = r.get_resolved_pixel(3 * SCREEN_W / 4 + dx, SCREEN_H / 2);
+        if (pr(left) < 225 || pg(left) > 10 || pg(right) < 225 || pr(right) > 10) {
+            msg = "quad missing or wrong viewport";
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 std::vector<SceneDesc> get_all_scenes() {
@@ -821,6 +859,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "perf_bench",    false, false, build_perf_bench,    check_perf_bench },
         { "vertex_strip",  false, false, build_vertex_strip,  check_vertex_strip },
         { "frustum_clip",  false, false, build_frustum_clip,  check_frustum_clip },
+        { "viewport_queue", false, false, build_viewport_queue, check_viewport_queue },
     };
 }
 

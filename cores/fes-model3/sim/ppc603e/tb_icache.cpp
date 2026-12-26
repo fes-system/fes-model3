@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Directed checks for VIPT lookups and sequential instruction reads.
+#include "Vppc603e_icache.h"
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+
+static void check(bool ok, const char* message, uint32_t addr) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL icache at %08x: %s\n", addr, message);
+        std::exit(1);
+    }
+}
+
+int main() {
+    Vppc603e_icache dut;
+    dut.rst = dut.ice = 1;
+    dut.ilock = dut.flash_inv = dut.ci_en = dut.cpu_req = dut.mem_ack = dut.icbi_req = 0;
+    dut.cpu_wimg = 0;
+    auto tick = [&]() {
+        dut.clk = 1;
+        dut.eval();
+        dut.clk = 0;
+        dut.eval();
+    };
+    tick();
+    dut.rst = 0;
+    auto idle = [&](int clocks) {
+        for (int i = 0; i < clocks; ++i) {
+            tick();
+            check(!dut.cpu_ack && !dut.mem_req, "activity during idle", 0);
+        }
+    };
+    idle(128);
+
+    constexpr uint32_t addr = 0x10002500, alias = addr + 0x1000;
+    uint32_t revision = 0;
+    auto fetch = [&](uint32_t pa, int reads, int clocks = 0) {
+        dut.cpu_req = 1;
+        dut.cpu_paddr = pa >> 2;
+        dut.cpu_vaddr = (0x80800000 | (pa & 4095)) >> 2;
+        int n = 0, hits = 0;
+        for (int c = 1; c <= 180; ++c) {
+            dut.mem_ack = 0;
+            dut.eval();
+            if (dut.mem_req) {
+                const uint32_t ma = dut.mem_addr << 2;
+                check(n < reads && ma == (reads == 8 ? (pa & ~31u) + 4 * n : pa),
+                      "unexpected external access", pa);
+                dut.mem_ack = c % 3 != 1;  // occasionally stall the refill
+                dut.mem_rdata = ma ^ revision;
+                n += dut.mem_ack;
+                dut.eval();
+            }
+            const bool ack = dut.cpu_ack;
+            if (ack) check(dut.cpu_rdata == (pa ^ revision), "stale or wrong word", pa);
+            tick();
+            hits += dut.stat_hit;
+            if (ack) {
+                check(!clocks || c == clocks, "wrong hit latency", pa);
+                check(n == reads && hits == (reads == 0), "wrong access count", pa);
+                dut.cpu_req = dut.mem_ack = 0;
+                return;
+            }
+        }
+        check(false, "fetch timed out", pa);
+    };
+
+    fetch(addr + 12, 8);
+    fetch(addr, 0, 2);
+    for (int w = 1; w <= 7; ++w) fetch(addr + 4 * w, 0, 1);
+    fetch(addr + 32, 8);  // never wrap at the end of the line
+    fetch(addr, 0, 2);
+    idle(5);
+    fetch(addr + 4, 0, 1);
+    fetch(addr + 20, 0, 2);  // branch
+    fetch(alias + 24, 8);    // same virtual word, different physical tag
+    fetch(addr, 0, 2);
+    dut.icbi_vidx = (addr >> 5) & 127;
+    dut.icbi_ptag = addr >> 12;
+    dut.icbi_req = 1;
+    for (int i = 0; i < 10 && !dut.icbi_ack; ++i) tick();
+    check(dut.icbi_ack, "icbi timed out", addr);
+    tick();
+    dut.icbi_req = 0;
+    fetch(alias + 4, 0, 2);
+    revision = 0x40000000;
+    fetch(addr + 4, 8);
+    fetch(addr, 0, 2);
+    dut.flash_inv = 1;
+    tick();
+    dut.flash_inv = 0;
+    revision = 0x20000000;
+    fetch(addr + 4, 8);  // wait for full clear
+    fetch(addr, 0, 2);
+
+    dut.cpu_wimg = 4;
+    fetch(addr + 4, 1);
+    dut.cpu_wimg = 0;
+    fetch(addr + 4, 0, 2);
+    dut.ci_en = 1;
+    dut.ci_base = addr;
+    dut.ci_mask = 0xfffff000;
+    fetch(addr + 8, 1);
+    dut.ci_en = 0;
+    fetch(addr + 8, 0, 2);
+    dut.ice = 0;
+    fetch(addr + 12, 1);
+    dut.ice = 1;
+    fetch(addr + 12, 0, 2);
+    dut.ilock = 1;
+    fetch(addr + 16, 0, 1);
+    fetch(alias, 1);
+    dut.ilock = 0;
+    fetch(alias, 8);
+    std::puts("PASS: icache latency, refill, branch, aliases, invalidation, inhibition and lock");
+}

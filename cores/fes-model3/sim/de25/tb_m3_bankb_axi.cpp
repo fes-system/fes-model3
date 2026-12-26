@@ -70,6 +70,8 @@ int main(int argc, char** argv) {
 
     std::deque<AwRec> aw_q;
     std::deque<int>   b_q;
+    std::deque<bool>  w_q;
+    int b_delay = 2;
     uint32_t w_beats_in_burst = 0;
     uint32_t fb_clr_bursts = 0, ds_clr_bursts = 0;
     std::vector<SnoopEv> snoops;
@@ -94,12 +96,16 @@ int main(int argc, char** argv) {
                 if (aw_a >= 0x01800000u && aw_a < 0x01A00000u) ds_clr_bursts++;
             }
         }
-        if (w_hs && !aw_q.empty()) {
+        // AXI permits data before address as well as address before data.
+        if (w_hs) w_q.push_back(w_last);
+        if (!w_q.empty() && !aw_q.empty()) {
+            w_last = w_q.front();
+            w_q.pop_front();
             w_beats_in_burst++;
             if (w_last || w_beats_in_burst == aw_q.front().len + 1u) {
                 aw_q.pop_front();
                 w_beats_in_burst = 0;
-                b_q.push_back(b_fast ? 0 : 2);
+                b_q.push_back(b_fast ? 0 : b_delay);
             }
         }
         for (auto& d : b_q) {
@@ -235,7 +241,7 @@ int main(int argc, char** argv) {
     // fixed read latency and gaps between beats, checking every returned lane.
     unsigned bursts = 0, cycles = 0;
     bool correct = true;
-    auto read_depth = [&](unsigned pixel, unsigned expected = 0) {
+    auto read_depth = [&](unsigned pixel, unsigned expected = 0, bool overlap = false) {
         if (!expected) expected = pixel ^ 0xabcdef00u;
         top->fb_rd_addr = pixel;
         top->fb_rd_req = 1;
@@ -258,6 +264,15 @@ int main(int argc, char** argv) {
                     top->axi_rdata[2 * lane] = p ^ 0xabcdef00u;
                     top->axi_rdata[2 * lane + 1] = p & 511;
                 }
+                if (overlap && beat == 2) {
+                    // A previous fragment finishes shading while a younger
+                    // one misses in the same 8x8 depth tile.
+                    top->fb_wr_addr = pixel + 1;
+                    top->fb_wr_depth = 0x13572468;
+                    top->fb_wr_stencil = (pixel + 1) & 255;
+                    top->fb_wr_ds_we = top->fb_wr_rgba_we = top->fb_wr_req = 1;
+                }
+                if (overlap) correct &= !top->fb_wr_ack;
                 top->axi_rvalid = 1;
                 top->axi_rlast = beat == 15;
                 correct &= top->axi_rready;
@@ -300,6 +315,71 @@ int main(int argc, char** argv) {
         chk(dual ? "dual_write_hit" : "depth_write_hit",
             correct && bursts == 10 && !top->axi_fault, bursts);
     }
+
+    read_depth(96, 0, true);
+    for (int n = 0; n < 100 && !top->fb_wr_ack; ++n) tick();
+    correct &= top->fb_wr_ack;
+    top->fb_wr_req = 0;
+    tick();
+    read_depth(97, 0x13572468);
+    read_depth(96);
+    chk("dual_write_during_depth_refill", correct && bursts == 11 && !top->axi_fault, bursts);
+
+    // A cached Z read must still complete in one RAM access if another
+    // master is waiting on AXI. A simultaneous update of that same word
+    // has to win, even with color and depth posted on separate cycles.
+    top->tg_vram_req = 1;
+    top->tg_vram_addr = 0x210;
+    for (int n = 0; n < 100 && !top->axi_arvalid; ++n) tick();
+    bool overlap_ok = top->axi_arvalid && top->axi_araddr == 0x01400840 && !top->axi_arlen;
+    tick();
+    top->fb_rd_req = 1;
+    top->fb_rd_addr = 97;
+    tick();
+    overlap_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x13572468 && !top->tg_vram_ack;
+    const uint32_t cached_depth = top->fb_rd_depth;
+    tick();  // consume the registered data
+    top->fb_rd_req = 0;
+    chk("depth_hit_during_tile_miss", overlap_ok, cached_depth);
+    uint32_t updated_depth = 0;
+    // LOS reads stencil on entry to ST_LOS_RD, then depth after
+    // reciprocal calculation. Both must survive the acknowledgement.
+    bool held = true;
+    for (int n = 0; n < 16; ++n) {
+        tick();
+        held &= !top->fb_rd_ack && top->fb_rd_depth == 0x13572468 && top->fb_rd_stencil == 97;
+    }
+    chk("depth_hit_preserved_for_los", held, top->fb_rd_depth);
+    for (unsigned dual : {0u, 1u}) {
+        top->fb_wr_req = top->fb_rd_req = 1;
+        top->fb_wr_addr = top->fb_rd_addr = 97;
+        top->fb_wr_rgba_we = dual;
+        top->fb_wr_ds_we = 1;
+        top->fb_wr_depth = 0x10203040u + dual;
+        top->fb_wr_stencil = 0x51u + dual;
+        for (int n = 0; n < 20 && !top->fb_wr_ack; ++n) {
+            tick();
+            overlap_ok &= !top->fb_rd_ack;
+        }
+        overlap_ok &= top->fb_wr_ack;
+        tick();
+        top->fb_wr_req = 0;
+        for (int n = 0; n < 20 && !top->fb_rd_ack; ++n) tick();
+        updated_depth = top->fb_rd_depth;
+        overlap_ok &= top->fb_rd_ack && updated_depth == 0x10203040u + dual &&
+                      top->fb_rd_stencil == 0x51u + dual && !top->axi_arvalid;
+        tick();
+        top->fb_rd_req = 0;
+    }
+    top->axi_rdata[0] = 0x68000;
+    top->axi_rvalid = top->axi_rlast = 1;
+    tick();
+    top->axi_rvalid = 0;
+    for (int n = 0; n < 20 && !top->tg_vram_ack; ++n) tick();
+    overlap_ok &= top->tg_vram_ack && top->tg_vram_rdata == 0x68000 && !top->axi_fault;
+    top->tg_vram_req = 0;
+    tick();
+    chk("depth_update_before_hit", overlap_ok, updated_depth);
 
     // Check both ends of all rows, including the final lane and the
     // non-power-of-two pitch. This also covers every 4 KiB boundary.
@@ -380,10 +460,34 @@ int main(int argc, char** argv) {
     top->fb_scan_req = 0;
     chk("scan_fill", burst_ok && top->fb_scan_ack && top->fb_scan_rgba == 1003, top->fb_scan_rgba);
     tick();
+
+    // A PowerPC refill uses four 64-bit subwords of one 256-bit beat.
+    top->sys_mem_req = 1;
+    top->sys_mem_addr = 0x100;
+    for (int i = 0; i < 80 && !top->axi_arvalid; ++i) tick();
+    bool ppc_ok = top->axi_arvalid && top->axi_araddr == 0x800 && top->axi_arlen == 0;
+    tick();
+    top->axi_rvalid = top->axi_rlast = 1;
+    for (unsigned j = 0; j < 8; ++j) top->axi_rdata[j] = 0x03020100u + j * 0x04040404u;
+    tick();
+    top->axi_rvalid = 0;
+    ppc_ok &= top->sys_mem_ack && top->sys_mem_rdata == 0x0001020304050607ull;
+    top->sys_mem_req = 0;
+    tick();
     top->axi_arready = 0;
     top->r3d_mem_req = 1;
     top->r3d_mem_addr = 0x88;
     for (int i = 0; i < 64 && !top->axi_arvalid; ++i) tick();
+    for (unsigned j = 1; j < 4; ++j) {
+        top->sys_mem_req = 1;
+        top->sys_mem_addr = 0x100 + j;
+        tick();
+        ppc_ok &= top->sys_mem_ack &&
+                  top->sys_mem_rdata == 0x0001020304050607ull + j * 0x0808080808080808ull;
+        top->sys_mem_req = 0;
+        tick();
+    }
+    chk("ppc_refill_during_ar_stall", ppc_ok && top->axi_arvalid, top->sys_mem_rdata);
     unsigned scan_hits = 0, tile_hits = 0;
     for (unsigned x = 0; x < 128; ++x) {
         top->fb_scan_req = 1;
@@ -443,6 +547,46 @@ int main(int argc, char** argv) {
     top->r3d_mem_req = 1;
     geo_burst(0x7040);
     chk("r3d_posted_write_invalidates", geo_ok && !top->axi_fault, top->r3d_mem_rdata);
+
+    // Fill the posted write FIFO, release it at one beat per clock,
+    // then stall AW and W independently. Verify the values while stalled
+    // as well as the accepted order over multiple pointer wraps.
+    bool stream_ok = true;
+    unsigned queued = 0, aw = 0, w = 0, consecutive = 0;
+    bool held_aw = false, held_w = false;
+    b_fast = false;
+    b_delay = 35;  // exhaust the 16 outstanding-response slots
+    top->sys_mem_region = 0;
+    top->sys_mem_be = 0xff;
+    top->sys_mem_we = top->sys_mem_req = 1;
+    auto word = [](unsigned n) { return (n + 1) * 0x01010101u; };
+    for (unsigned c = 0; c < 1200; ++c) {
+        top->axi_awready = c >= 45 && (c < 62 || c % 5 > 1);
+        top->axi_wready = c >= 45 && (c < 62 || c % 7 > 2);
+        top->sys_mem_addr = 4 * queued;
+        top->sys_mem_wdata = uint64_t(word(queued)) * 0x100000001ull;
+        stream_ok &= (!held_aw || top->axi_awvalid) && (!held_w || top->axi_wvalid);
+        held_aw = top->axi_awvalid && !top->axi_awready;
+        held_w = top->axi_wvalid && !top->axi_wready;
+        if (top->axi_awvalid) {
+            stream_ok &= top->axi_awaddr == 32 * aw && top->axi_awlen == 0;
+            aw += top->axi_awready;
+        }
+        if (top->axi_wvalid) {
+            stream_ok &= top->axi_wdata[0] == word(w) && top->axi_wlast && top->axi_wstrb == 0xffu;
+            w += top->axi_wready;
+        }
+        if (c >= 45 && c < 61) consecutive += top->axi_awvalid && top->axi_wvalid;
+        tick();
+        if (top->sys_mem_ack && ++queued == 96) top->sys_mem_req = 0;
+        if (queued == 96 && top->axi_idle) break;
+    }
+    stream_ok &= queued == 96 && aw == queued && w == queued && top->axi_idle
+              && aw_q.empty() && w_q.empty() && b_q.empty() && !top->axi_fault;
+    chk("posted_write_stream", stream_ok && consecutive == 16, consecutive);
+    top->sys_mem_we = 0;
+    top->axi_awready = top->axi_wready = 1;
+    b_delay = 2;
 
     // A translucent colour written before the next priority's depth clear
     // must keep its mark. Exercise the last lane of the final clear beat,

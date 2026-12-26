@@ -32,6 +32,10 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 
 Depth/stencil and texture tiles both fit in one aligned 512-byte AXI burst. Tiles are stored left to right, then top to bottom, as are the pixels within each tile. There are 62 depth tiles per row and 128 texture tiles per row. The guest and renderer continue to issue linear writes. A raw Bank B dump sees the tiled order. The three colour slots have separate on-chip checkerboard marks, so a depth clear preserves already rendered translucent layers.
 
+A depth-only hit uses one synchronous RAM read even when the AXI read channel is busy. Separate tag lookup ports allow a previous pixel to update the cached depth while the next pixel is tested. The bridge serialises accesses to the updated word and read/write collisions on the same RAM beat. It waits for posted writes before refilling a tile.
+
+The posted write FIFO can issue one address/data pair per clock when both channels are ready. The registered head only advances when both halves of the previous write have transferred. An outstanding-response slot is reserved before each issue. PowerPC refill hits use the 32-byte system buffer even during an unrelated AXI read burst.
+
 ## Avalon-MM Host Map (`host_address[28:0]`)
 
 - `host_address[28] == 0`: 256 MiB Bank B aperture (R/W while `!running && !clear_active`; R/O while `running`).
@@ -42,3 +46,16 @@ Depth/stencil and texture tiles both fit in one aligned 512-byte AXI burst. Tile
 The loader exposes two wrapping 16-bit counters at offset `0x74`. The low half counts Real3D frame completions (`RENDER`). The high half counts scan starts with at least one new completion since the previous scan (`FRESH`), including a completion on the same clock. A repeated 3D layer can still contain new Tilegen pixels. Use the separate FVC1 sequence (`SEQ`) to measure completed composite captures. None of these counters measures physical HDMI output.
 
 The guest timer runs at 100 MHz divided by 4,100 clocks and 424 lines. The compositor scans one row while Tilegen fills the next. If a row takes longer than its budget the scanner waits for it, so a slow producer cannot overwrite a row still being scanned.
+
+`m3_kit_loader watch` samples the following registers every 250 ms. Divide differences by the actual elapsed time between the first and last samples. Take differences modulo the counter width. A frame count alone cannot show whether two successive images were different.
+
+| Offset | Fields | Meaning |
+|---|---|---|
+| 0x78 | VSYNC (22 bits) | Frame number from the last synchronized HDMI raster beacon. Continues during guest reset. |
+| 0x7C | DRAW (high 16), VBL (low 16) | Tilegen draw requests and guest VBlank entries. The initial blank level at reset is excluded. |
+| 0x80, 0x84 | IC_HIT, IC_MISS | PPC instruction cache lookups, including speculative fetches. |
+| 0x88, 0x8C | DC_HIT, DC_MISS | PPC data cache lookups. |
+| 0x90, 0x94 | IBUS, DBUS | Machine clocks with an instruction or data memory request asserted, including the acknowledgement clock. The two ports can overlap. |
+| 0x98 | R3D_CLK | Machine clocks spent rendering a frame, excluding standalone texture upload. |
+
+The performance counters at 0x80 through 0x98 are 32 bits wide. These and the two Tilegen counters clear with RENDER and FRESH. The raster beacon counts refreshes of the output timing generator. Use CPU-HDMI worker status to check the number of composites actually presented, skipped frames, slot races and underflows. Physical signal integrity is outside these measurements.

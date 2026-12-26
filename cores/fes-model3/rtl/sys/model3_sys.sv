@@ -149,6 +149,15 @@ module model3_sys #(
 
     // Debug / telemetry
     output logic        checkstop,
+    output logic        dbg_ic_hit,
+    output logic        dbg_ic_miss,
+    output logic        dbg_dc_hit,
+    output logic        dbg_dc_miss,
+    output logic        dbg_ibus,
+    output logic        dbg_dbus,
+    output logic        dbg_render_busy,
+    output logic        dbg_draw,
+    output logic        dbg_vblank,
     output logic        dbg_retire,
     output logic [31:0] dbg_pc,
     output logic [31:0] dbg_inst,
@@ -381,6 +390,11 @@ module model3_sys #(
     logic        r3d_frame_start, r3d_frame_busy, r3d_frame_done;
     logic [31:0] los_val [0:3];
 
+    assign dbg_ibus = ppc_i_req;
+    assign dbg_dbus = ppc_d_req;
+    assign dbg_render_busy = r3d_frame_busy;
+    assign dbg_draw = tg_draw_frame_pulse;
+    assign dbg_vblank = tg_vblank;
     assign dbg_ppc_int_n = ppc_int_n;
     assign dbg_r3d_busy  = r3d_frame_busy || txup_busy;
 
@@ -419,12 +433,10 @@ module model3_sys #(
         .dbg_retire  (dbg_retire),
         .dbg_pc      (dbg_pc),
         .dbg_inst    (dbg_inst),
-        /* verilator lint_off PINCONNECTEMPTY */
-        .dbg_ic_hit  (),
-        .dbg_ic_miss (),
-        .dbg_dc_hit  (),
-        .dbg_dc_miss (),
-        /* verilator lint_on PINCONNECTEMPTY */
+        .dbg_ic_hit   (dbg_ic_hit),
+        .dbg_ic_miss  (dbg_ic_miss),
+        .dbg_dc_hit   (dbg_dc_hit),
+        .dbg_dc_miss  (dbg_dc_miss),
         .dbg_srr0    (dbg_srr0),
         .dbg_srr1    (dbg_srr1),
         .dbg_dar     (dbg_dar),

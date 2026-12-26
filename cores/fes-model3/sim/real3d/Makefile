@@ -17,11 +17,12 @@ TXUP_SIM := $(BUILD)/tex_upload/Vr3d_tex_upload
 GEOM_SIM := $(BUILD)/geom/Vr3d_geom
 TXSP_SIM := $(BUILD)/tex_sample/Vtex_sample_tb_top
 TOP_SIM  := $(BUILD)/top/Vr3d_top
+BLK_SIM  := $(BUILD)/blk/Vr3d_blk_to_f32
 RCP_SIM   := $(BUILD)/fast_rcp/Vr3d_fast_rcp
 
-.PHONY: test ref lint test-fp32 test-fast-rcp test-tex-upload test-geom test-tex-sample test-top clean
+.PHONY: test ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-tex-upload test-geom test-tex-sample test-top clean
 
-test: ref lint test-fp32 test-fast-rcp test-tex-upload test-geom test-tex-sample test-top
+test: ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-tex-upload test-geom test-tex-sample test-top
 
 $(REF_BIN): r3d_ref.hpp r3d_ref.cpp scenes.hpp scenes.cpp ref_main.cpp
 	@mkdir -p $(BUILD)
@@ -40,6 +41,15 @@ lint:
 	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_tex_sample $(SRCS)
 	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_raster $(SRCS)
 	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_top $(SRCS)
+
+$(BLK_SIM): $(SRCS) $(RTL)/r3d_fp32_luts.svh tb_blk_to_f32.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --x-assign fast --x-initial fast \
+		--no-timing $(VFLAGS) --top-module r3d_blk_to_f32 -CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/blk $(SRCS) $(abspath tb_blk_to_f32.cpp) > $(BUILD)/blk.log || { tail -40 $(BUILD)/blk.log; exit 1; }
+
+test-blk-to-f32: $(BLK_SIM)
+	./$(BLK_SIM)
 
 $(FP32_SIM): $(SRCS) $(RTL)/r3d_fp32_luts.svh fp32_tb_top.sv tb_fp32.cpp
 	@mkdir -p $(BUILD)

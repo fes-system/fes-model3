@@ -99,6 +99,12 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   write-allocate) and `I` (cache-inhibited), and `CI_*`. Implements real
   `dcbf`, `dcbst`, `dcbi` (privileged, discards without WB), `icbi`, and
   `dcbz` (raises `0x0600` when `DCE=0`, `DLOCK=1`, `W=1`, `I=1`, or `CI_*` hits).
+  A normal hit returns at tag lookup. Instruction hits also read the next
+  word in the same line. A matching physical tag and page offset let the
+  next fetch complete in one clock. A branch to a different word, a
+  bypass or invalidation discards that prediction. Write-through stores
+  still wait for the external bus. Run the `icache` target in
+  `sim/ppc603e` to check latency, aliases, line boundaries and invalidation.
 - **Exceptions.** Full MPC603EUM Table 4-1 set: system reset (`0x0100`),
   machine check (`0x0200`, or `checkstop` when `MSR[ME]=0`), DSI (`0x0300`),
   ISI (`0x0400`), external interrupt (`0x0500`), alignment (`0x0600`), program
