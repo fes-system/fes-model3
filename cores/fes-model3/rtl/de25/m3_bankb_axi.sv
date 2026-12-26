@@ -17,7 +17,7 @@
 //   0x0100_0000 (128 KiB): Backup RAM (sys_mem reg 3, BE64 <-> LE64 swapped)
 //   0x0140_0000 (  1 MiB): Tilegen VRAM (tg_vram, LE32)
 //   0x0150_0000 (128 KiB): Tilegen Palette (tg_pal, LE32)
-//   0x0180_0000 (  2 MiB): Real3D Depth/Stencil (8x8 tiles, 8 B/px)
+//   0x0180_0000 (  2 MiB): Real3D Depth/Stencil (16x8 tiles, 4 B/px)
 //   0x01C0_0000 (  4 MiB): Real3D Color FB (3x1 MiB, 4 B/px, 1 MiB reserved)
 //   0x0200_0000 (  4 MiB): Real3D cull_lo (r3d_mem reg 0, LE32)
 //   0x0240_0000 (  1 MiB): Real3D cull_hi (r3d_mem reg 1, LE32)
@@ -732,22 +732,29 @@ module m3_bankb_axi (
                         !fb_rd_need_rgba && (pair_depth ?
                            (depth_index(ds_read) >> 1) != (depth_index(rd_ds_addr_r) >> 1) :
                            depth_index(ds_read) != depth_index(rd_ds_addr_r));
-    wire fbds_hit = fbds_prefix_q || (fbds_line_valid && fbds_tag_q[20:16] == ds_read[17:13]);
+    // Capture the tiled address with the cache data. Both a hit and
+    // sequential lane reuse refer to this same beat. Keep the address
+    // conversion off the acknowledgement path back to the rasterizer.
+    logic [17:3] fetched_beat;
+    always_ff @(posedge clk) begin
+        if (fbds_rd_en) fetched_beat <= ds_read[17:3];
+    end
+    wire fbds_hit = fbds_prefix_q || (fbds_line_valid && fbds_tag_q[20:16] == fetched_beat[17:13]);
     // The client holds its request until ack. Return the registered
     // synchronous RAM output directly on hits, avoiding a response bubble.
     logic slow_ack;
     logic [31:0] held_depth;
     logic [7:0] held_stencil;
-    wire [39:0] fbds_data = !fbds_prefix_q && !fbds_tag_q[{1'b0, ds_read[6:3]}] ? 40'd0 :
+    wire [39:0] fbds_data = !fbds_prefix_q && !fbds_tag_q[{1'b0, fetched_beat[6:3]}] ? 40'd0 :
                             ext_ds(fbds_q, fb_rd_addr[2:0]);
     // A hit leaves the whole eight-pixel word on the registered
     // outputs. Consecutive depth-only requests can use another lane
     // directly until a write, refill, clear or ownership change.
     logic sequential;
     logic [17:0] following;
-    wire modifying_beat = (fb_ds_pend && fb_ds_pend_addr[17:3] == ds_read[17:3]) ||
+    wire modifying_beat = (fb_ds_pend && fb_ds_pend_addr[17:3] == fetched_beat[17:3]) ||
                           (fb_wr_req && fb_wr_ds_we && fb_wr_addr[17:3] == fb_rd_addr[17:3]) ||
-                          (ds_upd_active && ds_upd_set == depth_beat(ds_read));
+                          (ds_upd_active && ds_upd_set == depth_beat({fetched_beat, 3'd0}));
     wire reuse_blocked = rst || guest_rst || !memory_ready || req_ldr ||
                          ldr_wr_inflight || ldr_rd_inflight || fb_clr_req || clr_pending ||
                          depth_locked || modifying_beat || axi_fault;

@@ -505,7 +505,7 @@ module r3d_raster
                 mq0_a = flat_spec_q; mq0_b = spec_gain_q;
             end
             ST_PX_LIGHT: begin
-                mq0_a = fog_int_q; mq0_b = fog_sum_clamped;
+                mq3_a = fog_int_q; mq3_b = fog_sum_clamped;
                 mq1_a = $signed({7'd0, spec_sq_next}); mq1_b = spec_gain_q;
             end
             ST_PX_COMB1: begin
@@ -518,6 +518,8 @@ module r3d_raster
                 mq0_a = col_r_q; mq0_b = lr_eff;
                 mq1_a = col_g_q; mq1_b = lg_eff;
                 mq2_a = col_b_q; mq2_b = lb_eff;
+                // The alpha product was registered in COMB1.
+                mq3_a = fog_int_q; mq3_b = fog_sum_clamped;
             end
             ST_PX_COMB3: begin
                 mq0_a = fog_cr_q - col_r_q; mq0_b = fog_a_q;
@@ -722,6 +724,11 @@ module r3d_raster
     wire finish_colour = state == ST_PX_COMB3 ||
                          (state == ST_PX_COMB2 && (!tri_fog_en || col_a_q < 20'sd128));
     wire take_sample = (state == ST_TRI_PX || finish_colour) && sample_pending;
+    wire special_light = tri_r.lighting && (tri_r.specular || tri_spot_en);
+    // mul_fog samples vz at take_sample. Capture the result once,
+    // even if the previous output holds COMB1 for several cycles.
+    logic sampled;
+    always_ff @(posedge clk) sampled <= !rst && take_sample;
     wire next_sample = (!sample_pending || take_sample) && shaded != received;
     wire enqueue = head_valid && pass_z && (sent + 4'd1) != shaded;
     wire dispatch = enqueue && (!tri_r.textured || !ts_busy);
@@ -1311,7 +1318,6 @@ module r3d_raster
 
                 ST_PX_SHADE: begin
                     step <= 6'd2;
-                    conv_f_r <= density;
                     spec_cnt <= 0;
                     if (tri_r.lighting && tri_r.specular && tri_r.smooth_shading) begin
                         spec_sq_q <= sh_raw_q[19] ? 13'd0 : sh_raw_q[12:0];
@@ -1326,7 +1332,7 @@ module r3d_raster
                 end
 
                 ST_PX_LIGHT: begin
-                    if (tri_fog_en) fog_a_q <= mq0_res;
+                    if (tri_fog_en) fog_a_q <= mq3_res;
                     if (spec_cnt > 1) begin
                         spec_sq_q <= spec_sq_next;
                         spec_cnt <= spec_cnt - 3'd1;
@@ -1418,6 +1424,9 @@ module r3d_raster
                 end
 
                 ST_PX_COMB2: begin
+                    // Specular and spotlight paths have already latched
+                    // fog before the shared converter is reused.
+                    if (tri_fog_en && !special_light) fog_a_q <= mq3_res;
                     if (col_a_q < 20'sd128) begin // alpha < 1/32 (on registered col_a_q)
                         state <= ST_TRI_PX;
                     end else begin
@@ -1520,6 +1529,7 @@ module r3d_raster
                 default: state <= ST_IDLE;
             endcase
 
+            if (sampled) conv_f_r <= density;
             if (take_sample) begin
                 if (!tri_r.textured || !discard) begin
                     px_x <= sample_meta.x;
@@ -1531,7 +1541,7 @@ module r3d_raster
                     sp_lobe_q <= 0;
                     fog_a_q <= 0;
                     spec_q <= 0;
-                    if (tri_fog_en || (tri_r.lighting && (tri_r.specular || tri_spot_en)))
+                    if (special_light)
                         state <= ST_PX_SHADE;
                     else state <= ST_PX_COMB1;
                 end
