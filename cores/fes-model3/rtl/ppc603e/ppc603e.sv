@@ -78,7 +78,7 @@ module ppc603e
     logic [15:0] sr_direct;
     logic        dec_pending;
     logic        icfi_pulse, dcfi_pulse;
-    logic [31:0] spr_rdata, tb_rdata, sr_rdata;
+    logic [31:0] spr_rdata, tb_rdata;
 
     // Async edge-latched interrupt flags, trace, power halt, checkstop.
     logic        prev_mcp_n, prev_sreset_n;
@@ -918,8 +918,21 @@ module ppc603e
     // -------------------------------------------------------------------------
     // SPR bank
     // -------------------------------------------------------------------------
-    logic [3:0] sr_raddr;
-    assign sr_raddr = (id_ex_dec.sys_op == SYS_MFSRIN) ? ex_rb_fwd[31:28] : id_ex_dec.sr;
+    // Segment moves serialize and fetch faults do not issue behind
+    // an outstanding transfer. The LSU no longer needs translation
+    // once it reports a DTLB miss. Share the data segment read port
+    // for mfsr, mfsrin and the VSID of either kind of miss.
+    logic [3:0] sr_data_index;
+    always_comb begin
+        sr_data_index = d_sr_idx;
+        if (lsu_dtlb_miss_exc)
+            sr_data_index = lsu_tlb_miss_ea[31:28];
+        else if (id_ex_fault)
+            sr_data_index = id_ex_pc[31:28];
+        else if (id_ex_valid && id_ex_dec.unit == UNIT_SYS)
+            sr_data_index = id_ex_dec.sys_op == SYS_MFSRIN ? ex_rb_fwd[31:28] : id_ex_dec.sr;
+    end
+    assign exc_tlb_vsid = d_cur_sr[23:0];
 
     ppc603e_spr #(
         .PVR_VAL (PVR_VAL)
@@ -930,8 +943,6 @@ module ppc603e
         .r_addr            (id_ex_dec.spr),
         .r_data            (spr_rdata),
         .tb_rdata          (tb_rdata),
-        .sr_raddr          (sr_raddr),
-        .sr_rdata          (sr_rdata),
         .msr_o             (msr),
         .cr_o              (cr),
         .xer_o             (xer),
@@ -954,10 +965,8 @@ module ppc603e
         .dbat_l_o          (dbat_l),
         .sr_instr_addr     (fetch_pc[31:28]),
         .sr_instr          (i_cur_sr),
-        .sr_data_addr      (d_sr_idx),
+        .sr_data_addr      (sr_data_index),
         .sr_data           (d_cur_sr),
-        .sr_fault_addr     (exc_tlb_ea[31:28]),
-        .sr_fault_vsid     (exc_tlb_vsid),
         .sr_direct         (sr_direct),
         .dec_pending_o     (dec_pending),
         .icfi_pulse_o      (icfi_pulse),
@@ -1309,7 +1318,7 @@ module ppc603e
                         SYS_MFSR, SYS_MFSRIN: begin
                             ex_out.wr_rd  = 1'b1;
                             ex_out.rd     = id_ex_dec.rd;
-                            ex_out.rd_val = sr_rdata;
+                            ex_out.rd_val = d_cur_sr;
                         end
                         SYS_MTSR: begin
                             ex_out.wr_sr   = 1'b1;

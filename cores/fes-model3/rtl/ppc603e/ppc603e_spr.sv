@@ -14,8 +14,6 @@ module ppc603e_spr
     input  logic [9:0]  r_addr,
     output logic [31:0] r_data,
     output logic [31:0] tb_rdata,
-    input  logic [3:0]  sr_raddr,
-    output logic [31:0] sr_rdata,
 
     // Direct state outputs
     output logic [31:0] msr_o,
@@ -42,8 +40,6 @@ module ppc603e_spr
     output logic [31:0] sr_instr,
     input  logic [3:0]  sr_data_addr,
     output logic [31:0] sr_data,
-    input  logic [3:0]  sr_fault_addr,
-    output logic [23:0] sr_fault_vsid,
     output logic [15:0] sr_direct,
     output logic        dec_pending_o,
     output logic        icfi_pulse_o,
@@ -99,7 +95,7 @@ module ppc603e_spr
     logic [31:0] dbat_u [0:3], dbat_l [0:3];
     logic [31:0] hid0;
     logic [31:0] dmiss, dcmp, hash1, hash2, imiss, icmp, rpa, iabr, ear;
-    // Distribute the segment registers as four small memories instead
+    // Distribute the segment registers as two small memories instead
     // of routing all 512 bits to every translator. Only the T bits are
     // needed for checking a second segment during a spanning access.
     // Mask stale memory contents on reset, including a warm reset.
@@ -117,9 +113,9 @@ module ppc603e_spr
         sr_value <= sr_wdata;
     end
 
-    wire [3:0][3:0] sr_number = {sr_fault_addr, sr_data_addr, sr_instr_addr, sr_raddr};
-    wire [3:0][31:0] segment;
-    for (genvar i = 0; i < 4; ++i) begin : gen_segment
+    wire [1:0][3:0] sr_number = {sr_data_addr, sr_instr_addr};
+    wire [1:0][31:0] segment;
+    for (genvar i = 0; i < 2; ++i) begin : gen_segment
         (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] sr [0:15];
         always_ff @(posedge clk) begin
             if (sr_commit) sr[sr_index] <= sr_value;
@@ -128,10 +124,8 @@ module ppc603e_spr
         assign segment[i] = sr_commit && number == sr_index ? sr_value :
                             sr_valid[number] ? sr[number] : 32'd0;
     end
-    assign sr_rdata = segment[0];
-    assign sr_instr = segment[1];
-    assign sr_data  = segment[2];
-    assign sr_fault_vsid = segment[3][23:0];
+    assign sr_instr = segment[0];
+    assign sr_data  = segment[1];
 
     assign msr_o         = msr;
     assign cr_o          = cr;
