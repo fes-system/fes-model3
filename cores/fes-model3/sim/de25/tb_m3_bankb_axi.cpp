@@ -307,7 +307,9 @@ int main(int argc, char** argv) {
     // fixed read latency and gaps between beats, checking every returned lane.
     unsigned bursts = 0, cycles = 0;
     bool correct = true;
-    auto read_depth = [&](unsigned pixel, unsigned expected = 0, bool overlap = false) {
+    bool update_during_fill = false, refill_backpressure = false;
+    auto read_depth = [&](unsigned pixel, unsigned expected = 0, int write_pixel = -1) {
+        const bool same_tile = write_pixel >= 0 && unsigned(write_pixel) / 8 == pixel / 8;
         if (!expected) expected = pixel ^ 0xabcdef00u;
         top->fb_rd_addr = pixel;
         top->fb_rd_req = 1;
@@ -330,20 +332,33 @@ int main(int argc, char** argv) {
                     top->axi_rdata[2 * lane] = p ^ 0xabcdef00u;
                     top->axi_rdata[2 * lane + 1] = p & 511;
                 }
-                if (overlap && beat == 2) {
-                    // A previous fragment finishes shading while a younger
-                    // one misses in the same 8x8 depth tile.
-                    top->fb_wr_addr = pixel + 1;
+                // A previous fragment finishes shading during this refill.
+                // Writes to the same tile wait, other sets can interleave.
+                if (write_pixel >= 0 && beat == 2) {
+                    top->fb_wr_addr = write_pixel;
                     top->fb_wr_depth = 0x13572468;
-                    top->fb_wr_stencil = (pixel + 1) & 255;
+                    top->fb_wr_stencil = write_pixel & 255;
                     top->fb_wr_ds_we = top->fb_wr_rgba_we = top->fb_wr_req = 1;
                 }
-                if (overlap) correct &= !top->fb_wr_ack;
+                if (same_tile) correct &= !top->fb_wr_ack;
                 top->axi_rvalid = 1;
                 top->axi_rlast = beat == 15;
+                for (int n = 0; n < 8 && !top->axi_rready; ++n) {
+                    refill_backpressure = true;
+                    tick();
+                    ++cycles;
+                }
                 correct &= top->axi_rready;
                 tick();
                 ++cycles;
+                if (write_pixel >= 0 && !same_tile && top->fb_wr_ack) {
+                    update_during_fill = true;
+                    top->fb_wr_req = 0;
+                    // Clobber the client pins immediately after the ack.
+                    top->fb_wr_addr = 5;
+                    top->fb_wr_depth = 0;
+                    top->fb_wr_stencil = 0;
+                }
                 top->axi_rvalid = 0;
             }
         }
@@ -382,7 +397,7 @@ int main(int argc, char** argv) {
             correct && bursts == 10 && !top->axi_fault, bursts);
     }
 
-    read_depth(96, 0, true);
+    read_depth(96, 0, 97);
     for (int n = 0; n < 100 && !top->fb_wr_ack; ++n) tick();
     correct &= top->fb_wr_ack;
     top->fb_wr_req = 0;
@@ -390,6 +405,14 @@ int main(int argc, char** argv) {
     read_depth(97, 0x13572468);
     read_depth(96);
     chk("dual_write_during_depth_refill", correct && bursts == 11 && !top->axi_fault, bursts);
+
+    // Use a resident line in another set and verify both sides of
+    // the interleaved writes, including the stalled refill beat.
+    read_depth(104, 0, 15);
+    read_depth(15, 0x13572468);
+    for (unsigned i = 0; i < 16; ++i) read_depth(104 + i / 2 * 496 + i % 2 * 4);
+    chk("dual_write_other_set", correct && update_during_fill && refill_backpressure &&
+        bursts == 12 && !top->axi_fault, bursts);
 
     // A cached Z read must still complete in one RAM access if another
     // master is waiting on AXI. A simultaneous update of that same word
