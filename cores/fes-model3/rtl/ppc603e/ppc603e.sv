@@ -117,6 +117,8 @@ module ppc603e
 
     // IF/ID
     logic        if_id_valid;
+    logic        if_buf_pred, if_id_pred, id_ex_pred;
+    logic [7:0]  branch_hint;
     logic [31:0] if_id_pc;
     logic [31:0] if_id_inst;
     logic        if_id_fault;
@@ -439,6 +441,10 @@ module ppc603e
         fwd_gpr = base_val;
         if (mw.valid && mw.wr_ra && mw.ra == idx) fwd_gpr = mw.ra_val;
         if (mw.valid && mw.wr_rd && mw.rd == idx) fwd_gpr = mw.rd_val;
+        // A load with a dependent instruction already in EX writes
+        // through the direct LSU port this cycle. If EX has to wait,
+        // ex_hold_valid preserves the forwarded operand as usual.
+        if (lsu_rf_we && lsu_rf_waddr == idx) fwd_gpr = lsu_rf_wdata;
         if (em.valid && em.wr_ra && em.ra == idx) fwd_gpr = em.ra_val;
         if (em.valid && em.wr_rd && em.rd == idx) fwd_gpr = em.rd_val;
     endfunction
@@ -638,6 +644,7 @@ module ppc603e
         .discard   (ex_br_redir),
         .cpu_ack   (ic_cpu_ack),
         .cpu_rdata (ic_cpu_rdata),
+        .branch_hint,
         .icbi_req  (icbi_req),
         .icbi_vidx (icbi_vidx),
         .icbi_ptag (icbi_ptag),
@@ -724,6 +731,9 @@ module ppc603e
             BR_BCCTR:    br_target = {ctr_fwd[31:2], 2'b00};
             default:     br_target = 32'd0;
         endcase
+        // EX still decrements CTR, updates LR and tests the actual
+        // condition. Correct a predicted branch to the fall-through.
+        if (id_ex_pred) br_target = id_ex_pc + 32'd4;
     end
 
     // -------------------------------------------------------------------------
@@ -997,14 +1007,11 @@ module ppc603e
                    (id_dec.is_serial || (id_dec.unit == UNIT_LSU && id_dec.wr_fpr && id_dec.rd == fp_out) ||
                     (id_dec.rd_fpr && (id_dec.ra == fp_out || id_dec.rb == fp_out || id_frc == fp_out)));
 
-    // An ordinary load writes one edge after its final acknowledge.
-    // Hold a dependent ID read for the register file bypass. An FPR
-    // consumer can use forwarding on that edge too.
+    // Floating point consumers still wait for the registered FPR
+    // write bypass. GPR loads forward directly to EX above.
     wire load_use = is_lsu && lsu_started && !lsu_done &&
-        ((id_ex_dec.lsu_op == LSU_LOAD &&
-          (id_dec.ra == id_ex_dec.rd || id_dec.rb == id_ex_dec.rd || id_dec.rs == id_ex_dec.rd)) ||
-         (id_ex_dec.lsu_op == LSU_FLOAD && id_dec.rd_fpr &&
-          (id_dec.ra == id_ex_dec.rd || id_dec.rb == id_ex_dec.rd || id_frc == id_ex_dec.rd)));
+        id_ex_dec.lsu_op == LSU_FLOAD && id_dec.rd_fpr &&
+        (id_dec.ra == id_ex_dec.rd || id_dec.rb == id_ex_dec.rd || id_frc == id_ex_dec.rd);
 
     // Serialising instructions wait in ID until EX, MEM, WB are all empty.
     // Also hold ID while an MSR/SPR write is still propagating through MEM/WB so
@@ -1022,7 +1029,7 @@ module ppc603e
     logic        ex_redirect;
     logic [31:0] ex_redir_pc;
 
-    assign ex_br_redir   = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_BR) && br_taken;
+    assign ex_br_redir   = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_BR) && (br_taken != id_ex_pred);
     assign ex_rfi_redir  = is_rfi && !ex_take_exc && !ex_stall && pipe_drained;
     assign tlbie_fire = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_SYS) && (id_ex_dec.sys_op == SYS_TLBIE);
     assign tlbld_fire = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_SYS) && (id_ex_dec.sys_op == SYS_TLBLD);
@@ -1322,6 +1329,8 @@ module ppc603e
             if_fault_buf_key   <= 1'b0;
             if_fault_buf_way   <= 1'b0;
             if_id_valid   <= 1'b0;
+            if_id_pred    <= 1'b0;
+            id_ex_pred    <= 1'b0;
             if_id_pc      <= 32'd0;
             if_id_inst    <= 32'd0;
             if_id_fault      <= 1'b0;
@@ -1433,6 +1442,7 @@ module ppc603e
                 if (if_id_valid && !id_stall) begin
                     id_ex_valid      <= 1'b1;
                     id_ex_pc         <= if_id_pc;
+                    id_ex_pred       <= if_id_pred;
                     id_ex_inst       <= if_id_fault ? 32'd0 : if_id_inst;
                     id_ex_fault      <= if_id_fault;
                     id_ex_fault_exc  <= if_id_fault_exc;
@@ -1508,11 +1518,13 @@ module ppc603e
                 logic fed_id;
                 id_can_take = !if_id_valid || !id_stall;
                 fed_id      = 1'b0;
+                if (id_can_take) if_id_pred <= 1'b0;
 
                 // Drain 1-entry instruction buffer (or fault buffer) into ID first.
                 if (if_buf_valid && id_can_take) begin
                     if_id_valid  <= 1'b1;
                     if_id_pc     <= if_buf_pc;
+                    if_id_pred   <= if_buf_pred;
                     if_id_inst   <= if_buf_inst;
                     if_id_fault  <= 1'b0;
                     if_buf_valid <= 1'b0;
@@ -1559,7 +1571,15 @@ module ppc603e
                                 if_id_pc    <= {i_req_vaddr, 2'b00};
                                 if_id_inst  <= ic_cpu_rdata;
                                 if_id_fault <= 1'b0;
-                                if (can_issue_next) begin
+                                // Issue the predicted target with the same
+                                // physical page and attributes as the hit.
+                                if (can_issue_next && branch_hint[7]) begin
+                                    if_id_pred  <= 1'b1;
+                                    i_active    <= 1'b1;
+                                    i_req_addr  <= {i_req_addr[31:9], branch_hint[6:0]};
+                                    i_req_vaddr <= {i_req_vaddr[31:9], branch_hint[6:0]};
+                                    fetch_pc    <= {i_req_vaddr[31:9], branch_hint[6:0] + 7'd1};
+                                end else if (can_issue_next) begin
                                     i_active    <= 1'b1;
                                     i_req_addr  <= msr[MSR_IR] ? {imtlb_ppage, fetch_pc[11:2]} : fetch_pc;
                                     i_req_vaddr <= fetch_pc;
@@ -1572,6 +1592,11 @@ module ppc603e
                                 if_buf_valid <= 1'b1;
                                 if_buf_pc    <= {i_req_vaddr, 2'b00};
                                 if_buf_inst  <= ic_cpu_rdata;
+                                if_buf_pred  <= branch_hint[7];
+                                // Keep the hint with a buffered branch and
+                                // fetch the target when the stall lifts.
+                                if (branch_hint[7])
+                                    fetch_pc <= {i_req_vaddr[31:9], branch_hint[6:0]};
                                 i_active     <= 1'b0;
                             end
                         end

@@ -28,6 +28,7 @@ module ppc603e_icache (
     input  logic        discard,       // branch kills the current fetch
     output logic        cpu_ack,
     output logic [31:0] cpu_rdata,
+    output logic [7:0]  branch_hint,   // taken and target word within this 512-byte block
 
     // icbi invalidate request from LSU
     input  logic        icbi_req,
@@ -76,10 +77,23 @@ module ppc603e_icache (
     logic [9:0]  data_raddr;
     logic        ram_re, meta_re, meta_we;
     logic [19:0] tag_q  [0:3];
-    logic [31:0] data_q [0:3];
+    logic [39:0] data_q [0:3];
     logic [6:0]  meta_q, meta_ram, meta_wdata, meta_bypass;
     logic        use_bypass;
     logic [3:0]  tag_we, data_we;
+
+    // Use the spare eight bits of each 40-bit RAM word for the
+    // target of a local relative b or backwards bc. Compute the hint
+    // on refill, so a cache hit needs no instruction decode or adder.
+    // Keep the predicted word and its successor in this block.
+    wire [7:0] local_target = {1'b0, req_set[3:0], fill_beat} + mem_rdata[9:2];
+    wire short_b = mem_rdata[31:26] == 6'd18 &&
+                   ((&mem_rdata[25:9]) || !(|mem_rdata[25:9]));
+    wire back_bc = mem_rdata[31:26] == 6'd16 && (&mem_rdata[15:9]);
+    wire local_jump = (short_b || back_bc) && !mem_rdata[1] &&
+                      !local_target[7] && !(&local_target[6:0]);
+    wire [7:0] fill_hint = {local_jump, local_target[6:0]};
+    logic [11:2] peek_index;
 
     genvar w;
     generate
@@ -94,11 +108,11 @@ module ppc603e_icache (
                 .rdata (tag_q[w])
             );
 
-            ppc603e_sdpram #(.WIDTH(32), .DEPTH(1024)) u_data (
+            ppc603e_sdpram #(.WIDTH(40), .DEPTH(1024)) u_data (
                 .clk   (clk),
                 .we    (data_we[w]),
                 .waddr ({req_set, fill_beat}),
-                .wdata (mem_rdata),
+                .wdata ({fill_hint, mem_rdata}),
                 .re    (ram_re),
                 .raddr (data_raddr),
                 .rdata (data_q[w])
@@ -195,6 +209,7 @@ module ppc603e_icache (
         mem_addr   = cpu_paddr;
         cpu_ack    = 1'b0;
         cpu_rdata  = resp_data;
+        branch_hint = 8'd0;
         icbi_ack   = (state == ST_ICBI_DONE);
 
         if (state == ST_IDLE) begin
@@ -213,7 +228,7 @@ module ppc603e_icache (
                     peek    = 1'b1;
                 end else if (cpu_req && match_next && any_hit) begin
                     cpu_ack    = 1'b1;
-                    cpu_rdata  = data_q[hit_way];
+                    {branch_hint, cpu_rdata} = data_q[hit_way];
                     meta_we    = 1'b1;
                     meta_wdata = {valid_q, next_plru(plru_q, hit_way)};
                     peek       = 1'b1;
@@ -234,7 +249,7 @@ module ppc603e_icache (
                 peek       = !icbi_req;
             end else if (any_hit && !op_aborted && !flash_inv) begin
                 cpu_ack    = 1'b1;
-                cpu_rdata  = data_q[hit_way];
+                {branch_hint, cpu_rdata} = data_q[hit_way];
                 peek       = !icbi_req;
                 meta_we    = 1'b1;
                 meta_wdata = {valid_q, next_plru(plru_q, hit_way)};
@@ -263,12 +278,18 @@ module ppc603e_icache (
             end
         end
 
+        // A taken hint only comes from an actual, cacheable hit.
+        // A redirect always overrides it. Limit speculation to the
+        // Model 3 main RAM and CROM physical windows on that bus.
+        if (cpu_paddr[31:23] != 9'd0 && cpu_paddr[31:23] != 9'h1ff)
+            branch_hint[7] = 1'b0;
+        peek_index = branch_hint[7] ? {cpu_vaddr[11:9], branch_hint[6:0]} : next_index;
         if (peek) begin
             ram_re     = 1'b1;
-            data_raddr = next_index;
-            tag_raddr  = next_index[11:5];
-            meta_raddr = next_index[11:5];
-            meta_re    = !meta_we || next_index[11:5] != req_set;
+            data_raddr = peek_index;
+            tag_raddr  = peek_index[11:5];
+            meta_raddr = peek_index[11:5];
+            meta_re    = !meta_we || peek_index[11:5] != req_set;
         end
     end
 
@@ -312,8 +333,8 @@ module ppc603e_icache (
             end
 
             if (peek) begin
-                req_set    <= next_index[11:5];
-                req_word   <= next_index[4:2];
+                req_set    <= peek_index[11:5];
+                req_word   <= peek_index[4:2];
                 next_valid <= 1'b1;
             end
 
