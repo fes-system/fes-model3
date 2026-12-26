@@ -93,6 +93,8 @@ module model3_sys #(
     // Real3D bulk clear & frame sync ports
     output logic        fb_clr_req,
     output logic        fb_clr_is_fb,
+    output logic [8:0]  fb_clr_width,
+    output logic [31:0] fb_clr_rgba,
     input  logic        fb_clr_ack,
     output logic        fb_frame_start,
     output logic        fb_frame_done,
@@ -500,6 +502,8 @@ module model3_sys #(
         .fb_rd_stencil     (fb_rd_stencil),
         .fb_clr_req        (fb_clr_req),
         .fb_clr_is_fb      (fb_clr_is_fb),
+        .fb_clr_width      (fb_clr_width),
+        .fb_clr_rgba       (fb_clr_rgba),
         .fb_clr_ack        (fb_clr_ack),
         .fb_wr_req         (fb_wr_req),
         .fb_wr_addr        (fb_wr_addr),

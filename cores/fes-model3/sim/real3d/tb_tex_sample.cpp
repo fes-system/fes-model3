@@ -310,7 +310,7 @@ int main(int argc, char** argv) {
 
     // Cross both X and Y boundaries, hit a warm tile, replace the
     // same index with a high tag and read the original tile again.
-    for (int x : {64, 64, 192, 64, 2016}) {
+    for (int x : {64, 64, 608, 64, 2016}) {
         tests.push_back({ "tile_corner", 1, x, 992, 0, 0, 7, 0, 0, false, false, true, false,
                           false, 0, 0, 0.5f, 0.5f, 1.0f, 1.0f });
     }

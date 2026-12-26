@@ -67,6 +67,8 @@ module r3d_top
 
     output logic         fb_clr_req,
     output logic         fb_clr_is_fb,
+    output logic [8:0]   fb_clr_width,
+    output logic [31:0]  fb_clr_rgba,
     input  logic         fb_clr_ack,
 
     output logic         fb_wr_req,
@@ -403,6 +405,8 @@ module r3d_top
         .fb_rd_stencil    (fb_rd_stencil),
         .fb_clr_req       (fb_clr_req),
         .fb_clr_is_fb     (fb_clr_is_fb),
+        .fb_clr_width     (fb_clr_width),
+        .fb_clr_rgba      (fb_clr_rgba),
         .fb_clr_ack       (fb_clr_ack),
         .fb_wr_req        (fb_wr_req),
         .fb_wr_addr       (fb_wr_addr),

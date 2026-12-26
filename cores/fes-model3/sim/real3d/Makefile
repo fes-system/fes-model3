@@ -17,12 +17,13 @@ TXUP_SIM := $(BUILD)/tex_upload/Vr3d_tex_upload
 GEOM_SIM := $(BUILD)/geom/Vr3d_geom
 TXSP_SIM := $(BUILD)/tex_sample/Vtex_sample_tb_top
 TOP_SIM  := $(BUILD)/top/Vr3d_top
+FILL_SIM := $(BUILD)/top_bulk/Vr3d_top
 BLK_SIM  := $(BUILD)/blk/Vr3d_blk_to_f32
 RCP_SIM   := $(BUILD)/fast_rcp/Vr3d_fast_rcp
 
-.PHONY: test ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-tex-upload test-geom test-tex-sample test-top clean
+.PHONY: test ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-tex-upload test-geom test-tex-sample test-top test-top-bulk clean
 
-test: ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-tex-upload test-geom test-tex-sample test-top
+test: ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-tex-upload test-geom test-tex-sample test-top test-top-bulk
 
 $(REF_BIN): r3d_ref.hpp r3d_ref.cpp scenes.hpp scenes.cpp ref_main.cpp
 	@mkdir -p $(BUILD)
@@ -96,14 +97,20 @@ $(TXSP_SIM): $(RTL)/r3d_sdpram.sv $(RTL)/r3d_tex_cache.sv $(RTL)/r3d_tex_sample.
 test-tex-sample: $(TXSP_SIM)
 	./$(TXSP_SIM)
 
-$(TOP_SIM): $(SRCS) $(RTL)/r3d_fp32_luts.svh tb_r3d_top.cpp r3d_ref.hpp r3d_ref.cpp scenes.hpp scenes.cpp
+$(TOP_SIM): TOP_DIR=top
+$(FILL_SIM): TOP_DIR=top_bulk
+$(FILL_SIM): TOP_ARGS="-GFAST_CLEAR=1'b1"
+$(TOP_SIM) $(FILL_SIM): $(SRCS) $(RTL)/r3d_fp32_luts.svh tb_r3d_top.cpp r3d_ref.hpp r3d_ref.cpp scenes.hpp scenes.cpp
 	@mkdir -p $(BUILD)
 	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --x-assign fast --x-initial fast \
-		--no-timing $(VFLAGS) --top-module r3d_top -CFLAGS "-O2 -std=c++17 -I$(CURDIR)" \
-		--Mdir $(BUILD)/top $(SRCS) $(abspath tb_r3d_top.cpp) $(abspath r3d_ref.cpp) $(abspath scenes.cpp) > $(BUILD)/top.log || { tail -40 $(BUILD)/top.log; exit 1; }
+		--no-timing $(VFLAGS) --top-module r3d_top $(TOP_ARGS) -CFLAGS "-O2 -std=c++17 -I$(CURDIR)" \
+		--Mdir $(BUILD)/$(TOP_DIR) $(SRCS) $(abspath tb_r3d_top.cpp) $(abspath r3d_ref.cpp) $(abspath scenes.cpp) > $(BUILD)/$(TOP_DIR).log || { tail -40 $(BUILD)/$(TOP_DIR).log; exit 1; }
 
 test-top: $(TOP_SIM)
 	./$(TOP_SIM)
+
+test-top-bulk: $(FILL_SIM)
+	./$(FILL_SIM) --bulk
 
 clean:
 	rm -rf $(BUILD)

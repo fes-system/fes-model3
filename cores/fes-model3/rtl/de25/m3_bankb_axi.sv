@@ -91,8 +91,12 @@ module m3_bankb_axi (
     input  logic [7:0]   fb_wr_stencil,
     output logic         fb_wr_ack,
 
+    // Colour fills cover [0, width) on each of the 384 rows before
+    // geometry. A depth clear always covers the entire surface.
     input  logic         fb_clr_req,
     input  logic         fb_clr_is_fb,
+    input  logic [8:0]   fb_clr_width,
+    input  logic [31:0]  fb_clr_rgba,
     output logic         fb_clr_ack,
     input  logic         fb_frame_start,
     input  logic         fb_frame_done,
@@ -465,6 +469,17 @@ module m3_bankb_axi (
     logic [3:0]  clr_beat_cnt;
     logic [11:0] clr_burst_rem;
     logic [27:5] clr_next_beat;
+    logic [31:0] clr_color;
+    logic [8:0]  clr_width;
+    logic [5:0]  clr_word;
+    // Beats are contiguous across burst boundaries. Count 62 per
+    // row, advancing only when the data channel accepts a beat.
+    wire [5:0] clr_next_word = (clr_word == 6'd61) ? 6'd0 : clr_word + 6'd1;
+    wire [5:0] clr_issue_word = axi_wvalid ? clr_next_word : clr_word;
+    wire [31:0] clr_strobe;
+    for (genvar lane = 0; lane < 8; ++lane) begin : gen_clr_strobe
+        assign clr_strobe[4*lane +: 4] = {4{{clr_issue_word, 3'(lane)} < clr_width}};
+    end
     logic        clr_is_fb_r;
     logic        clr_pending;
 
@@ -1182,6 +1197,9 @@ module m3_bankb_axi (
                         (wr_state != WR_CLR_BURST) && (wr_state != WR_CLR_WAIT)) begin
                         clr_pending <= 1'b1;
                         clr_is_fb_r <= fb_clr_is_fb;
+                        clr_color <= fb_clr_is_fb ? fb_clr_rgba : 32'd0;
+                        clr_width <= fb_clr_is_fb ? fb_clr_width : 9'd496;
+                        clr_word <= 6'd0;
                     end
                 end
 
@@ -1367,8 +1385,8 @@ module m3_bankb_axi (
                                 axi_awaddr    <= {clr_next_beat, 5'b00000};
                                 axi_awlen     <= 8'd15;
                                 axi_awvalid   <= 1'b1;
-                                axi_wdata     <= 256'd0;
-                                axi_wstrb     <= 32'hFFFF_FFFF;
+                                axi_wdata     <= {8{clr_color}};
+                                axi_wstrb     <= clr_strobe;
                                 axi_wvalid    <= 1'b1;
                                 axi_wlast     <= 1'b0;
                                 aw_done       <= 1'b0;
@@ -1386,6 +1404,8 @@ module m3_bankb_axi (
                                 aw_done     <= 1'b1;
                             end
                             if (axi_wvalid && axi_wready) begin
+                                clr_word <= clr_next_word;
+                                axi_wstrb <= clr_strobe;
                                 if (clr_beat_cnt == 4'd15) begin
                                     axi_wvalid <= 1'b0;
                                     axi_wlast  <= 1'b0;

@@ -56,6 +56,7 @@ int main(int argc, char** argv) {
     top->fb_wr_req = 0; top->fb_wr_addr = 0; top->fb_wr_rgba_we = 0; top->fb_wr_rgba = 0;
     top->fb_wr_mark = 0; top->fb_wr_ds_we = 0; top->fb_wr_depth = 0; top->fb_wr_stencil = 0;
     top->fb_clr_req = 0; top->fb_clr_is_fb = 0;
+    top->fb_clr_width = 496; top->fb_clr_rgba = 0;
     top->fb_frame_start = 0; top->fb_frame_done = 0; top->fb_scan_sof = 0;
     top->fb_scan_req = 0; top->fb_scan_addr = 0;
     top->tg_vram_req = 0; top->tg_vram_we = 0; top->tg_vram_addr = 0; top->tg_vram_be = 0; top->tg_vram_wdata = 0;
@@ -236,6 +237,36 @@ int main(int argc, char** argv) {
     }
     for (int i = 0; i < 80000 && (i < 64 || !top->axi_idle); i++) tick();
     chk("ds_clr_exact_2976", ds_ack_seen && ds_clr_bursts == 2976u && fb_clr_bursts == 1488u, ds_clr_bursts);
+    // Rows are 62 beats and bursts are 16 beats. Verify the strobe
+    // tracks the row across burst boundaries and data/address stalls.
+    for (unsigned width : {1u, 243u, 488u, 495u, 496u}) {
+        unsigned beats = 0;
+        bool ok = true;
+        top->fb_clr_req = 1;
+        top->fb_clr_is_fb = 1;
+        top->fb_clr_width = width;
+        top->fb_clr_rgba = 0x13572468;
+        for (int i = 0; i < 90000 && !top->fb_clr_ack; ++i) {
+            top->axi_awready = (i % 41 >= 19);
+            top->axi_wready = (i % 5 != 3);
+            if (top->axi_wvalid) {
+                for (unsigned j = 0; j < 8; ++j) {
+                    const unsigned x = beats % 62 * 8 + j;
+                    ok &= top->axi_wdata[j] == 0x13572468u;
+                    ok &= ((top->axi_wstrb >> (j * 4)) & 15u) == (x < width ? 15u : 0u);
+                }
+                if (top->axi_wready) ++beats;
+            }
+            tick();
+        }
+        chk("masked_fill", ok && top->fb_clr_ack && beats == 62 * 384, width);
+        top->fb_clr_req = 0;
+        top->axi_awready = top->axi_wready = 1;
+        tick();
+    }
+    top->fb_clr_width = 496;
+    top->fb_clr_rgba = 0;
+
 
     // A cold tile can be represented by an empty mask after a full
     // clear. Populate two lanes of one beat, then evict the tile. Only

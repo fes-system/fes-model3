@@ -36,17 +36,19 @@ module r3d_tex_cache (
     } state_t;
     state_t state;
 
-    // Fold high bits of the tile coordinates into the index to separate
-    // textures sharing aligned origins. The seven unindexed bits form the tag.
+    // Keep an aligned 8 x 16 tile rectangle conflict-free. Fold the upper
+    // coordinates across both axes so aligned strips and mip levels
+    // with the same low coordinates do not evict each other. The tag
+    // keeps every bit of the XOR mask, making the mapping reversible.
     wire [13:0] tile = {req_page, req_y[9:4], req_x[10:4]};
-    wire [6:0] index_in = {tile[11:7], tile[1:0]} ^
-                          {tile[2], 3'd0, tile[13:12], 1'b0};
+    wire [6:0] index_in = {tile[10:7], tile[2:0]} ^
+                          {tile[11], tile[3], tile[13:12], tile[6:4]};
     logic [6:0] index_q, flush_idx;
     logic [3:0] row_q, x_q;
     logic [7:0] tag_q;
     logic replay_q;
     logic [255:0] even_q, odd_q;
-    wire [7:0] tag = {1'b1, mem_addr[13:12], mem_addr[6:2]};
+    wire [7:0] tag = {1'b1, mem_addr[13:11], mem_addr[6:3]};
     wire hit = (tag_q == tag);
     wire retry = state == ST_RETRY;
     wire refill = mem_req && mem_ack && !rst && !flush;

@@ -95,6 +95,8 @@ module r3d_raster
     // Optional bulk clear command port (used when FAST_CLEAR=1)
     output logic        fb_clr_req,
     output logic        fb_clr_is_fb,
+    output logic [8:0]  fb_clr_width,
+    output logic [31:0] fb_clr_rgba,
     input  logic        fb_clr_ack,
 
     // Framebuffer write port
@@ -328,7 +330,9 @@ module r3d_raster
     // change until the FIFO and shader have both drained.
     localparam logic [5:0] PREP_IDLE = 6'd50, PREP_READY = 6'd51, PREP_SKIP = 6'd52;
     logic [5:0] prep_step;
-    r3d_tri_t prep_tri;
+    // After orientation, swap derived coordinates and the two
+    // attribute products instead of copying and swapping whole vertices.
+    logic prep_flip;
     logic signed [39:0] prep_e_row[0:2], prep_e_dx[0:2], prep_e_dy[0:2];
     logic prep_tl[0:2];
     logic [9:0] prep_min_x, prep_max_x, prep_min_y, prep_max_y;
@@ -385,6 +389,14 @@ module r3d_raster
 
     // Fog rect scratch (8-bit integer only)
     logic [7:0]  fog_amb_r, fog_amb_g, fog_amb_b, fog_a_r, fog_inva;
+    // A clear leaves the left fb_clr_width pixels of every row
+    // identical, with zero marks. A fog pass contained in that region
+    // can use the previous colour without reading external memory.
+    // Keep the fill arguments until the next colour clear.
+    logic bg_uniform;
+    logic fog_uniform, fog_bulk;
+    wire [31:0] fog_dst = fog_uniform ? fb_clr_rgba : fb_rd_rgba;
+
     wire _unused_ok = &{1'b0, fog_rect_atten};
 
     assign busy      = (state != ST_IDLE);
@@ -448,10 +460,10 @@ module r3d_raster
                 d255_in2 = {1'b0, {8'd0, fog_rect_b} * {8'd0, fog_rect_amb}};
             end
             ST_FOG_LOOP: begin
-                d255_in0 = {1'b0, {8'd0, fog_amb_r} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fb_rd_rgba[31:24]} * {8'd0, fog_inva}};
-                d255_in1 = {1'b0, {8'd0, fog_amb_g} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fb_rd_rgba[23:16]} * {8'd0, fog_inva}};
-                d255_in2 = {1'b0, {8'd0, fog_amb_b} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fb_rd_rgba[15:8]}  * {8'd0, fog_inva}};
-                d255_in3 = {1'b0, {8'd0, fog_a_r}   * 16'd255}          + {1'b0, {8'd0, fb_rd_rgba[7:0]}   * {8'd0, fog_inva}};
+                d255_in0 = {1'b0, {8'd0, fog_amb_r} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fog_dst[31:24]} * {8'd0, fog_inva}};
+                d255_in1 = {1'b0, {8'd0, fog_amb_g} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fog_dst[23:16]} * {8'd0, fog_inva}};
+                d255_in2 = {1'b0, {8'd0, fog_amb_b} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fog_dst[15:8]}  * {8'd0, fog_inva}};
+                d255_in3 = {1'b0, {8'd0, fog_a_r}   * 16'd255}          + {1'b0, {8'd0, fog_dst[7:0]}   * {8'd0, fog_inva}};
             end
             default: ;
         endcase
@@ -582,11 +594,15 @@ module r3d_raster
     logic [31:0] x10, y10, x20, y20, x02, area_p, area_n, area, inv_area;
     logic [31:0] edge1, edge2;
     logic [31:0] grad1 [0:2], grad2 [0:2];
-    r3d_fp32_lane sub_x10 (.clk, .a(prep_tri.v1.sx), .b(negate(prep_tri.v0.sx)), .q(x10));
-    r3d_fp32_lane sub_y10 (.clk, .a(prep_tri.v1.sy), .b(negate(prep_tri.v0.sy)), .q(y10));
-    r3d_fp32_lane sub_x20 (.clk, .a(prep_tri.v2.sx), .b(negate(prep_tri.v0.sx)), .q(x20));
-    r3d_fp32_lane sub_y20 (.clk, .a(prep_tri.v2.sy), .b(negate(prep_tri.v0.sy)), .q(y20));
-    r3d_fp32_lane sub_x02 (.clk, .a(prep_tri.v0.sx), .b(negate(prep_tri.v2.sx)), .q(x02));
+    wire [31:0] sx1 = prep_flip ? tri_in.v2.sx : tri_in.v1.sx;
+    wire [31:0] sy1 = prep_flip ? tri_in.v2.sy : tri_in.v1.sy;
+    wire [31:0] sx2 = prep_flip ? tri_in.v1.sx : tri_in.v2.sx;
+    wire [31:0] sy2 = prep_flip ? tri_in.v1.sy : tri_in.v2.sy;
+    r3d_fp32_lane sub_x10 (.clk, .a(sx1), .b(negate(tri_in.v0.sx)), .q(x10));
+    r3d_fp32_lane sub_y10 (.clk, .a(sy1), .b(negate(tri_in.v0.sy)), .q(y10));
+    r3d_fp32_lane sub_x20 (.clk, .a(sx2), .b(negate(tri_in.v0.sx)), .q(x20));
+    r3d_fp32_lane sub_y20 (.clk, .a(sy2), .b(negate(tri_in.v0.sy)), .q(y20));
+    r3d_fp32_lane sub_x02 (.clk, .a(tri_in.v0.sx), .b(negate(sx2)), .q(x02));
     r3d_fp32_lane #(.MUL(1)) pos_area (.clk, .a(x10), .b(y20), .q(area_p));
     r3d_fp32_lane #(.MUL(1)) neg_area (.clk, .a(x20), .b(y10), .q(area_n));
     r3d_fp32_lane sub_area (.clk, .a(area_p), .b(negate(area_n)), .q(area));
@@ -615,12 +631,12 @@ module r3d_raster
     endfunction
     logic [2:0] ps_src;
     logic [31:0] a0, a1, a2, d1, d2, base_q [0:2], plane [0:2], result [0:2];
-    wire use_attr = attr_needed(ps_src, prep_tri.textured, prep_tri.lighting, prep_need_vz, prep_need_fd);
-    r3d_fp32_lane #(.MUL(1)) attr0 (.clk, .a(use_attr ? attr(prep_tri.v0, ps_src) : F32_ZERO), .b(prep_tri.v0.inv_w), .q(a0));
-    r3d_fp32_lane #(.MUL(1)) attr1 (.clk, .a(use_attr ? attr(prep_tri.v1, ps_src) : F32_ZERO), .b(prep_tri.v1.inv_w), .q(a1));
-    r3d_fp32_lane #(.MUL(1)) attr2 (.clk, .a(use_attr ? attr(prep_tri.v2, ps_src) : F32_ZERO), .b(prep_tri.v2.inv_w), .q(a2));
-    r3d_fp32_lane delta1 (.clk, .a(a1), .b(negate(a0)), .q(d1));
-    r3d_fp32_lane delta2 (.clk, .a(a2), .b(negate(a0)), .q(d2));
+    wire use_attr = attr_needed(ps_src, tri_in.textured, tri_in.lighting, prep_need_vz, prep_need_fd);
+    r3d_fp32_lane #(.MUL(1)) attr0 (.clk, .a(use_attr ? attr(tri_in.v0, ps_src) : F32_ZERO), .b(tri_in.v0.inv_w), .q(a0));
+    r3d_fp32_lane #(.MUL(1)) attr1 (.clk, .a(use_attr ? attr(tri_in.v1, ps_src) : F32_ZERO), .b(tri_in.v1.inv_w), .q(a1));
+    r3d_fp32_lane #(.MUL(1)) attr2 (.clk, .a(use_attr ? attr(tri_in.v2, ps_src) : F32_ZERO), .b(tri_in.v2.inv_w), .q(a2));
+    r3d_fp32_lane delta1 (.clk, .a(prep_flip ? a2 : a1), .b(negate(a0)), .q(d1));
+    r3d_fp32_lane delta2 (.clk, .a(prep_flip ? a1 : a2), .b(negate(a0)), .q(d2));
     for (genvar f = 0; f < 3; ++f) begin : gen_coefficient
         logic [31:0] p1, p2;
         r3d_fp32_lane #(.MUL(1)) mul1 (.clk, .a(grad1[f]), .b(d1), .q(p1));
@@ -884,6 +900,9 @@ module r3d_raster
             fb_rd_addr      <= 18'd0;
             fb_clr_req      <= 1'b0;
             fb_clr_is_fb    <= 1'b0;
+            bg_uniform      <= 1'b0;
+            fb_clr_width    <= 9'd496;
+            fb_clr_rgba     <= 32'd0;
             fb_wr_req       <= 1'b0;
             fb_wr_addr      <= 18'd0;
             fb_wr_rgba_we   <= 1'b0;
@@ -979,7 +998,7 @@ module r3d_raster
                         ve   = vp_load ? vp_in : vp;
                         f_en = (ve.fog_density[30:23] != 8'd0) || (ve.fog_start[30:23] != 8'd0);
                         s_en = (ve.spot_extent[30:23] != 8'd0) && (ve.spot_col != 3'b000);
-                        prep_tri <= tri_in;
+                        prep_flip <= 1'b0;
                         prep_need_fd <= fd0_pos || fd1_pos || fd2_pos;
                         prep_need_vz <= f_en || s_en;
                         prep_conv_f_r <= tri_in.v0.sx;
@@ -1010,8 +1029,7 @@ module r3d_raster
                         if (area_q16 < 48'sd0) begin
                             sx_q[1] <= sx_q[2]; sx_q[2] <= sx_q[1];
                             sy_q[1] <= sy_q[2]; sy_q[2] <= sy_q[1];
-                            prep_tri.v1 <= prep_tri.v2;
-                            prep_tri.v2 <= prep_tri.v1;
+                            prep_flip <= 1'b1;
                         end
                         prep_step <= 6'd3;
                     end
@@ -1133,14 +1151,14 @@ module r3d_raster
                     prep_conv_f_r <= result[2];
                     prep_step <= 6'd39;
                 end
-                6'd53: begin sx_q[0] <= q8_conv_res; prep_conv_f_r <= prep_tri.v0.sy; prep_step <= 6'd54; end
-                6'd54: begin sy_q[0] <= q8_conv_res; prep_conv_f_r <= prep_tri.v1.sx; prep_step <= 6'd55; end
-                6'd55: begin sx_q[1] <= q8_conv_res; prep_conv_f_r <= prep_tri.v1.sy; prep_step <= 6'd56; end
-                6'd56: begin sy_q[1] <= q8_conv_res; prep_conv_f_r <= prep_tri.v2.sx; prep_step <= 6'd57; end
-                6'd57: begin sx_q[2] <= q8_conv_res; prep_conv_f_r <= prep_tri.v2.sy; prep_step <= 6'd58; end
+                6'd53: begin sx_q[0] <= q8_conv_res; prep_conv_f_r <= tri_in.v0.sy; prep_step <= 6'd54; end
+                6'd54: begin sy_q[0] <= q8_conv_res; prep_conv_f_r <= tri_in.v1.sx; prep_step <= 6'd55; end
+                6'd55: begin sx_q[1] <= q8_conv_res; prep_conv_f_r <= tri_in.v1.sy; prep_step <= 6'd56; end
+                6'd56: begin sy_q[1] <= q8_conv_res; prep_conv_f_r <= tri_in.v2.sx; prep_step <= 6'd57; end
+                6'd57: begin sx_q[2] <= q8_conv_res; prep_conv_f_r <= tri_in.v2.sy; prep_step <= 6'd58; end
                 6'd58: begin
                     sy_q[2]     <= q8_conv_res;
-                    prep_conv_f_r    <= prep_tri.col_a;
+                    prep_conv_f_r    <= tri_in.col_a;
                     prep_conv_eref_r <= 10'd151;
                     prep_step        <= 6'd59;
                 end
@@ -1151,7 +1169,7 @@ module r3d_raster
                 end
                 6'd60: begin prep_sun_int_q   <= prep_q12_conv_res; prep_conv_f_r <= vp.ambient_int;     prep_step <= 6'd61; end
                 6'd61: begin prep_amb_int_q   <= prep_q12_conv_res; prep_conv_f_r <= vp.fog_start;       prep_step <= 6'd62; end
-                6'd62: begin prep_fog_start_q <= prep_q12_conv_res; prep_conv_f_r <= prep_tri.flat_spec_rz; prep_step <= 6'd63; end
+                6'd62: begin prep_fog_start_q <= prep_q12_conv_res; prep_conv_f_r <= tri_in.flat_spec_rz; prep_step <= 6'd63; end
                 6'd63: begin prep_flat_spec_q <= prep_q12_conv_res; prep_step <= 6'd0;  end
                 default: prep_step <= PREP_IDLE;
             endcase
@@ -1167,6 +1185,11 @@ module r3d_raster
                             for (int i = 0; i < 4; i++) los_val[i] <= 32'd0;
                         end
                         if (FAST_CLEAR) begin
+                            if (cmd_clear_fb) begin
+                                bg_uniform <= 1'b1;
+                                fb_clr_width <= 9'd496;
+                                fb_clr_rgba <= 32'd0;
+                            end
                             fb_clr_req   <= 1'b1;
                             fb_clr_is_fb <= cmd_clear_fb;
                             state        <= ST_CLEAR_BULK;
@@ -1196,6 +1219,7 @@ module r3d_raster
                             cmd_done <= 1'b1;
                         end
                     end else if (tri_valid && prep_step == PREP_READY) begin
+                        bg_uniform     <= 1'b0;
                         tri_r          <= tri_in;
                         tri_need_fd    <= prep_need_fd;
                         tri_fog_en     <= (vp.fog_density[30:23] != 8'd0) || (vp.fog_start[30:23] != 8'd0);
@@ -1479,13 +1503,21 @@ module r3d_raster
                     fog_amb_b <= d255_res2;
                     fog_a_r   <= fog_rect_a;
                     fog_inva  <= 8'd255 - fog_rect_a;
+                    fog_uniform <= FAST_CLEAR && bg_uniform && max_x < {1'b0, fb_clr_width};
+                    fog_bulk <= cur_x == 0 && cur_y == 0 && max_y == 383;
                     step      <= 6'd0;
                     state     <= ST_FOG_LOOP;
                 end
 
                 ST_FOG_LOOP: begin
-                    if (step == 6'd0) begin
-                        call_fb_rd(fb_idx_w, ST_FOG_LOOP, 1'b1);
+                    if (fog_uniform && fog_bulk) begin
+                        fb_clr_width <= max_x[8:0] + 9'd1;
+                        fb_clr_rgba  <= {d255_res0, d255_res1, d255_res2, d255_res3};
+                        fb_clr_req   <= 1'b1;
+                        fb_clr_is_fb <= 1'b1;
+                        state        <= ST_CLEAR_BULK;
+                    end else if (step == 6'd0) begin
+                        if (!fog_uniform) call_fb_rd(fb_idx_w, ST_FOG_LOOP, 1'b1);
                         step <= 6'd1;
                     end else if (step == 6'd1) begin
                         fb_wr_req     <= 1'b1;
@@ -1501,7 +1533,11 @@ module r3d_raster
                         step <= 6'd0;
                         if (cur_x < max_x) cur_x <= cur_x + 10'd1;
                         else if (cur_y < max_y) begin cur_x <= min_x; cur_y <= cur_y + 10'd1; end
-                        else begin cmd_done <= 1'b1; state <= ST_IDLE; end
+                        else begin
+                            bg_uniform <= 1'b0;
+                            cmd_done <= 1'b1;
+                            state <= ST_IDLE;
+                        end
                     end
                 end
 
