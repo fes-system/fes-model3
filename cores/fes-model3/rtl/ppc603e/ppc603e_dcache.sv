@@ -151,7 +151,9 @@ module ppc603e_dcache #(
     logic [3:0] valid_q, dirty_q;
     logic [2:0] plru_q;
     assign valid_q = meta_q[10:7];
-    assign dirty_q = meta_q[6:3];
+    // With forced write-through, neither stores nor dcbz dirty a
+    // line. Do not infer the write-back datapath from RAM don't-cares.
+    assign dirty_q = COHERENT_WT ? 4'd0 : meta_q[6:3];
     logic [2:0] latest_plru;
     logic retain_meta;
     assign plru_q  = retain_meta ? latest_plru : meta_q[2:0];
@@ -356,12 +358,12 @@ module ppc603e_dcache #(
                 end
             end
 
-            ST_WB_RD: begin
+            ST_WB_RD: if (!COHERENT_WT) begin
                 normal_ram_re     = 1'b1;
                 normal_data_raddr = {req_set, wb_beat};
             end
 
-            ST_WB_WR: begin
+            ST_WB_WR: if (!COHERENT_WT) begin
                 mem_req  = 1'b1;
                 mem_we   = 1'b1;
                 mem_addr = {wb_tag, req_set, wb_beat};
@@ -377,10 +379,14 @@ module ppc603e_dcache #(
                 mem_we   = 1'b0;
                 mem_addr = {req_ptag, req_set, fill_beat};
                 mem_be   = 8'hFF;
+                // Forced write-through never allocates a store miss.
+                // Return the critical read beat once, then drain the
+                // rest in ST_FILL before accepting a new operation.
+                if (COHERENT_WT) cpu_ack = mem_ack && fill_beat == req_beat;
                 if (mem_ack && !op_aborted && !flash_inv) begin
                     data_we[fill_way] = 1'b1;
                     data_waddr        = {req_set, fill_beat};
-                    data_wdata        = (req_we && fill_beat == req_beat)
+                    data_wdata        = (!COHERENT_WT && req_we && fill_beat == req_beat)
                                       ? merge_be(mem_rdata, req_wdata, req_be)
                                       : mem_rdata;
                     if (fill_beat == 2'd3) begin
@@ -449,12 +455,13 @@ module ppc603e_dcache #(
 
     // Separate continuous assigns avoid false UNOPTFLAT loop through LSU's shared rotator.
     assign mem_wdata = older ? older_data :
-                       (state == ST_WB_WR) ? data_q[wb_way] :
+                       (!COHERENT_WT && state == ST_WB_WR) ? data_q[wb_way] :
                        (state == ST_BYPASS || wt_issue || store_pending) ? req_wdata :
                        (state == ST_DCBZ_FILL) ? 64'd0 :
                        cpu_wdata;
-    assign cpu_rdata = (state == ST_BYPASS || bypass_now) ? mem_rdata :
-                       (state == ST_TAG || state == ST_IDLE) ? data_q[hit_way] : resp_data;
+    wire read_bus = state == ST_BYPASS || bypass_now || (COHERENT_WT && state == ST_FILL);
+    assign cpu_rdata = read_bus ? mem_rdata :
+                       (COHERENT_WT || state == ST_TAG || state == ST_IDLE) ? data_q[hit_way] : resp_data;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -464,7 +471,7 @@ module ppc603e_dcache #(
             older      <= 1'b0;
             wb_after   <= ST_RESP;
             req_we     <= 1'b0;
-            req_w_bit  <= 1'b0;
+            req_w_bit  <= COHERENT_WT;
             req_cmo    <= CMO_NONE;
             req_set    <= 7'd0;
             req_beat   <= 2'd0;
@@ -623,11 +630,11 @@ module ppc603e_dcache #(
                     end
                 end
 
-                ST_WB_RD: begin
+                ST_WB_RD: if (!COHERENT_WT) begin
                     state <= ST_WB_WR;
                 end
 
-                ST_WB_WR: begin
+                ST_WB_WR: if (!COHERENT_WT) begin
                     if (mem_ack) begin
                         if (wb_beat == 2'd3) begin
                             fill_beat <= 2'd0;
@@ -641,10 +648,10 @@ module ppc603e_dcache #(
 
                 ST_FILL: begin
                     if (mem_ack) begin
-                        if (!req_we && fill_beat == req_beat)
+                        if (!COHERENT_WT && !req_we && fill_beat == req_beat)
                             resp_data <= mem_rdata;
                         if (fill_beat == 2'd3)
-                            state <= ST_RESP;
+                            state <= COHERENT_WT ? ST_IDLE : ST_RESP;
                         else
                             fill_beat <= fill_beat + 2'd1;
                     end
