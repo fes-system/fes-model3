@@ -422,31 +422,27 @@ module r3d_raster
     end
     wire [17:0] fb_idx_w = fb_idx(fb_x_sel, fb_y_sel);
 
-    // 4x shared div255_16 lanes (was 14x)
+    // Fog setup and compositing are mutually exclusive. Share the
+    // foreground colour multipliers, setting the background weight to
+    // zero during setup. Keep the sum at 17 bits until the division.
     logic [16:0] d255_in0, d255_in1, d255_in2, d255_in3;
     always_comb begin
         r3d_vp_t ve_d;
-        ve_d     = vp_load ? vp_in : vp;
-        d255_in0 = 17'd0; d255_in1 = 17'd0; d255_in2 = 17'd0; d255_in3 = 17'd0;
+        logic [7:0] r, g, b, fg, bg;
+        ve_d = vp_load ? vp_in : vp;
+        bg = 8'd0;
         case (state)
-            ST_IDLE: begin
-                d255_in0 = {1'b0, {8'd0, ve_d.fog_r} * {8'd0, ve_d.fog_ambient}};
-                d255_in1 = {1'b0, {8'd0, ve_d.fog_g} * {8'd0, ve_d.fog_ambient}};
-                d255_in2 = {1'b0, {8'd0, ve_d.fog_b} * {8'd0, ve_d.fog_ambient}};
-            end
-            ST_FOG_CALC: begin
-                d255_in0 = {1'b0, {8'd0, fog_rect_r} * {8'd0, fog_rect_amb}};
-                d255_in1 = {1'b0, {8'd0, fog_rect_g} * {8'd0, fog_rect_amb}};
-                d255_in2 = {1'b0, {8'd0, fog_rect_b} * {8'd0, fog_rect_amb}};
-            end
+            ST_FOG_CALC: {r, g, b, fg} = {fog_rect_r, fog_rect_g, fog_rect_b, fog_rect_amb};
             ST_FOG_LOOP: begin
-                d255_in0 = {1'b0, {8'd0, fog_amb_r} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fog_dst[31:24]} * {8'd0, fog_inva}};
-                d255_in1 = {1'b0, {8'd0, fog_amb_g} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fog_dst[23:16]} * {8'd0, fog_inva}};
-                d255_in2 = {1'b0, {8'd0, fog_amb_b} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fog_dst[15:8]}  * {8'd0, fog_inva}};
-                d255_in3 = {1'b0, {8'd0, fog_a_r}   * 16'd255}          + {1'b0, {8'd0, fog_dst[7:0]}   * {8'd0, fog_inva}};
+                {r, g, b, fg} = {fog_amb_r, fog_amb_g, fog_amb_b, fog_a_r};
+                bg = fog_inva;
             end
-            default: ;
+            default: {r, g, b, fg} = {ve_d.fog_r, ve_d.fog_g, ve_d.fog_b, ve_d.fog_ambient};
         endcase
+        d255_in0 = 17'(r) * 17'(fg) + 17'(fog_dst[31:24]) * 17'(bg);
+        d255_in1 = 17'(g) * 17'(fg) + 17'(fog_dst[23:16]) * 17'(bg);
+        d255_in2 = 17'(b) * 17'(fg) + 17'(fog_dst[15:8])  * 17'(bg);
+        d255_in3 = 17'(fog_a_r) * 17'd255 + 17'(fog_dst[7:0]) * 17'(fog_inva);
     end
     wire [7:0] d255_res0 = div255_16(d255_in0);
     wire [7:0] d255_res1 = div255_16(d255_in1);
@@ -641,7 +637,6 @@ module r3d_raster
         logic [31:0] depth, shade, vz;
     } shade_t;
     logic drawing, walking;
-    logic phase;
     // Use the unused depth in the existing M20Ks to absorb
     // short texture bursts while the depth walker keeps issuing.
     localparam int FRAG_BITS = 7;
@@ -653,61 +648,43 @@ module r3d_raster
     wire face_ok = !blk_cur[0][39] && |blk_cur[0] &&
                    (!tri_need_fd || blk_cur[6][39] || !(|blk_cur[6]));
     wire has_room = (reserved + 1'b1) != consumed;
-    wire issue = walking && !phase && &covered && face_ok &&
+    wire issue = walking && &covered && face_ok &&
                  has_room && (!fb_rd_req || fb_rd_ack);
-    wire advance = walking && (phase || (!phase && (!(&covered) || !face_ok)));
+    wire advance = walking && (issue || !(&covered) || !face_ok);
 
-    // Two groups of three attributes. The reciprocal and depth
-    // multiplier start when inv_w, u/w and v/w emerge at clock 2.
-    logic [31:0] cv [0:2];
-    logic [2:0] cv_valid;
-    logic [31:0] iw, u_iw, v_iw, lb_iw, sh_iw, vz_iw, iw1, u1, v1;
-    logic [9:0] x0, y0, x1q, y1q, x_q, y_q;
+    // All six lanes now accept consecutive fragments. Coordinates and
+    // unscaled attributes have the same fixed delay through the block
+    // converter and reciprocal as the depth product, even across stalls.
+    logic [31:0] cv [0:5], delay_cv [0:5][0:2];
+    logic [1:0] cv_valid;
+    logic [19:0] position [0:4];
     logic [31:0] depth, depth_q, reciprocal;
     logic reciprocal_valid, result_valid, depth_valid;
-    for (genvar i = 0; i < 3; ++i) begin : gen_normalize
-        r3d_blk_to_f32 cvt (.clk, .b(phase ? blk_cur[i+3] : blk_cur[i]),
-                            .e_max(phase ? blk_exp[i+3] : blk_exp[i]), .q(cv[i]));
+    for (genvar i = 0; i < 6; ++i) begin : gen_normalize
+        r3d_blk_to_f32 cvt (.clk, .b(blk_cur[i]), .e_max(blk_exp[i]), .q(cv[i]));
+        always_ff @(posedge clk) begin
+            delay_cv[i][0] <= cv[i];
+            delay_cv[i][1] <= delay_cv[i][0];
+            delay_cv[i][2] <= delay_cv[i][1];
+        end
     end
     r3d_fast_rcp u_rcp (.clk, .rst, .start(cv_valid[1]), .a(cv[0]), .done(reciprocal_valid), .res(reciprocal));
     r3d_fp32_mul_pipe mul_z (.clk, .rst, .in_valid(cv_valid[1]), .a(cv[0]), .b(dz_scale_f),
                              .out_valid(depth_valid), .res(depth));
     fragment_t evaluated, head;
-    r3d_fp32_lane #(.MUL(1)) mul_u (.clk, .a(u_iw), .b(reciprocal), .q(evaluated.u));
-    r3d_fp32_lane #(.MUL(1)) mul_v (.clk, .a(v_iw), .b(reciprocal), .q(evaluated.v));
-    r3d_fp32_lane #(.MUL(1)) mul_lb (.clk, .a(lb_iw), .b(reciprocal), .q(evaluated.lod));
-    r3d_fp32_lane #(.MUL(1)) mul_sh (.clk, .a(sh_iw), .b(reciprocal), .q(evaluated.shade));
-    r3d_fp32_lane #(.MUL(1)) mul_vz (.clk, .a(vz_iw), .b(reciprocal), .q(evaluated.vz));
+    r3d_fp32_lane #(.MUL(1)) mul_u (.clk, .a(delay_cv[1][2]), .b(reciprocal), .q(evaluated.u));
+    r3d_fp32_lane #(.MUL(1)) mul_v (.clk, .a(delay_cv[2][2]), .b(reciprocal), .q(evaluated.v));
+    r3d_fp32_lane #(.MUL(1)) mul_lb (.clk, .a(delay_cv[3][2]), .b(reciprocal), .q(evaluated.lod));
+    r3d_fp32_lane #(.MUL(1)) mul_sh (.clk, .a(delay_cv[4][2]), .b(reciprocal), .q(evaluated.shade));
+    r3d_fp32_lane #(.MUL(1)) mul_vz (.clk, .a(delay_cv[5][2]), .b(reciprocal), .q(evaluated.vz));
 
     always_ff @(posedge clk) begin
-        cv_valid <= rst ? 3'd0 : {cv_valid[1:0], issue};
-        if (issue) begin
-            x0 <= cur_x;
-            y0 <= cur_y;
-        end
-        if (cv_valid[1]) begin
-            x1q <= x0;
-            y1q <= y0;
-            iw1 <= cv[0];
-            u1 <= cv[1];
-            v1 <= cv[2];
-        end
-        if (cv_valid[2]) begin
-            lb_iw <= cv[0];
-            sh_iw <= cv[1];
-            vz_iw <= cv[2];
-        end
-        if (depth_valid) begin
-            x_q <= x1q;
-            y_q <= y1q;
-            depth_q <= depth;
-            iw <= iw1;
-            u_iw <= u1;
-            v_iw <= v1;
-        end
-        evaluated.x <= x_q;
-        evaluated.y <= y_q;
-        evaluated.iw <= iw;
+        cv_valid <= rst ? 2'd0 : {cv_valid[0], issue};
+        position[0] <= {cur_x, cur_y};
+        for (int i = 1; i < 5; i++) position[i] <= position[i-1];
+        if (depth_valid) depth_q <= depth;
+        {evaluated.x, evaluated.y} <= position[4];
+        evaluated.iw <= delay_cv[0][2];
         evaluated.depth <= depth_q;
         result_valid <= !rst && reciprocal_valid;
     end
@@ -783,17 +760,13 @@ module r3d_raster
 
     always_ff @(posedge clk) begin
         if (rst || !drawing) begin
-            phase <= 0;
             reserved <= 0;
             calculated <= 0;
             returned <= 0;
             consumed <= 0;
             head_valid <= 1'b0;
         end else begin
-            if (issue) begin
-                reserved <= reserved + 1'b1;
-                phase <= 1;
-            end else phase <= 1'b0;
+            if (issue) reserved <= reserved + 1'b1;
             if (result_valid) calculated <= calculated + 1'b1;
             if (z_ack) returned <= returned + 1'b1;
             if (fetch) consumed <= consumed + 1'b1;
@@ -831,7 +804,13 @@ module r3d_raster
     // even for malformed coordinates. At most 495 * 2^29 < 2^38.
     wire [2:0] past_span, before_span;
     for (genvar i = 0; i < 3; ++i) begin : gen_span
-        assign past_span[i] = &e_cur[i][39:38] && &e_dx[i][39:29];
+        // The current sample may be on the very last covered column.
+        // If E is nonnegative but strictly below -dx, do not visit the
+        // next (negative) sample. A strict comparison on high bits
+        // rounds conservatively, including at a top-left tie.
+        wire last_column = !e_cur[i][39] && !(|e_cur[i][38:29]) &&
+                           e_cur[i][28:9] < ~e_dx[i][28:9];
+        assign past_span[i] = (&e_cur[i][39:38] || last_column) && &e_dx[i][39:29];
         // For a negative edge, ~edge = -edge-1. Compare rounded-down
         // distances in units of 8192. Strict inequality guarantees
         // -edge-1 >= 8*dx even with the discarded bits. Nonnegative dx
@@ -918,7 +897,7 @@ module r3d_raster
         end else begin
             cmd_done <= 1'b0;
             if (drawing) begin
-                if (walking && !phase && &covered && (!face_ok || issue))
+                if (walking && &covered && (!face_ok || issue))
                     dbg_px_tested <= dbg_px_tested + 32'd1;
                 if (dispatch) dbg_px_passed_z <= dbg_px_passed_z + 32'd1;
                 if (z_ack) fb_rd_req <= 1'b0;
