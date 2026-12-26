@@ -6,7 +6,7 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 
 ## Modules
 
-- `m3_bankb_axi.sv`: Unified 256-bit AXI4 bridge & arbiter targeting FPGA LPDDR4 Bank B (256 MiB window zero-extended to 30-bit EMIF address). Serves all 9 `model3_sys` memory ports with rotating round-robin arbitration, BE64↔LE64 swapping on `sys_mem`, guest ROM write protection, 1-line (32-byte) coherent read-hit buffers on `sys_mem`/`r3d_mem`/`fb_scan`/`tg_vram`/`tg_pal`, plus host `ldr`.
+- `m3_bankb_axi.sv`: Unified 256-bit AXI4 bridge & arbiter targeting FPGA LPDDR4 Bank B (256 MiB window zero-extended to 30-bit EMIF address). Serves all 9 `model3_sys` memory ports with rotating round-robin arbitration, BE64↔LE64 swapping on `sys_mem`, guest ROM write protection, 32-byte read buffers for system and Real3D, a 32 KiB depth/stencil cache, and the host loader. Scanout uses 128-pixel bursts and Tilegen uses a 32 KiB direct-mapped VRAM cache. Both can return hits while DDR serves another client. Posted VRAM writes invalidate their line. Reset and loader writes trigger a 1,024-cycle tag scrub before guest VRAM reads resume.
 - `m3_fvc1_capture.sv`: Synchronous 100 MHz `FVC1` (`BGRX8888`) raw-frame DDR capture writer (`496×384`, 3×2 MiB slots at word offset `0x000A_0000` / byte `0x00A0_0000`, stride `200` 128-bit words = `3,200` B/row, 4 KiB burst boundary splitting, `TRAILER+3` stripe watermark every 16 lines, slot-0 `TRAILER+4` `"RAST"` beacon).
 - `m3_de25_loader.sv`: 32-bit Avalon-MM host loader, hardware zero-clear FSM (`CLR!` over Main RAM + GFX RAM while preserving ROMs and Backup RAM), board input/EEPROM registers, and live telemetry.
 - `m3_de25_system.sv`: Single-clock (100 MHz) top-level wrapper integrating `model3_sys`, `m3_bankb_axi`, `m3_fvc1_capture`, and `m3_de25_loader`.
@@ -33,3 +33,9 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 
 - `host_address[28] == 0`: 256 MiB Bank B aperture (R/W while `!running && !clear_active`; R/O while `running`).
 - `host_address[28] == 1`: Register page (`0x00` ID `"M3L1"`, `0x04` STATUS, `0x08` CMD `"RUN!"`/`"STOP"`/`"CLR!"`, `0x0C` CLEAR_STATUS, `0x10` CAP_INFO, `0x14` CAP_SEQ, `0x18..0x30` telemetry, `0x34..0x3C` I/O, `0x40..0x44` 93C46 EEPROM, `0x48` CAP_DROPPED). Note: `EEP_CTRL`/`EEP_DATA` operates when `running == 1` (outside `guest_rst`).
+
+## Frame counters
+
+The loader exposes two wrapping 16-bit counters at offset `0x74`. The low half counts Real3D frame completions (`RENDER`). The high half counts scan starts with at least one new completion since the previous scan (`FRESH`), including a completion on the same clock. A repeated 3D layer can still contain new Tilegen pixels. Use the separate FVC1 sequence (`SEQ`) to measure completed composite captures. None of these counters measures physical HDMI output.
+
+The guest timer runs at 100 MHz divided by 4,100 clocks and 424 lines. The compositor scans one row while Tilegen fills the next. If a row takes longer than its budget the scanner waits for it, so a slow producer cannot overwrite a row still being scanned.

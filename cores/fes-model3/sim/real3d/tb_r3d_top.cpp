@@ -30,10 +30,41 @@ struct FbMem {
 
 static inline float bits2f(uint32_t b) { float f; std::memcpy(&f, &b, 4); return f; }
 
+// Feed the same top-down scan as the board, inserting stalls before
+// some reads and exercising the right and bottom drain pixels.
+static bool scan_frame(Vr3d_top* top, FbMem& fb) {
+    unsigned seen = 0;
+    auto tick = [&](bool valid) {
+        top->scan_valid = valid;
+        top->clk = 0; top->eval();
+        top->clk = 1; top->eval();
+        if (top->scan_out_valid) {
+            if (seen < W * H) fb.res_rgba[(H - 1 - seen / W) * W + seen % W] = top->scan_rgba;
+            ++seen;
+        }
+    };
+    for (int y = 0; y <= H; ++y) {
+        for (int x = 0; x <= W; ++x) {
+            if ((y * 17 + x) % 13 == 0) tick(false);
+            top->scan_x = x;
+            top->scan_y = y;
+            top->scan_pixel = 0;
+            if (x != W && y != H) {
+                unsigned i = (H - 1 - y) * W + x;
+                top->scan_pixel = (uint64_t(fb.mark[i]) << 32) | fb.rgba[i];
+            }
+            tick(true);
+        }
+    }
+    for (int i = 0; i < 16; ++i) tick(false);
+    return seen == W * H;
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     auto* top = new Vr3d_top;
     top->rst = 1;
+    top->scan_valid = 0;
     top->txup_start = 0; top->frame_start = 0; top->sun_clamp = 0;
     top->geom_mem_ack = 0; top->txup_vrom_ack = 0; top->tc_mem_ack = 0;
     top->fb_rd_ack = 0; top->fb_wr_ack = 0; top->fb_clr_ack = 0;
@@ -108,7 +139,6 @@ int main(int argc, char** argv) {
                 uint32_t a = top->fb_rd_addr;
                 if (a < uint32_t(W * H)) {
                     top->fb_rd_rgba = fb.rgba[a];
-                    top->fb_rd_mark = fb.mark[a];
                     top->fb_rd_depth = fb.depth[a];
                     top->fb_rd_stencil = fb.stencil[a];
                 }
@@ -127,9 +157,6 @@ int main(int argc, char** argv) {
                         fb.depth[a] = top->fb_wr_depth;
                         fb.stencil[a] = uint8_t(top->fb_wr_stencil);
                     }
-                    if (top->fb_wr_res_we) {
-                        fb.res_rgba[a] = top->fb_wr_res_rgba;
-                    }
                 }
                 top->fb_wr_ack = 1;
             }
@@ -139,6 +166,7 @@ int main(int argc, char** argv) {
             cycles++;
             if (top->frame_done) { done = true; break; }
         }
+        if (done && !scan_frame(top, fb)) { std::fprintf(stderr, "incorrect scan length\n"); return 1; }
         if (!done) {
             std::fprintf(stderr, "  %-14s TIMEOUT after %llu cycles\n", sc.name.c_str(), (unsigned long long)cycles);
             fails++;
@@ -243,7 +271,7 @@ int main(int argc, char** argv) {
             if (top->fb_rd_req) {
                 uint32_t a = top->fb_rd_addr;
                 if (a < uint32_t(W * H)) {
-                    top->fb_rd_rgba = fb.rgba[a]; top->fb_rd_mark = fb.mark[a];
+                    top->fb_rd_rgba = fb.rgba[a];
                     top->fb_rd_depth = fb.depth[a]; top->fb_rd_stencil = fb.stencil[a];
                 }
                 top->fb_rd_ack = 1;
@@ -254,7 +282,6 @@ int main(int argc, char** argv) {
                 if (a < uint32_t(W * H)) {
                     if (top->fb_wr_rgba_we) { fb.rgba[a] = top->fb_wr_rgba; fb.mark[a] = top->fb_wr_mark ? 1u : 0u; }
                     if (top->fb_wr_ds_we) { fb.depth[a] = top->fb_wr_depth; fb.stencil[a] = uint8_t(top->fb_wr_stencil); }
-                    if (top->fb_wr_res_we) { fb.res_rgba[a] = top->fb_wr_res_rgba; }
                 }
                 top->fb_wr_ack = 1;
             }
@@ -263,6 +290,7 @@ int main(int argc, char** argv) {
             cycles++;
             if (top->frame_done) { done = true; break; }
         }
+        if (done && !scan_frame(top, fb)) { std::fprintf(stderr, "incorrect scan length\n"); return 1; }
         if (!done) {
             std::fprintf(stderr, "  low_cull_amb   TIMEOUT after %llu cycles\n", (unsigned long long)cycles);
             fails++;
@@ -336,7 +364,7 @@ int main(int argc, char** argv) {
             if (top->fb_rd_req) {
                 uint32_t a = top->fb_rd_addr;
                 if (a < uint32_t(W * H)) {
-                    top->fb_rd_rgba = fb.rgba[a]; top->fb_rd_mark = fb.mark[a];
+                    top->fb_rd_rgba = fb.rgba[a];
                     top->fb_rd_depth = fb.depth[a]; top->fb_rd_stencil = fb.stencil[a];
                 }
                 top->fb_rd_ack = 1;
@@ -347,7 +375,6 @@ int main(int argc, char** argv) {
                 if (a < uint32_t(W * H)) {
                     if (top->fb_wr_rgba_we) { fb.rgba[a] = top->fb_wr_rgba; fb.mark[a] = top->fb_wr_mark ? 1u : 0u; }
                     if (top->fb_wr_ds_we) { fb.depth[a] = top->fb_wr_depth; fb.stencil[a] = uint8_t(top->fb_wr_stencil); }
-                    if (top->fb_wr_res_we) { fb.res_rgba[a] = top->fb_wr_res_rgba; }
                 }
                 top->fb_wr_ack = 1;
             }
@@ -356,6 +383,7 @@ int main(int argc, char** argv) {
             cycles++;
             if (top->frame_done) { done = true; break; }
         }
+        if (done && !scan_frame(top, fb)) { std::fprintf(stderr, "incorrect scan length\n"); return 1; }
         if (!done) {
             std::fprintf(stderr, "  fog_sat        TIMEOUT after %llu cycles\n", (unsigned long long)cycles);
             fails++;
@@ -380,6 +408,35 @@ int main(int argc, char** argv) {
                         "fog_sat", ok ? "PASS" : "FAIL", bad_px, max_diff, fp,
                         full_fog ? "FOG" : "BAD", (unsigned long long)cycles);
         }
+    }
+
+    // Exercise every edge, both layer parities, and a frame with no
+    // marks immediately after a dense frame (no reset between scans).
+    for (int pass = 0; pass < 3; ++pass) {
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                unsigned i = y * W + x;
+                bool odd = ((x + y) & 1) != 0;
+                fb.mark[i] = pass == 0 || (pass == 1 && odd);
+                fb.rgba[i] = pass == 2 ? (i * 256u + 255u) :
+                             odd ? 0x1199CC80u : 0xFF22335Fu;
+            }
+        }
+        ref.raw_rgba = fb.rgba;
+        ref.raw_mark = fb.mark;
+        ref.resolve_frame();
+        bool complete = scan_frame(top, fb);
+        int delta = 0;
+        for (int i = 0; i < W * H; ++i) {
+            for (int b = 0; b < 32; b += 8) {
+                int got = (fb.res_rgba[i] >> b) & 255;
+                int want = (ref.resolved_rgba[i] >> b) & 255;
+                delta = std::max(delta, std::abs(got - want));
+            }
+        }
+        bool ok = complete && delta <= (pass == 2 ? 0 : 1);
+        if (!ok) ++fails;
+        std::printf("  scan_edges_%d   %s  max_d=%d\n", pass, ok ? "PASS" : "FAIL", delta);
     }
 
     delete top;

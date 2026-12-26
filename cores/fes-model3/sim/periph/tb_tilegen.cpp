@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     auto* t = new Vm3_tilegen;
     t->rst = 1; t->reg_req = 0; t->reg_we = 0; t->line_tick = 0; t->line_start = 0;
-    t->vram_ack = 0; t->pal_ack = 0; t->comp_re = 0; t->r3d_rgba = 0;
+    t->vram_ack = 0; t->pal_ack = 0; t->comp_re = 0; t->comp_page = 1; t->r3d_rgba = 0;
     for (int i = 0; i < 4; i++) tick(t);
     t->rst = 0;
 
@@ -199,14 +199,32 @@ int main(int argc, char** argv) {
     // Render line 5
     t->line_y = 5; t->line_start = 1; tick(t); t->line_start = 0;
     int cyc = 0;
+#ifdef STREAM_PALETTE
+    bool pending = false;
+    unsigned addr = 0;
+#endif
     while (!t->line_done && cyc < 20000) {
         t->vram_ack = 0; t->pal_ack = 0;
         if (t->vram_req) { t->vram_rdata = vram[t->vram_addr]; t->vram_ack = 1; }
-        if (t->pal_req)  { t->pal_rdata  = pal[t->pal_addr];   t->pal_ack  = 1; }
+#ifdef STREAM_PALETTE
+        // Model the local synchronous M20K port, including the last return
+        // after pal_req has fallen.
+        t->pal_ack = pending;
+        t->pal_rdata = pal[addr];
+        pending = t->pal_req;
+        addr = t->pal_addr;
+#else
+        if (t->pal_req && (cyc % 3)) { t->pal_rdata = pal[t->pal_addr]; t->pal_ack = 1; }
+#endif
         tick(t); cyc++;
     }
     if (!t->line_done) { std::fprintf(stderr, "FAIL: tilegen line timeout\n"); return 1; }
 
+    // Clearing the following page must leave the completed one intact.
+    t->pal_ack = 0;
+    t->vram_ack = 0;
+    t->line_y = 6; t->line_start = 1; tick(t); t->line_start = 0;
+    for (int i = 0; i < 500; ++i) tick(t);
     // Compare all 496 pixels with translucent 3D background
     int bad = 0;
     for (int x = 0; x < 496; x++) {

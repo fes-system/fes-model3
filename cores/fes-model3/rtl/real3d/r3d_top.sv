@@ -3,15 +3,15 @@
 // Integrates:
 //   - r3d_tex_upload (VROM -> 8 MiB tex_ram de-swizzler)
 //   - r3d_geom       (viewport walk, culling, matrix/trav stacks, T&L, clipper)
-//   - r3d_tex_cache  (16 KiB 2-way set-associative M20K texture cache)
+//   - r3d_tex_cache  (64 KiB 2-way set-associative M20K texture cache)
 //   - r3d_tex_sample (12 formats, bilinear/trilinear/micro, dilate/contour)
-//   - r3d_raster     (immediate-mode reverse-Z raster, lighting, fog, LOS, resolve)
+//   - r3d_raster     (immediate-mode reverse-Z raster, lighting, fog, LOS)
+//   - r3d_resolve    (streaming 4-neighbour checkerboard resolve during scanout)
 
 module r3d_top
     import r3d_pkg::*;
 #(
-    parameter bit FAST_CLEAR          = 1'b0,
-    parameter bit SKIP_OPAQUE_RESOLVE = 1'b0
+    parameter bit FAST_CLEAR = 1'b0
 ) (
     input  logic         clk,
     input  logic         rst,
@@ -61,14 +61,12 @@ module r3d_top
     output logic [17:0]  fb_rd_addr,
     input  logic         fb_rd_ack,
     input  logic [31:0]  fb_rd_rgba,
-    input  logic         fb_rd_mark,
     input  logic [31:0]  fb_rd_depth,
     input  logic [7:0]   fb_rd_stencil,
 
     output logic         fb_clr_req,
     output logic         fb_clr_is_fb,
     input  logic         fb_clr_ack,
-    output logic         frame_had_trans,
 
     output logic         fb_wr_req,
     output logic [17:0]  fb_wr_addr,
@@ -78,9 +76,14 @@ module r3d_top
     output logic         fb_wr_ds_we,
     output logic [31:0]  fb_wr_depth,
     output logic [7:0]   fb_wr_stencil,
-    output logic         fb_wr_res_we,
-    output logic [31:0]  fb_wr_res_rgba,
     input  logic         fb_wr_ack,
+
+    // Scan the stable front slot independently of the rendering engine.
+    input  logic         scan_valid,
+    input  logic [8:0]   scan_x, scan_y,
+    input  logic [32:0]  scan_pixel,
+    output logic         scan_out_valid,
+    output logic [31:0]  scan_rgba,
 
     // Telemetry
     output logic [31:0]  dbg_nodes_visited,
@@ -94,8 +97,13 @@ module r3d_top
 );
 
     // -------------------------------------------------------------------------
-    // Texture uploader
+    // Scanout and texture upload
     // -------------------------------------------------------------------------
+    r3d_resolve u_resolve (
+        .clk, .rst, .valid(scan_valid), .x_in(scan_x), .y_in(scan_y), .pixel(scan_pixel),
+        .out_valid(scan_out_valid), .rgba(scan_rgba)
+    );
+
     r3d_tex_upload u_txup (
         .clk            (clk),
         .rst            (rst),
@@ -115,7 +123,7 @@ module r3d_top
     );
 
     // -------------------------------------------------------------------------
-    // Shared 2-stage pipelined FP32 ALU (1 DSP) + 2-client arbiter
+    // Shared 2-stage pipelined FP32 ALU + 2-client arbiter
     // (client 0 = u_rast, client 1 = u_geom)
     // -------------------------------------------------------------------------
     logic         g_fpu_req, g_fpu_gnt, g_fpu_done;
@@ -310,18 +318,17 @@ module r3d_top
     );
 
     // -------------------------------------------------------------------------
-    // Rasteriser / fog / LOS / resolve
+    // Rasteriser / fog / LOS
     // -------------------------------------------------------------------------
     logic        r_vp_load, r_tri_valid, r_tri_ready, r_busy, r_done;
     r3d_vp_t     r_vp_in;
-    logic        r_clear_ds, r_clear_fb, r_fog_rect, r_los, r_resolve;
+    logic        r_clear_ds, r_clear_fb, r_fog_rect, r_los;
     logic [1:0]  r_los_pri;
     logic [7:0]  r_fr, r_fg, r_fb, r_fa, r_fatt, r_famb;
 
     r3d_raster #(
         .EXT_FPU             (1'b1),
-        .FAST_CLEAR          (FAST_CLEAR),
-        .SKIP_OPAQUE_RESOLVE (SKIP_OPAQUE_RESOLVE)
+        .FAST_CLEAR          (FAST_CLEAR)
     ) u_rast (
         .clk              (clk),
         .rst              (rst),
@@ -349,7 +356,6 @@ module r3d_top
         .fog_rect_amb     (r_famb),
         .cmd_los          (r_los),
         .cmd_los_pri      (r_los_pri),
-        .cmd_resolve      (r_resolve),
         .busy             (r_busy),
         .cmd_done         (r_done),
         .los_val          (los_val),
@@ -384,13 +390,11 @@ module r3d_top
         .fb_rd_addr       (fb_rd_addr),
         .fb_rd_ack        (fb_rd_ack),
         .fb_rd_rgba       (fb_rd_rgba),
-        .fb_rd_mark       (fb_rd_mark),
         .fb_rd_depth      (fb_rd_depth),
         .fb_rd_stencil    (fb_rd_stencil),
         .fb_clr_req       (fb_clr_req),
         .fb_clr_is_fb     (fb_clr_is_fb),
         .fb_clr_ack       (fb_clr_ack),
-        .frame_has_trans_o(frame_had_trans),
         .fb_wr_req        (fb_wr_req),
         .fb_wr_addr       (fb_wr_addr),
         .fb_wr_rgba_we    (fb_wr_rgba_we),
@@ -399,8 +403,6 @@ module r3d_top
         .fb_wr_ds_we      (fb_wr_ds_we),
         .fb_wr_depth      (fb_wr_depth),
         .fb_wr_stencil    (fb_wr_stencil),
-        .fb_wr_res_we     (fb_wr_res_we),
-        .fb_wr_res_rgba   (fb_wr_res_rgba),
         .fb_wr_ack        (fb_wr_ack),
         .dbg_px_tested    (dbg_px_tested),
         .dbg_px_passed_z  (dbg_px_passed_z),
@@ -420,7 +422,6 @@ module r3d_top
         ST_RUN_GEOM   = 4'd6,
         ST_WAIT_RAST  = 4'd7,
         ST_RUN_LOS    = 4'd8,
-        ST_RESOLVE    = 4'd9,
         ST_DONE       = 4'd10,
         ST_AMB_FOG    = 4'd11
     } state_t;
@@ -534,7 +535,6 @@ module r3d_top
             r_fog_rect  <= 1'b0;
             r_los       <= 1'b0;
             r_los_pri   <= 2'd0;
-            r_resolve   <= 1'b0;
             r_fr <= 8'd0; r_fg <= 8'd0; r_fb <= 8'd0; r_fa <= 8'd0; r_fatt <= 8'd0; r_famb <= 8'd0;
             pre_mem_req   <= 1'b0;
             pre_mem_region<= 2'd1;
@@ -577,7 +577,6 @@ module r3d_top
             r_clear_fb <= 1'b0;
             r_fog_rect <= 1'b0;
             r_los      <= 1'b0;
-            r_resolve  <= 1'b0;
 
             unique case (state)
                 ST_IDLE: begin
@@ -634,8 +633,7 @@ module r3d_top
                             r_fog_rect   <= 1'b1;
                             state        <= ST_SCROLL_FOG;
                         end else if (pri_seen == 4'd0) begin
-                            r_resolve <= 1'b1;
-                            state     <= ST_RESOLVE;
+                            state <= ST_DONE;
                         end else begin
                             seq_pri    <= first_pri(pri_seen);
                             seq_ov     <= 1'b0;
@@ -724,8 +722,7 @@ module r3d_top
                             r_fog_rect <= 1'b1;
                             state      <= ST_SCROLL_FOG;
                         end else if (pri_seen == 4'd0) begin
-                            r_resolve <= 1'b1;
-                            state     <= ST_RESOLVE;
+                            state <= ST_DONE;
                         end else begin
                             seq_pri    <= first_pri(pri_seen);
                             seq_ov     <= 1'b0;
@@ -741,8 +738,7 @@ module r3d_top
                 ST_SCROLL_FOG: begin
                     if (r_done) begin
                         if (pri_seen == 4'd0) begin
-                            r_resolve <= 1'b1;
-                            state     <= ST_RESOLVE;
+                            state <= ST_DONE;
                         end else begin
                             seq_pri    <= first_pri(pri_seen);
                             seq_ov     <= 1'b0;
@@ -801,8 +797,7 @@ module r3d_top
                             r_clear_ds <= 1'b1;
                             state      <= ST_CLR_DS;
                         end else begin
-                            r_resolve <= 1'b1;
-                            state     <= ST_RESOLVE;
+                            state <= ST_DONE;
                         end
                     end
                 end
@@ -824,14 +819,9 @@ module r3d_top
                             r_clear_ds <= 1'b1;
                             state      <= ST_CLR_DS;
                         end else begin
-                            r_resolve <= 1'b1;
-                            state     <= ST_RESOLVE;
+                            state <= ST_DONE;
                         end
                     end
-                end
-
-                ST_RESOLVE: begin
-                    if (r_done) state <= ST_DONE;
                 end
 
                 ST_DONE: begin

@@ -55,9 +55,8 @@ int main(int argc, char** argv) {
     top->fb_rd_req = 0; top->fb_rd_need_rgba = 0; top->fb_rd_addr = 0;
     top->fb_wr_req = 0; top->fb_wr_addr = 0; top->fb_wr_rgba_we = 0; top->fb_wr_rgba = 0;
     top->fb_wr_mark = 0; top->fb_wr_ds_we = 0; top->fb_wr_depth = 0; top->fb_wr_stencil = 0;
-    top->fb_wr_res_we = 0; top->fb_wr_res_rgba = 0;
     top->fb_clr_req = 0; top->fb_clr_is_fb = 0;
-    top->fb_frame_start = 0; top->fb_frame_done = 0; top->fb_frame_had_trans = 0; top->fb_scan_sof = 0;
+    top->fb_frame_start = 0; top->fb_frame_done = 0; top->fb_scan_sof = 0;
     top->fb_scan_req = 0; top->fb_scan_addr = 0;
     top->tg_vram_req = 0; top->tg_vram_we = 0; top->tg_vram_addr = 0; top->tg_vram_be = 0; top->tg_vram_wdata = 0;
     top->tg_pal_req = 0; top->tg_pal_we = 0; top->tg_pal_addr = 0; top->tg_pal_be = 0; top->tg_pal_wdata = 0;
@@ -266,7 +265,7 @@ int main(int argc, char** argv) {
             }
         }
         correct &= top->fb_rd_ack && top->fb_rd_depth == expected
-                && top->fb_rd_stencil == (pixel & 255) && top->fb_rd_mark == ((pixel >> 8) & 1);
+                && top->fb_rd_stencil == (pixel & 255);
         top->fb_rd_req = 0;
         tick();
     };
@@ -299,6 +298,197 @@ int main(int argc, char** argv) {
         chk(dual ? "dual_write_hit" : "depth_write_hit",
             correct && bursts == 34 && !top->axi_fault, bursts);
     }
+
+    // Tile patterns, names and line masks alternate. Check all lanes,
+    // a conflicting tag, a posted byte write, and the post-reset tag walk.
+    unsigned vram_reads = 0;
+    bool tile_ok = true;
+    auto read_tile = [&](unsigned word, unsigned expected, bool miss) {
+        unsigned before = vram_reads;
+        top->tg_vram_req = 1;
+        top->tg_vram_we = 0;
+        top->tg_vram_addr = word;
+        for (int n = 0; n < 1100 && !top->tg_vram_ack; ++n) {
+            bool ar = top->axi_arvalid;
+            unsigned addr = top->axi_araddr;
+            tick();
+            if (!ar) continue;
+            tile_ok &= addr == 0x01400000u + (word & ~7u) * 4 && top->axi_arlen == 0;
+            ++vram_reads;
+            for (int j = 0; j < 20; ++j) tick();
+            for (unsigned j = 0; j < 8; ++j)
+                top->axi_rdata[j] = j == (word & 7) ? expected : (word & ~7u) + j;
+            top->axi_rvalid = 1;
+            top->axi_rlast = 1;
+            tick();
+            top->axi_rvalid = 0;
+        }
+        tile_ok &= top->tg_vram_ack && top->tg_vram_rdata == expected;
+        tile_ok &= vram_reads == before + unsigned(miss);
+        top->tg_vram_req = 0;
+        tick();
+    };
+    read_tile(0x350, 0x350, true);
+    read_tile(0x3e000, 0x3e000, true);
+    for (unsigned i = 0x350; i < 0x358; ++i) read_tile(i, i, false);
+    read_tile(0x2357, 0x2357, true);
+    read_tile(0x357, 0x357, true);
+    chk("tile_cache_lanes_and_alias", tile_ok, vram_reads);
+    top->tg_vram_req = 1;
+    top->tg_vram_we = 1;
+    top->tg_vram_be = 1;
+    top->tg_vram_wdata = 0xAB;
+    for (int i = 0; i < 64 && !top->tg_vram_ack; ++i) tick();
+    tile_ok &= top->tg_vram_ack;
+    top->tg_vram_req = 0;
+    tick();
+    read_tile(0x357, 0x3AB, true);
+    read_tile(0x357, 0x3AB, false);
+    read_tile(0x3e000, 0x3e000, false);
+    chk("tile_posted_invalidation", tile_ok && !top->axi_fault, vram_reads);
+    top->guest_rst = 1;
+    tick();
+    top->guest_rst = 0;
+    read_tile(0x357, 0x1234, true);
+    chk("tile_reset_miss", tile_ok && !top->axi_fault, vram_reads);
+
+    // Fill one scanout burst. Neither read hit should need a turn on
+    // DDR, even if an unrelated Real3D AR is held under backpressure.
+    top->fb_scan_req = 1;
+    top->fb_scan_addr = 3;
+    for (int i = 0; i < 64 && !top->axi_arvalid; ++i) tick();
+    bool burst_ok = top->axi_arvalid && top->axi_arlen == 15;
+    tick();
+    for (unsigned beat = 0; beat < 16; ++beat) {
+        burst_ok &= top->axi_rready;
+        for (unsigned j = 0; j < 8; ++j) top->axi_rdata[j] = 1000 + beat * 8 + j;
+        top->axi_rvalid = 1;
+        top->axi_rlast = beat == 15;
+        tick();
+    }
+    top->axi_rvalid = 0;
+    top->fb_scan_req = 0;
+    chk("scan_fill", burst_ok && top->fb_scan_ack && top->fb_scan_rgba == 1003, top->fb_scan_rgba);
+    tick();
+    top->axi_arready = 0;
+    top->r3d_mem_req = 1;
+    top->r3d_mem_addr = 0x88;
+    for (int i = 0; i < 64 && !top->axi_arvalid; ++i) tick();
+    unsigned scan_hits = 0, tile_hits = 0;
+    for (unsigned x = 0; x < 128; ++x) {
+        top->fb_scan_req = 1;
+        top->fb_scan_addr = x;
+        top->tg_vram_req = 1;
+        top->tg_vram_addr = 0x357;
+        tick();
+        tick();
+        scan_hits += top->fb_scan_ack && top->fb_scan_rgba == 1000 + x;
+        tile_hits += top->tg_vram_ack && top->tg_vram_rdata == 0x1234;
+        top->fb_scan_req = 0;
+        top->tg_vram_req = 0;
+        tick();
+    }
+    chk("concurrent_video_hits_during_ar_stall",
+        scan_hits == 128 && tile_hits == 128 && top->axi_arvalid && top->axi_araddr == 0x02000220u &&
+        !top->axi_fault, (scan_hits << 16) | tile_hits);
+    top->axi_arready = 1;
+    tick();
+    top->axi_rvalid = 1;
+    tick();
+    chk("r3d_read_after_stall", top->r3d_mem_ack && !top->axi_fault, top->r3d_mem_rdata);
+
+    top->r3d_mem_req = 0;
+    top->axi_rvalid = 0;
+    tick();
+
+    // A translucent colour written before the next priority's depth clear
+    // must keep its mark. Exercise the last lane of the final clear beat,
+    // a colour-only overwrite (fog), W stalls, and all three frame slots.
+    bool marks_ok = true;
+    auto clear = [&](bool color) {
+        top->fb_clr_req = 1;
+        top->fb_clr_is_fb = color;
+        for (int i = 0; i < 90000 && !top->fb_clr_ack; ++i) {
+            top->axi_wready = (i % 7 != 2);
+            tick();
+        }
+        marks_ok &= top->fb_clr_ack;
+        top->axi_wready = 1;
+        top->fb_clr_req = 0;
+        tick();
+    };
+    auto begin = [&] {
+        top->fb_frame_start = 1;
+        tick();
+        top->fb_frame_start = 0;
+        clear(true);
+    };
+    auto present = [&](bool scan) {
+        top->fb_frame_done = 1;
+        top->fb_scan_sof = scan;
+        tick();
+        top->fb_frame_done = top->fb_scan_sof = 0;
+        tick();
+    };
+    auto put = [&](unsigned pixel, bool mark) {
+        top->fb_wr_addr = pixel;
+        top->fb_wr_mark = mark;
+        top->fb_wr_rgba_we = 1;
+        top->fb_wr_ds_we = mark;
+        top->fb_wr_req = 1;
+        for (int n = 0; n < 64 && !top->fb_wr_ack; ++n) tick();
+        marks_ok &= top->fb_wr_ack;
+        top->fb_wr_req = 0;
+        tick();
+    };
+    auto scan = [&](unsigned pixel, bool expected) {
+        top->fb_scan_req = 1;
+        top->fb_scan_addr = pixel;
+        for (int n = 0; n < 80 && !top->fb_scan_ack; ++n) {
+            bool ar = top->axi_arvalid;
+            tick();
+            if (!ar) continue;
+            marks_ok &= top->axi_arlen == 15;
+            for (int j = 0; j < 16; ++j) {
+                top->axi_rvalid = 1;
+                top->axi_rlast = j == 15;
+                tick();
+            }
+            top->axi_rvalid = 0;
+        }
+        marks_ok &= top->fb_scan_ack && top->fb_scan_mark == expected;
+        top->fb_scan_req = 0;
+        tick();
+    };
+    begin();
+    for (unsigned i = 0; i < 8; ++i) put(i, true);
+    put(3, false);
+    put(190463, true);
+    clear(false);
+    present(true);
+    for (unsigned i = 0; i < 8; ++i) scan(i, i != 3);
+    scan(8, false);
+    scan(190463, true);
+    chk("mark_survives_depth_clear", marks_ok && !top->axi_fault, marks_ok);
+    begin();
+    put(3, true);
+    present(false);
+    begin();
+    put(4, true);
+    scan(0, true);
+    scan(3, false);
+    scan(190463, true);
+    present(true);
+    scan(0, false);
+    scan(3, false);
+    scan(4, true);
+    begin();
+    present(true);
+    begin();
+    present(true);
+    scan(0, false);
+    scan(190463, false);
+    chk("marks_follow_front_slot_and_clear", marks_ok && !top->axi_fault, marks_ok);
 
     std::printf("%s: m3_bankb_axi (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     delete top;

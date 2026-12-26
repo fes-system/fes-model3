@@ -133,22 +133,23 @@ module m3_de25_system #(
     wire [18:0] tc_mem_addr;
     wire [127:0] tc_mem_rdata;
 
-    wire        fb_rd_req, fb_rd_need_rgba, fb_rd_ack, fb_rd_mark;
+    wire        fb_rd_req, fb_rd_need_rgba, fb_rd_ack;
     wire [17:0] fb_rd_addr;
     wire [31:0] fb_rd_rgba, fb_rd_depth;
     wire [7:0]  fb_rd_stencil;
 
     wire        fb_clr_req, fb_clr_is_fb, fb_clr_ack;
-    wire        fb_frame_start, fb_frame_done, fb_frame_had_trans, fb_scan_sof;
+    wire        fb_frame_start, fb_frame_done, fb_scan_sof;
 
-    wire        fb_wr_req, fb_wr_ack, fb_wr_rgba_we, fb_wr_mark, fb_wr_ds_we, fb_wr_res_we;
+    wire        fb_wr_req, fb_wr_ack, fb_wr_rgba_we, fb_wr_mark, fb_wr_ds_we;
     wire [17:0] fb_wr_addr;
-    wire [31:0] fb_wr_rgba, fb_wr_depth, fb_wr_res_rgba;
+    wire [31:0] fb_wr_rgba, fb_wr_depth;
     wire [7:0]  fb_wr_stencil;
 
     wire        fb_scan_req, fb_scan_ack;
     wire [17:0] fb_scan_addr;
     wire [31:0] fb_scan_rgba;
+    wire        fb_scan_mark;
 
     wire        tg_vram_req, tg_vram_we, tg_vram_ack;
     wire [17:0] tg_vram_addr;
@@ -217,7 +218,6 @@ module m3_de25_system #(
         .USART_TX_CYCLES     (USART_TX_CYCLES),
         .PVR_VAL             (PVR_VAL),
         .FAST_CLEAR          (1'b1),
-        .SKIP_OPAQUE_RESOLVE (1'b1),
         .ONCHIP_TG_PAL       (1'b1)
     ) u_sys (
         .clk               (clk),
@@ -269,7 +269,6 @@ module m3_de25_system #(
         .fb_rd_addr        (fb_rd_addr),
         .fb_rd_ack         (fb_rd_ack),
         .fb_rd_rgba        (fb_rd_rgba),
-        .fb_rd_mark        (fb_rd_mark),
         .fb_rd_depth       (fb_rd_depth),
         .fb_rd_stencil     (fb_rd_stencil),
         .fb_clr_req        (fb_clr_req),
@@ -277,7 +276,6 @@ module m3_de25_system #(
         .fb_clr_ack        (fb_clr_ack),
         .fb_frame_start    (fb_frame_start),
         .fb_frame_done     (fb_frame_done),
-        .fb_frame_had_trans(fb_frame_had_trans),
         .fb_scan_sof       (fb_scan_sof),
         .fb_wr_req         (fb_wr_req),
         .fb_wr_addr        (fb_wr_addr),
@@ -287,13 +285,12 @@ module m3_de25_system #(
         .fb_wr_ds_we       (fb_wr_ds_we),
         .fb_wr_depth       (fb_wr_depth),
         .fb_wr_stencil     (fb_wr_stencil),
-        .fb_wr_res_we      (fb_wr_res_we),
-        .fb_wr_res_rgba    (fb_wr_res_rgba),
         .fb_wr_ack         (fb_wr_ack),
         .fb_scan_req       (fb_scan_req),
         .fb_scan_addr      (fb_scan_addr),
         .fb_scan_ack       (fb_scan_ack),
         .fb_scan_rgba      (fb_scan_rgba),
+        .fb_scan_mark      (fb_scan_mark),
         .tg_vram_req       (tg_vram_req),
         .tg_vram_we        (tg_vram_we),
         .tg_vram_addr      (tg_vram_addr),
@@ -422,7 +419,6 @@ module m3_de25_system #(
         .fb_rd_addr        (fb_rd_addr),
         .fb_rd_ack         (fb_rd_ack),
         .fb_rd_rgba        (fb_rd_rgba),
-        .fb_rd_mark        (fb_rd_mark),
         .fb_rd_depth       (fb_rd_depth),
         .fb_rd_stencil     (fb_rd_stencil),
         .fb_wr_req         (fb_wr_req),
@@ -433,20 +429,18 @@ module m3_de25_system #(
         .fb_wr_ds_we       (fb_wr_ds_we),
         .fb_wr_depth       (fb_wr_depth),
         .fb_wr_stencil     (fb_wr_stencil),
-        .fb_wr_res_we      (fb_wr_res_we),
-        .fb_wr_res_rgba    (fb_wr_res_rgba),
         .fb_wr_ack         (fb_wr_ack),
         .fb_clr_req        (fb_clr_req),
         .fb_clr_is_fb      (fb_clr_is_fb),
         .fb_clr_ack        (fb_clr_ack),
         .fb_frame_start    (fb_frame_start),
         .fb_frame_done     (fb_frame_done),
-        .fb_frame_had_trans(fb_frame_had_trans),
         .fb_scan_sof       (fb_scan_sof),
         .fb_scan_req    (fb_scan_req),
         .fb_scan_addr   (fb_scan_addr),
         .fb_scan_ack    (fb_scan_ack),
         .fb_scan_rgba   (fb_scan_rgba),
+        .fb_scan_mark      (fb_scan_mark),
         .tg_vram_req    (tg_vram_req),
         .tg_vram_we     (tg_vram_we),
         .tg_vram_addr   (tg_vram_addr),
@@ -590,6 +584,8 @@ module m3_de25_system #(
         .cap_last_seq      (cap_last_seq),
         .cap_dropped       (cap_dropped),
         .checkstop         (checkstop),
+        .fb_frame_done     (fb_frame_done),
+        .fb_scan_sof       (fb_scan_sof),
         .dbg_retire        (dbg_retire),
         .dbg_pc            (dbg_pc),
         .dbg_inst          (dbg_inst),

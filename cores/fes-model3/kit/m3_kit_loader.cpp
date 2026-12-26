@@ -70,6 +70,8 @@ constexpr uint32_t kRegSndStat   = kRegBase + 0x68;
 constexpr uint32_t kRegSndAudio  = kRegBase + 0x6C;
 constexpr uint32_t kRegSndSample = kRegBase + 0x70;
 
+constexpr uint32_t kRegFrames   = kRegBase + 0x74;
+
 constexpr uint32_t kCmdRun      = 0x52554E21u; // "RUN!"
 constexpr uint32_t kCmdStop     = 0x53544F50u; // "STOP"
 constexpr uint32_t kCmdClr      = 0x434C5221u; // "CLR!"
@@ -150,6 +152,7 @@ void print_probe(M3Bridge& b) {
     uint32_t ret = b.read32(kRegRetire);
     uint32_t tri = b.read32(kRegTrisOut);
     uint32_t px  = b.read32(kRegPxShaded);
+    uint32_t counts = b.read32(kRegFrames);
     uint32_t tch = b.read32(kRegTcHits);
     uint32_t tcm = b.read32(kRegTcMisses);
     uint32_t led = b.read32(kRegDbgLed);
@@ -166,14 +169,14 @@ void print_probe(M3Bridge& b) {
         "M3H1=0x%08X BR_STATUS=0x%08X (run=%u mem_rdy=%u grant=%u busy=%u hold=%u)\n"
         "M3L1=0x%08X STATUS=0x%08X (mem_rdy=%u run=%u axi_fault=%u checkstop=%u int=%u r3d=%u scsi=%u drop_any=%u)\n"
         "CLEAR_STATUS=0x%08X CAP_INFO=0x%08X (frames=%u slot=%u) CAP_SEQ=%u CAP_DROPPED=%u\n"
-        "PC=0x%08X INST=0x%08X RETIRE=%u TRIS=%u PX=%u TC_HIT=%u TC_MISS=%u\n"
+        "PC=0x%08X INST=0x%08X RETIRE=%u TRIS=%u PX=%u TC_HIT=%u TC_MISS=%u RENDER=%u FRESH=%u\n"
         "EXC LED=0x%02X SRR0=0x%08X SRR1=0x%08X DAR=0x%08X DSISR=0x%08X LR=0x%08X\n"
         "SND boot=%u PC=0x%08X MIDI_RX=%u IRQ=%u SLOTS=%u PEAK_L=%u PEAK_R=%u SAMPLE=(%d,%d)\n",
         hid, hst, hst & 1, (hst >> 1) & 1, (hst >> 2) & 1, (hst >> 3) & 1, (hst >> 4) & 1,
         lid, lst, lst & 1, (lst >> 1) & 1, (lst >> 2) & 1, (lst >> 3) & 1,
         (lst >> 4) & 1, (lst >> 5) & 1, (lst >> 6) & 1, (lst >> 7) & 1,
         cst, cin, (cin >> 16) & 0xFFFFu, cin & 3u, csq, cdr,
-        pc, ins, ret, tri, px, tch, tcm,
+        pc, ins, ret, tri, px, tch, tcm, counts & 0xFFFFu, counts >> 16,
         led & 0xFFu, sr0, sr1, dar, dsi, lr,
         sst & 1u, spc, (sst >> 16) & 0xFFFFu, (sst >> 8) & 0xFFu, (sst >> 1) & 0x7Fu,
         (sau >> 16) & 0xFFFFu, sau & 0xFFFFu,
@@ -544,7 +547,13 @@ int main(int argc, char** argv) {
         return 0;
     } else if (cmd == "watch" && argc == 3) {
         int secs = std::atoi(argv[2]);
+        auto start = std::chrono::steady_clock::now();
         for (int i = 0; i < secs * 4; ++i) {
+            const auto dt = std::chrono::steady_clock::now() - start;
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(dt).count();
+            uint32_t counts = b.read32(kRegFrames);
+            uint32_t hits = b.read32(kRegTcHits);
+            uint32_t misses = b.read32(kRegTcMisses);
             uint32_t pc  = b.read32(kRegDbgPc);
             uint32_t ins = b.read32(kRegDbgInst);
             uint32_t ret = b.read32(kRegRetire);
@@ -556,10 +565,11 @@ int main(int argc, char** argv) {
             uint32_t lst = b.read32(kRegStatus);
             uint32_t sst = b.read32(kRegSndStat);
             uint32_t sau = b.read32(kRegSndAudio);
-            std::printf("t=%4dms PC=0x%08X INST=0x%08X RET=%u TRI=%u PX=%u FRM=%u SEQ=%u DRP=%u ST=0x%02X SND(b=%u m=%u q=%u sl=%u pk=%u/%u)\n",
-                        i * 250, pc, ins, ret, tri, px, (cin >> 16) & 0xFFFFu, csq, cdr, lst & 0xFFu,
+            std::printf("t=%4lldms PC=0x%08X INST=0x%08X RET=%u TRI=%u PX=%u FRM=%u SEQ=%u DRP=%u ST=0x%02X SND(b=%u m=%u q=%u sl=%u pk=%u/%u) RENDER=%u FRESH=%u TC_HIT=%u TC_MISS=%u\n",
+                        static_cast<long long>(ms), pc, ins, ret, tri, px, (cin >> 16) & 0xFFFFu, csq, cdr, lst & 0xFFu,
                         sst & 1u, (sst >> 16) & 0xFFFFu, (sst >> 8) & 0xFFu, (sst >> 1) & 0x7Fu,
-                        (sau >> 16) & 0xFFFFu, sau & 0xFFFFu);
+                        (sau >> 16) & 0xFFFFu, sau & 0xFFFFu,
+                        counts & 0xFFFFu, counts >> 16, hits, misses);
             std::fflush(stdout);
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
         }

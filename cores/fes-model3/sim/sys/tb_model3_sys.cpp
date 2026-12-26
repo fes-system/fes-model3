@@ -125,7 +125,7 @@ struct SysMem {
     std::vector<uint32_t> tex_fifo;    // 1 MiB LE (256K words)
     std::vector<uint16_t> tex_ram;     // 8 MiB (4M u16)
 
-    std::vector<uint32_t> fb_rgba, fb_res, fb_depth;
+    std::vector<uint32_t> fb_rgba, fb_depth;
     std::vector<uint8_t>  fb_mark, fb_stencil;
 
     std::vector<uint32_t> tg_vram;     // 1 MiB LE (256K words)
@@ -146,7 +146,6 @@ struct SysMem {
         tex_fifo.assign(1u << 18, 0);
         tex_ram.assign(4u << 20, 0);
         fb_rgba.assign(SCREEN_W * SCREEN_H, 0);
-        fb_res.assign(SCREEN_W * SCREEN_H, 0);
         fb_depth.assign(SCREEN_W * SCREEN_H, 0);
         fb_mark.assign(SCREEN_W * SCREEN_H, 0);
         fb_stencil.assign(SCREEN_W * SCREEN_H, 0);
@@ -719,7 +718,11 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> midi_rx;
     uint32_t last_pc = 0;
     uint32_t max_vid_y = 0;
-    uint32_t frames_post_sentinel = 0;
+    // Model the completed and scanned slots, including the case where
+    // the renderer finishes halfway through the first active scan.
+    auto latest_rgba = m.fb_rgba, scan_rgba = m.fb_rgba;
+    auto latest_mark = m.fb_mark, scan_mark = m.fb_mark;
+    bool rendered = false, scanning_render = false;
     uint64_t retired = 0;
     uint64_t scsi_busy_cyc = 0;
     uint64_t irq_low_cyc = 0;
@@ -800,7 +803,7 @@ int main(int argc, char** argv) {
         top->fb_rd_ack = 0;
         if (top->fb_rd_req && top->fb_rd_addr < uint32_t(SCREEN_W * SCREEN_H)) {
             uint32_t a = top->fb_rd_addr;
-            top->fb_rd_rgba = m.fb_rgba[a]; top->fb_rd_mark = m.fb_mark[a];
+            top->fb_rd_rgba = m.fb_rgba[a];
             top->fb_rd_depth = m.fb_depth[a]; top->fb_rd_stencil = m.fb_stencil[a];
             top->fb_rd_ack = 1;
         }
@@ -809,12 +812,22 @@ int main(int argc, char** argv) {
             uint32_t a = top->fb_wr_addr;
             if (top->fb_wr_rgba_we) { m.fb_rgba[a] = top->fb_wr_rgba; m.fb_mark[a] = top->fb_wr_mark; }
             if (top->fb_wr_ds_we)   { m.fb_depth[a] = top->fb_wr_depth; m.fb_stencil[a] = uint8_t(top->fb_wr_stencil); }
-            if (top->fb_wr_res_we)  { m.fb_res[a] = top->fb_wr_res_rgba; }
             top->fb_wr_ack = 1;
+        }
+        if (top->fb_frame_done) {
+            latest_rgba = m.fb_rgba;
+            latest_mark = m.fb_mark;
+            rendered = true;
+        }
+        if (top->fb_scan_sof) {
+            scan_rgba = latest_rgba;
+            scan_mark = latest_mark;
+            scanning_render = rendered;
         }
         top->fb_scan_ack = 0;
         if (top->fb_scan_req && top->fb_scan_addr < uint32_t(SCREEN_W * SCREEN_H)) {
-            top->fb_scan_rgba = m.fb_res[top->fb_scan_addr];
+            top->fb_scan_rgba = scan_rgba[top->fb_scan_addr];
+            top->fb_scan_mark = scan_mark[top->fb_scan_addr];
             top->fb_scan_ack = 1;
         }
 
@@ -878,8 +891,7 @@ int main(int argc, char** argv) {
         }
         if (!vf3_mode) {
             if (SysMem::get_be32(m.backup_ram, 0x00) == 0xCAFEBABEu) sentinel_hit = true;
-            if (sentinel_hit && top->vid_frame_done) frames_post_sentinel++;
-            if (frames_post_sentinel >= 1) break;
+            if (sentinel_hit && scanning_render && top->vid_frame_done) break;
         }
     }
 
@@ -965,6 +977,7 @@ int main(int argc, char** argv) {
     chk("comp_2d_bg_below_3d", bg_ok, p_bg);
     chk("comp_3d_upright_top_bg", top_ok, p_top);
     chk("comp_3d_upright_bot_red", bot_ok, p_bot);
+    chk("scan_after_render", scanning_render, m.frames_captured);
     chk("vid_frame_384x496_complete",
         m.frames_captured >= 1 && last_frame_px == uint32_t(SCREEN_W * SCREEN_H) &&
         last_frame_complete_rows == SCREEN_H, last_frame_px);

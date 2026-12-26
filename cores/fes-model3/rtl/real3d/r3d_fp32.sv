@@ -1,97 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Area-folded, 2-stage pipelined IEEE-754 FP32 multi-op ALU for the Real3D
-// Step 1.0 renderer. Subnormals are flushed to zero (standard GPU convention).
-// One shared 2-stage ADD/SUB unit and one shared 2-stage 24x24 MUL unit
-// (1 DSP on Agilex 5) close >= 100 MHz comfortably with minimal ALMs.
-// Ops:
-//   FP32_ADD / FP32_SUB: round-to-nearest-even (2 cycles, exact on normals)
-//   FP32_MUL:            single 24x24 multiplier (2 cycles, RNE)
-//   FP32_RCP:            256-entry seed LUT + 2 Newton-Raphson iterations
-//   FP32_RSQRT:          256-entry seed LUT + 2 Newton-Raphson iterations
-//   FP32_LOG2:           unbiased exp + 256-entry Q0.24 linear-interp LUT
-//   FP32_ITOF:           signed 32-bit int -> FP32 (1 cycle, RNE)
-//   FP32_FTOI:           FP32 -> signed 32-bit int (1 cycle, trunc, sat)
-//   FP32_PF16:           unsigned 16-bit Real3D ProFloat -> FP32 (1 cycle)
-//   FP32_CMP:            {unord, gt, eq, lt} in cmp_flags (1 cycle)
 
-module r3d_fp32
-    import r3d_pkg::*;
-(
-    input  logic         clk,
-    input  logic         rst,
-    input  logic         start,
-    input  r3d_fp32_op_t op,
-    input  logic [31:0]  a,
-    input  logic [31:0]  b,
-    output logic         busy,
-    output logic         done,
-    output logic         done_next,
-    output logic [31:0]  res,
-    output logic [3:0]   cmp_flags // {unord, gt, eq, lt}
-);
-
-    `include "r3d_fp32_luts.svh"
-
-    typedef enum logic [3:0] {
-        ST_IDLE     = 4'd0,
-        ST_ADD_S2   = 4'd1,
-        ST_MUL_S2   = 4'd2,
-        ST_RCP_AX   = 4'd3,
-        ST_RCP_2MAX = 4'd4,
-        ST_RCP_XMUL = 4'd5,
-        ST_RSQ_AY   = 4'd6,
-        ST_RSQ_AYY  = 4'd7,
-        ST_RSQ_15M  = 4'd8,
-        ST_RSQ_YMUL = 4'd9,
-        ST_LOG2_FIN = 4'd10
-    } state_t;
-
-    // Destination tags for shared 2-stage ADD and MUL pipelines
-    localparam logic [2:0] DST_OUT     = 3'd0;
-    localparam logic [2:0] DST_RCP_AX  = 3'd1;
-    localparam logic [2:0] DST_RCP_2M  = 3'd2;
-    localparam logic [2:0] DST_RCP_X   = 3'd3;
-    localparam logic [2:0] DST_RSQ_AY  = 3'd4;
-    localparam logic [2:0] DST_RSQ_AYY = 3'd5;
-    localparam logic [2:0] DST_RSQ_15  = 3'd6;
-    localparam logic [2:0] DST_RSQ_Y   = 3'd7;
-
-    state_t       state;
-    logic         iter;
-    logic [31:0]  norm_a;
-    logic [31:0]  cur_x;
-    logic [31:0]  cur_tmp;
-    logic         cur_sign;
-    logic signed [9:0] cur_exp_adj;
-    logic signed [31:0] log_fixed;
-
-    // Stage-1 -> Stage-2 pipeline registers for unified ADD/SUB
-    logic        add_s_hi;
-    logic [7:0]  add_e_hi;
-    logic [27:0] add_sum_mag;
-    logic        add_special;
-    logic [31:0] add_special_res;
-    logic [2:0]  add_dst;
-
-    // Stage-1 -> Stage-2 pipeline registers for unified MUL
-    logic        mul_sr;
-    logic signed [9:0] mul_e_sum;
-    logic [47:0] mul_prod;
-    logic        mul_special;
-    logic [31:0] mul_special_res;
-    logic [2:0]  mul_dst;
-
-    assign busy = (state != ST_IDLE);
-    // Pulses 1 cycle before `done` on registered-output states so FSM callers
-    // can transition on the same posedge `res` latches (saves 1 cycle/op).
-    assign done_next = (state == ST_ADD_S2 && add_dst != DST_RCP_2M && add_dst != DST_RSQ_15) ||
-                       (state == ST_MUL_S2 && mul_dst != DST_RCP_AX && mul_dst != DST_RSQ_AY && mul_dst != DST_RSQ_AYY &&
-                        !((mul_dst == DST_RCP_X || mul_dst == DST_RSQ_Y) && !iter)) ||
-                       (state == ST_LOG2_FIN);
-
-    // -------------------------------------------------------------------------
-    // Shared combinational IEEE-754 FP32 helpers (FTZ subnormals, RNE rounding)
-    // -------------------------------------------------------------------------
+// Common FTZ and round-to-nearest-even helpers for the scalar conversions
+// and the portable model of the Agilex FP32 DSP.
+package r3d_float;
     function automatic logic [31:0] fp32_ftz(input logic [31:0] x);
         fp32_ftz = (x[30:23] == 8'd0) ? {x[31], 31'd0} : x;
     endfunction
@@ -106,24 +17,6 @@ module r3d_fp32
 
     function automatic logic fp32_is_zero(input logic [31:0] x);
         fp32_is_zero = (x[30:23] == 8'd0);
-    endfunction
-
-    function automatic logic [4:0] clz28(input logic [27:0] v);
-        logic [4:0] c;
-        c = 5'd28;
-        for (int i = 0; i < 28; i++) begin
-            if (v[i]) c = 5'(27 - i);
-        end
-        clz28 = c;
-    endfunction
-
-    function automatic logic [5:0] clz32(input logic [31:0] v);
-        logic [5:0] c;
-        c = 6'd32;
-        for (int i = 0; i < 32; i++) begin
-            if (v[i]) c = 6'(31 - i);
-        end
-        clz32 = c;
     endfunction
 
     function automatic logic [31:0] fp32_pack(
@@ -150,53 +43,41 @@ module r3d_fp32
         end
     endfunction
 
-    function automatic logic [31:0] fp32_scale_exp(
-        input logic              sgn,
-        input logic [31:0]       x,
-        input logic signed [9:0] delta
-    );
-        logic signed [9:0] e;
-        e = {2'b00, x[30:23]} + delta;
-        if (x[30:23] == 8'd0)   fp32_scale_exp = {sgn, 31'd0};
-        else if (e >= 10'sd255) fp32_scale_exp = {sgn, 8'hFF, 23'd0};
-        else if (e <= 10'sd0)   fp32_scale_exp = {sgn, 31'd0};
-        else                    fp32_scale_exp = {sgn, e[7:0], x[22:0]};
+endpackage
+
+// One independently rounded operation per clock. No fused MAC or
+// reassociation. The caller delays its valid bit along with the data.
+module r3d_fp32_lane #(
+    parameter bit MUL = 1'b0
+) (
+    input  logic        clk,
+    input  logic [31:0] a, b,
+    output logic [31:0] q
+);
+    import r3d_float::*;
+`ifdef QUARTUS
+    wire [31:0] y;
+    if (MUL) begin : gen_mul
+        tennm_fp_mac #(.operation_mode("fp32_mult"), .output_clken("0")) u_mac (
+            .clk, .ena(3'b111), .clr(2'b00),
+            .fp32_mult_a(a), .fp32_mult_b(b), .fp32_result(y)
+        );
+    end else begin : gen_add
+        tennm_fp_mac #(.operation_mode("fp32_add"), .output_clken("0")) u_mac (
+            .clk, .ena(3'b111), .clr(2'b00),
+            .fp32_adder_a(a), .fp32_adder_b(b), .fp32_result(y)
+        );
+    end
+    assign q = fp32_ftz(y);
+`else
+    function automatic logic [4:0] clz28(input logic [27:0] v);
+        logic [4:0] c;
+        c = 5'd28;
+        for (int i = 0; i < 28; i++) begin
+            if (v[i]) c = 5'(27 - i);
+        end
+        clz28 = c;
     endfunction
-
-    // -------------------------------------------------------------------------
-    // Stage-1 muxes & combinational datapaths (ONE ADD/SUB, ONE 24x24 MUL)
-    // -------------------------------------------------------------------------
-    logic [31:0] add_in_a, add_in_b;
-    logic [31:0] mul_in_a, mul_in_b;
-
-    always_comb begin
-        add_in_a = a;
-        add_in_b = (op == FP32_SUB) ? {~b[31], b[30:0]} : b;
-        unique case (state)
-            ST_RCP_2MAX: begin
-                add_in_a = 32'h4000_0000; // 2.0
-                add_in_b = {~cur_tmp[31], cur_tmp[30:0]};
-            end
-            ST_RSQ_15M: begin
-                add_in_a = 32'h3FC0_0000; // 1.5
-                add_in_b = {~cur_tmp[31], cur_tmp[30:0]};
-            end
-            default: ;
-        endcase
-    end
-
-    always_comb begin
-        mul_in_a = a;
-        mul_in_b = b;
-        unique case (state)
-            ST_RCP_AX:   begin mul_in_a = norm_a;  mul_in_b = cur_x;   end
-            ST_RCP_XMUL: begin mul_in_a = cur_x;   mul_in_b = cur_tmp; end
-            ST_RSQ_AY:   begin mul_in_a = norm_a;  mul_in_b = cur_x;   end
-            ST_RSQ_AYY:  begin mul_in_a = cur_tmp; mul_in_b = cur_x;   end
-            ST_RSQ_YMUL: begin mul_in_a = cur_x;   mul_in_b = cur_tmp; end
-            default:     begin mul_in_a = a;       mul_in_b = b;       end
-        endcase
-    end
 
     // Constant LUT for (27'd1 << sh) - 27'd1 to break ediff -> sub carry chain
     function automatic logic [26:0] sticky_mask27(input logic [4:0] sh);
@@ -249,8 +130,8 @@ module r3d_fp32
 
         logic [26:0] shifted, dropped_mask;
 
-        xa = fp32_ftz(add_in_a);
-        xb = fp32_ftz(add_in_b);
+        xa = fp32_ftz(a);
+        xb = fp32_ftz(b);
         sa = xa[31]; ea = xa[30:23]; ma = (ea == 8'd0) ? 24'd0 : {1'b1, xa[22:0]};
         sb = xb[31]; eb = xb[30:23]; mb = (eb == 8'd0) ? 24'd0 : {1'b1, xb[22:0]};
 
@@ -311,6 +192,56 @@ module r3d_fp32
         end
     end
 
+    // MUL Stage 1 combinational (24x24 multiply only)
+    logic        m1_sr;
+    logic signed [9:0] m1_e_sum;
+    logic [47:0] m1_prod;
+    logic        m1_special;
+    logic [31:0] m1_special_res;
+
+    always_comb begin
+        logic [31:0] xa, xb;
+        xa = fp32_ftz(a);
+        xb = fp32_ftz(b);
+        m1_sr          = xa[31] ^ xb[31];
+        m1_e_sum       = {2'b00, xa[30:23]} + {2'b00, xb[30:23]} - 10'sd127;
+        m1_prod        = {1'b1, xa[22:0]} * {1'b1, xb[22:0]};
+        m1_special     = 1'b0;
+        m1_special_res = 32'd0;
+        if (fp32_is_nan(xa) || fp32_is_nan(xb) ||
+            (fp32_is_inf(xa) && fp32_is_zero(xb)) ||
+            (fp32_is_zero(xa) && fp32_is_inf(xb))) begin
+            m1_special = 1'b1; m1_special_res = 32'h7FC0_0000;
+        end else if (fp32_is_inf(xa) || fp32_is_inf(xb)) begin
+            m1_special = 1'b1; m1_special_res = {m1_sr, 8'hFF, 23'd0};
+        end else if (fp32_is_zero(xa) || fp32_is_zero(xb)) begin
+            m1_special = 1'b1; m1_special_res = {m1_sr, 31'd0};
+        end
+    end
+
+    logic        add_s_hi;
+    logic [7:0]  add_e_hi;
+    logic [27:0] add_sum_mag;
+    logic        add_special;
+    logic [31:0] add_special_res;
+    logic        mul_sr;
+    logic signed [9:0] mul_e_sum;
+    logic [47:0] mul_prod;
+    logic        mul_special;
+    logic [31:0] mul_special_res;
+    always_ff @(posedge clk) begin
+        add_s_hi        <= a1_s_hi;
+        add_e_hi        <= a1_e_hi;
+        add_sum_mag     <= a1_sum_mag;
+        add_special     <= a1_special;
+        add_special_res <= a1_special_res;
+        mul_sr          <= m1_sr;
+        mul_e_sum       <= m1_e_sum;
+        mul_prod        <= m1_prod;
+        mul_special     <= m1_special;
+        mul_special_res <= m1_special_res;
+    end
+
     // ADD/SUB Stage 2 combinational (clz + normalize + pack)
     logic [31:0] add_s2_res;
     always_comb begin
@@ -344,33 +275,6 @@ module r3d_fp32
         end
     end
 
-    // MUL Stage 1 combinational (24x24 multiply only)
-    logic        m1_sr;
-    logic signed [9:0] m1_e_sum;
-    logic [47:0] m1_prod;
-    logic        m1_special;
-    logic [31:0] m1_special_res;
-
-    always_comb begin
-        logic [31:0] xa, xb;
-        xa = fp32_ftz(mul_in_a);
-        xb = fp32_ftz(mul_in_b);
-        m1_sr          = xa[31] ^ xb[31];
-        m1_e_sum       = {2'b00, xa[30:23]} + {2'b00, xb[30:23]} - 10'sd127;
-        m1_prod        = {1'b1, xa[22:0]} * {1'b1, xb[22:0]};
-        m1_special     = 1'b0;
-        m1_special_res = 32'd0;
-        if (fp32_is_nan(xa) || fp32_is_nan(xb) ||
-            (fp32_is_inf(xa) && fp32_is_zero(xb)) ||
-            (fp32_is_zero(xa) && fp32_is_inf(xb))) begin
-            m1_special = 1'b1; m1_special_res = 32'h7FC0_0000;
-        end else if (fp32_is_inf(xa) || fp32_is_inf(xb)) begin
-            m1_special = 1'b1; m1_special_res = {m1_sr, 8'hFF, 23'd0};
-        end else if (fp32_is_zero(xa) || fp32_is_zero(xb)) begin
-            m1_special = 1'b1; m1_special_res = {m1_sr, 31'd0};
-        end
-    end
-
     // MUL Stage 2 combinational (normalize + pack)
     logic [31:0] mul_s2_res;
     always_comb begin
@@ -390,6 +294,150 @@ module r3d_fp32
             mul_s2_res = fp32_pack(mul_sr, e_s, sig);
         end
     end
+
+    assign q = MUL ? mul_s2_res : add_s2_res;
+`endif
+endmodule
+
+// Area-folded, 2-stage pipelined IEEE-754 FP32 multi-op ALU for the Real3D
+// Step 1.0 renderer. Subnormals are flushed to zero (standard GPU convention).
+// Separate registered add and multiply lanes feed the scalar result register.
+// Ops:
+//   FP32_ADD / FP32_SUB: round-to-nearest-even (2 cycles, exact on normals)
+//   FP32_MUL:            single 24x24 multiplier (2 cycles, RNE)
+//   FP32_RCP:            256-entry seed LUT + 2 Newton-Raphson iterations
+//   FP32_RSQRT:          256-entry seed LUT + 2 Newton-Raphson iterations
+//   FP32_LOG2:           unbiased exp + 256-entry Q0.24 linear-interp LUT
+//   FP32_ITOF:           signed 32-bit int -> FP32 (1 cycle, RNE)
+//   FP32_FTOI:           FP32 -> signed 32-bit int (1 cycle, trunc, sat)
+//   FP32_PF16:           unsigned 16-bit Real3D ProFloat -> FP32 (1 cycle)
+//   FP32_CMP:            {unord, gt, eq, lt} in cmp_flags (1 cycle)
+
+module r3d_fp32
+    import r3d_pkg::*;
+    import r3d_float::*;
+(
+    input  logic         clk,
+    input  logic         rst,
+    input  logic         start,
+    input  r3d_fp32_op_t op,
+    input  logic [31:0]  a,
+    input  logic [31:0]  b,
+    output logic         busy,
+    output logic         done,
+    output logic         done_next,
+    output logic [31:0]  res,
+    output logic [3:0]   cmp_flags // {unord, gt, eq, lt}
+);
+
+    `include "r3d_fp32_luts.svh"
+
+    typedef enum logic [3:0] {
+        ST_IDLE     = 4'd0,
+        ST_ADD_S2   = 4'd1,
+        ST_MUL_S2   = 4'd2,
+        ST_RCP_AX   = 4'd3,
+        ST_RCP_2MAX = 4'd4,
+        ST_RCP_XMUL = 4'd5,
+        ST_RSQ_AY   = 4'd6,
+        ST_RSQ_AYY  = 4'd7,
+        ST_RSQ_15M  = 4'd8,
+        ST_RSQ_YMUL = 4'd9,
+        ST_LOG2_FIN = 4'd10
+    } state_t;
+
+    // Destination tags for shared 2-stage ADD and MUL pipelines
+    localparam logic [2:0] DST_OUT     = 3'd0;
+    localparam logic [2:0] DST_RCP_AX  = 3'd1;
+    localparam logic [2:0] DST_RCP_2M  = 3'd2;
+    localparam logic [2:0] DST_RCP_X   = 3'd3;
+    localparam logic [2:0] DST_RSQ_AY  = 3'd4;
+    localparam logic [2:0] DST_RSQ_AYY = 3'd5;
+    localparam logic [2:0] DST_RSQ_15  = 3'd6;
+    localparam logic [2:0] DST_RSQ_Y   = 3'd7;
+
+    state_t       state;
+    logic         iter;
+    logic [31:0]  norm_a;
+    logic [31:0]  cur_x;
+    logic [31:0]  cur_tmp;
+    logic         cur_sign;
+    logic signed [9:0] cur_exp_adj;
+    logic signed [31:0] log_fixed;
+
+    logic [2:0]  add_dst;
+    logic [2:0]  mul_dst;
+
+    assign busy = (state != ST_IDLE);
+    // Pulses 1 cycle before `done` on registered-output states so FSM callers
+    // can transition on the same posedge `res` latches (saves 1 cycle/op).
+    assign done_next = (state == ST_ADD_S2 && add_dst != DST_RCP_2M && add_dst != DST_RSQ_15) ||
+                       (state == ST_MUL_S2 && mul_dst != DST_RCP_AX && mul_dst != DST_RSQ_AY && mul_dst != DST_RSQ_AYY &&
+                        !((mul_dst == DST_RCP_X || mul_dst == DST_RSQ_Y) && !iter)) ||
+                       (state == ST_LOG2_FIN);
+
+
+    function automatic logic [5:0] clz32(input logic [31:0] v);
+        logic [5:0] c;
+        c = 6'd32;
+        for (int i = 0; i < 32; i++) begin
+            if (v[i]) c = 6'(31 - i);
+        end
+        clz32 = c;
+    endfunction
+
+
+    function automatic logic [31:0] fp32_scale_exp(
+        input logic              sgn,
+        input logic [31:0]       x,
+        input logic signed [9:0] delta
+    );
+        logic signed [9:0] e;
+        e = {2'b00, x[30:23]} + delta;
+        if (x[30:23] == 8'd0)   fp32_scale_exp = {sgn, 31'd0};
+        else if (e >= 10'sd255) fp32_scale_exp = {sgn, 8'hFF, 23'd0};
+        else if (e <= 10'sd0)   fp32_scale_exp = {sgn, 31'd0};
+        else                    fp32_scale_exp = {sgn, e[7:0], x[22:0]};
+    endfunction
+
+    // -------------------------------------------------------------------------
+    // Stage-1 muxes for the registered ADD/SUB and MUL lanes
+    // -------------------------------------------------------------------------
+    logic [31:0] add_in_a, add_in_b;
+    logic [31:0] mul_in_a, mul_in_b;
+
+    always_comb begin
+        add_in_a = a;
+        add_in_b = (op == FP32_SUB) ? {~b[31], b[30:0]} : b;
+        unique case (state)
+            ST_RCP_2MAX: begin
+                add_in_a = 32'h4000_0000; // 2.0
+                add_in_b = {~cur_tmp[31], cur_tmp[30:0]};
+            end
+            ST_RSQ_15M: begin
+                add_in_a = 32'h3FC0_0000; // 1.5
+                add_in_b = {~cur_tmp[31], cur_tmp[30:0]};
+            end
+            default: ;
+        endcase
+    end
+
+    always_comb begin
+        mul_in_a = a;
+        mul_in_b = b;
+        unique case (state)
+            ST_RCP_AX:   begin mul_in_a = norm_a;  mul_in_b = cur_x;   end
+            ST_RCP_XMUL: begin mul_in_a = cur_x;   mul_in_b = cur_tmp; end
+            ST_RSQ_AY:   begin mul_in_a = norm_a;  mul_in_b = cur_x;   end
+            ST_RSQ_AYY:  begin mul_in_a = cur_tmp; mul_in_b = cur_x;   end
+            ST_RSQ_YMUL: begin mul_in_a = cur_x;   mul_in_b = cur_tmp; end
+            default:     begin mul_in_a = a;       mul_in_b = b;       end
+        endcase
+    end
+
+    logic [31:0] add_s2_res, mul_s2_res;
+    r3d_fp32_lane u_add (.clk, .a(add_in_a), .b(add_in_b), .q(add_s2_res));
+    r3d_fp32_lane #(.MUL(1)) u_mul (.clk, .a(mul_in_a), .b(mul_in_b), .q(mul_s2_res));
 
     function automatic logic [31:0] fp32_itof(input logic [31:0] x);
         logic        sgn;
@@ -477,21 +525,11 @@ module r3d_fp32
 
     // Helper tasks to launch shared 2-stage pipelines
     task automatic launch_add(input logic [2:0] dst_i);
-        add_s_hi        <= a1_s_hi;
-        add_e_hi        <= a1_e_hi;
-        add_sum_mag     <= a1_sum_mag;
-        add_special     <= a1_special;
-        add_special_res <= a1_special_res;
         add_dst         <= dst_i;
         state           <= ST_ADD_S2;
     endtask
 
     task automatic launch_mul(input logic [2:0] dst_i);
-        mul_sr          <= m1_sr;
-        mul_e_sum       <= m1_e_sum;
-        mul_prod        <= m1_prod;
-        mul_special     <= m1_special;
-        mul_special_res <= m1_special_res;
         mul_dst         <= dst_i;
         state           <= ST_MUL_S2;
     endtask
@@ -506,17 +544,7 @@ module r3d_fp32
             cur_sign        <= 1'b0;
             cur_exp_adj     <= 10'sd0;
             log_fixed       <= 32'sd0;
-            add_s_hi        <= 1'b0;
-            add_e_hi        <= 8'd0;
-            add_sum_mag     <= 28'd0;
-            add_special     <= 1'b0;
-            add_special_res <= 32'd0;
             add_dst         <= DST_OUT;
-            mul_sr          <= 1'b0;
-            mul_e_sum       <= 10'sd0;
-            mul_prod        <= 48'd0;
-            mul_special     <= 1'b0;
-            mul_special_res <= 32'd0;
             mul_dst         <= DST_OUT;
             done            <= 1'b0;
             res             <= 32'd0;

@@ -37,8 +37,16 @@ $(BUILD)/tilegen/Vm3_tilegen: $(SV_FILES) tb_tilegen.cpp
 		--no-timing $(VFLAGS) --top-module m3_tilegen -CFLAGS "-O2 -std=c++17" \
 		--Mdir $(BUILD)/tilegen $(SV_FILES) $(SIM_DIR)/tb_tilegen.cpp > $(BUILD)/tilegen.log || { tail -40 $(BUILD)/tilegen.log; exit 1; }
 
-test-tilegen: $(BUILD)/tilegen/Vm3_tilegen
+$(BUILD)/tilegen_stream/Vm3_tilegen: $(SV_FILES) tb_tilegen.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j 6 -O3 --x-assign fast --x-initial fast \
+		--no-timing $(VFLAGS) --top-module m3_tilegen -GSTREAM_PALETTE=1\'b1 \
+		-CFLAGS "-O2 -std=c++17 -DSTREAM_PALETTE" --Mdir $(BUILD)/tilegen_stream \
+		$(SV_FILES) $(SIM_DIR)/tb_tilegen.cpp > $(BUILD)/tilegen_stream.log || { tail -40 $(BUILD)/tilegen_stream.log; exit 1; }
+
+test-tilegen: $(BUILD)/tilegen/Vm3_tilegen $(BUILD)/tilegen_stream/Vm3_tilegen
 	./$(BUILD)/tilegen/Vm3_tilegen
+	./$(BUILD)/tilegen_stream/Vm3_tilegen
 
 $(BUILD)/scsi/Vm3_53c810: $(SV_FILES) tb_53c810.cpp
 	@mkdir -p $(BUILD)

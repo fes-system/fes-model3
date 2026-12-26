@@ -48,6 +48,8 @@ struct LoaderTB {
         top.cap_dropped = 0;
         top.checkstop = 0;
         top.dbg_retire = 0;
+        top.fb_frame_done = 0;
+        top.fb_scan_sof = 0;
         top.dbg_pc = 0;
         top.dbg_inst = 0;
         top.dbg_tris_out = 0;
@@ -170,9 +172,26 @@ int main(int argc, char** argv) {
     tb.write_reg(kRegCmd, kCmdRun);
     tb.check("running_after_run", tb.top.running == 1, tb.top.running, 1);
 
+    // Two completions before one scan, a repeat, and a simultaneous flip.
+    tb.top.fb_frame_done = 1;
+    tb.tick(); tb.tick();
+    tb.top.fb_frame_done = 0;
+    tb.top.fb_scan_sof = 1;
+    tb.tick(); tb.tick();
+    tb.top.fb_frame_done = 1;
+    tb.tick();
+    tb.top.fb_frame_done = 0;
+    tb.tick();
+    tb.top.fb_scan_sof = 0;
+    uint32_t counts = tb.read_reg(kRegBase + 0x74);
+    tb.check("fresh_vs_rendered", counts == 0x20003, counts, 0x20003);
+
     tb.top.axi_idle = 0;
     tb.write_reg(kRegCmd, kCmdStop);
     tb.check("stopped_with_axi_busy", tb.top.running == 0, tb.top.running, 0);
+
+    counts = tb.read_reg(kRegBase + 0x74);
+    tb.check("stop_clears_frames", counts == 0, counts, 0);
 
     // Issue CLR! while axi_idle == 0: host_waitrequest MUST stay 1 for 10 cycles
     tb.top.host_address = kRegCmd;
