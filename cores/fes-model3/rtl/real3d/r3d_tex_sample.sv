@@ -43,6 +43,7 @@ module r3d_tex_sample (
     output logic [9:0]  tc_req_y,
     input  logic        tc_resp_valid,
     input  logic [15:0] tc_resp_texel,
+    input  logic [15:0] tc_resp_texel1,
 
     // Sample output
     output logic        resp_valid,
@@ -93,9 +94,16 @@ module r3d_tex_sample (
 
     // 5-bit -> 8-bit exact rounded scale (c * 255 + 15) / 31
     function automatic logic [7:0] expand5(input logic [4:0] c);
-        logic [12:0] num;
-        num = ({8'd0, c} * 13'd255) + 13'd15;
-        expand5 = 8'(num / 13'd31);
+        case (c)
+            5'd0:  expand5 = 8'd0;   5'd1:  expand5 = 8'd8;   5'd2:  expand5 = 8'd16;  5'd3:  expand5 = 8'd25;
+            5'd4:  expand5 = 8'd33;  5'd5:  expand5 = 8'd41;  5'd6:  expand5 = 8'd49;  5'd7:  expand5 = 8'd58;
+            5'd8:  expand5 = 8'd66;  5'd9:  expand5 = 8'd74;  5'd10: expand5 = 8'd82;  5'd11: expand5 = 8'd90;
+            5'd12: expand5 = 8'd99;  5'd13: expand5 = 8'd107; 5'd14: expand5 = 8'd115; 5'd15: expand5 = 8'd123;
+            5'd16: expand5 = 8'd132; 5'd17: expand5 = 8'd140; 5'd18: expand5 = 8'd148; 5'd19: expand5 = 8'd156;
+            5'd20: expand5 = 8'd165; 5'd21: expand5 = 8'd173; 5'd22: expand5 = 8'd181; 5'd23: expand5 = 8'd189;
+            5'd24: expand5 = 8'd197; 5'd25: expand5 = 8'd206; 5'd26: expand5 = 8'd214; 5'd27: expand5 = 8'd222;
+            5'd28: expand5 = 8'd230; 5'd29: expand5 = 8'd239; 5'd30: expand5 = 8'd247; default: expand5 = 8'd255;
+        endcase
     endfunction
 
     // Decode all 12 Step 1.0 texel formats -> RGBA8
@@ -255,7 +263,9 @@ module r3d_tex_sample (
         ST_REQ_TAP  = 3'd2,
         ST_WAIT_TAP = 3'd3,
         ST_BILIN    = 3'd4,
-        ST_FINISH   = 3'd5
+        ST_FINISH   = 3'd5,
+        ST_PREP     = 3'd6,
+        ST_SETUP_V  = 3'd7
     } state_t;
 
     state_t state;
@@ -272,11 +282,13 @@ module r3d_tex_sample (
     logic [2:0]  r_mid;
     logic [1:0]  r_mml;
     logic signed [31:0] r_uq, r_vq;
-    logic signed [15:0] r_lod_q8;
+    logic signed [15:0] r_lod_q8, r_liw_q8;
+    logic [31:0]        r_v_f32, r_lb_f32;
+    logic               r_lod_bad;
 
     // Pass state (pass 0 = base mip level, pass 1 = mip+1 or microtexture)
     logic        pass;
-    logic [1:0]  bilin_step;
+    logic [2:0]  bilin_step;
     logic [31:0] bilin_top, bilin_bot;
     logic        do_second;
     logic        second_is_micro;
@@ -290,6 +302,101 @@ module r3d_tex_sample (
     logic [10:0] cur_j0, cur_j1;
     logic        cur_page;
     logic [8:0]  cur_fx, cur_fy;
+
+    wire [10:0] tap_x0      = cur_lx + cur_i0;
+    wire [10:0] tap_x1      = cur_lx + cur_i1;
+    wire        cur_pair_ok = (tap_x1 == (tap_x0 + 11'd1)) && (tap_x0[2:0] != 3'd7);
+    wire [31:0] dec_t0      = decode_texel(r_fmt, tc_resp_texel);
+    wire [31:0] dec_t1      = decode_texel(r_fmt, tc_resp_texel1);
+
+    // Single shared f32_to_q16 and f32_log2_q8 across ST_IDLE (U, inv_w) & ST_PREP (V, lod_base)
+    wire signed [31:0] q16_res  = f32_to_q16((state == ST_PREP) ? r_v_f32 : u_f32);
+    wire signed [15:0] log2_res = f32_log2_q8((state == ST_PREP) ? r_lb_f32 : inv_w_f32);
+
+    // Single shared calc_tex_loc across all 3 ST_SETUP branches and U/V axes (was 6x)
+    logic [3:0]         st_num_lvls, st_min_dim_log, st_lvl_i, st_lvl2;
+    logic signed [15:0] st_max_lod_q8, st_f_lvl;
+    logic [8:0]         st_frac_l;
+    logic [1:0]         loc_wu, loc_wv, loc_w;
+    logic [3:0]         loc_lu, loc_lv, loc_l;
+    logic signed [31:0] loc_qu, loc_qv, loc_q;
+    logic [10:0]        loc_o0, loc_o1;
+    logic [8:0]         loc_f;
+    logic [10:0]        st_cur_lx;
+    logic [9:0]         st_cur_ly;
+    logic               st_cur_page;
+
+    always_comb begin
+        logic [3:0] sc_sh_u, sc_sh_v, msh;
+        st_min_dim_log = {1'b0, (r_twc < r_thc) ? r_twc : r_thc} + 4'd5;
+        st_num_lvls    = (st_min_dim_log >= 4'd1) ? (st_min_dim_log - 4'd1) : 4'd0;
+        st_max_lod_q8  = {4'd0, st_num_lvls, 8'd0};
+        if (r_lod_q8 <= 16'sd0)             st_f_lvl = 16'sd0;
+        else if (r_lod_q8 >= st_max_lod_q8) st_f_lvl = st_max_lod_q8;
+        else                                st_f_lvl = r_lod_q8;
+        st_lvl_i  = st_f_lvl[11:8];
+        st_frac_l = {1'b0, st_f_lvl[7:0]};
+        st_lvl2   = i_level + 4'd1;
+
+        case (r_mml)
+            2'd0:    msh = 4'd1;
+            2'd1:    msh = 4'd2;
+            2'd2:    msh = 4'd4;
+            default: msh = 4'd8;
+        endcase
+        sc_sh_u = {1'b0, r_twc} + msh;
+        sc_sh_v = {1'b0, r_thc} + msh;
+
+        if (!pass) begin
+            loc_wu      = r_wu;
+            loc_wv      = r_wv;
+            loc_lu      = (({1'b0, r_twc} + 4'd5) > st_lvl_i) ? (({1'b0, r_twc} + 4'd5) - st_lvl_i) : 4'd0;
+            loc_lv      = (({1'b0, r_thc} + 4'd5) > st_lvl_i) ? (({1'b0, r_thc} + 4'd5) - st_lvl_i) : 4'd0;
+            loc_qu      = r_uq;
+            loc_qv      = r_vq;
+            st_cur_page = r_page;
+            st_cur_lx   = mip_x_base(st_lvl_i) + (r_tx >> st_lvl_i);
+            st_cur_ly   = mip_y_base(st_lvl_i) + (r_ty >> st_lvl_i);
+        end else if (!second_is_micro) begin
+            loc_wu      = r_wu;
+            loc_wv      = r_wv;
+            loc_lu      = (({1'b0, r_twc} + 4'd5) > st_lvl2) ? (({1'b0, r_twc} + 4'd5) - st_lvl2) : 4'd0;
+            loc_lv      = (({1'b0, r_thc} + 4'd5) > st_lvl2) ? (({1'b0, r_thc} + 4'd5) - st_lvl2) : 4'd0;
+            loc_qu      = r_uq;
+            loc_qv      = r_vq;
+            st_cur_page = r_page;
+            st_cur_lx   = mip_x_base(st_lvl2) + (r_tx >> st_lvl2);
+            st_cur_ly   = mip_y_base(st_lvl2) + (r_ty >> st_lvl2);
+        end else begin
+            loc_wu      = 2'd0;
+            loc_wv      = 2'd0;
+            loc_lu      = 4'd7;
+            loc_lv      = 4'd7;
+            loc_qu      = (sc_sh_u >= 4'd2) ? (r_uq <<< (sc_sh_u - 4'd2)) : (r_uq >>> (4'd2 - sc_sh_u));
+            loc_qv      = (sc_sh_v >= 4'd2) ? (r_vq <<< (sc_sh_v - 4'd2)) : (r_vq >>> (4'd2 - sc_sh_v));
+            st_cur_page = ~r_page;
+            st_cur_lx   = r_mid[1] ? 11'd128 : 11'd0;
+            st_cur_ly   = {1'b0, r_mid[2], r_mid[0], 7'd0};
+        end
+
+        loc_w = (state == ST_SETUP_V) ? loc_wv : loc_wu;
+        loc_l = (state == ST_SETUP_V) ? loc_lv : loc_lu;
+        loc_q = (state == ST_SETUP_V) ? loc_qv : loc_qu;
+        calc_tex_loc(loc_w, loc_l, loc_q, loc_o0, loc_o1, loc_f);
+    end
+
+    // Single shared RGBA linear interpolator across all ST_BILIN steps
+    logic [31:0] lerp_c0, lerp_c1;
+    logic [8:0]  lerp_t;
+    always_comb begin
+        unique case (bilin_step)
+            3'd1:    begin lerp_c0 = taps[0];   lerp_c1 = taps[1];   lerp_t = cur_fx;  end
+            3'd2:    begin lerp_c0 = taps[2];   lerp_c1 = taps[3];   lerp_t = cur_fx;  end
+            3'd3:    begin lerp_c0 = bilin_top; lerp_c1 = bilin_bot; lerp_t = cur_fy;  end
+            default: begin lerp_c0 = col_pass0; lerp_c1 = bilin_top; lerp_t = blend_t; end
+        endcase
+    end
+    wire [31:0] lerp_res = lerp_rgba(lerp_c0, lerp_c1, lerp_t);
 
     // Compute pixel dilate + bilinear for taps[0..3]
     function automatic logic [31:0] dilate_rgb(input logic [31:0] dst, input logic [31:0] src);
@@ -327,8 +434,12 @@ module r3d_tex_sample (
             r_uq         <= 32'sd0;
             r_vq         <= 32'sd0;
             r_lod_q8     <= 16'sd0;
+            r_liw_q8     <= 16'sd0;
+            r_v_f32      <= 32'd0;
+            r_lb_f32     <= 32'd0;
+            r_lod_bad    <= 1'b0;
             pass         <= 1'b0;
-            bilin_step   <= 2'd0;
+            bilin_step   <= 3'd0;
             bilin_top    <= 32'd0;
             bilin_bot    <= 32'd0;
             do_second    <= 1'b0;
@@ -354,62 +465,47 @@ module r3d_tex_sample (
             unique case (state)
                 ST_IDLE: begin
                     if (req_valid) begin
-                        logic signed [15:0] l_iw, l_lb, l_sum, lod;
-                        r_page  <= tex_page;
-                        r_tx    <= tex_x;
-                        r_ty    <= tex_y;
-                        r_twc   <= (tex_w_code >= 3'd6) ? 3'd0 : tex_w_code;
-                        r_thc   <= (tex_h_code >= 3'd6) ? 3'd0 : tex_h_code;
-                        r_fmt   <= tex_fmt;
-                        r_wu    <= wrap_u;
-                        r_wv    <= wrap_v;
-                        r_at    <= alpha_test;
-                        r_te    <= trans_edge;
-                        r_ta    <= texture_alpha;
-                        r_inv   <= inverted;
-                        r_micro <= micro_tex;
-                        r_mid   <= micro_id;
-                        r_mml   <= micro_min_lod;
-                        r_uq    <= f32_to_q16(u_f32);
-                        r_vq    <= f32_to_q16(v_f32);
-                        if (inv_w_f32[31] || inv_w_f32[30:23] == 8'd0 ||
-                            lod_base_f32[31] || lod_base_f32[30:23] == 8'd0) begin
-                            lod = 16'sd0;
-                        end else begin
-                            l_iw  = f32_log2_q8(inv_w_f32);
-                            l_lb  = f32_log2_q8(lod_base_f32);
-                            l_sum = (l_iw <<< 1) + l_lb;
-                            lod   = -l_sum;
-                        end
-                        r_lod_q8 <= lod;
-                        pass     <= 1'b0;
-                        state    <= ST_SETUP;
+                        r_page    <= tex_page;
+                        r_tx      <= tex_x;
+                        r_ty      <= tex_y;
+                        r_twc     <= (tex_w_code >= 3'd6) ? 3'd0 : tex_w_code;
+                        r_thc     <= (tex_h_code >= 3'd6) ? 3'd0 : tex_h_code;
+                        r_fmt     <= tex_fmt;
+                        r_wu      <= wrap_u;
+                        r_wv      <= wrap_v;
+                        r_at      <= alpha_test;
+                        r_te      <= trans_edge;
+                        r_ta      <= texture_alpha;
+                        r_inv     <= inverted;
+                        r_micro   <= micro_tex;
+                        r_mid     <= micro_id;
+                        r_mml     <= micro_min_lod;
+                        r_uq      <= q16_res;
+                        r_v_f32   <= v_f32;
+                        r_lb_f32  <= lod_base_f32;
+                        r_liw_q8  <= log2_res;
+                        r_lod_bad <= (inv_w_f32[31] || inv_w_f32[30:23] == 8'd0 ||
+                                      lod_base_f32[31] || lod_base_f32[30:23] == 8'd0);
+                        state     <= ST_PREP;
                     end
+                end
+
+                ST_PREP: begin
+                    logic signed [15:0] l_sum;
+                    r_vq     <= q16_res;
+                    l_sum    = (r_liw_q8 <<< 1) + log2_res;
+                    r_lod_q8 <= r_lod_bad ? 16'sd0 : -l_sum;
+                    pass     <= 1'b0;
+                    state    <= ST_SETUP;
                 end
 
                 ST_SETUP: begin
                     if (!pass) begin
-                        logic [3:0] num_lvls, min_dim_log, lvl_i;
-                        logic signed [15:0] max_lod_q8, f_lvl;
-                        logic [8:0] frac_l;
-                        logic [3:0] lw_log, lh_log;
-                        logic [10:0] ti0, ti1, tj0, tj1;
-                        logic [8:0]  tfx, tfy;
-
-                        min_dim_log = {1'b0, (r_twc < r_thc) ? r_twc : r_thc} + 4'd5;
-                        num_lvls    = (min_dim_log >= 4'd1) ? (min_dim_log - 4'd1) : 4'd0;
-                        max_lod_q8  = {4'd0, num_lvls, 8'd0};
-                        if (r_lod_q8 <= 16'sd0)          f_lvl = 16'sd0;
-                        else if (r_lod_q8 >= max_lod_q8) f_lvl = max_lod_q8;
-                        else                             f_lvl = r_lod_q8;
-
-                        lvl_i  = f_lvl[11:8];
-                        frac_l = {1'b0, f_lvl[7:0]};
-                        i_level <= lvl_i;
-                        if (frac_l != 9'd0) begin
+                        i_level <= st_lvl_i;
+                        if (st_frac_l != 9'd0) begin
                             do_second       <= 1'b1;
                             second_is_micro <= 1'b0;
-                            blend_t         <= frac_l;
+                            blend_t         <= st_frac_l;
                         end else if (r_micro && r_lod_q8[15]) begin
                             logic [15:0] neg_lod, scaled;
                             neg_lod = 16'd0 - r_lod_q8;
@@ -423,57 +519,20 @@ module r3d_tex_sample (
                             second_is_micro <= 1'b0;
                             blend_t         <= 9'd0;
                         end
-
-                        lw_log = (({1'b0, r_twc} + 4'd5) > lvl_i) ? (({1'b0, r_twc} + 4'd5) - lvl_i) : 4'd0;
-                        lh_log = (({1'b0, r_thc} + 4'd5) > lvl_i) ? (({1'b0, r_thc} + 4'd5) - lvl_i) : 4'd0;
-                        calc_tex_loc(r_wu, lw_log, r_uq, ti0, ti1, tfx);
-                        calc_tex_loc(r_wv, lh_log, r_vq, tj0, tj1, tfy);
-                        cur_page <= r_page;
-                        cur_lx   <= mip_x_base(lvl_i) + (r_tx >> lvl_i);
-                        cur_ly   <= mip_y_base(lvl_i) + (r_ty >> lvl_i);
-                        cur_i0   <= ti0; cur_i1 <= ti1; cur_fx <= tfx;
-                        cur_j0   <= tj0; cur_j1 <= tj1; cur_fy <= tfy;
-                    end else if (!second_is_micro) begin
-                        logic [3:0] lvl2, lw_log, lh_log;
-                        logic [10:0] ti0, ti1, tj0, tj1;
-                        logic [8:0]  tfx, tfy;
-                        lvl2   = i_level + 4'd1;
-                        lw_log = (({1'b0, r_twc} + 4'd5) > lvl2) ? (({1'b0, r_twc} + 4'd5) - lvl2) : 4'd0;
-                        lh_log = (({1'b0, r_thc} + 4'd5) > lvl2) ? (({1'b0, r_thc} + 4'd5) - lvl2) : 4'd0;
-                        calc_tex_loc(r_wu, lw_log, r_uq, ti0, ti1, tfx);
-                        calc_tex_loc(r_wv, lh_log, r_vq, tj0, tj1, tfy);
-                        cur_page <= r_page;
-                        cur_lx   <= mip_x_base(lvl2) + (r_tx >> lvl2);
-                        cur_ly   <= mip_y_base(lvl2) + (r_ty >> lvl2);
-                        cur_i0   <= ti0; cur_i1 <= ti1; cur_fx <= tfx;
-                        cur_j0   <= tj0; cur_j1 <= tj1; cur_fy <= tfy;
-                    end else begin
-                        // Microtexture on page ^ 1, 128x128 (log_sz = 7)
-                        logic [3:0] sc_sh_u, sc_sh_v;
-                        logic [3:0] msh;
-                        logic signed [31:0] mu, mv;
-                        logic [10:0] ti0, ti1, tj0, tj1;
-                        logic [8:0]  tfx, tfy;
-                        // SCALE_IDX: {2,4,16,256} -> shifts {1,2,4,8}; tex_w/128 -> twc-2
-                        case (r_mml)
-                            2'd0: msh = 4'd1;
-                            2'd1: msh = 4'd2;
-                            2'd2: msh = 4'd4;
-                            default: msh = 4'd8;
-                        endcase
-                        // Total shift relative to u_q16: (twc + msh - 2)
-                        sc_sh_u = {1'b0, r_twc} + msh;
-                        sc_sh_v = {1'b0, r_thc} + msh;
-                        mu = (sc_sh_u >= 4'd2) ? (r_uq <<< (sc_sh_u - 4'd2)) : (r_uq >>> (4'd2 - sc_sh_u));
-                        mv = (sc_sh_v >= 4'd2) ? (r_vq <<< (sc_sh_v - 4'd2)) : (r_vq >>> (4'd2 - sc_sh_v));
-                        calc_tex_loc(2'd0, 4'd7, mu, ti0, ti1, tfx);
-                        calc_tex_loc(2'd0, 4'd7, mv, tj0, tj1, tfy);
-                        cur_page <= ~r_page;
-                        cur_lx   <= r_mid[1] ? 11'd128 : 11'd0;
-                        cur_ly   <= {1'b0, r_mid[2], r_mid[0], 7'd0};
-                        cur_i0   <= ti0; cur_i1 <= ti1; cur_fx <= tfx;
-                        cur_j0   <= tj0; cur_j1 <= tj1; cur_fy <= tfy;
                     end
+                    cur_page <= st_cur_page;
+                    cur_lx   <= st_cur_lx;
+                    cur_ly   <= st_cur_ly;
+                    cur_i0   <= loc_o0;
+                    cur_i1   <= loc_o1;
+                    cur_fx   <= loc_f;
+                    state    <= ST_SETUP_V;
+                end
+
+                ST_SETUP_V: begin
+                    cur_j0  <= loc_o0;
+                    cur_j1  <= loc_o1;
+                    cur_fy  <= loc_f;
                     tap_idx <= 2'd0;
                     state   <= ST_REQ_TAP;
                 end
@@ -491,51 +550,74 @@ module r3d_tex_sample (
 
                 ST_WAIT_TAP: begin
                     if (tc_resp_valid) begin
-                        taps[tap_idx] <= decode_texel(r_fmt, tc_resp_texel);
-                        if (tap_idx == 2'd3) begin
-                            bilin_step <= 2'd0;
+                        taps[tap_idx] <= dec_t0;
+                        if (tap_idx == 2'd0 && cur_pair_ok) begin
+                            // Capture horizontal pair (t0, t1) in one lookup and issue row 1 immediately
+                            taps[2'd1]   <= dec_t1;
+                            tap_idx      <= 2'd2;
+                            tc_req_valid <= 1'b1;
+                            tc_req_page  <= cur_page;
+                            tc_req_x     <= tap_x0;
+                            tc_req_y     <= cur_ly + cur_j1[9:0];
+                        end else if ((tap_idx == 2'd2 && cur_pair_ok) || (tap_idx == 2'd3)) begin
+                            if (tap_idx == 2'd2 && cur_pair_ok)
+                                taps[2'd3] <= dec_t1;
+                            bilin_step <= r_at ? 3'd0 : 3'd1;
                             state      <= ST_BILIN;
                         end else begin
-                            tap_idx <= tap_idx + 2'd1;
-                            state   <= ST_REQ_TAP;
+                            logic [1:0]  next_idx;
+                            logic [10:0] nsx, nsy;
+                            next_idx     = tap_idx + 2'd1;
+                            nsx          = cur_lx + (next_idx[0] ? cur_i1 : cur_i0);
+                            nsy          = {1'b0, cur_ly} + (next_idx[1] ? cur_j1 : cur_j0);
+                            tap_idx      <= next_idx;
+                            tc_req_valid <= 1'b1;
+                            tc_req_page  <= cur_page;
+                            tc_req_x     <= nsx[10:0];
+                            tc_req_y     <= nsy[9:0];
                         end
                     end
                 end
 
-                // Time-multiplexed single lerp_rgba (0 DSPs, short critical path)
+                // Single shared lerp_rgba across H0, H1, V, and trilinear/micro blend
                 ST_BILIN: begin
                     case (bilin_step)
-                        2'd0: begin
+                        3'd0: begin
                             logic [31:0] p00, p10, p01, p11;
                             p00 = taps[0]; p10 = taps[1]; p01 = taps[2]; p11 = taps[3];
-                            if (r_at) begin
-                                p10 = dilate_rgb(p10, p00); p01 = dilate_rgb(p01, p00);
-                                p00 = dilate_rgb(p00, p10); p11 = dilate_rgb(p11, p10);
-                                p00 = dilate_rgb(p00, p01); p11 = dilate_rgb(p11, p01);
-                                p01 = dilate_rgb(p01, p11); p10 = dilate_rgb(p10, p11);
-                                taps[0] <= p00; taps[1] <= p10; taps[2] <= p01; taps[3] <= p11;
-                            end
-                            bilin_top  <= lerp_rgba(p00, p10, cur_fx);
-                            bilin_step <= 2'd1;
+                            p10 = dilate_rgb(p10, p00); p01 = dilate_rgb(p01, p00);
+                            p00 = dilate_rgb(p00, p10); p11 = dilate_rgb(p11, p10);
+                            p00 = dilate_rgb(p00, p01); p11 = dilate_rgb(p11, p01);
+                            p01 = dilate_rgb(p01, p11); p10 = dilate_rgb(p10, p11);
+                            taps[0] <= p00; taps[1] <= p10; taps[2] <= p01; taps[3] <= p11;
+                            bilin_step <= 3'd1;
                         end
-                        2'd1: begin
-                            bilin_bot  <= lerp_rgba(taps[2], taps[3], cur_fx);
-                            bilin_step <= 2'd2;
+                        3'd1: begin
+                            bilin_top  <= lerp_res;
+                            bilin_step <= 3'd2;
                         end
-                        2'd2: begin
-                            bilin_top  <= lerp_rgba(bilin_top, bilin_bot, cur_fy);
-                            bilin_step <= 2'd3;
+                        3'd2: begin
+                            bilin_bot  <= lerp_res;
+                            bilin_step <= 3'd3;
                         end
-                        default: begin
-                            bilin_step <= 2'd0;
+                        3'd3: begin
+                            bilin_step <= 3'd0;
                             if (!pass && do_second) begin
-                                col_pass0 <= bilin_top;
+                                col_pass0 <= lerp_res;
                                 pass      <= 1'b1;
                                 state     <= ST_SETUP;
-                            end else begin
-                                col_pass0 <= pass ? lerp_rgba(col_pass0, bilin_top, blend_t) : bilin_top;
+                            end else if (!pass) begin
+                                col_pass0 <= lerp_res;
                                 state     <= ST_FINISH;
+                            end else begin
+                                bilin_top  <= lerp_res;
+                                bilin_step <= 3'd4;
                             end
+                        end
+                        default: begin
+                            bilin_step <= 3'd0;
+                            col_pass0  <= lerp_res;
+                            state      <= ST_FINISH;
                         end
                     endcase
                 end

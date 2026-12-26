@@ -57,7 +57,7 @@ PPC_SRCS = (
     "ppc603e_spr.sv", "ppc603e_except.sv", "ppc603e_lsu.sv", "ppc603e.sv",
 )
 R3D_SRCS = (
-    "r3d_pkg.sv", "r3d_sdpram.sv", "r3d_fp32.sv", "r3d_tex_upload.sv",
+    "r3d_pkg.sv", "r3d_sdpram.sv", "r3d_fp32.sv", "r3d_fp32_mul_pipe.sv", "r3d_fast_rcp.sv", "r3d_tex_upload.sv",
     "r3d_tex_cache.sv", "r3d_tex_sample.sv", "r3d_geom.sv", "r3d_raster.sv", "r3d_top.sv",
 )
 PERIPH_SRCS = (
@@ -590,6 +590,7 @@ def main():
                 shutil.copyfile(RTL_DIR / subdir / n, m3_proj / n)
                 m3_sv_files.append(f"model3/{n}")
         shutil.copyfile(RTL_DIR / "real3d/r3d_fp32_luts.svh", m3_proj / "r3d_fp32_luts.svh")
+        shutil.copyfile(RTL_DIR / "real3d/r3d_fast_rcp_lut.svh", m3_proj / "r3d_fast_rcp_lut.svh")
         shutil.copyfile(HERE / "model3-managed.sdc", local / "model3-clocks.sdc")
 
         with ZipFile(archive) as zf:

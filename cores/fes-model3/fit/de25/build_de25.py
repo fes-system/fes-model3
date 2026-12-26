@@ -40,7 +40,7 @@ PPC_SRCS = (
     "ppc603e_spr.sv", "ppc603e_except.sv", "ppc603e_lsu.sv", "ppc603e.sv",
 )
 R3D_SRCS = (
-    "r3d_pkg.sv", "r3d_sdpram.sv", "r3d_fp32.sv", "r3d_tex_upload.sv",
+    "r3d_pkg.sv", "r3d_sdpram.sv", "r3d_fp32.sv", "r3d_fp32_mul_pipe.sv", "r3d_fast_rcp.sv", "r3d_tex_upload.sv",
     "r3d_tex_cache.sv", "r3d_tex_sample.sv", "r3d_geom.sv", "r3d_raster.sv", "r3d_top.sv",
 )
 PERIPH_SRCS = (
@@ -365,6 +365,7 @@ def prepare(output: Path, vendor_archive: Path) -> None:
             rtl_files.append(n)
 
     shutil.copyfile(RTL_DIR / "real3d" / "r3d_fp32_luts.svh", output / "r3d_fp32_luts.svh")
+    shutil.copyfile(RTL_DIR / "real3d" / "r3d_fast_rcp_lut.svh", output / "r3d_fast_rcp_lut.svh")
     shutil.copyfile(HERE / "fes_de25_top_reset.v", output / "fes_de25_top_reset.v")
     shutil.copyfile(HERE / "clocks.sdc", output / "clocks.sdc")
 
