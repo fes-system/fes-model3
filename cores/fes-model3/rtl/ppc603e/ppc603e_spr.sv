@@ -103,15 +103,29 @@ module ppc603e_spr
     // of routing all 512 bits to every translator. Only the T bits are
     // needed for checking a second segment during a spanning access.
     // Mask stale memory contents on reset, including a warm reset.
-    (* ramstyle = "MLAB" *) logic [31:0] sr [0:15];
+    // MLABs cannot provide old data on a same-address read/write.
+    // Delay the physical write by one cycle and forward that entry
+    // on every read port for the whole write cycle. The architectural
+    // value still changes at the original commit edge.
+    (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] sr [0:15];
     logic [15:0] sr_valid;
+    logic sr_commit;
+    logic [3:0] sr_index;
+    logic [31:0] sr_value;
     always_ff @(posedge clk) begin
-        if (!rst && sr_we) sr[sr_waddr] <= sr_wdata;
+        sr_commit <= !rst && sr_we;
+        sr_index <= sr_waddr;
+        sr_value <= sr_wdata;
+        if (sr_commit) sr[sr_index] <= sr_value;
     end
-    assign sr_rdata = sr_valid[sr_raddr] ? sr[sr_raddr] : 32'd0;
-    assign sr_instr = sr_valid[sr_instr_addr] ? sr[sr_instr_addr] : 32'd0;
-    assign sr_data  = sr_valid[sr_data_addr] ? sr[sr_data_addr] : 32'd0;
-    assign sr_fault_vsid = sr_valid[sr_fault_addr] ? sr[sr_fault_addr][23:0] : 24'd0;
+    function automatic logic [31:0] segment(input logic [3:0] number);
+        if (sr_commit && number == sr_index) segment = sr_value;
+        else segment = sr_valid[number] ? sr[number] : 32'd0;
+    endfunction
+    assign sr_rdata = segment(sr_raddr);
+    assign sr_instr = segment(sr_instr_addr);
+    assign sr_data  = segment(sr_data_addr);
+    assign sr_fault_vsid = 24'(segment(sr_fault_addr));
 
     assign msr_o         = msr;
     assign cr_o          = cr;
@@ -162,17 +176,22 @@ module ppc603e_spr
             default:   readback_slot = 6'd0;
         endcase
     endfunction
-    (* ramstyle = "MLAB" *) logic [31:0] readback [0:31];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] readback [0:31];
     logic [31:0] written;
     wire [5:0] wslot = readback_slot(spr_waddr);
     wire [5:0] rslot = readback_slot(r_addr);
+    logic commit;
+    logic [4:0] index_q;
+    logic [31:0] value_q;
     always_ff @(posedge clk) begin
         if (rst) written <= '0;
-        else if (spr_we && wslot[5]) begin
-            written[wslot[4:0]] <= 1'b1;
-            readback[wslot[4:0]] <= spr_wdata;
-        end
+        else if (spr_we && wslot[5]) written[wslot[4:0]] <= 1'b1;
+        commit <= !rst && spr_we && wslot[5];
+        index_q <= wslot[4:0];
+        value_q <= spr_wdata;
+        if (commit) readback[index_q] <= value_q;
     end
+    wire [31:0] slot_value = commit && rslot[4:0] == index_q ? value_q : readback[rslot[4:0]];
 
     always_comb begin
         r_data = 32'd0;
@@ -193,7 +212,7 @@ module ppc603e_spr
             SPR_IMISS:  r_data = imiss;
             SPR_ICMP:   r_data = icmp;
             SPR_HID0:   r_data = hid0;
-            default:    r_data = rslot[5] && written[rslot[4:0]] ? readback[rslot[4:0]] : 32'd0;
+            default:    r_data = rslot[5] && written[rslot[4:0]] ? slot_value : 32'd0;
         endcase
     end
 
