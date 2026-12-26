@@ -44,6 +44,7 @@
 //     0x90..98  : I/D bus request clocks, Real3D frame-busy clocks
 //     0x9C (RW) : INPUT_ADC_LO = in_adc[31:0]  (ch3..ch0, reset 0x8080_8080)
 //     0xA0 (RW) : INPUT_ADC_HI = in_adc[63:32] (ch7..ch4, reset 0x8080_8080)
+//     0xA4 (R)  : DBG_SND_OVERRUNS = {16'd0, dbg_snd_overruns}
 //     0xE0 (R)  : LSU_WAIT     = clocks stalled in EX for memory operations
 //     0xE4 (R)  : FPU_WAIT     = clocks stalled in EX or ID waiting for FP
 
@@ -134,6 +135,7 @@ module m3_de25_loader #(
     input  logic [6:0]  dbg_snd_active_slots,
     input  logic [15:0] dbg_snd_peak_l,
     input  logic [15:0] dbg_snd_peak_r,
+    input  logic [15:0] dbg_snd_overruns,
     input  logic signed [15:0] dbg_snd_audio_l,
     input  logic signed [15:0] dbg_snd_audio_r,
 
@@ -469,6 +471,7 @@ module m3_de25_loader #(
                         8'h98: host_readdata <= render_busy_count;
                         8'h9C: host_readdata <= in_adc[31:0];
                         8'hA0: host_readdata <= in_adc[63:32];
+                        8'hA4: host_readdata <= {16'd0, dbg_snd_overruns};
                         8'hE0: host_readdata <= lsu_wait_count;
                         8'hE4: host_readdata <= fpu_wait_count;
                         default: host_readdata <= 32'h0000_0000;

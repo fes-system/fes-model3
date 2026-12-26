@@ -209,7 +209,7 @@ module m3_de25_system #(
     wire        snd_audio_valid;
     wire        dbg_snd_boot_valid;
     wire [31:0] dbg_snd_pc;
-    wire [15:0] dbg_snd_midi_rx_cnt, dbg_snd_peak_l, dbg_snd_peak_r;
+    wire [15:0] dbg_snd_midi_rx_cnt, dbg_snd_peak_l, dbg_snd_peak_r, dbg_snd_overruns;
     wire [7:0]  dbg_snd_irq_cnt;
     wire [6:0]  dbg_snd_active_slots;
 
@@ -389,7 +389,8 @@ module m3_de25_system #(
         .dbg_irq_cnt      (dbg_snd_irq_cnt),
         .dbg_active_slots (dbg_snd_active_slots),
         .dbg_peak_l       (dbg_snd_peak_l),
-        .dbg_peak_r       (dbg_snd_peak_r)
+        .dbg_peak_r       (dbg_snd_peak_r),
+        .dbg_overruns     (dbg_snd_overruns)
     );
 
     m3_audio_resampler #(
@@ -642,6 +643,7 @@ module m3_de25_system #(
         .dbg_snd_active_slots(dbg_snd_active_slots),
         .dbg_snd_peak_l      (dbg_snd_peak_l),
         .dbg_snd_peak_r      (dbg_snd_peak_r),
+        .dbg_snd_overruns    (dbg_snd_overruns),
         .dbg_snd_audio_l     (audio_left),
         .dbg_snd_audio_r     (audio_right),
         .ldr_req           (ldr_req),

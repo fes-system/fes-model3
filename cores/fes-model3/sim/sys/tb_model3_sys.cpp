@@ -123,6 +123,7 @@ struct SysMem {
     std::vector<uint32_t> poly_ram;    // 4 MiB LE (1M words)
     std::vector<uint32_t> vrom;        // 32 MiB LE (8M words)
     std::vector<uint32_t> tex_fifo;    // 1 MiB LE (256K words)
+    std::vector<uint32_t> upd_log;     // 2 MiB LE (512K words, region 5)
     std::vector<uint16_t> tex_ram;     // 8 MiB (4M u16)
 
     std::vector<uint32_t> fb_rgba, fb_depth;
@@ -144,6 +145,7 @@ struct SysMem {
         poly_ram.assign(1u << 20, 0);
         vrom.assign(1u << 23, 0);
         tex_fifo.assign(1u << 18, 0);
+        upd_log.assign(1u << 19, 0);
         tex_ram.assign(4u << 20, 0);
         fb_rgba.assign(SCREEN_W * SCREEN_H, 0);
         fb_depth.assign(SCREEN_W * SCREEN_H, 0);
@@ -920,7 +922,7 @@ int main(int argc, char** argv) {
             top->sys_mem_ack = 1;
         }
 
-        // Serve 32-bit LE r3d_mem (0=cull_lo, 1=cull_hi, 2=poly_ram, 3=vrom, 4=tex_fifo)
+        // Serve 32-bit LE r3d_mem (0=cull_lo, 1=cull_hi, 2=poly_ram, 3=vrom, 4=tex_fifo, 5=upd_log)
         top->r3d_mem_ack = 0;
         if (top->r3d_mem_req) {
             uint32_t reg = top->r3d_mem_region;
@@ -928,7 +930,8 @@ int main(int argc, char** argv) {
             std::vector<uint32_t>* buf = (reg == 0) ? &m.cull_lo :
                                          (reg == 1) ? &m.cull_hi :
                                          (reg == 2) ? &m.poly_ram :
-                                         (reg == 3) ? &m.vrom : &m.tex_fifo;
+                                         (reg == 3) ? &m.vrom :
+                                         (reg == 5) ? &m.upd_log : &m.tex_fifo;
             uint32_t idx = a & uint32_t(buf->size() - 1);
             if (top->r3d_mem_we && reg != 3) {
                 (*buf)[idx] = SysMem::apply_be32((*buf)[idx], top->r3d_mem_wdata, uint8_t(top->r3d_mem_be));

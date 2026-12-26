@@ -70,7 +70,8 @@ module m3_scsp_voice
     // Telemetry
     output logic [6:0]  dbg_active_slots,
     output logic [15:0] dbg_peak_l,
-    output logic [15:0] dbg_peak_r
+    output logic [15:0] dbg_peak_r,
+    output logic [15:0] dbg_overruns
 );
 
     `include "m3_scsp_att_lut.svh"
@@ -344,7 +345,16 @@ module m3_scsp_voice
     logic signed [31:0] att_mul_c;
 
     always_comb begin
-        sreg_pair_ld    = (ld_idx < 3'd6) ? ld_idx : 3'd5;
+        // Fetch sr[6..7] first (ld_idx==0) so inactive slots can fast-skip
+        // directly to ST_SL_STORE with s_stwinh (sr[6][9]) already loaded.
+        unique case (ld_idx)
+            3'd0:    sreg_pair_ld = 3'd3; // sr[6], sr[7]
+            3'd1:    sreg_pair_ld = 3'd0; // sr[0], sr[1]
+            3'd2:    sreg_pair_ld = 3'd1; // sr[2], sr[3]
+            3'd3:    sreg_pair_ld = 3'd2; // sr[4], sr[5]
+            3'd4:    sreg_pair_ld = 3'd4; // sr[8], sr[9]
+            default: sreg_pair_ld = 3'd5; // sr[10], sr[11]
+        endcase
         cpu_sreg_old    = cpu_addr_l[1] ? sreg_o_q : sreg_e_q;
         cpu_sreg_merged = {cpu_be_l[1] ? cpu_wdata_l[15:8] : cpu_sreg_old[15:8],
                            cpu_be_l[0] ? cpu_wdata_l[7:0]  : cpu_sreg_old[7:0]};
@@ -542,6 +552,7 @@ module m3_scsp_voice
             dbg_active_slots <= 7'd0;
             dbg_peak_l       <= 16'd0;
             dbg_peak_r       <= 16'd0;
+            dbg_overruns     <= 16'd0;
             active_cnt       <= 7'd0;
             cpu_chip_l       <= 1'b0;
             cpu_is_ring_l    <= 1'b0;
@@ -574,6 +585,8 @@ module m3_scsp_voice
             for (int w = 0; w < 12; w++) sr[w] <= 16'd0;
         end else begin
             if (sample_tick) begin
+                if (sample_pend && dbg_overruns != 16'hFFFF)
+                    dbg_overruns <= dbg_overruns + 16'd1;
                 sample_pend <= 1'b1;
                 cur_sc      <= sample_cnt;
                 cur_scxc    <= (sample_cnt ^ (sample_cnt - 32'd1)) & (sample_cnt ^ 32'd1);
@@ -657,12 +670,30 @@ module m3_scsp_voice
                 end
 
                 ST_SL_LD: begin
-                    // Pipelined dual-bank load: 2 words/cycle -> 7 cycles/slot
-                    if (ld_idx != 3'd0) begin
-                        sr[{ld_idx - 3'd1, 1'b0}] <= sreg_e_q;
-                        sr[{ld_idx - 3'd1, 1'b1}] <= sreg_o_q;
-                    end
-                    if (ld_idx == 3'd6) begin
+                    // Pipelined dual-bank load: sr[6..7] arrives at ld_idx==1 alongside
+                    // st_misc_q, letting inactive slots skip straight to ST_SL_STORE (3 cyc).
+                    unique case (ld_idx)
+                        3'd1: begin sr[6]  <= sreg_e_q; sr[7]  <= sreg_o_q; end
+                        3'd2: begin sr[0]  <= sreg_e_q; sr[1]  <= sreg_o_q; end
+                        3'd3: begin sr[2]  <= sreg_e_q; sr[3]  <= sreg_o_q; end
+                        3'd4: begin sr[4]  <= sreg_e_q; sr[5]  <= sreg_o_q; end
+                        3'd5: begin sr[8]  <= sreg_e_q; sr[9]  <= sreg_o_q; end
+                        3'd6: begin sr[10] <= sreg_e_q; sr[11] <= sreg_o_q; end
+                        default: ;
+                    endcase
+                    if (ld_idx == 3'd1 && !st_misc_q[39]) begin
+                        cur_addr_r     <= st_cur_q;
+                        nxt_addr_r     <= st_nxt_q;
+                        active_r       <= 1'b0;
+                        back_r         <= st_misc_q[38];
+                        eg_state_r     <= st_misc_q[37:36];
+                        eg_att_r       <= st_misc_q[35:26];
+                        lfo_cnt_r      <= st_misc_q[25:18];
+                        lfo_tcnt_r     <= st_misc_q[17:2];
+                        lfsr[cur_chip] <= scsp_lfsr_next(lfsr[cur_chip]);
+                        stack_val_r    <= 16'sd0;
+                        state          <= ST_SL_STORE;
+                    end else if (ld_idx == 3'd6) begin
                         cur_addr_r <= st_cur_q;
                         nxt_addr_r <= st_nxt_q;
                         active_r   <= st_misc_q[39];
@@ -847,7 +878,8 @@ module m3_scsp_voice
                     end else begin
                         att_wait    <= 1'b0;
                         stack_val_r <= scsp_clamp16(att_mul_c >>> 12);
-                        state       <= ST_SL_MIXS;
+                        state       <= (s_imxl != 3'd0) ? ST_SL_MIXS :
+                                       (s_disdl != 3'd0) ? ST_SL_DIR_L : ST_SL_STORE;
                     end
                 end
 
@@ -862,7 +894,7 @@ module m3_scsp_voice
                             mixs_sel  <= s_isel;
                             mixs_add  <= att_mul_c[27:8];
                         end
-                        state <= ST_SL_DIR_L;
+                        state <= (s_disdl != 3'd0) ? ST_SL_DIR_L : ST_SL_STORE;
                     end
                 end
 

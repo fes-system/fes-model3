@@ -481,6 +481,55 @@ void test_efreg_cpu_isolation(Harness& h) {
                 ref_l, ref_r, (unsigned long long)h.audio_samples);
 }
 
+void test_cycle_budget_and_overruns(Harness& h) {
+    h.mem.clear();
+    // Fill 1 MiB sample buffer with a simple ramp so all 16 active voices read PCM
+    for (size_t i = 0; i < 65536; ++i) h.mem.ram1[0x10000 + i] = uint16_t((i * 257) & 0x7FFF);
+    M68kAsm a;
+    a.move_sr(0x2700);
+    a.move_w_imm_abs(0x000F, 0x100400); // MVOL=15
+    // Program 16 active PCM voices with direct + MIXS sends
+    for (int s = 0; s < 16; ++s) {
+        uint32_t base = 0x100000u + uint32_t(s) * 0x20u;
+        a.move_w_imm_abs(0x0000, base + 0x02); // SA lo (offset 0x20000 bytes)
+        a.move_w_imm_abs(0x0000, base + 0x04); // LSA
+        a.move_w_imm_abs(0x1000, base + 0x06); // LEA
+        a.move_w_imm_abs(0x001F, base + 0x08); // instant attack
+        a.move_w_imm_abs(0x0100, base + 0x0C); // SDIR=1, TL=0
+        a.move_w_imm_abs(0x0005, base + 0x14); // ISEL=0, IMXL=5
+        a.move_w_imm_abs(0xC000, base + 0x16); // DISDL=6, center
+        // SA hi=2 (0x20000), LPCTL=1 (fwd loop), KEYONB (+ KEYONEX on last)
+        a.move_w_imm_abs(uint16_t(0x0822 | (s == 15 ? 0x1000 : 0)), base + 0x00);
+    }
+    // Load DSP step 0 & 1 and start DSP
+    a.move_w_imm_abs(0x0000, 0x100800);
+    a.move_w_imm_abs(0xA800, 0x100802);
+    a.move_w_imm_abs(0x0002, 0x100804);
+    a.move_w_imm_abs(0x0000, 0x100806);
+    a.move_w_imm_abs(0x0000, 0x100808);
+    a.move_w_imm_abs(0x0000, 0x10080A);
+    a.move_w_imm_abs(0x1000, 0x10080C);
+    a.move_w_imm_abs(0x0000, 0x10080E);
+    a.move_w_imm_abs(0x0000, 0x100BF0);
+    a.bra_self();
+    a.load_into(h.mem);
+
+    h.reset();
+    h.wait_samples(16);
+    uint64_t c0 = h.cyc;
+    h.wait_samples(64);
+    uint64_t cyc_per_sample = (h.cyc - c0) / 64u;
+    std::printf("  cycle_budget: cyc/sample=%llu overruns=%u slots=%u peak=%d/%d\n",
+                (unsigned long long)cyc_per_sample, h.dut.dbg_overruns,
+                h.dut.dbg_active_slots, h.peak_l, h.peak_r);
+    check(h.dut.dbg_overruns == 0, "dbg_overruns must be 0 with 16 active voices + DSP");
+    check(cyc_per_sample <= 2268, "16 active voices + DSP exceeds 2268 cycles/sample (44.1 kHz) budget");
+    check(h.dut.dbg_active_slots >= 16, "expected >= 16 active slots");
+    std::printf("PASS: test_cycle_budget_and_overruns (cyc/sample=%llu overruns=%u slots=%u peak=%d/%d)\n",
+                (unsigned long long)cyc_per_sample, h.dut.dbg_overruns,
+                h.dut.dbg_active_slots, h.peak_l, h.peak_r);
+}
+
 void test_vf3_rom(Harness& h, const std::string& dir) {
     auto load_le16 = [](const std::string& path, std::vector<uint16_t>& dst) -> long {
         FILE* f = std::fopen(path.c_str(), "rb");
@@ -554,6 +603,7 @@ int main(int argc, char** argv) {
     test_dma_and_dsp(h);
     test_mvol_sat_and_bf0_race(h);
     test_efreg_cpu_isolation(h);
+    test_cycle_budget_and_overruns(h);
     if (!vf3_dir.empty()) {
         test_vf3_rom(h, vf3_dir);
     }

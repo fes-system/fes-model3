@@ -1373,6 +1373,134 @@ int main(int argc, char** argv) {
     tick();
     chk("texture_page_last_tile", tex_ok && !top->axi_fault && top->axi_idle, tex_ok);
 
+    // Sound 16 KiB M20K cache, CLS_SND invalidation + 4-group non-blocking fence,
+    // strict snd_rd_elig priority over PPC/Real3D reads, and region 5 (upd_log) R/W.
+    // Run before texture_error_blocks_publication, which intentionally latches axi_fault.
+    {
+        bool sc_ok = true;
+        top->axi_arready = top->axi_awready = top->axi_wready = 1;
+        top->axi_rvalid = top->axi_bvalid = 0;
+
+        auto snd_rd_miss = [&](uint32_t region, uint32_t waddr, uint32_t beat0, uint16_t exp, bool check_no_ar = false) -> int {
+            top->snd_mem_req = 1;
+            top->snd_mem_we = 0;
+            top->snd_mem_region = region;
+            top->snd_mem_addr = waddr;
+            int ar_seen = 0;
+            for (int i = 0; i < 64 && !top->snd_mem_ack; ++i) {
+                bool ar = top->axi_arvalid;
+                uint32_t araddr = top->axi_araddr;
+                tick();
+                if (ar) {
+                    ++ar_seen;
+                    if (check_no_ar) sc_ok = false;
+                    top->axi_rvalid = top->axi_rlast = 1;
+                    for (int j = 0; j < 8; ++j) top->axi_rdata[j] = beat0 + j;
+                    sc_ok &= (araddr & ~31u) == (araddr);
+                    tick();
+                    top->axi_rvalid = top->axi_rlast = 0;
+                }
+            }
+            sc_ok &= top->snd_mem_ack && (top->snd_mem_rdata == exp);
+            top->snd_mem_req = 0;
+            tick();
+            return ar_seen;
+        };
+
+        // 1. Fill two different sound cache lines (RAM reg 0 & ROM reg 3), then hit both with 0 AXI ARs
+        int ar1 = snd_rd_miss(0, 0x0010, 0xAAAA1111u, 0x1111u);
+        int ar2 = snd_rd_miss(3, 0x0110, 0xBBBB2222u, 0x2222u);
+        int ar3 = snd_rd_miss(0, 0x0010, 0xDEAD0000u, 0x1111u, true);
+        int ar4 = snd_rd_miss(3, 0x0110, 0xDEAD0000u, 0x2222u, true);
+        chk("snd_cache_ram_rom_hit", sc_ok && ar1 == 1 && ar2 == 1 && ar3 == 0 && ar4 == 0,
+            (ar1 << 12) | (ar2 << 8) | (ar3 << 4) | ar4);
+
+        // 2. Write to RAM group 0 (0x0000..0x001F), hold B response -> invalidates line 0,
+        //    blocks read to same group 0 while allowing hit/miss to group 1 (0x0020)!
+        bool grp_ok = true;
+        top->snd_mem_req = 1; top->snd_mem_we = 1;
+        top->snd_mem_region = 0; top->snd_mem_addr = 0x0010;
+        top->snd_mem_be = 3; top->snd_mem_wdata = 0x55AAu;
+        for (int i = 0; i < 16 && !top->snd_mem_ack; ++i) tick();
+        grp_ok &= top->snd_mem_ack;
+        top->snd_mem_req = 0; top->snd_mem_we = 0;
+        tick();
+        // Wait for AW+W handshake, do not assert B yet (so snd_wr_cnt[0] == 1)
+        for (int i = 0; i < 16 && !(top->axi_awvalid && top->axi_wvalid); ++i) tick();
+        tick();
+        // Read different group (addr 0x0020 -> byte 0x0040 -> snd_group 2 != 0) MUST issue AR immediately
+        top->snd_mem_req = 1; top->snd_mem_region = 0; top->snd_mem_addr = 0x0020;
+        bool other_grp_ar = false;
+        for (int i = 0; i < 20; ++i) {
+            if (top->axi_arvalid) { other_grp_ar = true; break; }
+            tick();
+        }
+        grp_ok &= other_grp_ar;
+        if (other_grp_ar) {
+            tick();
+            top->axi_rvalid = top->axi_rlast = 1;
+            for (int j = 0; j < 8; ++j) top->axi_rdata[j] = 0xCCCC3333u;
+            tick();
+            top->axi_rvalid = top->axi_rlast = 0;
+        }
+        grp_ok &= top->snd_mem_ack && (top->snd_mem_rdata == 0x3333u);
+        top->snd_mem_req = 0; tick();
+        // Complete pending B for group 0
+        top->axi_bvalid = 1; top->axi_bresp = 0; tick(); top->axi_bvalid = 0; tick();
+        // Re-reading 0x0010 MUST miss cache (invalidated by CLS_SND write)
+        int ar_inv = snd_rd_miss(0, 0x0010, 0xDDDD55AAu, 0x55AAu);
+        chk("snd_cache_inv_and_group_fence", grp_ok && ar_inv == 1, ar_inv);
+
+        // 3. Strict snd_rd_elig priority over sys_rd when both become eligible in RD_IDLE
+        bool prio_ok = true;
+        top->snd_mem_req = 1; top->snd_mem_we = 0;
+        top->snd_mem_region = 3; top->snd_mem_addr = 0x0200; // uncached ROM 0x07000400 (1-cyc lookup)
+        top->sys_mem_req = 1; top->sys_mem_we = 0;
+        top->sys_mem_region = 1; top->sys_mem_addr = 0x0081; // unaligned ROM (1-cyc pf_lookup, arlen=0)
+        std::deque<uint32_t> pending_ar_lens;
+        uint32_t first_ar = 0;
+        bool saw_first_ar = false;
+        for (int i = 0; i < 40 && !(top->snd_mem_ack && top->sys_mem_ack); ++i) {
+            if (top->axi_arvalid && top->axi_arready) {
+                if (!saw_first_ar) { first_ar = top->axi_araddr; saw_first_ar = true; }
+                pending_ar_lens.push_back(top->axi_arlen);
+            }
+            if (!pending_ar_lens.empty() && top->axi_rready && !top->axi_rvalid) {
+                top->axi_rvalid = 1;
+                top->axi_rlast = (pending_ar_lens.front() == 0);
+                for (int j = 0; j < 8; ++j) top->axi_rdata[j] = 0x44440000u;
+                tick();
+                if (pending_ar_lens.front() == 0) pending_ar_lens.pop_front();
+                else pending_ar_lens.front()--;
+                top->axi_rvalid = top->axi_rlast = 0;
+            } else {
+                tick();
+            }
+            if (top->snd_mem_ack) top->snd_mem_req = 0;
+            if (top->sys_mem_ack) top->sys_mem_req = 0;
+        }
+        prio_ok = saw_first_ar && (first_ar == 0x07000400u) && !top->axi_fault;
+        top->snd_mem_req = 0; top->sys_mem_req = 0; tick();
+        chk("snd_strict_read_priority", prio_ok, first_ar | (top->axi_fault ? 1u : 0u));
+
+        // 4. Region 3'd5 (upd_log) maps to 0x02E0_0000..0x02FF_FFFF
+        bool reg5_ok = true;
+        top->r3d_mem_req = 1; top->r3d_mem_we = 1;
+        top->r3d_mem_region = 5; top->r3d_mem_addr = 0x000001u;
+        top->r3d_mem_be = 0xF; top->r3d_mem_wdata = 0x12345678u;
+        for (int i = 0; i < 16 && !top->r3d_mem_ack; ++i) tick();
+        reg5_ok &= top->r3d_mem_ack;
+        top->r3d_mem_req = 0; top->r3d_mem_we = 0;
+        bool saw_reg5_aw = false;
+        for (int i = 0; i < 24; ++i) {
+            if (top->axi_awvalid && top->axi_awaddr == 0x02E00000u && top->axi_wstrb == 0x000000F0u)
+                saw_reg5_aw = true;
+            tick();
+        }
+        chk("r3d_region5_upd_log_addr", reg5_ok && saw_reg5_aw && !top->axi_fault, saw_reg5_aw);
+        top->axi_arready = 0;
+    }
+
     // Interrupted bursts must never qualify the row which commits the tag.
     top->tc_mem_req = 1;
     accept_tile();

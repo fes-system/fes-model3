@@ -144,11 +144,11 @@ module r3d_geom
     localparam logic [2:0] FRM_LOD_SECOND = 3'd4;
 
     logic        tstk_we, tstk_re;
-    logic [6:0]  tstk_waddr, tstk_raddr;
+    logic [8:0]  tstk_waddr, tstk_raddr;
     logic [95:0] tstk_wdata, tstk_rdata;
-    logic [7:0]  trav_sp; // 0..128
+    logic [9:0]  trav_sp; // 0..512
 
-    r3d_sdpram #(.WIDTH(96), .DEPTH(128)) u_trav_stk (
+    r3d_sdpram #(.WIDTH(96), .DEPTH(512)) u_trav_stk (
         .clk   (clk),
         .we    (tstk_we),
         .waddr (tstk_waddr),
@@ -359,8 +359,8 @@ module r3d_geom
     logic        model_is_vrom;
     logic [23:0] model_max_words;
     logic [23:0] poly_pos;
-    assign tstk_re    = (state == ST_TRAV_POP) && (trav_sp != 8'd0);
-    assign tstk_raddr = trav_sp[6:0] - 7'd1;
+    assign tstk_re    = (state == ST_TRAV_POP) && (trav_sp != 10'd0);
+    assign tstk_raddr = trav_sp[8:0] - 9'd1;
     assign mstk_re    = (state == ST_POP_MAT);
     assign mstk_raddr = {mat_sp[5:0], step[3:0]};
 
@@ -806,9 +806,9 @@ module r3d_geom
     // Helper: push traversal stack frame
     task automatic tstk_push(input logic [95:0] entry);
         tstk_we    <= 1'b1;
-        tstk_waddr <= trav_sp[6:0];
+        tstk_waddr <= trav_sp[8:0];
         tstk_wdata <= entry;
-        trav_sp    <= trav_sp + 8'd1;
+        trav_sp    <= trav_sp + 10'd1;
     endtask
 
     always_ff @(posedge clk) begin
@@ -833,7 +833,7 @@ module r3d_geom
             mstk_waddr        <= 10'd0;
             mstk_wdata        <= 32'd0;
             tstk_we           <= 1'b0;
-            tstk_waddr        <= 7'd0;
+            tstk_waddr        <= 9'd0;
             tstk_wdata        <= 96'd0;
             mram_a_we         <= 1'b0;
             mram_a_re         <= 1'b0;
@@ -856,7 +856,7 @@ module r3d_geom
             vc_bank           <= 1'b0;
             sh_src            <= 3'd0;
             mat_sp            <= 7'd0;
-            trav_sp           <= 8'd0;
+            trav_sp           <= 10'd0;
             dbg_nodes_visited <= 32'd0;
             dbg_nodes_culled  <= 32'd0;
             dbg_tris_out      <= 32'd0;
@@ -1201,7 +1201,7 @@ module r3d_geom
                         if (step == 6'd15) begin
                             cur_alpha <= F32_ONE;
                             mat_sp    <= 7'd0;
-                            trav_sp   <= 8'd0;
+                            trav_sp   <= 10'd0;
                             step      <= 6'd0;
                             if (vp_env_idx == 12'd0) begin
                                 is_inv_mat <= 1'b0;
@@ -1449,7 +1449,7 @@ module r3d_geom
                         if (!(mem_rdata[25]) && (cur_plist_idx < 12'd4095)) begin
                             tstk_push({1'b0, 24'd0, cur_alpha, cur_plist_idx + 12'd1, cur_plist_addr, FRM_PLIST});
                         end
-                        if (!mem_rdata[24] && mem_rdata[23:0] != 24'd0 && trav_sp < 8'd120) begin
+                        if (!mem_rdata[24] && mem_rdata[23:0] != 24'd0 && trav_sp < 10'd500) begin
                             cur_node_addr    <= mem_rdata[23:0];
                             node_body_resume <= 1'b0;
                             sub_step         <= 6'd0;
@@ -1457,7 +1457,7 @@ module r3d_geom
                         end else begin
                             state <= ST_TRAV_POP;
                         end
-                    end else if (cur_node_addr == 24'd0 || !cull_addr_ok(cur_node_addr) || trav_sp >= 8'd120) begin
+                    end else if (cur_node_addr == 24'd0 || !cull_addr_ok(cur_node_addr) || trav_sp >= 10'd500) begin
                         state <= ST_TRAV_POP;
                     end else begin
                         step <= 6'd0;
@@ -1511,7 +1511,7 @@ module r3d_geom
                     if (node_w[0][2]) begin
                         color_table_addr <= {4'd0, node_w[6][27:25], node_w[5][31:28], node_w[1][31:19]};
                     end
-                    if (mat_sp >= 7'd63 || trav_sp >= 8'd126) begin
+                    if (mat_sp >= 7'd63 || trav_sp >= 10'd506) begin
                         state <= ST_TRAV_POP;
                     end else begin
                         step     <= 6'd0;
@@ -1926,10 +1926,10 @@ module r3d_geom
                 // Traversal stack pop
                 // =============================================================
                 ST_TRAV_POP: begin
-                    if (trav_sp == 8'd0) begin
+                    if (trav_sp == 10'd0) begin
                         state <= ST_VP_NEXT;
                     end else begin
-                        trav_sp <= trav_sp - 8'd1;
+                        trav_sp <= trav_sp - 10'd1;
                         state   <= ST_TRAV_POP_WAIT;
                     end
                 end

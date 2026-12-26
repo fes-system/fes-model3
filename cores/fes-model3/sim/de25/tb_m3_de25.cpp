@@ -973,6 +973,7 @@ int main(int argc, char** argv) {
     uint32_t ci_end  = sim.host_read(REG_BASE + 0x10);
     uint32_t cap_seq = sim.host_read(REG_BASE + 0x14);
     uint32_t cap_drp = sim.host_read(REG_BASE + 0x48);
+    uint32_t snd_ov  = sim.host_read(REG_BASE + 0xA4);
     uint32_t retire  = sim.host_read(REG_BASE + 0x20);
     uint32_t px_sh   = sim.host_read(REG_BASE + 0x24);
     uint32_t tris    = sim.host_read(REG_BASE + 0x28);
@@ -1000,6 +1001,7 @@ int main(int argc, char** argv) {
 
     chk("boot_sentinel_cafebabe", sentinel_hit && !top->checkstop, AxiBankB::be32(&sim.axi.mem[BACKUP_BASE]));
     chk("no_axi_fault_or_drops", (st_end & ((1u << 2) | (1u << 3) | (1u << 7))) == 0u && cap_drp == 0u, st_end);
+    chk("snd_overruns_zero", snd_ov == 0u, snd_ov);
     chk("mpc105_dev0_13_14_dir",
         pci0 == 0x57100100u && pci13 == 0xDB11C316u && pci14 == 0x00100100u && pcid == 0x11223344u, pci13);
     chk("jtag_mars01_idcode", jtag == 0x116C6057u, jtag);
