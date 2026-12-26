@@ -513,6 +513,17 @@ static uint32_t build_synthetic_boot(SysMem& m, uint32_t& trap_pc) {
     p.li32(4, 0x3F000000u); p.stw(4, 4, 27);
     p.emit((48u << 26) | (1u << 21) | (27u << 16));      // lfs f1,0(r27) = 1.5
     p.emit((48u << 26) | (2u << 21) | (27u << 16) | 4);  // lfs f2,4(r27) = 0.5
+    // A cached load to a different FPR can reach the write port
+    // with an older multiply. Check both results, then target the
+    // pending divide destination and check the younger load wins.
+    while (p.pc() & 31u) p.ori(0, 0, 0);
+    p.emit((59u << 26) | (8u << 21) | (1u << 16) | (2u << 6) | (25u << 1)); // fmuls f8,f1,f2
+    p.emit((48u << 26) | (9u << 21) | (27u << 16) | 4);   // lfs f9,4(r27)
+    p.emit((52u << 26) | (8u << 21) | (27u << 16) | 96);
+    p.emit((52u << 26) | (9u << 21) | (27u << 16) | 100);
+    p.emit((63u << 26) | (10u << 21) | (1u << 16) | (2u << 11) | (18u << 1)); // fdiv f10,f1,f2
+    p.emit((48u << 26) | (10u << 21) | (27u << 16));       // lfs f10,0(r27)
+    p.emit((52u << 26) | (10u << 21) | (27u << 16) | 104);
     p.li32(6, BLOCKED_DATA);
     p.li(7, 42);
     p.emit((63u << 26) | (3u << 21) | (1u << 16) | (2u << 11) | (18u << 1)); // fdiv f3,f1,f2
@@ -1046,7 +1057,10 @@ int main(int argc, char** argv) {
     auto result = [&](int off) { return SysMem::get_be32(m.main_ram, ISSUE_DATA + off); };
     chk("i_refill_one_system_read", code_reads == 1, code_reads);
     chk("d_refill_one_system_read", fills == 1, fills);
-    chk("post_store_count", stores == 15 && delay == 0, stores);
+    chk("post_store_count", stores == 18 && delay == 0, stores);
+    chk("pending_fp_multiply", result(96) == 0x3F400000u, result(96));
+    chk("pending_fp_load", result(100) == 0x3F000000u, result(100));
+    chk("pending_fp_waw", result(104) == 0x3FC00000u, result(104));
     chk("post_store_fp_srr0", result(92) == trap_pc, result(92));
     chk("post_store_fp_srr1", (result(88) & 0x00100000u) != 0, result(88));
     chk("post_store_fp_prior", result(80) == 42 && result(84) == 0xD39B7EACu, result(84));

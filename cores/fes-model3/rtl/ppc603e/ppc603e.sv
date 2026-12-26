@@ -313,7 +313,7 @@ module ppc603e
     // With FP traps and single-step disabled, an operation with no
     // CR effect can become irrevocable at dispatch. Track its destination
     // until the FPU writes back. Integer issue continues, but all users
-    // of this result, exceptions, and the next FP writer wait.
+    // of this result, exceptions and conflicting writers wait.
     logic fp_pending;
     logic [4:0] fp_dest;
     wire fpu_finish = (fpu_started || fp_pending) && fpu_done;
@@ -352,6 +352,7 @@ module ppc603e
         .clk       (clk),
         .rst       (rst),
         .start     (fpu_start),
+        .hold_result (lsu_fp_rf_we),
         .op        (id_ex_dec.fp_op),
         .fra       (fpr_ra_data),
         .frb       (fpr_rb_data),
@@ -988,11 +989,12 @@ module ppc603e
     assign dbg_fpu_stall = (ex_stall && is_fpu) || (!id_ex_valid && if_id_valid && fp_wait);
 
     // A non-dependent FPU instruction can wait in EX. Do not fetch
-    // stale operands from a pending destination. The LSU shares the
-    // FPR write port, so FP loads wait in ID too.
+    // stale operands from a pending destination. A load to a different
+    // FPR can overlap. If both finish together, give the load the write
+    // port and keep the older result pending until the next edge.
     wire [4:0] fp_out = fp_issue ? id_ex_dec.rd : fp_dest;
     wire fp_wait = (fp_issue || (fp_pending && !fpu_done)) &&
-                   (id_dec.is_serial || (id_dec.unit == UNIT_LSU && id_dec.wr_fpr) ||
+                   (id_dec.is_serial || (id_dec.unit == UNIT_LSU && id_dec.wr_fpr && id_dec.rd == fp_out) ||
                     (id_dec.rd_fpr && (id_dec.ra == fp_out || id_dec.rb == fp_out || id_frc == fp_out)));
 
     // An ordinary load writes one edge after its final acknowledge.

@@ -19,6 +19,7 @@ module ppc603e_fpu
     input  logic        rst,
 
     input  logic        start,
+    input  logic        hold_result,
     input  fp_op_t      op,
     input  logic [63:0] fra,
     input  logic [63:0] frb,
@@ -136,7 +137,7 @@ module ppc603e_fpu
         .est_frac (rsq_frac)
     );
 
-    assign busy = (state != ST_IDLE && state != ST_FINISH);
+    assign busy = state != ST_IDLE && !done;
 
     // Helpers
     function automatic logic [63:0] pick_qnan(
@@ -297,7 +298,7 @@ module ppc603e_fpu
     // same edge. Moves leave FPSCR unchanged. Status instructions
     // supply the complete new FPSCR, including the MCRFS clears.
     always_comb begin
-        done      = state == ST_FINISH;
+        done      = state == ST_FINISH && !hold_result;
         wr_fpr    = done && fin_wr_fpr;
         fpr_res   = fin_res;
         wr_crf    = done && fin_wr_crf;
@@ -347,7 +348,9 @@ module ppc603e_fpu
 
             unique case (state)
                 ST_IDLE, ST_FINISH: begin
-                    state <= ST_IDLE;
+                    // Preserve both the exception status and the FPR result
+                    // when the LSU uses the one physical write port.
+                    if (state == ST_IDLE || done) state <= ST_IDLE;
                     if (start) begin
                         logic        s_a, s_b, s_c;
                         logic [10:0] e_a, e_b, e_c;
@@ -920,6 +923,13 @@ module ppc603e_fpu
                         acc_a      <= {4'd0, acc_a[111:4]};
                         sh_rem     <= sh_rem - 14'd4;
                         if (sh_rem == 14'd4) state <= sh_ret;
+                    end else if (sh_rem >= 14'd2) begin
+                        // Alignment already consumed the low bit, leaving
+                        // an even remainder. Other users can still shift one.
+                        acc_sticky <= acc_sticky | (|acc_a[1:0]);
+                        acc_a      <= {2'd0, acc_a[111:2]};
+                        sh_rem     <= sh_rem - 14'd2;
+                        if (sh_rem == 14'd2) state <= sh_ret;
                     end else begin
                         acc_sticky <= acc_sticky | acc_a[0];
                         acc_a      <= {1'b0, acc_a[111:1]};

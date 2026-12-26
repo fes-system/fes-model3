@@ -25,6 +25,7 @@ SRCS := $(addprefix $(RTL)/, \
 	ppc603e_alu.sv ppc603e_rotate.sv ppc603e_muldiv.sv ppc603e_decode.sv \
 	ppc603e_spr.sv ppc603e_except.sv ppc603e_lsu.sv ppc603e.sv)
 VFLAGS := -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM --top-module ppc603e
+DC_SIM := $(BUILD)/dcache/Vppc603e_dcache
 IC_SIM := $(BUILD)/icache/Vppc603e_icache
 TB_SPR_SIM := $(BUILD)/tb_spr/Vppc603e
 SIM    := $(BUILD)/sim/Vppc603e
@@ -32,9 +33,9 @@ IMAGES := $(BUILD)/images
 FP_COUNT ?= 20000
 FP_SEED  ?= 11
 
-.PHONY: test lint random fprandom except exc2 ckstp fp mmu cache icache tb-spr prog prog-mmu prog-mmu-cache fptorture fptorture-mmu fpref-selftest images clean
+.PHONY: test lint random fprandom except exc2 ckstp fp mmu cache icache dcache tb-spr prog prog-mmu prog-mmu-cache fptorture fptorture-mmu fpref-selftest images clean
 
-test: lint fpref-selftest random fprandom except exc2 ckstp fp mmu cache icache tb-spr prog prog-mmu prog-mmu-cache fptorture fptorture-mmu
+test: lint fpref-selftest random fprandom except exc2 ckstp fp mmu cache icache dcache tb-spr prog prog-mmu prog-mmu-cache fptorture fptorture-mmu
 
 fpref-selftest:
 	$(PYTHON) fpref.py --selftest
@@ -49,6 +50,14 @@ $(IC_SIM): $(RTL)/ppc603e_sdpram.sv $(RTL)/ppc603e_icache.sv tb_icache.cpp
 
 icache: $(IC_SIM)
 	$(IC_SIM)
+
+$(DC_SIM): $(RTL)/ppc603e_sdpram.sv $(RTL)/ppc603e_dcache.sv tb_dcache.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --no-timing $(VFLAGS:ppc603e=ppc603e_dcache) "-GCOHERENT_WT=1'b1" \
+		--Mdir $(BUILD)/dcache $(filter %.sv,$^) $(abspath tb_dcache.cpp) > $(BUILD)/dcache.log || { tail -40 $(BUILD)/dcache.log; exit 1; }
+
+dcache: $(DC_SIM)
+	$(DC_SIM)
 
 $(TB_SPR_SIM): $(SRCS) tb_tb_spr.cpp
 	@mkdir -p $(BUILD)
