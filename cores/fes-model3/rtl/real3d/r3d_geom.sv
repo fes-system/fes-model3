@@ -268,11 +268,8 @@ module r3d_geom
         ST_VP_SPOT       = 7'd7,
         ST_VP_MAT_INIT   = 7'd8,
         ST_MAT_RD        = 7'd9,
-        ST_MAT_BUILD     = 7'd10,
         ST_MAT_INV_CALC  = 7'd11,
         ST_MM_STEP       = 7'd12,
-        ST_MM_MUL_DONE   = 7'd13,
-        ST_MM_ADD_DONE   = 7'd14,
         ST_NODE_ENTER    = 7'd15,
         ST_NODE_RD       = 7'd16,
         ST_NODE_DISPATCH = 7'd17,
@@ -319,7 +316,15 @@ module r3d_geom
 
     // Scratch registers for sequencing
     logic [5:0]  step, sub_step;
-    logic [1:0]  mm_i, mm_j, mm_k;
+    logic [1:0]  mm_i;
+    logic [6:0] mm_cycle;
+    logic [31:0] mm_product, mm_first, mm_sum;
+    // One term per edge. Start each dot with its exact first product,
+    // including signed zero, then round each of the three additions.
+    r3d_fp32_lane #(.MUL(1)) mm_mul (.clk, .a(mram_a_rdata), .b(mram_b_rdata), .q(mm_product));
+    always_ff @(posedge clk) mm_first <= mm_product;
+    r3d_fp32_lane mm_add (.clk, .a(mm_cycle[1:0] == 0 ? mm_first : mm_sum),
+                          .b(mm_product), .q(mm_sum));
     logic [31:0] acc, reg_a, reg_b, reg_c, reg_d;
     logic [31:0] vp_raw [0:1];
     logic [23:0] cur_vp_addr, cur_node_addr, cur_plist_addr;
@@ -806,8 +811,7 @@ module r3d_geom
             step              <= 6'd0;
             sub_step          <= 6'd0;
             mm_i              <= 2'd0;
-            mm_j              <= 2'd0;
-            mm_k              <= 2'd0;
+            mm_cycle          <= 7'd0;
             acc               <= 32'd0;
             reg_a             <= 32'd0;
             reg_b             <= 32'd0;
@@ -1227,7 +1231,7 @@ module r3d_geom
                         if (step == 6'd15) begin
                             step <= 6'd0;
                             if (!is_inv_mat) begin
-                                mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0; acc <= F32_ZERO;
+                                mm_i <= 2'd0; mm_cycle <= 7'd0; acc <= F32_ZERO;
                                 sub_step <= 6'd0;
                                 mm_ret <= mat_is_env ? ST_VP_NEXT : (mat_to_reset ? ST_RESET_MAT : ST_FRUST_CALC);
                                 state  <= ST_MM_STEP;
@@ -1239,10 +1243,6 @@ module r3d_geom
                             step <= step + 6'd1;
                         end
                     end
-                end
-
-                ST_MAT_BUILD: begin
-                    state <= ST_MM_STEP;
                 end
 
                 ST_MAT_INV_CALC: begin
@@ -1270,7 +1270,7 @@ module r3d_geom
                         6'd14: begin sub_step <= 6'd15; call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
                         6'd15: begin
                             mram_b_we <= 1'b1; mram_b_waddr <= 5'd14; mram_b_wdata <= {~fpu_res[31], fpu_res[30:0]};
-                            mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0; acc <= F32_ZERO;
+                            mm_i <= 2'd0; mm_cycle <= 7'd0; acc <= F32_ZERO;
                             sub_step <= 6'd0;
                             mm_ret <= ST_VP_NEXT;
                             state  <= ST_MM_STEP;
@@ -1279,43 +1279,24 @@ module r3d_geom
                     endcase
                 end
 
-                // Shared 4x4 matrix multiply: u_mram_a[~mat_bank] = u_mram_a[mat_bank] * u_mram_b
+                // Scanning {column,row,k} issues 64 reads. The registered
+                // address, M20K read, multiply and add take four clocks.
+                // Write a result into the other matrix page every four
+                // clocks starting with cell (0,0) at clock 7.
                 ST_MM_STEP: begin
-                    call_fpu_m(FP32_MUL, SRC_MA, 32'd0, SRC_MB, 32'd0,
-                               {1'b0, mat_bank, mm_k, mm_i}, {1'b0, mm_j, mm_k}, ST_MM_MUL_DONE);
-                end
-                ST_MM_MUL_DONE: begin
-                    if (mm_k == 2'd0) begin
-                        acc   <= fpu_res;
-                        mm_k  <= 2'd1;
-                        state <= ST_MM_STEP;
-                    end else begin
-                        call_fpu(FP32_ADD, acc, fpu_res, ST_MM_ADD_DONE);
+                    mm_cycle <= mm_cycle + 7'd1;
+                    mram_a_re <= !mm_cycle[6];
+                    mram_b_re <= !mm_cycle[6];
+                    mram_a_raddr <= {1'b0, mat_bank, mm_cycle[1:0], mm_cycle[3:2]};
+                    mram_b_raddr <= {1'b0, mm_cycle[5:4], mm_cycle[1:0]};
+                    if (mm_cycle >= 7 && mm_cycle[1:0] == 3) begin
+                        mram_a_we <= 1'b1;
+                        mram_a_waddr <= {1'b0, ~mat_bank, mm_cycle[5:2] - 4'd1};
+                        mram_a_wdata <= mm_sum;
                     end
-                end
-                ST_MM_ADD_DONE: begin
-                    if (mm_k == 2'd3) begin
-                        mram_a_we    <= 1'b1;
-                        mram_a_waddr <= {1'b0, ~mat_bank, mm_j, mm_i};
-                        mram_a_wdata <= fpu_res;
-                        mm_k <= 2'd0;
-                        if (mm_i == 2'd3) begin
-                            mm_i <= 2'd0;
-                            if (mm_j == 2'd3) begin
-                                mat_bank <= ~mat_bank;
-                                state    <= mm_ret;
-                            end else begin
-                                mm_j  <= mm_j + 2'd1;
-                                state <= ST_MM_STEP;
-                            end
-                        end else begin
-                            mm_i  <= mm_i + 2'd1;
-                            state <= ST_MM_STEP;
-                        end
-                    end else begin
-                        acc   <= fpu_res;
-                        mm_k  <= mm_k + 2'd1;
-                        state <= ST_MM_STEP;
+                    if (mm_cycle == 7'd67) begin
+                        mat_bank <= ~mat_bank;
+                        state <= mm_ret;
                     end
                 end
 
@@ -1515,7 +1496,7 @@ module r3d_geom
                         if (step == 6'd15) begin
                             step     <= 6'd0;
                             sub_step <= 6'd0;
-                            mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0;
+                            mm_i <= 2'd0; mm_cycle <= 7'd0;
                             mm_ret <= mat_to_reset ? ST_RESET_MAT : ST_FRUST_CALC;
                             state  <= ST_MM_STEP;
                         end else begin
@@ -1597,7 +1578,7 @@ module r3d_geom
                             if (mm_i == 2'd2) begin
                                 step     <= 6'd0;
                                 sub_step <= 6'd15;
-                                mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0;
+                                mm_i <= 2'd0; mm_cycle <= 7'd0;
                                 mm_ret <= ST_RESET_MAT;
                                 state  <= ST_MM_STEP;
                             end else begin
@@ -1633,7 +1614,7 @@ module r3d_geom
                             if (step == 6'd8) begin
                                 step     <= 6'd0;
                                 sub_step <= 6'd0;
-                                mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0;
+                                mm_i <= 2'd0; mm_cycle <= 7'd0;
                                 mm_ret <= ST_FRUST_CALC;
                                 state  <= ST_MM_STEP;
                             end else begin

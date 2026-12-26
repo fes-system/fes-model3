@@ -243,47 +243,6 @@ module r3d_raster
         end
     endfunction
 
-    function automatic logic [5:0] clz40(input logic [39:0] v);
-        logic [5:0] c;
-        c = 6'd40;
-        for (int i = 0; i < 40; i++) begin
-            if (v[i]) c = 6'(39 - i);
-        end
-        clz40 = c;
-    endfunction
-
-    // Convert 40-bit signed Block-FP Q4.36 (with biased exponent e_max) -> IEEE-754 FP32
-    function automatic logic [31:0] blk_to_f32(
-        input logic signed [39:0] b,
-        input logic [9:0]         e_max
-    );
-        logic        sgn;
-        logic [39:0] mag, norm;
-        logic [5:0]  lz;
-        logic signed [10:0] e_out;
-        logic        rnd_inc;
-        logic [24:0] mant_inc;
-        if (b == 40'sd0) begin
-            blk_to_f32 = 32'd0;
-        end else begin
-            sgn  = b[39];
-            mag  = sgn ? (40'd0 - b) : b;
-            lz   = clz40(mag);
-            norm = mag << lz;
-            // bit 36 (lz=3) corresponds to e_max
-            e_out    = $signed({1'b0, e_max}) + 11'sd3 - $signed({5'd0, lz});
-            rnd_inc  = norm[15] && (|norm[14:0] || norm[16]);
-            mant_inc = {1'b0, norm[39:16]} + {24'd0, rnd_inc};
-            if (mant_inc[24]) begin
-                e_out    = e_out + 11'sd1;
-                mant_inc = mant_inc >> 1;
-            end
-            if (e_out >= 11'sd255)    blk_to_f32 = {sgn, 8'hFF, 23'd0};
-            else if (e_out <= 11'sd0) blk_to_f32 = {sgn, 31'd0};
-            else                      blk_to_f32 = {sgn, e_out[7:0], mant_inc[22:0]};
-        end
-    endfunction
-
     function automatic logic [31:0] f32_exp_sub(input logic [31:0] x, input logic [4:0] sh);
         if (x[30:23] <= {3'd0, sh}) f32_exp_sub = {x[31], 31'd0};
         else                        f32_exp_sub = {x[31], x[30:23] - {3'd0, sh}, x[22:0]};
@@ -382,7 +341,13 @@ module r3d_raster
     logic        tri_need_fd, tri_fog_en, tri_spot_en, tri_need_vz, tri_orig_a_lt1;
 
     // Precomputed Q7.12 triangle/viewport constants
-    logic signed [19:0] tri_cr_q, tri_cg_q, tri_cb_q, tri_ca_q;
+    logic signed [19:0] tri_ca_q;
+    // Register the exact Q12 colours first. Shifting them for the
+    // translator map here keeps that data bit off reset controls.
+    logic [12:0] tri_red, tri_green, tri_blue;
+    wire signed [19:0] tri_cr_q = tri_r.translator_map ? $signed({3'd0, tri_red, 4'd0}) : $signed({7'd0, tri_red});
+    wire signed [19:0] tri_cg_q = tri_r.translator_map ? $signed({3'd0, tri_green, 4'd0}) : $signed({7'd0, tri_green});
+    wire signed [19:0] tri_cb_q = tri_r.translator_map ? $signed({3'd0, tri_blue, 4'd0}) : $signed({7'd0, tri_blue});
     logic signed [19:0] sun_int_q, amb_int_q;
     logic signed [19:0] fog_cr_q, fog_cg_q, fog_cb_q, fog_start_q, fog_int_q;
     logic signed [19:0] spec_gain_q, flat_spec_q;
@@ -668,7 +633,7 @@ module r3d_raster
         logic [31:0] depth, shade, vz;
     } shade_t;
     logic drawing, walking;
-    logic [1:0] phase;
+    logic phase;
     logic [3:0] reserved, calculated, returned, consumed;
     logic [2:0] covered;
     for (genvar edge_i = 0; edge_i < 3; ++edge_i) begin : gen_inside
@@ -677,30 +642,24 @@ module r3d_raster
     wire face_ok = !blk_cur[0][39] && |blk_cur[0] &&
                    (!tri_need_fd || blk_cur[6][39] || !(|blk_cur[6]));
     wire has_room = (reserved + 4'd1) != consumed;
-    wire issue = walking && phase == 0 && &covered && face_ok &&
+    wire issue = walking && !phase && &covered && face_ok &&
                  has_room && (!fb_rd_req || fb_rd_ack);
-    wire advance = walking && (phase == 2 || (phase == 0 && (!(&covered) || !face_ok)));
+    wire advance = walking && (phase || (!phase && (!(&covered) || !face_ok)));
 
-    // Two conversions per clock, three clocks per covered pixel. Both
-    // the depth multiply and the reciprocal start on the first pair.
-    logic [31:0] even_f, odd_f;
-    logic [31:0] iw, u_iw, v_iw, lb_iw, sh_iw, vz_iw;
-    logic [9:0] x_q, y_q;
+    // Two groups of three attributes. The reciprocal and depth
+    // multiplier start when inv_w, u/w and v/w emerge at clock 2.
+    logic [31:0] cv [0:2];
+    logic [2:0] cv_valid;
+    logic [31:0] iw, u_iw, v_iw, lb_iw, sh_iw, vz_iw, iw1, u1, v1;
+    logic [9:0] x0, y0, x1q, y1q, x_q, y_q;
     logic [31:0] depth, depth_q, reciprocal;
     logic reciprocal_valid, result_valid, depth_valid;
-    always_comb begin
-        logic signed [39:0] ev, od;
-        logic [9:0] ee, oe;
-        case (phase)
-            2'd1: begin ev = blk_cur[2]; od = blk_cur[3]; ee = blk_exp[2]; oe = blk_exp[3]; end
-            2'd2: begin ev = blk_cur[4]; od = blk_cur[5]; ee = blk_exp[4]; oe = blk_exp[5]; end
-            default: begin ev = blk_cur[0]; od = blk_cur[1]; ee = blk_exp[0]; oe = blk_exp[1]; end
-        endcase
-        even_f = blk_to_f32(ev, ee);
-        odd_f = blk_to_f32(od, oe);
+    for (genvar i = 0; i < 3; ++i) begin : gen_normalize
+        r3d_blk_to_f32 cvt (.clk, .b(phase ? blk_cur[i+3] : blk_cur[i]),
+                            .e_max(phase ? blk_exp[i+3] : blk_exp[i]), .q(cv[i]));
     end
-    r3d_fast_rcp u_rcp (.clk, .rst, .start(issue), .a(even_f), .done(reciprocal_valid), .res(reciprocal));
-    r3d_fp32_mul_pipe mul_z (.clk, .rst, .in_valid(issue), .a(even_f), .b(dz_scale_f),
+    r3d_fast_rcp u_rcp (.clk, .rst, .start(cv_valid[1]), .a(cv[0]), .done(reciprocal_valid), .res(reciprocal));
+    r3d_fp32_mul_pipe mul_z (.clk, .rst, .in_valid(cv_valid[1]), .a(cv[0]), .b(dz_scale_f),
                              .out_valid(depth_valid), .res(depth));
     fragment_t evaluated, head;
     r3d_fp32_lane #(.MUL(1)) mul_u (.clk, .a(u_iw), .b(reciprocal), .q(evaluated.u));
@@ -710,20 +669,30 @@ module r3d_raster
     r3d_fp32_lane #(.MUL(1)) mul_vz (.clk, .a(vz_iw), .b(reciprocal), .q(evaluated.vz));
 
     always_ff @(posedge clk) begin
+        cv_valid <= rst ? 3'd0 : {cv_valid[1:0], issue};
         if (issue) begin
-            iw <= even_f;
-            u_iw <= odd_f;
-            x_q <= cur_x;
-            y_q <= cur_y;
+            x0 <= cur_x;
+            y0 <= cur_y;
         end
-        if (phase == 1) begin
-            v_iw <= even_f;
-            lb_iw <= odd_f;
+        if (cv_valid[1]) begin
+            x1q <= x0;
+            y1q <= y0;
+            iw1 <= cv[0];
+            u1 <= cv[1];
+            v1 <= cv[2];
         end
-        if (depth_valid) depth_q <= depth;
-        if (phase == 2) begin
-            sh_iw <= even_f;
-            vz_iw <= odd_f;
+        if (cv_valid[2]) begin
+            lb_iw <= cv[0];
+            sh_iw <= cv[1];
+            vz_iw <= cv[2];
+        end
+        if (depth_valid) begin
+            x_q <= x1q;
+            y_q <= y1q;
+            depth_q <= depth;
+            iw <= iw1;
+            u_iw <= u1;
+            v_iw <= v1;
         end
         evaluated.x <= x_q;
         evaluated.y <= y_q;
@@ -742,7 +711,12 @@ module r3d_raster
     logic [3:0] sent, received, shaded;
     logic sample_pending, discard;
     logic [31:0] colour;
-    wire take_sample = state == ST_TRI_PX && sample_pending;
+    wire translucent = !col_a_q[19] && col_a_q < 20'sd4092;
+    wire skip_pixel = translucent && (px_x[0] ^ px_y[0]) != tri_r.trans_layer;
+    // The previous pixel retires on this edge. Consume the next result
+    // concurrently, preserving the old address, colour and depth until ack.
+    wire write_slot = state == ST_PX_OUT && (skip_pixel || !fb_wr_req || fb_wr_ack);
+    wire take_sample = (state == ST_TRI_PX || write_slot) && sample_pending;
     wire next_sample = (!sample_pending || take_sample) && shaded != received;
     wire enqueue = head_valid && pass_z && (sent + 4'd1) != shaded;
     wire dispatch = enqueue && (!tri_r.textured || !ts_busy);
@@ -791,7 +765,7 @@ module r3d_raster
             if (issue) begin
                 reserved <= reserved + 4'd1;
                 phase <= 1;
-            end else if (phase != 0) phase <= (phase == 1) ? 2 : 0;
+            end else phase <= 1'b0;
             if (result_valid) calculated <= calculated + 4'd1;
             if (z_ack) returned <= returned + 4'd1;
             if (fetch) consumed <= consumed + 4'd1;
@@ -902,7 +876,7 @@ module r3d_raster
         end else begin
             cmd_done <= 1'b0;
             if (drawing) begin
-                if (walking && phase == 0 && &covered && (!face_ok || issue))
+                if (walking && !phase && &covered && (!face_ok || issue))
                     dbg_px_tested <= dbg_px_tested + 32'd1;
                 if (dispatch) dbg_px_passed_z <= dbg_px_passed_z + 32'd1;
                 if (z_ack) fb_rd_req <= 1'b0;
@@ -984,9 +958,9 @@ module r3d_raster
                             tri_spot_en    <= s_en;
                             tri_need_vz    <= f_en || s_en;
                             tri_orig_a_lt1 <= (tri_in.orig_col_a < 8'd255);
-                            tri_cr_q       <= tri_in.translator_map ? (u8q_res0 <<< 4) : u8q_res0;
-                            tri_cg_q       <= tri_in.translator_map ? (u8q_res1 <<< 4) : u8q_res1;
-                            tri_cb_q       <= tri_in.translator_map ? (u8q_res2 <<< 4) : u8q_res2;
+                            tri_red        <= u8q_res0[12:0];
+                            tri_green      <= u8q_res1[12:0];
+                            tri_blue       <= u8q_res2[12:0];
                             fog_amb_r      <= d255_res0;
                             fog_amb_g      <= d255_res1;
                             fog_amb_b      <= d255_res2;
@@ -1265,18 +1239,7 @@ module r3d_raster
 
                 // =============================================================
                 ST_TRI_PX: begin
-                    if (take_sample) begin
-                        if (!tri_r.textured || !discard) begin
-                            px_x <= sample_meta.x;
-                            px_y <= sample_meta.y;
-                            px_depth <= sample_meta.depth;
-                            px_vz_f <= sample_meta.vz;
-                            tex_colour <= colour;
-                            conv_f_r <= sample_meta.shade;
-                            conv_eref_r <= 10'd151;
-                            state <= ST_PX_SHADE;
-                        end
-                    end else if (!walking && consumed == reserved && !head_valid &&
+                    if (!walking && consumed == reserved && !head_valid &&
                                  !sample_pending && sent == shaded && !fb_wr_req) begin
                         drawing <= 1'b0;
                         state <= ST_IDLE;
@@ -1431,22 +1394,20 @@ module r3d_raster
                 end
 
                 ST_PX_OUT: begin
-                    logic transl;
-                    transl = !col_a_q[19] && (col_a_q < 20'sd4092);
-                    if (transl && ((px_x[0] ^ px_y[0]) != tri_r.trans_layer)) begin
+                    if (skip_pixel) begin
                         state <= ST_TRI_PX;
                     end else if (!fb_wr_req || fb_wr_ack) begin
                         logic [7:0] ur, ug, ub, ua;
                         ur = q12_to_u8(col_r_q);
                         ug = q12_to_u8(col_g_q);
                         ub = q12_to_u8(col_b_q);
-                        ua = transl ? q12_to_u8(col_a_q) : 8'd255;
+                        ua = translucent ? q12_to_u8(col_a_q) : 8'd255;
                         dbg_px_shaded <= dbg_px_shaded + 32'd1;
                         fb_wr_req     <= 1'b1;
                         fb_wr_addr    <= fb_idx(px_x, px_y);
                         fb_wr_rgba_we <= 1'b1;
                         fb_wr_rgba    <= {ur, ug, ub, ua};
-                        fb_wr_mark    <= transl;
+                        fb_wr_mark    <= translucent;
                         fb_wr_ds_we   <= 1'b1;
                         fb_wr_depth   <= px_depth;
                         fb_wr_stencil <= tri_r.no_los_return ? 8'd0 : 8'h80;
@@ -1514,6 +1475,19 @@ module r3d_raster
 
                 default: state <= ST_IDLE;
             endcase
+
+            if (take_sample) begin
+                if (!tri_r.textured || !discard) begin
+                    px_x <= sample_meta.x;
+                    px_y <= sample_meta.y;
+                    px_depth <= sample_meta.depth;
+                    px_vz_f <= sample_meta.vz;
+                    tex_colour <= colour;
+                    conv_f_r <= sample_meta.shade;
+                    conv_eref_r <= 10'd151;
+                    state <= ST_PX_SHADE;
+                end
+            end
 
             if (advance) begin
                 if (adv_x_lt) begin
@@ -1728,5 +1702,37 @@ module r3d_resolve (
             else if (alpha_q == 8'd0) rgba[8+c*8+:8] <= 8'd0;
             else rgba[8+c*8+:8] <= (|prod[33:24]) ? 8'd255 : prod[23:16];
         end
+    end
+endmodule
+
+// Two clocks, one 40-bit signed fixed-point input each clock. Each 20-bit
+// half is an exact FP32 value after subtracting the exponent bias term.
+// The upper half uses a flipped sign bit and an extra 2^39 in its bias.
+// Only the final addition can round. Changing its exponent rescales the
+// sum from integers to the block exponent (36 fractional bits).
+module r3d_blk_to_f32 (
+    input  logic clk,
+    input  logic signed [39:0] b,
+    input  logic [9:0] e_max,
+    output logic [31:0] q
+);
+    logic [31:0] hi, lo, total;
+    logic [9:0] e1, e2;
+    r3d_fp32_lane upper (.clk, .a({1'b0,8'd170,3'b000,~b[39],b[38:20]}),
+                        .b({1'b1,8'd170,3'b000,1'b1,19'd0}), .q(hi));
+    r3d_fp32_lane lower (.clk, .a({1'b0,8'd150,3'b000,b[19:0]}),
+                        .b({1'b1,8'd150,23'd0}), .q(lo));
+    r3d_fp32_lane combine (.clk, .a(hi), .b(lo), .q(total));
+    always_ff @(posedge clk) begin
+        e1 <= e_max;
+        e2 <= e1;
+    end
+    always_comb begin
+        logic signed [11:0] e;
+        e = $signed({4'b0, total[30:23]}) + $signed({2'd0, e2}) - 12'sd163;
+        if (total[30:23] == 0) q = 32'd0;
+        else if (e <= 0) q = {total[31], 31'd0};
+        else if (e >= 255) q = {total[31], 8'hff, 23'd0};
+        else q = {total[31], e[7:0], total[22:0]};
     end
 endmodule
