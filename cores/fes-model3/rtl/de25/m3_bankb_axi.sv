@@ -983,17 +983,27 @@ module m3_bankb_axi (
                       write_sent && b_cnt < 6'd31));
     assign wf_re = !open_head && (!wf_q_valid || wf_issue) && wf_cnt > {4'd0, wf_q_valid};
 
-    // A complete depth clear writes each tile once. Track subsequent
-    // writes to avoid fetching a tile that is still entirely zero.
-    // Loader access or a reset requires a fresh clear before reuse.
+    // After clearing all 2,976 depth tiles, only a write can make
+    // one nonzero. Skip both reads and clears of clean tiles. Keep
+    // DDR itself up to date, including unmodified lanes in dirty tiles.
+    // A loader write, reset or fault forces a fresh full sweep.
     (* ramstyle = "M20K, no_rw_check" *) logic ds_written [0:4095];
     logic ds_written_q, ds_map_valid, ds_map_collision;
     wire [11:0] ds_upd_tile = {ds_upd_tag, ds_upd_set[10:4] ^ {ds_upd_tag[1:0], 5'd0}};
     wire ds_clear_tile = wr_state == WR_CLR_BURST && !clr_is_fb_r && axi_awvalid && axi_awready;
     wire [11:0] ds_map_addr = ds_clear_tile ? axi_awaddr[20:9] : ds_upd_tile;
+    // The rasterizer issues a clear in place of depth requests.
+    // Look up the next tile during the current burst. A skipped
+    // tile only needs the synchronous tag lookup and advance.
+    wire check_clear = clearing && !clr_is_fb_r && ds_map_valid;
+    logic [11:0] checked_tile;
+    logic checked_clear;
+    wire check_ready = checked_clear && checked_tile == clr_next_beat[20:9];
     always_ff @(posedge clk) begin
         if (ds_clear_tile || ds_upd_active) ds_written[ds_map_addr] <= !ds_clear_tile;
-        ds_written_q <= ds_written[ds_read[17:6]];
+        checked_tile <= clr_next_beat[20:9];
+        checked_clear <= check_clear;
+        ds_written_q <= ds_written[check_clear ? clr_next_beat[20:9] : ds_read[17:6]];
         ds_map_collision <= ds_upd_active && ds_upd_tile == ds_read[17:6];
         if (rst || guest_rst || !memory_ready || (ldr_req && ldr_we) || axi_fault)
             ds_map_valid <= 1'b0;
@@ -1589,7 +1599,14 @@ module m3_bankb_axi (
                             end else if (wf_issue) begin
                                 interleaved <= 1'b1;
                                 clear_gap   <= clear_gap - 3'd1;
-                            end else if (b_cnt < 6'd32) begin
+                            end else if (check_clear && check_ready && !ds_written_q) begin
+                                clr_next_beat <= clr_next_beat + 23'd16;
+                                clr_burst_rem <= clr_burst_rem - 12'd1;
+                                // A long clean run must also leave room for
+                                // unrelated producers, just like a burst.
+                                if (clr_next_beat[11:9] == 3'd7)
+                                    clear_gap <= 3'd4;
+                            end else if (b_cnt < 6'd32 && (!check_clear || check_ready)) begin
                                 axi_awaddr    <= {clr_next_beat, 5'b00000};
                                 axi_awlen     <= 8'd15;
                                 axi_awvalid   <= 1'b1;

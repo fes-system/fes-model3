@@ -395,6 +395,37 @@ int main(int argc, char** argv) {
     read_cold(190463, 0, 0);
     chk("clear_then_partial_beat_and_evict", zero_ok && zero_bursts == 1 && !top->axi_fault, zero_bursts);
 
+    // Tile one is already dirty. Touch both ends of the depth
+    // surface, then check the exact burst addresses and a repeat
+    // clear. Leave the final posted pixel in flight at clear issue.
+    write_cold(0, 0x11, 0x55);
+    write_cold(190463, 0x22, 0x22);
+    const unsigned dirty_tiles[] = {0, 1, 2975};
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        unsigned bursts = 0;
+        top->fb_clr_req = 1;
+        top->fb_clr_is_fb = 0;
+        for (int i = 0; i < 16000 && !top->fb_clr_ack; ++i) {
+            top->axi_awready = i % 47 > 25;
+            top->axi_wready = i % 9 != 6;
+            if (top->axi_awvalid && top->axi_awready && top->axi_awlen == 15) {
+                zero_ok &= bursts < 3 &&
+                    top->axi_awaddr == 0x01800000u + dirty_tiles[bursts] * 512;
+                ++bursts;
+            }
+            tick();
+        }
+        zero_ok &= top->fb_clr_ack && b_q.empty() && bursts == (pass ? 0u : 3u);
+        top->axi_awready = top->axi_wready = 1;
+        top->fb_clr_req = 0;
+        tick();
+        read_cold(0, 0, 0);
+        read_cold(15, 0, 0);
+        read_cold(190463, 0, 0);
+        chk(pass ? "skip_clean_depth" : "clear_dirty_only",
+            zero_ok && zero_bursts == 1 && !top->axi_fault, bursts);
+    }
+
     // From here on use a different, nonzero backing store. Reset must
     // invalidate both the tile cache and the record of a previous clear.
     top->guest_rst = 1;
