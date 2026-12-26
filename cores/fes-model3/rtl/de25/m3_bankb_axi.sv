@@ -598,13 +598,13 @@ module m3_bankb_axi (
     // The client holds its request until ack. Return the registered
     // synchronous RAM output directly on hits, avoiding a response bubble.
     logic slow_ack;
-    logic [31:0] slow_depth;
-    logic [7:0] slow_stencil;
+    logic [31:0] held_depth;
+    logic [7:0] held_stencil;
     wire [63:0] fbds_data = ext_ds64({fbds_q3, fbds_q2, fbds_q1, fbds_q0}, fb_rd_addr[1:0]);
     wire fast_depth = fbds_checked && fbds_hit && !fb_rd_need_rgba && !guest_rst && memory_ready;
     assign fb_rd_ack = fast_depth || slow_ack;
-    assign fb_rd_depth = fast_depth ? fbds_data[31:0] : slow_depth;
-    assign fb_rd_stencil = fast_depth ? fbds_data[39:32] : slow_stencil;
+    assign fb_rd_depth = fast_depth ? fbds_data[31:0] : held_depth;
+    assign fb_rd_stencil = fast_depth ? fbds_data[39:32] : held_stencil;
     wire fb_rd_elig   = req_fb_rd && fbds_checked && (!fbds_hit || fb_rd_need_rgba);
 
     always_ff @(posedge clk) begin
@@ -936,8 +936,8 @@ module m3_bankb_axi (
             tc_mem_rdata      <= 256'd0;
             tc_error          <= 1'b0;
             fb_rd_rgba        <= 32'd0;
-            slow_depth       <= 32'd0;
-            slow_stencil     <= 8'd0;
+            held_depth       <= 32'd0;
+            held_stencil     <= 8'd0;
             fb_scan_rgba      <= 32'd0;
             tg_vram_rdata     <= 32'd0;
             tg_pal_rdata      <= 32'd0;
@@ -997,6 +997,12 @@ module m3_bankb_axi (
             tg_pal_snoop_be   <= 2'b00;
             tg_pal_snoop_wdata <= 16'd0;
         end else begin
+            // A LOS query uses the stencil and depth on different
+            // clocks after ack. Retain the last response on both paths.
+            if (fast_depth) begin
+                held_depth   <= fbds_data[31:0];
+                held_stencil <= fbds_data[39:32];
+            end
             // A 32-byte PPC line refill repeats accesses to one beat.
             // Buffer hits use no AR bandwidth and can run beside a burst.
             if (req_sys_rd && sys_rd_hit && !guest_rst && memory_ready &&
@@ -1646,8 +1652,8 @@ module m3_bankb_axi (
                         if (axi_rlast || rd_fill_cnt == 4'd15) begin
                             axi_rready <= 1'b0;
                             if (!rd_fb_need_rgba_r) begin
-                                slow_depth   <= (rd_fill_cnt == rd_ds_addr_r[5:2]) ? axi_rdata[rd_fb_addr_r[1:0]*64 +: 32] : fbrd_depth_r;
-                                slow_stencil <= (rd_fill_cnt == rd_ds_addr_r[5:2]) ? axi_rdata[rd_fb_addr_r[1:0]*64 + 32 +: 8] : fbrd_stencil_r;
+                                held_depth   <= (rd_fill_cnt == rd_ds_addr_r[5:2]) ? axi_rdata[rd_fb_addr_r[1:0]*64 +: 32] : fbrd_depth_r;
+                                held_stencil <= (rd_fill_cnt == rd_ds_addr_r[5:2]) ? axi_rdata[rd_fb_addr_r[1:0]*64 + 32 +: 8] : fbrd_stencil_r;
                                 slow_ack     <= 1'b1;
                                 rd_state      <= RD_IDLE;
                             end else begin
@@ -1664,8 +1670,8 @@ module m3_bankb_axi (
                     ca = {6'b0001_11, work_slot, rd_fb_addr_r, 2'b00};
                     if (fbc_buf_v && (fbc_buf_tag == ca[27:5])) begin
                         fb_rd_rgba    <= ext_w32(fbc_buf_data, ca[4:2]);
-                        slow_depth   <= fbrd_depth_r;
-                        slow_stencil <= fbrd_stencil_r;
+                        held_depth   <= fbrd_depth_r;
+                        held_stencil <= fbrd_stencil_r;
                         slow_ack     <= 1'b1;
                         rd_state      <= RD_IDLE;
                     end else if (slot_wr_cnt[work_slot] == 6'd0) begin
@@ -1694,8 +1700,8 @@ module m3_bankb_axi (
                         fbc_buf_tag   <= rd_beat;
                         fbc_buf_data  <= axi_rdata;
                         fb_rd_rgba    <= ext_w32(axi_rdata, rd_sub[2:0]);
-                        slow_depth   <= fbrd_depth_r;
-                        slow_stencil <= fbrd_stencil_r;
+                        held_depth   <= fbrd_depth_r;
+                        held_stencil <= fbrd_stencil_r;
                         slow_ack     <= 1'b1;
                         rd_state      <= RD_IDLE;
                     end

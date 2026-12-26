@@ -342,6 +342,14 @@ int main(int argc, char** argv) {
     top->fb_rd_req = 0;
     chk("depth_hit_during_tile_miss", overlap_ok, cached_depth);
     uint32_t updated_depth = 0;
+    // LOS reads stencil on entry to ST_LOS_RD, then depth after
+    // reciprocal calculation. Both must survive the acknowledgement.
+    bool held = true;
+    for (int n = 0; n < 16; ++n) {
+        tick();
+        held &= !top->fb_rd_ack && top->fb_rd_depth == 0x13572468 && top->fb_rd_stencil == 97;
+    }
+    chk("depth_hit_preserved_for_los", held, top->fb_rd_depth);
     for (unsigned dual : {0u, 1u}) {
         top->fb_wr_req = top->fb_rd_req = 1;
         top->fb_wr_addr = top->fb_rd_addr = 97;
