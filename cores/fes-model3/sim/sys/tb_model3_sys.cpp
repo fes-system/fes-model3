@@ -200,7 +200,7 @@ struct SysMem {
 static constexpr uint32_t ISSUE_DATA = 0x00022000;
 static constexpr uint32_t BLOCKED_DATA = 0x80000018;
 
-static uint32_t build_synthetic_boot(SysMem& m) {
+static uint32_t build_synthetic_boot(SysMem& m, uint32_t& trap_pc) {
     // Magic words for CROM bank test
     SysMem::put_be32(m.banked_crom, 0x00000000u, 0xBA000000u); // Bank 0
     SysMem::put_be32(m.banked_crom, 0x00800000u, 0xBA01C0DEu); // Bank 1
@@ -484,6 +484,15 @@ static uint32_t build_synthetic_boot(SysMem& m) {
     for (size_t i = 0; i < dsi.words.size(); ++i)
         SysMem::put_be32(m.fixed_crom, 0x700300 + 4*i, dsi.words[i]);
 
+    Asm fp(0xFFF00700u);
+    fp.mfspr(28, 27);
+    fp.mfspr(29, 26);
+    fp.addi(30, 29, 4);
+    fp.mtspr(26, 30);
+    fp.rfi();
+    for (size_t i = 0; i < fp.words.size(); ++i)
+        SysMem::put_be32(m.fixed_crom, 0x700700 + 4*i, fp.words[i]);
+
     // Step G.5: D-cache (W=0, M=1) <-> 53C810 DMA coherency test (no dcbf/dcbst!)
     p.li32(3, 0x000000FEu); p.mtspr(536, 3); // DBAT0U: 0x0000_0000 (8 MiB, Vs=1)
     p.li32(3, 0x0000001Au); p.mtspr(537, 3); // DBAT0L: W=0, I=0, M=1, G=1, RW
@@ -525,6 +534,22 @@ static uint32_t build_synthetic_boot(SysMem& m) {
     p.lwz(9, 61, 27);
     p.stw(9, 72, 27);
     p.sync();
+    // FE0/FE1 + invalid-operation enable. Keep both stores and
+    // the trapping 0/0 on one I-cache line. The first store blocks
+    // the bus and the second is still pending when the FP op arrives.
+    p.emit((63u << 26) | (6u << 21) | (1u << 16) | (1u << 11) | (20u << 1)); // fsub f6,f1,f1
+    p.emit((63u << 26) | (24u << 21) | (38u << 1)); // mtfsb1 24
+    p.ori(3, 5, 0x2900);
+    p.mtmsr(3);
+    p.li(28, 0);
+    p.li(29, 0);
+    while ((p.pc() & 31u) > 20u) p.ori(0, 0, 0);
+    p.stw(7, 80, 27);
+    p.stw(9, 84, 27);
+    trap_pc = p.pc();
+    p.emit((63u << 26) | (7u << 21) | (6u << 16) | (6u << 11) | (18u << 1)); // fdiv f7,f6,f6
+    p.stw(28, 88, 27);
+    p.stw(29, 92, 27);
     p.mtmsr(5);
 
     p.li32(27, 0x00020000u);
@@ -743,11 +768,11 @@ int main(int argc, char** argv) {
     SysMem m;
     m.init();
     bool vf3_mode = !vf3_zip.empty();
-    uint32_t fault_pc = 0;
+    uint32_t fault_pc = 0, trap_pc = 0;
     if (vf3_mode) {
         if (!load_vf3_zip(vf3_zip, m)) return 2;
     } else {
-        fault_pc = build_synthetic_boot(m);
+        fault_pc = build_synthetic_boot(m, trap_pc);
     }
 
     auto* top = new Vmodel3_sys;
@@ -1021,7 +1046,10 @@ int main(int argc, char** argv) {
     auto result = [&](int off) { return SysMem::get_be32(m.main_ram, ISSUE_DATA + off); };
     chk("i_refill_one_system_read", code_reads == 1, code_reads);
     chk("d_refill_one_system_read", fills == 1, fills);
-    chk("post_store_count", stores == 11 && delay == 0, stores);
+    chk("post_store_count", stores == 15 && delay == 0, stores);
+    chk("post_store_fp_srr0", result(92) == trap_pc, result(92));
+    chk("post_store_fp_srr1", (result(88) & 0x00100000u) != 0, result(88));
+    chk("post_store_fp_prior", result(80) == 42 && result(84) == 0xD39B7EACu, result(84));
     chk("split_store_bytes", result(61) == 0xD39B7EACu, result(61));
     chk("split_load_after_store", result(72) == 0xD39B7EACu, result(72));
     chk("pending_fp_dsi_srr0", result(12) == fault_pc, result(12));
