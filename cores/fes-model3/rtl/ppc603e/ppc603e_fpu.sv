@@ -93,17 +93,19 @@ module ppc603e_fpu
     logic [3:0]  fin_crf_val;
 
     // Sub-unit interfaces
-    logic         mul_done;
-    wire mul_start = state == ST_PRENORM && pn_step == 2'd2 &&
-                     (cur_is_mul || cur_is_fma) && (mc[52] || c_zero);
+    // The multiplier is a fixed three-stage pipeline. Capture
+    // normal operands on the issue edge and use the registered
+    // significands when a subnormal goes through ST_PRENORM.
+    logic [1:0] mul_wait;
+    always_ff @(posedge clk) begin
+        if (state != ST_MUL_WAIT) mul_wait <= 2'd2;
+        else mul_wait <= mul_wait - 2'd1;
+    end
     logic [105:0] mul_prod;
     ppc603e_fp_mul u_mul (
         .clk     (clk),
-        .rst     (rst),
-        .start   (mul_start),
-        .a       (ma),
-        .b       (mc),
-        .done    (mul_done),
+        .a       (state == ST_IDLE ? {|fra[62:52], fra[51:0]} : ma),
+        .b       (state == ST_IDLE ? {|frc[62:52], frc[51:0]} : mc),
         .product (mul_prod)
     );
 
@@ -663,7 +665,11 @@ module ppc603e_fpu
                                         if (has_a && e_a == 0 && !az) pn_step <= 2'd0;
                                         else if (has_b && e_b == 0 && !bz) pn_step <= 2'd1;
                                         else pn_step <= 2'd2;
-                                        state   <= ST_PRENORM;
+                                        if ((is_mul || is_fma) && e_a != 0 && e_c != 0 &&
+                                            (!is_fma || e_b != 0 || bz))
+                                            state <= ST_MUL_WAIT;
+                                        else
+                                            state <= ST_PRENORM;
                                     end
                                 end
                             end
@@ -765,7 +771,7 @@ module ppc603e_fpu
                 end
 
                 ST_MUL_WAIT: begin
-                    if (mul_done) begin
+                    if (mul_wait == 0) begin
                         logic ps;
                         logic signed [13:0] pe;
                         logic [109:0] pm;
@@ -860,14 +866,17 @@ module ppc603e_fpu
                         acc_sticky <= acc_sticky | (|acc_a[15:0]);
                         acc_a      <= {16'd0, acc_a[111:16]};
                         sh_rem     <= sh_rem - 14'd16;
+                        if (sh_rem == 14'd16) state <= sh_ret;
                     end else if (sh_rem >= 14'd4) begin
                         acc_sticky <= acc_sticky | (|acc_a[3:0]);
                         acc_a      <= {4'd0, acc_a[111:4]};
                         sh_rem     <= sh_rem - 14'd4;
+                        if (sh_rem == 14'd4) state <= sh_ret;
                     end else begin
                         acc_sticky <= acc_sticky | acc_a[0];
                         acc_a      <= {1'b0, acc_a[111:1]};
                         sh_rem     <= sh_rem - 14'd1;
+                        if (sh_rem == 14'd1) state <= sh_ret;
                     end
                 end
 

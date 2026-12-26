@@ -18,6 +18,7 @@ module ppc603e_lsu
 
     // Start command from core (pulsed when idle)
     input  logic        start,
+    input  logic        hold_fault,
     input  lsu_op_t     op,
     input  logic [31:0] inst,       // faulting instruction word for alignment DSISR
     input  logic [31:0] ea,
@@ -452,11 +453,15 @@ module ppc603e_lsu
         end else begin
             rf_we           <= 1'b0;
             fp_rf_we        <= 1'b0;
-            done            <= 1'b0;
-            align_exc       <= 1'b0;
-            dsi_exc         <= 1'b0;
-            dtlb_miss_exc   <= 1'b0;
-            dtlb_miss_store <= 1'b0;
+            // A fault can arrive before an older non-trapping FP
+            // operation has finished. Hold it until exception entry.
+            if (!(hold_fault && (align_exc || dsi_exc || dtlb_miss_exc))) begin
+                done            <= 1'b0;
+                align_exc       <= 1'b0;
+                dsi_exc         <= 1'b0;
+                dtlb_miss_exc   <= 1'b0;
+                dtlb_miss_store <= 1'b0;
+            end
             stwcx_ok        <= 1'b0;
 
             unique case (state)

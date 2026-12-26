@@ -308,12 +308,15 @@ module ppc603e
     logic        fpr_we;
     logic [4:0]  fpr_waddr;
     logic [63:0] fpr_wdata;
-    // FP and load results are final at completion in EX. Both units
-    // hold EX until done. Only one can write, including the adjusted
-    // result on an enabled OE/UE/XE trap. CR updates still use WB.
-    wire fpu_finish = fpu_started && fpu_done;
+    // With FP traps and single-step disabled, an operation with no
+    // CR effect can become irrevocable at dispatch. Track its destination
+    // until the FPU writes back. Integer issue continues, but all users
+    // of this result, exceptions, and the next FP writer wait.
+    logic fp_pending;
+    logic [4:0] fp_dest;
+    wire fpu_finish = (fpu_started || fp_pending) && fpu_done;
     assign fpr_we    = lsu_fp_rf_we || (fpu_finish && fpu_wr_fpr);
-    assign fpr_waddr = lsu_fp_rf_we ? lsu_fp_rf_waddr : id_ex_dec.rd;
+    assign fpr_waddr = lsu_fp_rf_we ? lsu_fp_rf_waddr : fp_dest;
     assign fpr_wdata = lsu_fp_rf_we ? lsu_fp_rf_wdata : fpu_fpr_res;
 
     // stf*/stfiwx encode frS in inst[25:21] (id_dec.rs); FP ops read frA/frB/frC.
@@ -351,7 +354,7 @@ module ppc603e
         .fra       (fpr_ra_data),
         .frb       (fpr_rb_data),
         .frc       (fpr_rc_data),
-        .fpscr_in  (fpscr),
+        .fpscr_in  (fpu_finish && fpu_wr_fpscr ? fpu_fpscr_out : fpscr),
         .fm        (id_ex_dec.crm),
         .imm4      (id_ex_dec.rb[4:1]),
         .crb_d     (id_ex_dec.rd),
@@ -542,6 +545,7 @@ module ppc603e
         .clk         (clk),
         .rst         (rst),
         .start       (lsu_start),
+        .hold_fault  (!pipe_drained),
         .op          (id_ex_dec.lsu_op),
         .inst        (id_ex_inst),
         .ea          (lsu_ea),
@@ -726,7 +730,7 @@ module ppc603e
     // Exception & interrupt detection (strictly at clean boundary)
     // -------------------------------------------------------------------------
     logic pipe_drained;
-    assign pipe_drained = !ex_mem.valid && !mem_wb.valid;
+    assign pipe_drained = !ex_mem.valid && !mem_wb.valid && !fp_pending;
 
     logic mcp_irq_pend;
     assign mcp_irq_pend = mcp_pend && hid0[HID0_EMCP] && msr[MSR_ME];
@@ -930,8 +934,14 @@ module ppc603e
     assign md_start  = is_md  && !md_started  && !ex_block_exec;
     assign lsu_start = is_lsu && !lsu_started && (pipe_drained || simple_mem) &&
                        !async_irq_any && !ex_block_exec;
-    assign fpu_start = is_fpu && !fpu_started && (!ex_mem.valid || !fp_may_trap) &&
+    assign fpu_start = is_fpu && !fpu_started && (!fp_pending || fpu_done) &&
+                       (!ex_mem.valid || !fp_may_trap) &&
                        !async_irq_any && !ex_block_exec;
+
+    wire fp_issue = fpu_start && !fp_may_trap && !msr[MSR_SE] &&
+                    id_ex_dec.wr_fpr && !id_ex_dec.wr_cr_fld && !id_ex_dec.rc;
+    wire lsu_fault = lsu_started && lsu_done &&
+                     (lsu_dtlb_miss_exc || lsu_dsi_exc || lsu_align_exc);
 
     // Stall EX while waiting for sync exception drain, POW halt, muldiv, FPU, or LSU completion.
     logic ex_stall;
@@ -939,20 +949,28 @@ module ppc603e
         checkstop_r || checkstop_enter ||
         (power_halt && !async_irq_ok) ||
         (((id_ex_dec.unit == UNIT_EXC) || (id_ex_dec.unit == UNIT_ALU && alu_trap) ||
-          trace_pending || iabr_hit) && !pipe_drained) ||
+          trace_pending || iabr_hit || lsu_fault) && !pipe_drained) ||
         (is_md  && !md_done) ||
-        (is_fpu && !(fpu_started && fpu_done)) ||
+        (is_fpu && !fp_issue && !(fpu_started && fpu_done)) ||
         (is_lsu && !(lsu_started && lsu_done))
     );
 
     assign dbg_lsu_stall = ex_stall && is_lsu;
-    assign dbg_fpu_stall = ex_stall && is_fpu;
+    assign dbg_fpu_stall = (ex_stall && is_fpu) || (!id_ex_valid && if_id_valid && fp_wait);
 
     // A same-address read/write to any port of the synchronous FPR
     // RAM is undefined. Interlock just that issue. An independent
     // operation can enter EX directly and sees the new FPSCR.
     wire fp_conflict = id_dec.rd_fpr && fpr_we &&
                        (id_dec.ra == fpr_waddr || id_dec.rb == fpr_waddr || id_frc == fpr_waddr);
+
+    // A non-dependent FPU instruction can wait in EX. Do not fetch
+    // stale operands from a pending destination. The LSU shares the
+    // FPR write port, so FP loads wait in ID too.
+    wire [4:0] fp_out = fp_issue ? id_ex_dec.rd : fp_dest;
+    wire fp_wait = (fp_issue || (fp_pending && !fpu_done)) &&
+                   (id_dec.is_serial || (id_dec.unit == UNIT_LSU && id_dec.wr_fpr) ||
+                    (id_dec.rd_fpr && (id_dec.ra == fp_out || id_dec.rb == fp_out || id_frc == fp_out)));
 
     // Serialising instructions wait in ID until EX, MEM, WB are all empty.
     // Also hold ID while an MSR/SPR write is still propagating through MEM/WB so
@@ -962,7 +980,7 @@ module ppc603e
                       (ex_mem.valid && (ex_mem.wr_msr || ex_mem.wr_spr)) ||
                       (mem_wb.valid && (mem_wb.wr_msr || mem_wb.wr_spr)) ||
                       (if_id_valid && id_dec.is_serial && (id_ex_valid || ex_mem.valid || mem_wb.valid)) ||
-                      (if_id_valid && fp_conflict) ||
+                      (if_id_valid && (fp_conflict || fp_wait)) ||
                       (id_ex_valid && id_ex_dec.is_serial);
 
     // Branch / rfi / exception redirects.
@@ -1296,6 +1314,8 @@ module ppc603e
             md_started    <= 1'b0;
             lsu_started   <= 1'b0;
             fpu_started   <= 1'b0;
+            fp_pending    <= 1'b0;
+            fp_dest       <= '0;
             prev_mcp_n    <= 1'b1;
             prev_sreset_n <= 1'b1;
             mcp_pend      <= 1'b0;
@@ -1357,7 +1377,12 @@ module ppc603e
             // Multi-cycle start flags.
             if (md_start)  md_started  <= 1'b1;
             if (lsu_start) lsu_started <= 1'b1;
-            if (fpu_start) fpu_started <= 1'b1;
+            if (fpu_start) begin
+                fpu_started <= 1'b1;
+                fp_dest <= id_ex_dec.rd;
+            end
+            if (fp_issue) fp_pending <= 1'b1;
+            else if (fpu_done) fp_pending <= 1'b0;
             if (ex_take_exc || (!ex_stall && id_ex_valid)) begin
                 md_started  <= 1'b0;
                 lsu_started <= 1'b0;

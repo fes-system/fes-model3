@@ -197,7 +197,10 @@ struct SysMem {
 // -----------------------------------------------------------------------------
 // Build clean-room synthetic PPC 603e boot ROM + DMA scene + VROM textures
 // -----------------------------------------------------------------------------
-static void build_synthetic_boot(SysMem& m) {
+static constexpr uint32_t ISSUE_DATA = 0x00022000;
+static constexpr uint32_t BLOCKED_DATA = 0x80000018;
+
+static uint32_t build_synthetic_boot(SysMem& m) {
     // Magic words for CROM bank test
     SysMem::put_be32(m.banked_crom, 0x00000000u, 0xBA000000u); // Bank 0
     SysMem::put_be32(m.banked_crom, 0x00800000u, 0xBA01C0DEu); // Bank 1
@@ -470,6 +473,17 @@ static void build_synthetic_boot(SysMem& m) {
     // Ping-pong flip line reg 0x08 = 260 (0x104 -> bswap32 = 0x04010000)
     p.li32(3, 0x04010000u); p.stw(3, 0x08, 20);
 
+    // A denied data access should take DSI even while a divide is
+    // pending. Preserve DAR and SRR0, then resume after the bad load.
+    Asm dsi(0xFFF00300u);
+    dsi.mfspr(28, 19);
+    dsi.mfspr(29, 26);
+    dsi.addi(30, 29, 4);
+    dsi.mtspr(26, 30);
+    dsi.rfi();
+    for (size_t i = 0; i < dsi.words.size(); ++i)
+        SysMem::put_be32(m.fixed_crom, 0x700300 + 4*i, dsi.words[i]);
+
     // Step G.5: D-cache (W=0, M=1) <-> 53C810 DMA coherency test (no dcbf/dcbst!)
     p.li32(3, 0x000000FEu); p.mtspr(536, 3); // DBAT0U: 0x0000_0000 (8 MiB, Vs=1)
     p.li32(3, 0x0000001Au); p.mtspr(537, 3); // DBAT0L: W=0, I=0, M=1, G=1, RW
@@ -477,9 +491,35 @@ static void build_synthetic_boot(SysMem& m) {
     p.li32(3, 0xC000002Au); p.mtspr(539, 3); // DBAT1L: W=0, I=1, M=0, G=1, RW
     p.li32(3, 0xF0001FFEu); p.mtspr(540, 3); // DBAT2U: 0xF000_0000 (256 MiB, Vs=1)
     p.li32(3, 0xF000002Au); p.mtspr(541, 3); // DBAT2L: W=0, I=1, M=0, G=1, RW
+    p.li32(3, 0x80000002u); p.mtspr(542, 3); // DBAT3U: 128 KiB, Vs
+    p.li(3, 0); p.mtspr(543, 3);              // DBAT3L: no access
     p.li32(3, 0x00004400u); p.mtspr(1008, 3); // HID0: DCE | DCFI
     p.li32(3, 0x00004000u); p.mtspr(1008, 3); // HID0: DCE
     p.mfmsr(3); p.ori(3, 3, 0x0010u); p.mtmsr(3); p.sync(); // MSR.DR=1
+    // Exercise RAM write-through misses, hits and partial stores
+    // with an external memory that holds off acknowledgement.
+    p.mfmsr(5); p.ori(3, 5, 0x2000); p.mtmsr(3); // enable FP
+    p.li32(27, ISSUE_DATA);
+    p.li32(3, 0x3FC00000u); p.stw(3, 0, 27);
+    p.li32(4, 0x3F000000u); p.stw(4, 4, 27);
+    p.emit((48u << 26) | (1u << 21) | (27u << 16));      // lfs f1,0(r27) = 1.5
+    p.emit((48u << 26) | (2u << 21) | (27u << 16) | 4);  // lfs f2,4(r27) = 0.5
+    p.li32(6, BLOCKED_DATA);
+    p.li(7, 42);
+    p.emit((63u << 26) | (3u << 21) | (1u << 16) | (2u << 11) | (18u << 1)); // fdiv f3,f1,f2
+    uint32_t fault_pc = p.pc();
+    p.lwz(7, 0, 6);
+    p.emit((59u << 26) | (4u << 21) | (3u << 16) | (1u << 11) | (2u << 6) | (29u << 1)); // fmadds f4,f3,f2,f1
+    p.stw(28, 8, 27);
+    p.stw(29, 12, 27);
+    p.emit((63u << 26) | (5u << 21) | (3u << 16) | (4u << 11) | (21u << 1)); // fadd f5,f3,f4
+    p.emit((52u << 26) | (5u << 21) | (27u << 16) | 16); // stfs f5,16(r27)
+    p.stw(7, 20, 27);
+    p.stb(7, 1, 27);
+    p.lwz(8, 0, 27);
+    p.stw(8, 24, 27);
+    p.mtmsr(5);
+
     p.li32(27, 0x00020000u);
     p.lwz(4, 0x100, 27);            // pre-cache stale 0xAAAA5555 at 0x0002_0100
     p.li32(3, 0x13572468u);
@@ -564,6 +604,7 @@ static void build_synthetic_boot(SysMem& m) {
 
     for (size_t i = 0; i < p.words.size(); i++)
         SysMem::put_be32(m.fixed_crom, 0x701000u + uint32_t(i * 4), p.words[i]);
+    return fault_pc;
 }
 
 // -----------------------------------------------------------------------------
@@ -695,10 +736,11 @@ int main(int argc, char** argv) {
     SysMem m;
     m.init();
     bool vf3_mode = !vf3_zip.empty();
+    uint32_t fault_pc = 0;
     if (vf3_mode) {
         if (!load_vf3_zip(vf3_zip, m)) return 2;
     } else {
-        build_synthetic_boot(m);
+        fault_pc = build_synthetic_boot(m);
     }
 
     auto* top = new Vmodel3_sys;
@@ -736,10 +778,27 @@ int main(int argc, char** argv) {
     bool r3d_seen = false;
     uint64_t cyc = 0;
 
+    unsigned delay = 0, stores = 0;
+    uint64_t held_data = 0;
+    uint32_t held_addr = 0, held_be = 0;
     for (; cyc < max_cycles; cyc++) {
         // Serve fast 64-bit BE sys_mem
         top->sys_mem_ack = 0;
-        if (top->sys_mem_req) {
+        bool slow_write = !vf3_mode && top->sys_mem_req && top->sys_mem_we &&
+                          top->sys_mem_region == 0 && (top->sys_mem_addr >> 2) == (ISSUE_DATA >> 5);
+        if (delay && (!slow_write || top->sys_mem_addr != held_addr ||
+                      top->sys_mem_wdata != held_data || top->sys_mem_be != held_be)) {
+            std::fprintf(stderr, "FAIL: RAM write changed before memory acknowledgement\n");
+            return 1;
+        }
+        if (slow_write && !delay) {
+            delay = 23;
+            held_addr = top->sys_mem_addr;
+            held_data = top->sys_mem_wdata;
+            held_be = top->sys_mem_be;
+            ++stores;
+        }
+        if (top->sys_mem_req && (!delay || --delay == 0)) {
             uint32_t reg = top->sys_mem_region;
             uint32_t off = top->sys_mem_addr << 3;
             std::vector<uint8_t>* buf = (reg == 0) ? &m.main_ram :
@@ -944,6 +1003,13 @@ int main(int argc, char** argv) {
     chk("io_5649_eeprom_93c46", eep3 == 0x5AA5u, eep3);
     chk("midi_usart_tx_0x90", !midi_rx.empty() && midi_rx[0] == 0x90u, midi_rx.empty() ? 0 : midi_rx[0]);
     uint32_t dcoh  = SysMem::get_be32(m.backup_ram, 0x1C);
+    auto result = [&](int off) { return SysMem::get_be32(m.main_ram, ISSUE_DATA + off); };
+    chk("post_store_count", stores == 8 && delay == 0, stores);
+    chk("pending_fp_dsi_srr0", result(12) == fault_pc, result(12));
+    chk("pending_fp_dsi_dar", result(8) == BLOCKED_DATA, result(8));
+    chk("pending_fp_dependency", result(16) == 0x40C00000, result(16));
+    chk("fault_kept_gpr", result(20) == 42, result(20));
+    chk("write_through_partial", result(0) == 0x3F2A0000 && result(24) == result(0), result(24));
     chk("dma_dcache_coherent", dcoh == 0x13572468u, dcoh);
     chk("scsi_dma_irq_serviced", sirq >= 1 && dstat == 0x84u, (sirq << 8) | dstat);
     chk("vbl_irq_serviced", virq >= 1, virq);
