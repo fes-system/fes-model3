@@ -24,6 +24,19 @@ Clean-room full mainboard integration (Milestone M3b) combining:
 All RTL and simulation code is original and licensed under `GPL-3.0-or-later`.
 No ROM data is included.
 
+## Raster timing
+
+The DE25 uses 4,100 machine clocks per line and 424 lines per frame at
+100 MHz. The pacer requires 1,600 retired instructions and emits 400
+timebase ticks on each line. Power-saving modes count a halted clock as
+one step so a decrementer interrupt can wake the CPU.
+
+A slow line leaves its excess clocks available to subsequent lines in
+the same VBlank interval. The next interval starts with zero credit.
+This keeps the native frame period as a lower bound while preserving
+the instruction budget between the ping-pong line and VBlank.
+The unpaced simulation mode uses the line divider directly.
+
 ## Simulation
 
 ```sh

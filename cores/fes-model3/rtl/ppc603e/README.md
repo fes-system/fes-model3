@@ -62,7 +62,7 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
 | `ppc603e_fp_mul.sv` | Pipelined 53×53 significand multiplier (1 DSP) |
 | `ppc603e_fp_div.sv` | Iterative FP64 significand divider |
 | `ppc603e_fp_rsqrte.sv` | Reciprocal square-root estimate LUT (`frsqrte`) |
-| `ppc603e_fpu.sv` | Area-folded IEEE FP64 FPU (2× 112-bit accumulators, multi-cycle `{16, 4, 1}` shifter, FMA, rounding modes, FPSCR, FPRF/CR1, FP exceptions) |
+| `ppc603e_fpu.sv` | Area-folded IEEE FP64 FPU (2× 112-bit accumulators, multi-cycle `{16, 8, 4, 1}` right shifter, FMA, rounding modes, FPSCR, FPRF/CR1, FP exceptions) |
 | `ppc603e_mmu.sv` | 4-entry BAT matcher, `ppc603e_tlb` (64-entry 2-way M20K), primary/secondary PTEG hash |
 | `ppc603e_icache.sv` | 16 KiB 4-way VIPT I-cache (`u_meta` M20K for valid+PLRU, 128-cycle clear loop, `ICFI`/`ILOCK`/`icbi`) |
 | `ppc603e_dcache.sv` | 16 KiB 4-way VIPT D-cache (WB/WT, `u_meta` M20K for valid+dirty+PLRU, 128-cycle clear loop, `DCFI`/`DLOCK`/`dcbf`/`dcbst`/`dcbi`/`dcbz`) |
@@ -83,6 +83,12 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   `stfiwx`, all FPSCR ops). All 4 rounding modes, denormals, signed zeros,
   infinities, NaNs, `FPSCR[FPRF]`, `CR1`, and enabled FP program exceptions
   (`VE`, `OE`, `UE`, `ZE`, `XE` with `FE0`/`FE1`).
+  A load can feed any of the three FP operands or a store on its write edge.
+  If a divide holds the consumer, the LSU keeps its value until issue.
+  The arithmetic unit aligns the first seven positions while selecting the
+  larger magnitude. It records any discarded product bits for rounding.
+  Common single-precision products and sums round on their final arithmetic
+  edge. Underflow, overflow and deep cancellation use the full normalizer.
 - **MMU.** Separate 4-entry IBAT/DBAT arrays and 64-entry (32 sets × 2 ways)
   software-loaded ITLB/DTLB in M20K, plus a 1-entry instruction micro-TLB.
   Populates `DMISS`/`DCMP`/`IMISS`/`ICMP`/`HASH1`/`HASH2`/`RPA` and `SRR1`
