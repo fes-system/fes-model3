@@ -499,7 +499,8 @@ module m3_bankb_axi (
         assign clr_strobe[4*lane +: 4] = {4{{clr_issue_word, 3'(lane)} < clr_width}};
     end
     logic        clr_is_fb_r;
-    logic        clr_pending;
+    logic        clr_pending, interleaved;
+    logic [2:0]  clear_gap;
 
     // Loader read/write serialization flag & palette clear snoop state
     logic        ldr_wr_inflight;
@@ -723,8 +724,9 @@ module m3_bankb_axi (
     end
 
     // Write-push arbiter (round-robin among 7 guest write clients)
+    wire clearing = wr_state == WR_CLR_BURST || interleaved;
     wire [6:0] wr_reqv = {
-        req_snd_wr, req_tgp_wr, req_tgv_wr, req_fb_wr, req_tex, req_r3d_wr, req_sys_wr && !sys_outstanding
+        req_snd_wr, req_tgp_wr, req_tgv_wr, req_fb_wr && !clearing, req_tex, req_r3d_wr, req_sys_wr && !sys_outstanding
     };
 
     logic       wr_found;
@@ -744,8 +746,8 @@ module m3_bankb_axi (
     end
 
     wire can_push_wr   = memory_ready && !guest_rst && !req_ldr && !ldr_wr_inflight &&
-                         !ldr_rd_inflight && !fb_clr_req && !clr_pending &&
-                         (wr_state != WR_CLR_DRAIN) && (wr_state != WR_CLR_BURST) && (wr_state != WR_CLR_WAIT);
+                         !ldr_rd_inflight && (clearing ||
+                         (!fb_clr_req && !clr_pending && wr_state != WR_CLR_DRAIN && wr_state != WR_CLR_WAIT));
 
     // Combinational drive for wf_push / wf_re / fbds_* / fbs_* RAM ports
     logic       wf_push_c;
@@ -930,9 +932,16 @@ module m3_bankb_axi (
     // it on issue, so a ready bus accepts consecutive queued writes.
     // Reserve a B slot for the pair finishing in WR_ISSUE.
     wire write_sent = (aw_done || axi_awready) && (w_done || axi_wready);
+    // A depth clear spans 47,616 data beats. Between 16-beat
+    // bursts serve up to four unrelated writes from the same FIFO.
+    // No framebuffer transaction can enter during this interval.
+    // Each gap ends immediately if the queue runs dry.
+    wire gap_issue = wr_state == WR_CLR_BURST && !axi_awvalid && !axi_wvalid &&
+                     clear_gap != 0 && clr_burst_rem != 0;
     wire wf_issue = wf_q_valid && memory_ready &&
-                    ((wr_state == WR_IDLE && b_cnt < 6'd32) ||
-                     (wr_state == WR_ISSUE && !wr_cur_is_ldr && write_sent && b_cnt < 6'd31));
+                    (((wr_state == WR_IDLE || gap_issue) && b_cnt < 6'd32) ||
+                     (wr_state == WR_ISSUE && !interleaved && !wr_cur_is_ldr &&
+                      write_sent && b_cnt < 6'd31));
     assign wf_re = !open_head && (!wf_q_valid || wf_issue) && wf_cnt > {4'd0, wf_q_valid};
 
     // A complete depth clear writes each tile once. Track subsequent
@@ -1190,6 +1199,8 @@ module m3_bankb_axi (
             clr_next_beat     <= 23'd0;
             clr_is_fb_r       <= 1'b0;
             clr_pending       <= 1'b0;
+            interleaved       <= 1'b0;
+            clear_gap         <= 3'd0;
             ldr_wr_inflight   <= 1'b0;
             ldr_rd_inflight   <= 1'b0;
             pal_clr_active    <= 1'b0;
@@ -1322,7 +1333,7 @@ module m3_bankb_axi (
                         work_slot <= pick_free_slot(eff_scan, eff_latest);
                         fbc_buf_v <= 1'b0;
                     end
-                    if (fb_clr_req && !fb_clr_ack && !clr_pending && (wr_state != WR_CLR_DRAIN) &&
+                    if (fb_clr_req && !fb_clr_ack && !interleaved && !clr_pending && (wr_state != WR_CLR_DRAIN) &&
                         (wr_state != WR_CLR_BURST) && (wr_state != WR_CLR_WAIT)) begin
                         clr_pending <= 1'b1;
                         clr_is_fb_r <= fb_clr_is_fb;
@@ -1486,13 +1497,15 @@ module m3_bankb_axi (
                         if (write_sent) begin
                             push_b      = 1'b1;
                             push_b_meta = {wr_cur_is_ldr, wr_cur_slot, wr_cur_cls};
-                            wr_state   <= WR_IDLE;
+                            wr_state    <= interleaved ? WR_CLR_BURST : WR_IDLE;
+                            interleaved <= 1'b0;
                         end
                     end
 
                     WR_CLR_DRAIN: begin
                         if (!filling_depth && (wf_cnt == 5'd0) && !wf_q_valid && (b_cnt == 6'd0) && !fb_ds_pend && !ds_upd_active) begin
                             clr_pending <= 1'b0;
+                            clear_gap   <= 3'd0;
                             if (clr_is_fb_r) begin
                                 fbc_buf_v     <= 1'b0;
                                 clr_next_beat <= {6'b0001_11, work_slot, 15'd0};
@@ -1510,6 +1523,9 @@ module m3_bankb_axi (
                         if (!axi_awvalid && !axi_wvalid) begin
                             if (clr_burst_rem == 12'd0) begin
                                 wr_state <= WR_CLR_WAIT;
+                            end else if (wf_issue) begin
+                                interleaved <= 1'b1;
+                                clear_gap   <= clear_gap - 3'd1;
                             end else if (b_cnt < 6'd32) begin
                                 axi_awaddr    <= {clr_next_beat, 5'b00000};
                                 axi_awlen     <= 8'd15;
@@ -1548,6 +1564,7 @@ module m3_bankb_axi (
                                 push_b      = 1'b1;
                                 // Bulk clear suppresses wr_cls_cnt decrement (bit 5=1) and ldr_ack (cls!=CLS_LDR).
                                 push_b_meta = {1'b1, 2'd0, CLS_SYS};
+                                clear_gap <= 3'd4;
                                 aw_done     <= 1'b0;
                             end
                         end

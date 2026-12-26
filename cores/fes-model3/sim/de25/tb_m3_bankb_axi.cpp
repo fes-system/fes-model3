@@ -237,6 +237,67 @@ int main(int argc, char** argv) {
     }
     for (int i = 0; i < 80000 && (i < 64 || !top->axi_idle); i++) tick();
     chk("ds_clr_exact_2976", ds_ack_seen && ds_clr_bursts == 2976u && fb_clr_bursts == 1488u, ds_clr_bursts);
+    // Keep an unrelated producer backlogged during a colour clear.
+    // Count AW and W independently, including W before AW. Check every
+    // partial row, the single-beat boundaries and the AXI response drain.
+    {
+        constexpr unsigned count = 512;
+        unsigned pushed = 0, stores = 0, addresses = 0, beats = 0, bursts = 0;
+        bool ok = true;
+        top->fb_clr_req = 1;
+        top->fb_clr_is_fb = 1;
+        top->fb_clr_rgba = 0x1234ABCD;
+        top->fb_clr_width = 137;
+        top->sys_mem_we = 1;
+        top->sys_mem_be = 0xFF;
+        b_delay = 113;
+        for (int i = 0; i < 100000 && !top->fb_clr_ack; ++i) {
+            top->axi_awready = i % 19 > 6;
+            top->axi_wready = i % 7 != 2;
+            if (i >= 100 && !top->sys_mem_ack && pushed < count) {
+                top->sys_mem_req = 1;
+                top->sys_mem_addr = pushed * 4;
+                top->sys_mem_wdata = uint64_t(pushed + 1);
+            }
+            if (top->axi_awvalid && top->axi_awready) {
+                if (top->axi_awlen == 0) {
+                    ok &= top->axi_awaddr == addresses * 32;
+                    ++addresses;
+                } else {
+                    ok &= top->axi_awlen == 15 && top->axi_awaddr == 0x01D00000u + bursts * 512;
+                    ++bursts;
+                }
+            }
+            if (top->axi_wvalid && top->axi_wready) {
+                if (top->axi_wstrb == 0xFF) {
+                    ok &= top->axi_wlast && top->axi_wdata[0] == 0 &&
+                          top->axi_wdata[1] == __builtin_bswap32(stores + 1);
+                    ++stores;
+                } else {
+                    const unsigned col = beats % 62;
+                    uint32_t mask = col < 17 ? 0xFFFFFFFFu : col == 17 ? 0xFu : 0u;
+                    ok &= top->axi_wdata[0] == 0x1234ABCDu &&
+                          top->axi_wstrb == mask && top->axi_wlast == (beats % 16 == 15);
+                    ++beats;
+                }
+            }
+            tick();
+            if (top->sys_mem_ack) {
+                ok &= top->sys_mem_req;
+                top->sys_mem_req = 0;
+                ++pushed;
+            }
+        }
+        ok &= pushed == count && addresses == count && stores == count &&
+              bursts == 1488 && beats == 1488 * 16 && top->fb_clr_ack &&
+              b_q.empty() && aw_q.empty() && w_q.empty() && !top->axi_fault;
+        top->sys_mem_req = top->sys_mem_we = 0;
+        top->fb_clr_req = 0;
+        top->axi_awready = top->axi_wready = 1;
+        b_delay = 2;
+        tick();
+        chk("system_writes_during_clear", ok && top->axi_idle, stores);
+    }
     // Rows are 62 beats and bursts are 16 beats. Verify the strobe
     // tracks the row across burst boundaries and data/address stalls.
     for (unsigned width : {1u, 243u, 488u, 495u, 496u}) {
