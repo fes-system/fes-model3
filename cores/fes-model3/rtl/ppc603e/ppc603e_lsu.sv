@@ -8,7 +8,6 @@
 //   - dcbz (4 x 64-bit zero beats at 32-byte aligned line)
 //   - lwarx/stwcx. single-core reservation
 
-`default_nettype none
 module ppc603e_lsu
     import ppc603e_pkg::*;
     import ppc603e_fp_pkg::*;
@@ -887,4 +886,3 @@ module ppc603e_lsu
     end
 
 endmodule
-`default_nettype wire

@@ -5,7 +5,6 @@
 // misaligned integer accesses, microsequenced lmw/stmw/lsw*/stsw*/dcbz, and
 // precise exceptions. Target clock: 100 MHz on Agilex 5 (66 MHz on Model 3).
 
-`default_nettype none
 module ppc603e
     import ppc603e_pkg::*;
     import ppc603e_fp_pkg::*;
@@ -1777,4 +1776,3 @@ module ppc603e
     end
 
 endmodule
-`default_nettype wire

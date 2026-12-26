@@ -9,7 +9,6 @@
 //   - Supports dcbf (1), dcbst (2), dcbi (3), dcbz (4).
 //   - Combinational bypass in ST_IDLE when DCE=0 (or I=1) for normal accesses.
 
-`default_nettype none
 module ppc603e_dcache #(
     parameter bit COHERENT_WT = 1'b0
 ) (
@@ -672,4 +671,3 @@ module ppc603e_dcache #(
     end
 
 endmodule
-`default_nettype wire
