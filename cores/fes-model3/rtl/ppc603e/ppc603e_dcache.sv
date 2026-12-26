@@ -13,6 +13,7 @@ module ppc603e_dcache #(
     parameter bit COHERENT_WT = 1'b0
 ) (
     input  logic        clk,
+    output logic [2:0]  meter,
     input  logic        rst,
 
     // Control
@@ -630,4 +631,5 @@ module ppc603e_dcache #(
         end
     end
 
+    assign meter = state;
 endmodule

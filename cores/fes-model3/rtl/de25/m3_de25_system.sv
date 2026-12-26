@@ -97,6 +97,7 @@ module m3_de25_system #(
 
     wire guest_rst = rst || memory_reset || !memory_ready || !running || guest_hold;
     wire axi_idle;
+    wire [31:0] sampled;
 
     // Monotonic 64-bit timestamp clock for FVC1 frame trailers
     logic [63:0] clocks;
@@ -338,6 +339,7 @@ module m3_de25_system #(
         .vid_frame_done    (vid_frame_done),
         .checkstop         (checkstop),
         .dbg_ic_hit, .dbg_ic_miss, .dbg_dc_hit, .dbg_dc_miss,
+        .sampled,
         .dbg_lsu_stall, .dbg_fpu_stall,
         .dbg_ibus, .dbg_dbus, .dbg_render_busy, .dbg_draw, .dbg_vblank,
         .dbg_retire        (dbg_retire),
@@ -584,6 +586,7 @@ module m3_de25_system #(
         .memory_ready      (memory_ready),
         .guest_hold        (guest_hold),
         .axi_fault         (axi_fault),
+        .sampled,
         .axi_idle          (axi_idle),
         .host_address      (host_address),
         .host_byteenable   (host_byteenable),

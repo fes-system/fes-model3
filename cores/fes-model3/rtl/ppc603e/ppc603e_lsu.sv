@@ -14,6 +14,7 @@ module ppc603e_lsu
     import ppc603e_mmu_pkg::*;
 (
     input  logic        clk,
+    output logic [3:0]  meter,
     input  logic        rst,
 
     // Start command from core (pulsed when idle)
@@ -880,4 +881,5 @@ module ppc603e_lsu
         end
     end
 
+    assign meter = state;
 endmodule
