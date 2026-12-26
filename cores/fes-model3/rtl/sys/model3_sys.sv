@@ -16,7 +16,6 @@ module model3_sys #(
     parameter logic [31:0] CI_BASE             = 32'h0000_0000,
     parameter logic [31:0] CI_MASK             = 32'h0000_0000,
     parameter bit          FAST_CLEAR          = 1'b0,
-    parameter bit          SKIP_OPAQUE_RESOLVE = 1'b0,
     parameter bit          ONCHIP_TG_PAL       = 1'b0
 ) (
     input  logic        clk,
@@ -86,7 +85,6 @@ module model3_sys #(
     output logic [17:0] fb_rd_addr,
     input  logic        fb_rd_ack,
     input  logic [31:0] fb_rd_rgba,
-    input  logic        fb_rd_mark,
     input  logic [31:0] fb_rd_depth,
     input  logic [7:0]  fb_rd_stencil,
 
@@ -96,7 +94,6 @@ module model3_sys #(
     input  logic        fb_clr_ack,
     output logic        fb_frame_start,
     output logic        fb_frame_done,
-    output logic        fb_frame_had_trans,
     output logic        fb_scan_sof,
 
     output logic        fb_wr_req,
@@ -107,15 +104,14 @@ module model3_sys #(
     output logic        fb_wr_ds_we,
     output logic [31:0] fb_wr_depth,
     output logic [7:0]  fb_wr_stencil,
-    output logic        fb_wr_res_we,
-    output logic [31:0] fb_wr_res_rgba,
     input  logic        fb_wr_ack,
 
-    // Dedicated scanout read port for resolved 3D framebuffer
+    // Dedicated scanout read port for raw 3D colour and transparency mark
     output logic        fb_scan_req,
     output logic [17:0] fb_scan_addr,
     input  logic        fb_scan_ack,
     input  logic [31:0] fb_scan_rgba,
+    input  logic        fb_scan_mark,
 
     // Arbitrated Tilegen VRAM (1 MiB, 32-bit LE) & Palette RAM (128 KiB, 32-bit LE)
     output logic        tg_vram_req,
@@ -377,12 +373,13 @@ module model3_sys #(
     // -------------------------------------------------------------------------
     // Real3D Mercury renderer
     // -------------------------------------------------------------------------
+    logic        raw_valid;
+    logic [8:0]  raw_y;
     assign fb_frame_start = r3d_frame_start;
     assign fb_frame_done  = r3d_frame_done;
 
     r3d_top #(
-        .FAST_CLEAR          (FAST_CLEAR),
-        .SKIP_OPAQUE_RESOLVE (SKIP_OPAQUE_RESOLVE)
+        .FAST_CLEAR          (FAST_CLEAR)
     ) u_r3d (
         .clk               (clk),
         .rst               (rst),
@@ -390,6 +387,12 @@ module model3_sys #(
         .txup_vrom_addr    (txup_vrom_addr),
         .txup_busy         (txup_busy),
         .txup_done         (txup_done),
+        .scan_valid        (raw_valid),
+        .scan_x            (scan_x),
+        .scan_y            (raw_y),
+        .scan_pixel        ({fb_scan_mark, fb_scan_rgba}),
+        .scan_out_valid    (comp_re),
+        .scan_rgba         (comp_r3d_rgba),
         .frame_start       (r3d_frame_start),
         .sun_clamp         (sun_clamp_en),
         .frame_busy        (r3d_frame_busy),
@@ -418,13 +421,11 @@ module model3_sys #(
         .fb_rd_addr        (fb_rd_addr),
         .fb_rd_ack         (fb_rd_ack),
         .fb_rd_rgba        (fb_rd_rgba),
-        .fb_rd_mark        (fb_rd_mark),
         .fb_rd_depth       (fb_rd_depth),
         .fb_rd_stencil     (fb_rd_stencil),
         .fb_clr_req        (fb_clr_req),
         .fb_clr_is_fb      (fb_clr_is_fb),
         .fb_clr_ack        (fb_clr_ack),
-        .frame_had_trans   (fb_frame_had_trans),
         .fb_wr_req         (fb_wr_req),
         .fb_wr_addr        (fb_wr_addr),
         .fb_wr_rgba_we     (fb_wr_rgba_we),
@@ -433,8 +434,6 @@ module model3_sys #(
         .fb_wr_ds_we       (fb_wr_ds_we),
         .fb_wr_depth       (fb_wr_depth),
         .fb_wr_stencil     (fb_wr_stencil),
-        .fb_wr_res_we      (fb_wr_res_we),
-        .fb_wr_res_rgba    (fb_wr_res_rgba),
         .fb_wr_ack         (fb_wr_ack),
         .dbg_nodes_visited (dbg_nodes_visited),
         .dbg_nodes_culled  (dbg_nodes_culled),
@@ -948,6 +947,13 @@ module model3_sys #(
     logic [8:0]  comp_x_d1, comp_x_d2;
     logic [8:0]  scan_y_d1, scan_y_d2;
 
+    // Feed the first 3D row while drawing Tilegen row zero. Thereafter
+    // input row N+1 produces compositor row N. Column 496 and row 384
+    // flush the right and bottom edges without accessing external memory.
+    logic prime_row;
+    assign raw_y = prime_row ? 9'd0 : scan_y + 9'd1;
+    assign raw_valid = vid_state == VID_SCAN_ROW &&
+                       (fb_scan_ack || scan_x == 9'd496 || raw_y == 9'd384);
     wire frame_trig = tg_in_active && !tg_in_active_prev;
 
     assign vid_de         = comp_re_d2;
@@ -965,6 +971,7 @@ module model3_sys #(
             tg_in_active_prev <= 1'b0;
             vid_frame_pend    <= 1'b0;
             row_ready         <= 1'b0;
+            prime_row         <= 1'b0;
             tg_line_start     <= 1'b0;
             tg_line_y         <= 9'd0;
             scan_x            <= 9'd0;
@@ -972,9 +979,9 @@ module model3_sys #(
             row_base          <= 18'd0;
             fb_scan_req       <= 1'b0;
             fb_scan_addr      <= 18'd0;
-            comp_re           <= 1'b0;
+
             comp_x            <= 9'd0;
-            comp_r3d_rgba     <= 32'd0;
+
             comp_re_d1        <= 1'b0;
             comp_re_d2        <= 1'b0;
             comp_x_d1         <= 9'd0;
@@ -983,7 +990,7 @@ module model3_sys #(
             scan_y_d2         <= 9'd0;
         end else begin
             tg_line_start     <= 1'b0;
-            comp_re           <= 1'b0;
+
             tg_in_active_prev <= tg_in_active;
 
             // Latch start-of-active-frame trigger from Tilegen's 424-line raster timer
@@ -991,6 +998,7 @@ module model3_sys #(
             if (tg_line_done) row_ready <= 1'b1;
 
             // 2-cycle pipeline matching m3_tilegen M20K + compositor latency
+            if (comp_re) comp_x <= comp_x == 9'd495 ? 9'd0 : comp_x + 9'd1;
             comp_re_d1 <= comp_re;
             comp_re_d2 <= comp_re_d1;
             comp_x_d1  <= comp_x;
@@ -1004,11 +1012,15 @@ module model3_sys #(
                     if ((vid_frame_pend || frame_trig) && !tg_line_busy) begin
                         vid_frame_pend <= 1'b0;
                         scan_y         <= 9'd0;
-                        // r3d_top stores fb_res OpenGL bottom-up (row 0 = bottom, row 383 = top).
+                        // OpenGL bottom-up, so the first row starts at 383 * 496.
+                        prime_row     <= 1'b1;
+                        scan_x        <= 9'd0;
+                        fb_scan_req   <= 1'b1;
+                        fb_scan_addr  <= 18'd189968;
                         row_base       <= 18'd189968; // 383 * 496
                         tg_line_start  <= 1'b1;
                         tg_line_y      <= 9'd0;
-                        vid_state      <= VID_WAIT_TG;
+                        vid_state      <= VID_SCAN_ROW;
                     end
                 end
 
@@ -1020,35 +1032,38 @@ module model3_sys #(
                             tg_line_y     <= scan_y + 9'd1;
                         end
                         scan_x       <= 9'd0;
-                        fb_scan_req  <= 1'b1;
+                        fb_scan_req  <= scan_y != 9'd383;
                         fb_scan_addr <= row_base;
                         vid_state    <= VID_SCAN_ROW;
                     end
                 end
 
                 VID_SCAN_ROW: begin
-                    if (fb_scan_ack) begin
-                        comp_re       <= 1'b1;
-                        comp_x        <= scan_x;
-                        comp_r3d_rgba <= fb_scan_rgba;
-                        if (scan_x == 9'd495) begin
-                            fb_scan_req <= 1'b0;
-                            vid_state   <= VID_FLUSH_PIPE;
+                    if (raw_valid) begin
+                        if (scan_x == 9'd496) begin
+                            if (prime_row) begin
+                                prime_row <= 1'b0;
+                                row_base  <= row_base - 18'd496;
+                                vid_state <= VID_WAIT_TG;
+                            end else begin
+                                vid_state <= VID_FLUSH_PIPE;
+                            end
                         end else begin
-                            scan_x       <= scan_x + 9'd1;
-                            fb_scan_addr <= row_base + {9'd0, scan_x + 9'd1};
+                            scan_x <= scan_x + 9'd1;
+                            if (scan_x == 9'd495) fb_scan_req <= 1'b0;
+                            else fb_scan_addr <= row_base + {9'd0, scan_x + 9'd1};
                         end
                     end
                 end
 
                 VID_FLUSH_PIPE: begin
-                    // Drain registered compositor pipeline before starting next row
-                    if (!comp_re && !comp_re_d1 && !comp_re_d2) begin
+                    // The resolver and the compositor both have latency.
+                    if (comp_re_d2 && comp_x_d2 == 9'd495) begin
                         if (scan_y == 9'd383) begin
                             vid_state <= VID_IDLE;
                         end else begin
                             scan_y        <= scan_y + 9'd1;
-                            row_base      <= row_base - 18'd496;
+                            if (scan_y != 9'd382) row_base <= row_base - 18'd496;
                             vid_state     <= VID_WAIT_TG;
                         end
                     end

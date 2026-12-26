@@ -17,11 +17,19 @@ references; no source code or ROM data is copied or included.
 | `r3d_sdpram.sv` | Simple dual-port registered-read RAM primitive (infers Agilex 5 M20K). |
 | `r3d_fp32.sv` | Area-folded, 2-stage pipelined IEEE-754 FP32 multi-op ALU (shared ADD/SUB, single 24×24 MUL, Newton-Raphson `RCP`/`RSQRT`, LUT `LOG2`, `ITOF`/`FTOI`/`PF16`/`CMP`). |
 | `r3d_tex_upload.sv` | VROM-to-`tex_ram` texture uploader and de-swizzler (8 MiB `tex_ram` byte-enabled writes). |
-| `r3d_geom.sv` | Viewport traversal, frustum culling, LOD selection, matrix/traversal stacks, T&L, flat/smooth lighting, and near-plane Sutherland-Hodgman clipper. |
+| `r3d_geom.sv` | Viewport traversal, frustum culling, LOD selection, matrix/traversal stacks, pipelined position and normal transforms, flat/smooth lighting, and near-plane Sutherland-Hodgman clipper. |
 | `r3d_tex_cache.sv` | 64 KiB 2-way set-associative M20K texture cache (2048 sets × 2 ways × 8 × 16-bit texels, M20K tag pair RAM, LRU replacement). |
 | `r3d_tex_sample.sv` | All 12 Step 1.0 texture formats, repeat/clamp/mirror wrapping, bilinear/trilinear/micro-texturing, pixel dilation, contour alpha discard, inverted RGB, and `transEdge`. |
 | `r3d_raster.sv` | Immediate-mode Q12.8 top-left edge rasteriser, reverse-Z test, perspective-correct interpolation, spotlight/specular/lighting, per-pixel fog, ambient fog rect, LOS capture, and pipelined 4-neighbour scanout resolve. |
 | `r3d_top.sv` | Top-level Real3D core integrating uploader, geometry, texture cache, sampler, rasteriser, and a single shared `r3d_fp32` ALU (arbitrated between `u_geom` and `u_rast`). |
+
+## Rendering and scanout
+
+At model entry the geometry engine loads the active affine matrix from the matrix stack. Three dot products transform each position, then each smooth normal. Every product and addition rounds independently in the scalar evaluation order. The Quartus build uses registered Agilex FP32 DSP operations. Other builds use the integer FP32 model in `r3d_fp32.sv`.
+
+Frame completion publishes raw colour plus one checkerboard mark per pixel. The scanner can read the previous frame while rendering proceeds. A depth-only clear preserves colour and marks across viewport priorities. On DE25 the scan slot stays fixed until the next scan starts.
+
+`r3d_resolve` takes marked RGBA in display order, left to right and top to bottom. Start with row zero and feed a dummy sample at the end of each row (x = 496), then a dummy row (y = 384) including its dummy sample. Stalls are allowed between any samples. Row zero primes two M20K line buffers. From row one onward each row produces the resolved row above it. The dummy samples supply no colour. The controller waits for the last output pixel before releasing the corresponding Tilegen row.
 
 ## Simulation
 

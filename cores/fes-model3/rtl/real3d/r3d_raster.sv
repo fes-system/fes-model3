@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Sega Model 3 Step 1.0 Real3D fast rasteriser, shader, fog, LOS, and
-// 3-row M20K 4-neighbour checkerboard scanout resolver.
+// Sega Model 3 Step 1.0 Real3D rasteriser, shader, fog and LOS.
 //
 // M4c-2 fast inner loop:
 //   - Per-triangle setup on the shared r3d_fp32 (EXT_FPU=1) converts plane
@@ -10,14 +9,12 @@
 //     (3 DSPs) execute perspective correction & depth overlapped with fb_rd.
 //   - Fixed-point Q5.12 combiner/lighting/fog/specular runs in 0 u_fpu cycles
 //     (optional spotlight falls back to shared u_fpu only when active).
-//   - 3-row M20K ring buffer reduces translucent resolve DDR reads by 5x.
 
 module r3d_raster
     import r3d_pkg::*;
 #(
     parameter bit EXT_FPU             = 1'b0,
-    parameter bit FAST_CLEAR          = 1'b0,
-    parameter bit SKIP_OPAQUE_RESOLVE = 1'b0
+    parameter bit FAST_CLEAR = 1'b0
 ) (
     input  logic         clk,
     input  logic         rst,
@@ -53,7 +50,6 @@ module r3d_raster
     input  logic [7:0]  fog_rect_amb,
     input  logic        cmd_los,
     input  logic [1:0]  cmd_los_pri,
-    input  logic        cmd_resolve,
     output logic        busy,
     output logic        cmd_done,
 
@@ -94,7 +90,6 @@ module r3d_raster
     output logic [17:0] fb_rd_addr,
     input  logic        fb_rd_ack,
     input  logic [31:0] fb_rd_rgba,
-    input  logic        fb_rd_mark,
     input  logic [31:0] fb_rd_depth,
     input  logic [7:0]  fb_rd_stencil,
 
@@ -102,7 +97,6 @@ module r3d_raster
     output logic        fb_clr_req,
     output logic        fb_clr_is_fb,
     input  logic        fb_clr_ack,
-    output logic        frame_has_trans_o,
 
     // Framebuffer write port
     output logic        fb_wr_req,
@@ -113,8 +107,6 @@ module r3d_raster
     output logic        fb_wr_ds_we,
     output logic [31:0] fb_wr_depth,
     output logic [7:0]  fb_wr_stencil,
-    output logic        fb_wr_res_we,
-    output logic [31:0] fb_wr_res_rgba,
     input  logic        fb_wr_ack,
 
     // Telemetry
@@ -199,28 +191,6 @@ module r3d_raster
     r3d_fp32_mul_pipe u_mul2 (
         .clk(clk), .rst(rst), .in_valid(m2_v), .a(m2_a), .b(m2_b), .out_valid(m2_ov), .res(m2_res)
     );
-
-    // -------------------------------------------------------------------------
-    // 3-row M20K ring buffer for 4-neighbour resolve (3 M20Ks, 33b x 512)
-    // -------------------------------------------------------------------------
-    logic [2:0]  rb_we, rb_re;
-    logic [8:0]  rb_waddr, rb_raddr [0:2];
-    logic [32:0] rb_wdata;
-    logic [32:0] rb_rdata [0:2];
-
-    generate
-        for (genvar rbi = 0; rbi < 3; rbi++) begin : g_res_rb
-            r3d_sdpram #(.WIDTH(33), .DEPTH(512)) u_res_rb (
-                .clk   (clk),
-                .we    (rb_we[rbi]),
-                .waddr (rb_waddr),
-                .wdata (rb_wdata),
-                .re    (rb_re[rbi]),
-                .raddr (rb_raddr[rbi]),
-                .rdata (rb_rdata[rbi])
-            );
-        end
-    endgenerate
 
     // -------------------------------------------------------------------------
     // Fixed-point & Block-FP conversion helpers
@@ -369,57 +339,6 @@ module r3d_raster
         div255_16 = (t[17:8] > 10'd255) ? 8'd255 : t[15:8];
     endfunction
 
-    function automatic logic [7:0] div_n4(input logic [10:0] x, input logic [2:0] n);
-        logic [19:0] xv, p3;
-        xv = {9'd0, x};
-        p3 = (xv << 7) + (xv << 5) + (xv << 3) + (xv << 1) + xv + 20'd256;
-        case (n)
-            3'd1:    div_n4 = x[7:0];
-            3'd2:    div_n4 = x[8:1];
-            3'd3:    div_n4 = p3[16:9];
-            3'd4:    div_n4 = x[9:2];
-            default: div_n4 = 8'd0;
-        endcase
-    endfunction
-
-    function automatic logic [16:0] rcp_u8_q16(input logic [7:0] a);
-        case (a)
-            8'd  0: rcp_u8_q16=17'd    0; 8'd  1: rcp_u8_q16=17'd65536; 8'd  2: rcp_u8_q16=17'd32768; 8'd  3: rcp_u8_q16=17'd21845; 8'd  4: rcp_u8_q16=17'd16384; 8'd  5: rcp_u8_q16=17'd13107; 8'd  6: rcp_u8_q16=17'd10923; 8'd  7: rcp_u8_q16=17'd 9362;
-            8'd  8: rcp_u8_q16=17'd 8192; 8'd  9: rcp_u8_q16=17'd 7282; 8'd 10: rcp_u8_q16=17'd 6554; 8'd 11: rcp_u8_q16=17'd 5958; 8'd 12: rcp_u8_q16=17'd 5461; 8'd 13: rcp_u8_q16=17'd 5041; 8'd 14: rcp_u8_q16=17'd 4681; 8'd 15: rcp_u8_q16=17'd 4369;
-            8'd 16: rcp_u8_q16=17'd 4096; 8'd 17: rcp_u8_q16=17'd 3855; 8'd 18: rcp_u8_q16=17'd 3641; 8'd 19: rcp_u8_q16=17'd 3449; 8'd 20: rcp_u8_q16=17'd 3277; 8'd 21: rcp_u8_q16=17'd 3121; 8'd 22: rcp_u8_q16=17'd 2979; 8'd 23: rcp_u8_q16=17'd 2849;
-            8'd 24: rcp_u8_q16=17'd 2731; 8'd 25: rcp_u8_q16=17'd 2621; 8'd 26: rcp_u8_q16=17'd 2521; 8'd 27: rcp_u8_q16=17'd 2427; 8'd 28: rcp_u8_q16=17'd 2341; 8'd 29: rcp_u8_q16=17'd 2260; 8'd 30: rcp_u8_q16=17'd 2185; 8'd 31: rcp_u8_q16=17'd 2114;
-            8'd 32: rcp_u8_q16=17'd 2048; 8'd 33: rcp_u8_q16=17'd 1986; 8'd 34: rcp_u8_q16=17'd 1928; 8'd 35: rcp_u8_q16=17'd 1872; 8'd 36: rcp_u8_q16=17'd 1820; 8'd 37: rcp_u8_q16=17'd 1771; 8'd 38: rcp_u8_q16=17'd 1725; 8'd 39: rcp_u8_q16=17'd 1680;
-            8'd 40: rcp_u8_q16=17'd 1638; 8'd 41: rcp_u8_q16=17'd 1598; 8'd 42: rcp_u8_q16=17'd 1560; 8'd 43: rcp_u8_q16=17'd 1524; 8'd 44: rcp_u8_q16=17'd 1489; 8'd 45: rcp_u8_q16=17'd 1456; 8'd 46: rcp_u8_q16=17'd 1425; 8'd 47: rcp_u8_q16=17'd 1394;
-            8'd 48: rcp_u8_q16=17'd 1365; 8'd 49: rcp_u8_q16=17'd 1337; 8'd 50: rcp_u8_q16=17'd 1311; 8'd 51: rcp_u8_q16=17'd 1285; 8'd 52: rcp_u8_q16=17'd 1260; 8'd 53: rcp_u8_q16=17'd 1237; 8'd 54: rcp_u8_q16=17'd 1214; 8'd 55: rcp_u8_q16=17'd 1192;
-            8'd 56: rcp_u8_q16=17'd 1170; 8'd 57: rcp_u8_q16=17'd 1150; 8'd 58: rcp_u8_q16=17'd 1130; 8'd 59: rcp_u8_q16=17'd 1111; 8'd 60: rcp_u8_q16=17'd 1092; 8'd 61: rcp_u8_q16=17'd 1074; 8'd 62: rcp_u8_q16=17'd 1057; 8'd 63: rcp_u8_q16=17'd 1040;
-            8'd 64: rcp_u8_q16=17'd 1024; 8'd 65: rcp_u8_q16=17'd 1008; 8'd 66: rcp_u8_q16=17'd  993; 8'd 67: rcp_u8_q16=17'd  978; 8'd 68: rcp_u8_q16=17'd  964; 8'd 69: rcp_u8_q16=17'd  950; 8'd 70: rcp_u8_q16=17'd  936; 8'd 71: rcp_u8_q16=17'd  923;
-            8'd 72: rcp_u8_q16=17'd  910; 8'd 73: rcp_u8_q16=17'd  898; 8'd 74: rcp_u8_q16=17'd  886; 8'd 75: rcp_u8_q16=17'd  874; 8'd 76: rcp_u8_q16=17'd  862; 8'd 77: rcp_u8_q16=17'd  851; 8'd 78: rcp_u8_q16=17'd  840; 8'd 79: rcp_u8_q16=17'd  830;
-            8'd 80: rcp_u8_q16=17'd  819; 8'd 81: rcp_u8_q16=17'd  809; 8'd 82: rcp_u8_q16=17'd  799; 8'd 83: rcp_u8_q16=17'd  790; 8'd 84: rcp_u8_q16=17'd  780; 8'd 85: rcp_u8_q16=17'd  771; 8'd 86: rcp_u8_q16=17'd  762; 8'd 87: rcp_u8_q16=17'd  753;
-            8'd 88: rcp_u8_q16=17'd  745; 8'd 89: rcp_u8_q16=17'd  736; 8'd 90: rcp_u8_q16=17'd  728; 8'd 91: rcp_u8_q16=17'd  720; 8'd 92: rcp_u8_q16=17'd  712; 8'd 93: rcp_u8_q16=17'd  705; 8'd 94: rcp_u8_q16=17'd  697; 8'd 95: rcp_u8_q16=17'd  690;
-            8'd 96: rcp_u8_q16=17'd  683; 8'd 97: rcp_u8_q16=17'd  676; 8'd 98: rcp_u8_q16=17'd  669; 8'd 99: rcp_u8_q16=17'd  662; 8'd100: rcp_u8_q16=17'd  655; 8'd101: rcp_u8_q16=17'd  649; 8'd102: rcp_u8_q16=17'd  643; 8'd103: rcp_u8_q16=17'd  636;
-            8'd104: rcp_u8_q16=17'd  630; 8'd105: rcp_u8_q16=17'd  624; 8'd106: rcp_u8_q16=17'd  618; 8'd107: rcp_u8_q16=17'd  612; 8'd108: rcp_u8_q16=17'd  607; 8'd109: rcp_u8_q16=17'd  601; 8'd110: rcp_u8_q16=17'd  596; 8'd111: rcp_u8_q16=17'd  590;
-            8'd112: rcp_u8_q16=17'd  585; 8'd113: rcp_u8_q16=17'd  580; 8'd114: rcp_u8_q16=17'd  575; 8'd115: rcp_u8_q16=17'd  570; 8'd116: rcp_u8_q16=17'd  565; 8'd117: rcp_u8_q16=17'd  560; 8'd118: rcp_u8_q16=17'd  555; 8'd119: rcp_u8_q16=17'd  551;
-            8'd120: rcp_u8_q16=17'd  546; 8'd121: rcp_u8_q16=17'd  542; 8'd122: rcp_u8_q16=17'd  537; 8'd123: rcp_u8_q16=17'd  533; 8'd124: rcp_u8_q16=17'd  529; 8'd125: rcp_u8_q16=17'd  524; 8'd126: rcp_u8_q16=17'd  520; 8'd127: rcp_u8_q16=17'd  516;
-            8'd128: rcp_u8_q16=17'd  512; 8'd129: rcp_u8_q16=17'd  508; 8'd130: rcp_u8_q16=17'd  504; 8'd131: rcp_u8_q16=17'd  500; 8'd132: rcp_u8_q16=17'd  496; 8'd133: rcp_u8_q16=17'd  493; 8'd134: rcp_u8_q16=17'd  489; 8'd135: rcp_u8_q16=17'd  485;
-            8'd136: rcp_u8_q16=17'd  482; 8'd137: rcp_u8_q16=17'd  478; 8'd138: rcp_u8_q16=17'd  475; 8'd139: rcp_u8_q16=17'd  471; 8'd140: rcp_u8_q16=17'd  468; 8'd141: rcp_u8_q16=17'd  465; 8'd142: rcp_u8_q16=17'd  462; 8'd143: rcp_u8_q16=17'd  458;
-            8'd144: rcp_u8_q16=17'd  455; 8'd145: rcp_u8_q16=17'd  452; 8'd146: rcp_u8_q16=17'd  449; 8'd147: rcp_u8_q16=17'd  446; 8'd148: rcp_u8_q16=17'd  443; 8'd149: rcp_u8_q16=17'd  440; 8'd150: rcp_u8_q16=17'd  437; 8'd151: rcp_u8_q16=17'd  434;
-            8'd152: rcp_u8_q16=17'd  431; 8'd153: rcp_u8_q16=17'd  428; 8'd154: rcp_u8_q16=17'd  426; 8'd155: rcp_u8_q16=17'd  423; 8'd156: rcp_u8_q16=17'd  420; 8'd157: rcp_u8_q16=17'd  417; 8'd158: rcp_u8_q16=17'd  415; 8'd159: rcp_u8_q16=17'd  412;
-            8'd160: rcp_u8_q16=17'd  410; 8'd161: rcp_u8_q16=17'd  407; 8'd162: rcp_u8_q16=17'd  405; 8'd163: rcp_u8_q16=17'd  402; 8'd164: rcp_u8_q16=17'd  400; 8'd165: rcp_u8_q16=17'd  397; 8'd166: rcp_u8_q16=17'd  395; 8'd167: rcp_u8_q16=17'd  392;
-            8'd168: rcp_u8_q16=17'd  390; 8'd169: rcp_u8_q16=17'd  388; 8'd170: rcp_u8_q16=17'd  386; 8'd171: rcp_u8_q16=17'd  383; 8'd172: rcp_u8_q16=17'd  381; 8'd173: rcp_u8_q16=17'd  379; 8'd174: rcp_u8_q16=17'd  377; 8'd175: rcp_u8_q16=17'd  374;
-            8'd176: rcp_u8_q16=17'd  372; 8'd177: rcp_u8_q16=17'd  370; 8'd178: rcp_u8_q16=17'd  368; 8'd179: rcp_u8_q16=17'd  366; 8'd180: rcp_u8_q16=17'd  364; 8'd181: rcp_u8_q16=17'd  362; 8'd182: rcp_u8_q16=17'd  360; 8'd183: rcp_u8_q16=17'd  358;
-            8'd184: rcp_u8_q16=17'd  356; 8'd185: rcp_u8_q16=17'd  354; 8'd186: rcp_u8_q16=17'd  352; 8'd187: rcp_u8_q16=17'd  350; 8'd188: rcp_u8_q16=17'd  349; 8'd189: rcp_u8_q16=17'd  347; 8'd190: rcp_u8_q16=17'd  345; 8'd191: rcp_u8_q16=17'd  343;
-            8'd192: rcp_u8_q16=17'd  341; 8'd193: rcp_u8_q16=17'd  340; 8'd194: rcp_u8_q16=17'd  338; 8'd195: rcp_u8_q16=17'd  336; 8'd196: rcp_u8_q16=17'd  334; 8'd197: rcp_u8_q16=17'd  333; 8'd198: rcp_u8_q16=17'd  331; 8'd199: rcp_u8_q16=17'd  329;
-            8'd200: rcp_u8_q16=17'd  328; 8'd201: rcp_u8_q16=17'd  326; 8'd202: rcp_u8_q16=17'd  324; 8'd203: rcp_u8_q16=17'd  323; 8'd204: rcp_u8_q16=17'd  321; 8'd205: rcp_u8_q16=17'd  320; 8'd206: rcp_u8_q16=17'd  318; 8'd207: rcp_u8_q16=17'd  317;
-            8'd208: rcp_u8_q16=17'd  315; 8'd209: rcp_u8_q16=17'd  314; 8'd210: rcp_u8_q16=17'd  312; 8'd211: rcp_u8_q16=17'd  311; 8'd212: rcp_u8_q16=17'd  309; 8'd213: rcp_u8_q16=17'd  308; 8'd214: rcp_u8_q16=17'd  306; 8'd215: rcp_u8_q16=17'd  305;
-            8'd216: rcp_u8_q16=17'd  303; 8'd217: rcp_u8_q16=17'd  302; 8'd218: rcp_u8_q16=17'd  301; 8'd219: rcp_u8_q16=17'd  299; 8'd220: rcp_u8_q16=17'd  298; 8'd221: rcp_u8_q16=17'd  297; 8'd222: rcp_u8_q16=17'd  295; 8'd223: rcp_u8_q16=17'd  294;
-            8'd224: rcp_u8_q16=17'd  293; 8'd225: rcp_u8_q16=17'd  291; 8'd226: rcp_u8_q16=17'd  290; 8'd227: rcp_u8_q16=17'd  289; 8'd228: rcp_u8_q16=17'd  287; 8'd229: rcp_u8_q16=17'd  286; 8'd230: rcp_u8_q16=17'd  285; 8'd231: rcp_u8_q16=17'd  284;
-            8'd232: rcp_u8_q16=17'd  282; 8'd233: rcp_u8_q16=17'd  281; 8'd234: rcp_u8_q16=17'd  280; 8'd235: rcp_u8_q16=17'd  279; 8'd236: rcp_u8_q16=17'd  278; 8'd237: rcp_u8_q16=17'd  277; 8'd238: rcp_u8_q16=17'd  275; 8'd239: rcp_u8_q16=17'd  274;
-            8'd240: rcp_u8_q16=17'd  273; 8'd241: rcp_u8_q16=17'd  272; 8'd242: rcp_u8_q16=17'd  271; 8'd243: rcp_u8_q16=17'd  270; 8'd244: rcp_u8_q16=17'd  269; 8'd245: rcp_u8_q16=17'd  267; 8'd246: rcp_u8_q16=17'd  266; 8'd247: rcp_u8_q16=17'd  265;
-            8'd248: rcp_u8_q16=17'd  264; 8'd249: rcp_u8_q16=17'd  263; 8'd250: rcp_u8_q16=17'd  262; 8'd251: rcp_u8_q16=17'd  261; 8'd252: rcp_u8_q16=17'd  260; 8'd253: rcp_u8_q16=17'd  259; 8'd254: rcp_u8_q16=17'd  258; 8'd255: rcp_u8_q16=17'd  257;
-            default: rcp_u8_q16 = 17'd0;
-        endcase
-    endfunction
-
     // -------------------------------------------------------------------------
     // FSM states
     // -------------------------------------------------------------------------
@@ -445,16 +364,7 @@ module r3d_raster
         ST_FOG_CALC   = 5'd19,
         ST_FOG_LOOP   = 5'd20,
         ST_LOS_RD     = 5'd21,
-        ST_LOS_CALC   = 5'd22,
-        ST_RES_PREF   = 5'd23,
-        ST_RES_LOAD   = 5'd24,
-        ST_RES_WAIT   = 5'd25,
-        ST_RES_LATCH  = 5'd26,
-        ST_RES_AVG    = 5'd27,
-        ST_RES_OVER1  = 5'd28,
-        ST_RES_OVER2  = 5'd29,
-        ST_RES_OVER3  = 5'd30,
-        ST_RES_DONE   = 5'd31
+        ST_LOS_CALC   = 5'd22
     } state_t;
 
     state_t state, fpu_ret, rd_ret, wr_ret;
@@ -540,20 +450,9 @@ module r3d_raster
     logic [7:0]  fog_amb_r, fog_amb_g, fog_amb_b, fog_a_r, fog_inva;
     wire _unused_ok = &{1'b0, fog_rect_atten};
 
-    // Resolve scratch (3-row M20K ring buffer)
-    logic [1:0]  pf_row_sel, res_cur_rb, res_up_rb, res_dn_rb;
-    logic [9:0]  pf_x, pf_y, res_x, res_y;
-    logic        res_row_init, res_is_mix;
-    logic [32:0] res_px_l, res_px_c, res_px_r, res_px_u, res_px_d;
-    logic [7:0]  ov_fr, ov_fg, ov_fb, ov_fa, ov_br, ov_bg, ov_bb, ov_ba;
-    logic [7:0]  ov_b_wt, ov_a8;
-    logic [16:0] ov_r_num, ov_g_num, ov_b_num, ov_inv_a8;
-
     assign busy      = (state != ST_IDLE);
     assign tri_ready = (state == ST_IDLE);
 
-    logic frame_has_trans;
-    assign frame_has_trans_o = frame_has_trans;
 
     // -------------------------------------------------------------------------
     // Shared combinational conversion & Q7.12 multiply engines (ALM/DSP trim)
@@ -607,15 +506,6 @@ module r3d_raster
                 fb_y_sel = (ve_fb.los_y == 16'd0)   ? 10'd383 :
                            (ve_fb.los_y >= 16'd384) ? 10'd0   : (10'd384 - ve_fb.los_y[9:0]);
             end
-            ST_RES_PREF: begin
-                fb_x_sel = fb_rd_req ? (pf_x + 10'd1) : pf_x;
-                fb_y_sel = pf_y;
-            end
-            ST_RES_AVG,
-            ST_RES_OVER3: begin
-                fb_x_sel = res_x;
-                fb_y_sel = res_y;
-            end
             default: ;
         endcase
     end
@@ -643,14 +533,6 @@ module r3d_raster
                 d255_in1 = {1'b0, {8'd0, fog_amb_g} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fb_rd_rgba[23:16]} * {8'd0, fog_inva}};
                 d255_in2 = {1'b0, {8'd0, fog_amb_b} * {8'd0, fog_a_r}} + {1'b0, {8'd0, fb_rd_rgba[15:8]}  * {8'd0, fog_inva}};
                 d255_in3 = {1'b0, {8'd0, fog_a_r}   * 16'd255}          + {1'b0, {8'd0, fb_rd_rgba[7:0]}   * {8'd0, fog_inva}};
-            end
-            ST_RES_OVER1: begin
-                d255_in0 = {1'b0, {8'd0, ov_ba} * {8'd0, 8'd255 - ov_fa}};
-            end
-            ST_RES_OVER3: begin
-                d255_in0 = ov_r_num;
-                d255_in1 = ov_g_num;
-                d255_in2 = ov_b_num;
             end
             default: ;
         endcase
@@ -753,14 +635,6 @@ module r3d_raster
     wire signed [19:0] lb_eff = comb2_clamp_neg ? clamp01_q12(amb_int_q + (vp.spot_col[0] ? sp_lobe_q : 20'sd0)) : lb_q;
 
     // Helper: advance ring buffer index modulo 3
-    function automatic logic [1:0] rb_inc(input logic [1:0] r);
-        rb_inc = (r == 2'd2) ? 2'd0 : (r + 2'd1);
-    endfunction
-
-    function automatic logic [1:0] rb_dec(input logic [1:0] r);
-        rb_dec = (r == 2'd0) ? 2'd2 : (r - 2'd1);
-    endfunction
-
     // Combinational helpers for active attribute skip in ST_TRI_SETUP
     function automatic logic attr_needed(
         input logic [2:0] idx,
@@ -811,11 +685,6 @@ module r3d_raster
             m0_a <= 32'd0; m0_b <= 32'd0;
             m1_a <= 32'd0; m1_b <= 32'd0;
             m2_a <= 32'd0; m2_b <= 32'd0;
-            rb_we           <= 3'b000;
-            rb_re           <= 3'b000;
-            rb_waddr        <= 9'd0;
-            rb_wdata        <= 33'd0;
-            for (int i = 0; i < 3; i++) rb_raddr[i] <= 9'd0;
             cmd_done        <= 1'b0;
             ts_req_valid    <= 1'b0;
             fb_rd_req       <= 1'b0;
@@ -831,8 +700,6 @@ module r3d_raster
             fb_wr_ds_we     <= 1'b0;
             fb_wr_depth     <= 32'd0;
             fb_wr_stencil   <= 8'd0;
-            fb_wr_res_we    <= 1'b0;
-            fb_wr_res_rgba  <= 32'd0;
             step            <= 6'd0;
             ps_idx          <= 3'd0;
             dbg_px_tested   <= 32'd0;
@@ -860,7 +727,6 @@ module r3d_raster
             tex_done <= 1'b0; spot_done <= 1'b0; fog_done <= 1'b0; fog_launched <= 1'b0; spec_done <= 1'b0;
             mulw_cyc <= 3'd0; spec_cnt <= 3'd0; spec_sq_q <= 13'd0;
             los_pri_r <= 2'd0;
-            frame_has_trans <= 1'b0;
             tri_need_fd <= 1'b0; tri_fog_en <= 1'b0; tri_spot_en <= 1'b0; tri_need_vz <= 1'b0; tri_orig_a_lt1 <= 1'b0;
             px_iw_f <= 32'd0; px_w_f <= 32'd0; px_depth <= 32'd0;
             px_uiw_f <= 32'd0; px_viw_f <= 32'd0; px_lbiw_f <= 32'd0; px_shiw_f <= 32'd0; px_vziw_f <= 32'd0;
@@ -868,15 +734,6 @@ module r3d_raster
             sp_lobe_q <= 20'sd0; fog_a_q <= 20'sd0; spec_q <= 20'sd0; sh_raw_q <= 20'sd0;
             col_r_q <= 20'sd0; col_g_q <= 20'sd0; col_b_q <= 20'sd0; col_a_q <= 20'sd0;
             lr_q <= 20'sd0; lg_q <= 20'sd0; lb_q <= 20'sd0;
-            pf_row_sel <= 2'd0; res_cur_rb <= 2'd0; res_up_rb <= 2'd2; res_dn_rb <= 2'd1;
-            pf_x <= 10'd0; pf_y <= 10'd0; res_x <= 10'd0; res_y <= 10'd0;
-            res_row_init <= 1'b0;
-            res_px_l <= 33'd0; res_px_c <= 33'd0; res_px_r <= 33'd0; res_px_u <= 33'd0; res_px_d <= 33'd0;
-            res_is_mix <= 1'b0;
-            ov_fr <= 8'd0; ov_fg <= 8'd0; ov_fb <= 8'd0; ov_fa <= 8'd0;
-            ov_br <= 8'd0; ov_bg <= 8'd0; ov_bb <= 8'd0; ov_ba <= 8'd0;
-            ov_b_wt <= 8'd0; ov_a8 <= 8'd0;
-            ov_r_num <= 17'd0; ov_g_num <= 17'd0; ov_b_num <= 17'd0; ov_inv_a8 <= 17'd0;
         end else begin
             logic do_advance;
             do_advance   = 1'b0;
@@ -886,11 +743,8 @@ module r3d_raster
             m0_v         <= 1'b0;
             m1_v         <= 1'b0;
             m2_v         <= 1'b0;
-            rb_we        <= 3'b000;
-            rb_re        <= 3'b000;
             if (!EXT_FPU || state != ST_FPU_WAIT || fpu_gnt) fpu_start <= 1'b0;
             if (vp_load) vp <= vp_in;
-            if (fb_wr_req && fb_wr_rgba_we && fb_wr_mark) frame_has_trans <= 1'b1;
 
             unique case (state)
                 ST_IDLE: begin
@@ -898,10 +752,8 @@ module r3d_raster
                     fb_wr_req     <= 1'b0;
                     fb_wr_rgba_we <= 1'b0;
                     fb_wr_ds_we   <= 1'b0;
-                    fb_wr_res_we  <= 1'b0;
                     if (cmd_clear_ds || cmd_clear_fb) begin
                         if (cmd_clear_fb) begin
-                            frame_has_trans <= 1'b0;
                             for (int i = 0; i < 4; i++) los_val[i] <= 32'd0;
                         end
                         if (FAST_CLEAR) begin
@@ -932,21 +784,6 @@ module r3d_raster
                             call_fb_rd(fb_idx_w, ST_LOS_RD, 1'b0);
                         end else begin
                             cmd_done <= 1'b1;
-                        end
-                    end else if (cmd_resolve) begin
-                        if (SKIP_OPAQUE_RESOLVE && !frame_has_trans) begin
-                            cmd_done <= 1'b1;
-                        end else begin
-                            // Prefetch row 0 into ring buffer slot 0
-                            pf_row_sel  <= 2'd0;
-                            res_cur_rb  <= 2'd0;
-                            res_up_rb   <= 2'd2;
-                            res_dn_rb   <= 2'd1;
-                            pf_x        <= 10'd0;
-                            pf_y        <= 10'd0;
-                            res_x       <= 10'd0;
-                            res_y       <= 10'd0;
-                            state       <= ST_RES_PREF;
                         end
                     end else if (tri_valid) begin
                         logic fd0_pos, fd1_pos, fd2_pos;
@@ -1006,7 +843,6 @@ module r3d_raster
                         fb_wr_req     <= 1'b0;
                         fb_wr_rgba_we <= 1'b0;
                         fb_wr_ds_we   <= 1'b0;
-                        fb_wr_res_we  <= 1'b0;
                         state         <= wr_ret;
                     end
                 end
@@ -1032,7 +868,6 @@ module r3d_raster
                         fb_wr_rgba_we <= clr_is_fb;
                         fb_wr_rgba    <= 32'd0;
                         fb_wr_mark    <= 1'b0;
-                        fb_wr_res_we  <= 1'b0;
                         clr_addr      <= clr_addr + 18'd1;
                         wr_ret        <= ST_CLEAR_LOOP;
                         state         <= ST_FB_WR_WAIT;
@@ -1763,7 +1598,6 @@ module r3d_raster
                         fb_wr_ds_we   <= 1'b1;
                         fb_wr_depth   <= px_depth;
                         fb_wr_stencil <= tri_r.no_los_return ? 8'd0 : 8'h80;
-                        fb_wr_res_we  <= 1'b0;
                         wr_ret        <= ST_PX_ADV;
                         state         <= ST_FB_WR_WAIT;
                     end
@@ -1797,7 +1631,6 @@ module r3d_raster
                         fb_wr_rgba    <= {d255_res0, d255_res1, d255_res2, d255_res3};
                         fb_wr_mark    <= 1'b0;
                         fb_wr_ds_we   <= 1'b0;
-                        fb_wr_res_we  <= 1'b0;
                         step          <= 6'd2;
                         wr_ret        <= ST_FOG_LOOP;
                         state         <= ST_FB_WR_WAIT;
@@ -1832,266 +1665,6 @@ module r3d_raster
                     end
                 end
 
-                // =============================================================
-                // 3-row M20K 4-neighbour checkerboard translucency resolve
-                // (each FB pixel is read from DDR exactly ONCE instead of 5x!)
-                // =============================================================
-                ST_RES_PREF: begin
-                    if (!fb_rd_req) begin
-                        fb_rd_req       <= 1'b1;
-                        fb_rd_addr      <= fb_idx_w;
-                        fb_rd_need_rgba <= 1'b1;
-                    end else if (fb_rd_ack) begin
-                        rb_we[pf_row_sel] <= 1'b1;
-                        rb_waddr          <= pf_x[8:0];
-                        rb_wdata          <= {fb_rd_mark, fb_rd_rgba};
-                        if (pf_x == 10'd495) begin
-                            fb_rd_req <= 1'b0;
-                            pf_x      <= 10'd0;
-                            if (pf_y == 10'd0) begin
-                                // Row 0 loaded; prefetch row 1 into slot 1 before processing row 0
-                                pf_y       <= 10'd1;
-                                pf_row_sel <= 2'd1;
-                                state      <= ST_RES_PREF;
-                            end else begin
-                                res_x        <= 10'd0;
-                                res_row_init <= 1'b1;
-                                state        <= ST_RES_LOAD;
-                            end
-                        end else begin
-                            pf_x       <= pf_x + 10'd1;
-                            fb_rd_addr <= fb_idx_w;
-                        end
-                    end
-                end
-
-                ST_RES_LOAD: begin
-                    if (res_row_init) begin
-                        // Prime x=0 across cur, up, down rows
-                        rb_re[res_cur_rb]    <= 1'b1;
-                        rb_raddr[res_cur_rb] <= 9'd0;
-                        rb_re[res_up_rb]     <= (res_y > 10'd0);
-                        rb_raddr[res_up_rb]  <= 9'd0;
-                        rb_re[res_dn_rb]     <= (res_y < 10'd383);
-                        rb_raddr[res_dn_rb]  <= 9'd0;
-                    end else begin
-                        // Read right neighbor (x+1) on cur row and (x) on up/down rows
-                        rb_re[res_cur_rb]    <= (res_x < 10'd495);
-                        rb_raddr[res_cur_rb] <= res_x[8:0] + 9'd1;
-                        rb_re[res_up_rb]     <= (res_y > 10'd0);
-                        rb_raddr[res_up_rb]  <= res_x[8:0];
-                        rb_re[res_dn_rb]     <= (res_y < 10'd383);
-                        rb_raddr[res_dn_rb]  <= res_x[8:0];
-                    end
-                    // Wait 1 cycle for registered r3d_sdpram outputs to settle.
-                    state <= ST_RES_WAIT;
-                end
-
-                ST_RES_WAIT: begin
-                    state <= ST_RES_LATCH;
-                end
-
-                ST_RES_LATCH: begin
-                    if (res_row_init) begin
-                        res_px_l     <= 33'd0;
-                        res_px_c     <= rb_rdata[res_cur_rb];
-                        res_px_u     <= (res_y > 10'd0)   ? rb_rdata[res_up_rb] : 33'd0;
-                        res_px_d     <= (res_y < 10'd383) ? rb_rdata[res_dn_rb] : 33'd0;
-                        res_row_init <= 1'b0;
-                        // Now fetch right neighbor (x=1) and wait 1 cycle for registered read.
-                        rb_re[res_cur_rb]    <= 1'b1;
-                        rb_raddr[res_cur_rb] <= 9'd1;
-                        state <= ST_RES_WAIT;
-                    end else begin
-                        res_px_u <= (res_y > 10'd0)   ? rb_rdata[res_up_rb] : 33'd0;
-                        res_px_d <= (res_y < 10'd383) ? rb_rdata[res_dn_rb] : 33'd0;
-                        res_px_r <= (res_x < 10'd495) ? rb_rdata[res_cur_rb] : 33'd0;
-                        state    <= ST_RES_AVG;
-                    end
-                end
-
-                ST_RES_AVG: begin
-                    logic [32:0] pc, pl, pr, pu, pd;
-                    logic [10:0] tr_s, tg_s, tb_s, ta_s, or_s, og_s, ob_s, oa_s;
-                    logic [2:0]  nt_s, no_s, av_n;
-                    logic        use_o;
-                    logic [7:0]  av_r, av_g, av_b, av_a;
-                    pc = res_px_c;
-                    pl = res_px_l;
-                    pr = res_px_r;
-                    pu = res_px_u;
-                    pd = res_px_d;
-
-                    // Accumulate 4 valid neighbours
-                    tr_s = 11'd0; tg_s = 11'd0; tb_s = 11'd0; ta_s = 11'd0; nt_s = 3'd0;
-                    or_s = 11'd0; og_s = 11'd0; ob_s = 11'd0; oa_s = 11'd0; no_s = 3'd0;
-                    for (int k = 0; k < 4; k++) begin
-                        logic        vld;
-                        logic [32:0] nb;
-                        case (k)
-                            0: begin vld = (res_x > 10'd0);   nb = pl; end
-                            1: begin vld = (res_x < 10'd495); nb = pr; end
-                            2: begin vld = (res_y > 10'd0);   nb = pu; end
-                            default: begin vld = (res_y < 10'd383); nb = pd; end
-                        endcase
-                        if (vld) begin
-                            if (nb[32]) begin
-                                tr_s = tr_s + {3'd0, nb[31:24]};
-                                tg_s = tg_s + {3'd0, nb[23:16]};
-                                tb_s = tb_s + {3'd0, nb[15:8]};
-                                ta_s = ta_s + {3'd0, nb[7:0]};
-                                nt_s = nt_s + 3'd1;
-                            end else begin
-                                or_s = or_s + {3'd0, nb[31:24]};
-                                og_s = og_s + {3'd0, nb[23:16]};
-                                ob_s = ob_s + {3'd0, nb[15:8]};
-                                oa_s = oa_s + {3'd0, nb[7:0]};
-                                no_s = no_s + 3'd1;
-                            end
-                        end
-                    end
-
-                    // Shift horizontal window for next pixel
-                    res_px_l <= pc;
-                    res_px_c <= pr;
-
-                    // Only 1 branch ever needs opaque avg (pc[32] && nt_s == 0); share 4x div_n4!
-                    use_o = pc[32] && (nt_s == 3'd0);
-                    av_n  = use_o ? no_s : nt_s;
-                    av_r  = div_n4(use_o ? or_s : tr_s, av_n);
-                    av_g  = div_n4(use_o ? og_s : tg_s, av_n);
-                    av_b  = div_n4(use_o ? ob_s : tb_s, av_n);
-                    av_a  = div_n4(use_o ? oa_s : ta_s, av_n);
-
-                    if (!pc[32] && nt_s < 3'd2) begin
-                        fb_wr_req      <= 1'b1;
-                        fb_wr_addr     <= fb_idx_w;
-                        fb_wr_rgba_we  <= 1'b0;
-                        fb_wr_ds_we    <= 1'b0;
-                        fb_wr_res_we   <= 1'b1;
-                        fb_wr_res_rgba <= pc[31:0];
-                        state          <= ST_FB_WR_WAIT;
-                        if (res_x < 10'd495) begin
-                            res_x  <= res_x + 10'd1;
-                            wr_ret <= ST_RES_LOAD;
-                        end else if (res_y < 10'd383) begin
-                            res_y      <= res_y + 10'd1;
-                            res_cur_rb <= rb_inc(res_cur_rb);
-                            res_up_rb  <= rb_inc(res_up_rb);
-                            res_dn_rb  <= rb_inc(res_dn_rb);
-                            if (res_y < 10'd382) begin
-                                pf_x       <= 10'd0;
-                                pf_y       <= res_y + 10'd2;
-                                pf_row_sel <= rb_inc(res_dn_rb);
-                                wr_ret     <= ST_RES_PREF;
-                            end else begin
-                                res_x        <= 10'd0;
-                                res_row_init <= 1'b1;
-                                wr_ret       <= ST_RES_LOAD;
-                            end
-                        end else begin
-                            wr_ret <= ST_RES_DONE;
-                        end
-                    end else if (pc[32] && nt_s != 3'd0) begin
-                        logic is_l0;
-                        logic [7:0] l0r, l0g, l0b, l0a, l1r, l1g, l1b, l1a;
-                        logic [9:0] w10;
-                        logic [8:0] w, iw;
-                        is_l0 = !(res_x[0] ^ res_y[0]);
-                        l0r = is_l0 ? pc[31:24] : av_r; l0g = is_l0 ? pc[23:16] : av_g; l0b = is_l0 ? pc[15:8] : av_b; l0a = is_l0 ? pc[7:0] : av_a;
-                        l1r = is_l0 ? av_r : pc[31:24]; l1g = is_l0 ? av_g : pc[23:16]; l1b = is_l0 ? av_b : pc[15:8]; l1a = is_l0 ? av_a : pc[7:0];
-                        w10 = ({2'd0, l1a} + (10'd255 - {2'd0, l0a})) >> 1;
-                        w   = w10[8:0];
-                        iw  = 9'd255 - w;
-                        ov_fr      <= l0r;     ov_fg <= l0g; ov_fb <= l0b;
-                        ov_br      <= l1r;     ov_bg <= l1g; ov_bb <= l1b;
-                        ov_fa      <= iw[7:0];
-                        ov_b_wt    <= w[7:0];
-                        res_is_mix <= 1'b1;
-                        state      <= ST_RES_OVER2;
-                    end else begin
-                        if (pc[32]) begin
-                            ov_fr <= pc[31:24]; ov_fg <= pc[23:16]; ov_fb <= pc[15:8]; ov_fa <= pc[7:0];
-                            ov_br <= av_r;      ov_bg <= av_g;      ov_bb <= av_b;     ov_ba <= av_a;
-                        end else begin
-                            ov_fr <= av_r;      ov_fg <= av_g;      ov_fb <= av_b;     ov_fa <= av_a;
-                            ov_br <= pc[31:24]; ov_bg <= pc[23:16]; ov_bb <= pc[15:8]; ov_ba <= pc[7:0];
-                        end
-                        res_is_mix <= 1'b0;
-                        state      <= ST_RES_OVER1;
-                    end
-                end
-
-                ST_RES_OVER1: begin
-                    logic [8:0] a_num;
-                    a_num   = {1'b0, ov_fa} + {1'b0, d255_res0};
-                    ov_b_wt <= d255_res0;
-                    ov_a8   <= a_num[8] ? 8'd255 : a_num[7:0];
-                    state   <= ST_RES_OVER2;
-                end
-
-                ST_RES_OVER2: begin
-                    ov_r_num  <= {1'b0, {8'd0, ov_fr} * {8'd0, ov_fa}} + {1'b0, {8'd0, ov_br} * {8'd0, ov_b_wt}};
-                    ov_g_num  <= {1'b0, {8'd0, ov_fg} * {8'd0, ov_fa}} + {1'b0, {8'd0, ov_bg} * {8'd0, ov_b_wt}};
-                    ov_b_num  <= {1'b0, {8'd0, ov_fb} * {8'd0, ov_fa}} + {1'b0, {8'd0, ov_bb} * {8'd0, ov_b_wt}};
-                    ov_inv_a8 <= rcp_u8_q16(ov_a8);
-                    state     <= ST_RES_OVER3;
-                end
-
-                ST_RES_OVER3: begin
-                    logic [31:0] out_p;
-                    if (res_is_mix) begin
-                        out_p = {d255_res0, d255_res1, d255_res2, 8'd255};
-                    end else if (ov_a8 == 8'd0) begin
-                        out_p = 32'd0;
-                    end else begin
-                        logic [33:0] r_p, g_p, b_p;
-                        r_p = {17'd0, ov_r_num} * {17'd0, ov_inv_a8} + 34'd32768;
-                        g_p = {17'd0, ov_g_num} * {17'd0, ov_inv_a8} + 34'd32768;
-                        b_p = {17'd0, ov_b_num} * {17'd0, ov_inv_a8} + 34'd32768;
-                        out_p = {
-                            (r_p[33:16] > 18'd255) ? 8'd255 : r_p[23:16],
-                            (g_p[33:16] > 18'd255) ? 8'd255 : g_p[23:16],
-                            (b_p[33:16] > 18'd255) ? 8'd255 : b_p[23:16],
-                            ov_a8
-                        };
-                    end
-
-                    fb_wr_req      <= 1'b1;
-                    fb_wr_addr     <= fb_idx_w;
-                    fb_wr_rgba_we  <= 1'b0;
-                    fb_wr_ds_we    <= 1'b0;
-                    fb_wr_res_we   <= 1'b1;
-                    fb_wr_res_rgba <= out_p;
-                    state          <= ST_FB_WR_WAIT;
-                    if (res_x < 10'd495) begin
-                        res_x  <= res_x + 10'd1;
-                        wr_ret <= ST_RES_LOAD;
-                    end else if (res_y < 10'd383) begin
-                        res_y      <= res_y + 10'd1;
-                        res_cur_rb <= rb_inc(res_cur_rb);
-                        res_up_rb  <= rb_inc(res_up_rb);
-                        res_dn_rb  <= rb_inc(res_dn_rb);
-                        if (res_y < 10'd382) begin
-                            pf_x       <= 10'd0;
-                            pf_y       <= res_y + 10'd2;
-                            pf_row_sel <= rb_inc(res_dn_rb);
-                            wr_ret     <= ST_RES_PREF;
-                        end else begin
-                            res_x        <= 10'd0;
-                            res_row_init <= 1'b1;
-                            wr_ret       <= ST_RES_LOAD;
-                        end
-                    end else begin
-                        wr_ret <= ST_RES_DONE;
-                    end
-                end
-
-                ST_RES_DONE: begin
-                    cmd_done <= 1'b1;
-                    state    <= ST_IDLE;
-                end
-
                 default: state <= ST_IDLE;
             endcase
 
@@ -2120,4 +1693,195 @@ module r3d_raster
         end
     end
 
+endmodule
+
+// Resolve checkerboard transparency on the scan stream. Feed consecutive
+// rows top to bottom, including a dummy column at x=496 and a dummy row
+// at y=384. Bubbles are allowed at every pixel. The first row fills the
+// window. Each subsequent row produces the previous row's 496 pixels.
+module r3d_resolve (
+    input  logic clk, rst,
+    input  logic valid,
+    input  logic [8:0] x_in, y_in,
+    input  logic [32:0] pixel,
+    output logic out_valid,
+    output logic [31:0] rgba
+);
+    function automatic logic [7:0] div255_16(input logic [16:0] x);
+        logic [17:0] t;
+        t = {1'b0, x} + 18'd128;
+        t = t + {8'd0, t[17:8]};
+        div255_16 = (t[17:8] > 10'd255) ? 8'd255 : t[15:8];
+    endfunction
+
+    function automatic logic [7:0] div_n4(input logic [10:0] x, input logic [2:0] n);
+        logic [19:0] xv, p3;
+        xv = {9'd0, x};
+        p3 = (xv << 7) + (xv << 5) + (xv << 3) + (xv << 1) + xv + 20'd256;
+        case (n)
+            3'd1:    div_n4 = x[7:0];
+            3'd2:    div_n4 = x[8:1];
+            3'd3:    div_n4 = p3[16:9];
+            3'd4:    div_n4 = x[9:2];
+            default: div_n4 = 8'd0;
+        endcase
+    endfunction
+
+    function automatic logic [16:0] rcp_u8_q16(input logic [7:0] a);
+        case (a)
+            8'd  0: rcp_u8_q16=17'd    0; 8'd  1: rcp_u8_q16=17'd65536; 8'd  2: rcp_u8_q16=17'd32768; 8'd  3: rcp_u8_q16=17'd21845; 8'd  4: rcp_u8_q16=17'd16384; 8'd  5: rcp_u8_q16=17'd13107; 8'd  6: rcp_u8_q16=17'd10923; 8'd  7: rcp_u8_q16=17'd 9362;
+            8'd  8: rcp_u8_q16=17'd 8192; 8'd  9: rcp_u8_q16=17'd 7282; 8'd 10: rcp_u8_q16=17'd 6554; 8'd 11: rcp_u8_q16=17'd 5958; 8'd 12: rcp_u8_q16=17'd 5461; 8'd 13: rcp_u8_q16=17'd 5041; 8'd 14: rcp_u8_q16=17'd 4681; 8'd 15: rcp_u8_q16=17'd 4369;
+            8'd 16: rcp_u8_q16=17'd 4096; 8'd 17: rcp_u8_q16=17'd 3855; 8'd 18: rcp_u8_q16=17'd 3641; 8'd 19: rcp_u8_q16=17'd 3449; 8'd 20: rcp_u8_q16=17'd 3277; 8'd 21: rcp_u8_q16=17'd 3121; 8'd 22: rcp_u8_q16=17'd 2979; 8'd 23: rcp_u8_q16=17'd 2849;
+            8'd 24: rcp_u8_q16=17'd 2731; 8'd 25: rcp_u8_q16=17'd 2621; 8'd 26: rcp_u8_q16=17'd 2521; 8'd 27: rcp_u8_q16=17'd 2427; 8'd 28: rcp_u8_q16=17'd 2341; 8'd 29: rcp_u8_q16=17'd 2260; 8'd 30: rcp_u8_q16=17'd 2185; 8'd 31: rcp_u8_q16=17'd 2114;
+            8'd 32: rcp_u8_q16=17'd 2048; 8'd 33: rcp_u8_q16=17'd 1986; 8'd 34: rcp_u8_q16=17'd 1928; 8'd 35: rcp_u8_q16=17'd 1872; 8'd 36: rcp_u8_q16=17'd 1820; 8'd 37: rcp_u8_q16=17'd 1771; 8'd 38: rcp_u8_q16=17'd 1725; 8'd 39: rcp_u8_q16=17'd 1680;
+            8'd 40: rcp_u8_q16=17'd 1638; 8'd 41: rcp_u8_q16=17'd 1598; 8'd 42: rcp_u8_q16=17'd 1560; 8'd 43: rcp_u8_q16=17'd 1524; 8'd 44: rcp_u8_q16=17'd 1489; 8'd 45: rcp_u8_q16=17'd 1456; 8'd 46: rcp_u8_q16=17'd 1425; 8'd 47: rcp_u8_q16=17'd 1394;
+            8'd 48: rcp_u8_q16=17'd 1365; 8'd 49: rcp_u8_q16=17'd 1337; 8'd 50: rcp_u8_q16=17'd 1311; 8'd 51: rcp_u8_q16=17'd 1285; 8'd 52: rcp_u8_q16=17'd 1260; 8'd 53: rcp_u8_q16=17'd 1237; 8'd 54: rcp_u8_q16=17'd 1214; 8'd 55: rcp_u8_q16=17'd 1192;
+            8'd 56: rcp_u8_q16=17'd 1170; 8'd 57: rcp_u8_q16=17'd 1150; 8'd 58: rcp_u8_q16=17'd 1130; 8'd 59: rcp_u8_q16=17'd 1111; 8'd 60: rcp_u8_q16=17'd 1092; 8'd 61: rcp_u8_q16=17'd 1074; 8'd 62: rcp_u8_q16=17'd 1057; 8'd 63: rcp_u8_q16=17'd 1040;
+            8'd 64: rcp_u8_q16=17'd 1024; 8'd 65: rcp_u8_q16=17'd 1008; 8'd 66: rcp_u8_q16=17'd  993; 8'd 67: rcp_u8_q16=17'd  978; 8'd 68: rcp_u8_q16=17'd  964; 8'd 69: rcp_u8_q16=17'd  950; 8'd 70: rcp_u8_q16=17'd  936; 8'd 71: rcp_u8_q16=17'd  923;
+            8'd 72: rcp_u8_q16=17'd  910; 8'd 73: rcp_u8_q16=17'd  898; 8'd 74: rcp_u8_q16=17'd  886; 8'd 75: rcp_u8_q16=17'd  874; 8'd 76: rcp_u8_q16=17'd  862; 8'd 77: rcp_u8_q16=17'd  851; 8'd 78: rcp_u8_q16=17'd  840; 8'd 79: rcp_u8_q16=17'd  830;
+            8'd 80: rcp_u8_q16=17'd  819; 8'd 81: rcp_u8_q16=17'd  809; 8'd 82: rcp_u8_q16=17'd  799; 8'd 83: rcp_u8_q16=17'd  790; 8'd 84: rcp_u8_q16=17'd  780; 8'd 85: rcp_u8_q16=17'd  771; 8'd 86: rcp_u8_q16=17'd  762; 8'd 87: rcp_u8_q16=17'd  753;
+            8'd 88: rcp_u8_q16=17'd  745; 8'd 89: rcp_u8_q16=17'd  736; 8'd 90: rcp_u8_q16=17'd  728; 8'd 91: rcp_u8_q16=17'd  720; 8'd 92: rcp_u8_q16=17'd  712; 8'd 93: rcp_u8_q16=17'd  705; 8'd 94: rcp_u8_q16=17'd  697; 8'd 95: rcp_u8_q16=17'd  690;
+            8'd 96: rcp_u8_q16=17'd  683; 8'd 97: rcp_u8_q16=17'd  676; 8'd 98: rcp_u8_q16=17'd  669; 8'd 99: rcp_u8_q16=17'd  662; 8'd100: rcp_u8_q16=17'd  655; 8'd101: rcp_u8_q16=17'd  649; 8'd102: rcp_u8_q16=17'd  643; 8'd103: rcp_u8_q16=17'd  636;
+            8'd104: rcp_u8_q16=17'd  630; 8'd105: rcp_u8_q16=17'd  624; 8'd106: rcp_u8_q16=17'd  618; 8'd107: rcp_u8_q16=17'd  612; 8'd108: rcp_u8_q16=17'd  607; 8'd109: rcp_u8_q16=17'd  601; 8'd110: rcp_u8_q16=17'd  596; 8'd111: rcp_u8_q16=17'd  590;
+            8'd112: rcp_u8_q16=17'd  585; 8'd113: rcp_u8_q16=17'd  580; 8'd114: rcp_u8_q16=17'd  575; 8'd115: rcp_u8_q16=17'd  570; 8'd116: rcp_u8_q16=17'd  565; 8'd117: rcp_u8_q16=17'd  560; 8'd118: rcp_u8_q16=17'd  555; 8'd119: rcp_u8_q16=17'd  551;
+            8'd120: rcp_u8_q16=17'd  546; 8'd121: rcp_u8_q16=17'd  542; 8'd122: rcp_u8_q16=17'd  537; 8'd123: rcp_u8_q16=17'd  533; 8'd124: rcp_u8_q16=17'd  529; 8'd125: rcp_u8_q16=17'd  524; 8'd126: rcp_u8_q16=17'd  520; 8'd127: rcp_u8_q16=17'd  516;
+            8'd128: rcp_u8_q16=17'd  512; 8'd129: rcp_u8_q16=17'd  508; 8'd130: rcp_u8_q16=17'd  504; 8'd131: rcp_u8_q16=17'd  500; 8'd132: rcp_u8_q16=17'd  496; 8'd133: rcp_u8_q16=17'd  493; 8'd134: rcp_u8_q16=17'd  489; 8'd135: rcp_u8_q16=17'd  485;
+            8'd136: rcp_u8_q16=17'd  482; 8'd137: rcp_u8_q16=17'd  478; 8'd138: rcp_u8_q16=17'd  475; 8'd139: rcp_u8_q16=17'd  471; 8'd140: rcp_u8_q16=17'd  468; 8'd141: rcp_u8_q16=17'd  465; 8'd142: rcp_u8_q16=17'd  462; 8'd143: rcp_u8_q16=17'd  458;
+            8'd144: rcp_u8_q16=17'd  455; 8'd145: rcp_u8_q16=17'd  452; 8'd146: rcp_u8_q16=17'd  449; 8'd147: rcp_u8_q16=17'd  446; 8'd148: rcp_u8_q16=17'd  443; 8'd149: rcp_u8_q16=17'd  440; 8'd150: rcp_u8_q16=17'd  437; 8'd151: rcp_u8_q16=17'd  434;
+            8'd152: rcp_u8_q16=17'd  431; 8'd153: rcp_u8_q16=17'd  428; 8'd154: rcp_u8_q16=17'd  426; 8'd155: rcp_u8_q16=17'd  423; 8'd156: rcp_u8_q16=17'd  420; 8'd157: rcp_u8_q16=17'd  417; 8'd158: rcp_u8_q16=17'd  415; 8'd159: rcp_u8_q16=17'd  412;
+            8'd160: rcp_u8_q16=17'd  410; 8'd161: rcp_u8_q16=17'd  407; 8'd162: rcp_u8_q16=17'd  405; 8'd163: rcp_u8_q16=17'd  402; 8'd164: rcp_u8_q16=17'd  400; 8'd165: rcp_u8_q16=17'd  397; 8'd166: rcp_u8_q16=17'd  395; 8'd167: rcp_u8_q16=17'd  392;
+            8'd168: rcp_u8_q16=17'd  390; 8'd169: rcp_u8_q16=17'd  388; 8'd170: rcp_u8_q16=17'd  386; 8'd171: rcp_u8_q16=17'd  383; 8'd172: rcp_u8_q16=17'd  381; 8'd173: rcp_u8_q16=17'd  379; 8'd174: rcp_u8_q16=17'd  377; 8'd175: rcp_u8_q16=17'd  374;
+            8'd176: rcp_u8_q16=17'd  372; 8'd177: rcp_u8_q16=17'd  370; 8'd178: rcp_u8_q16=17'd  368; 8'd179: rcp_u8_q16=17'd  366; 8'd180: rcp_u8_q16=17'd  364; 8'd181: rcp_u8_q16=17'd  362; 8'd182: rcp_u8_q16=17'd  360; 8'd183: rcp_u8_q16=17'd  358;
+            8'd184: rcp_u8_q16=17'd  356; 8'd185: rcp_u8_q16=17'd  354; 8'd186: rcp_u8_q16=17'd  352; 8'd187: rcp_u8_q16=17'd  350; 8'd188: rcp_u8_q16=17'd  349; 8'd189: rcp_u8_q16=17'd  347; 8'd190: rcp_u8_q16=17'd  345; 8'd191: rcp_u8_q16=17'd  343;
+            8'd192: rcp_u8_q16=17'd  341; 8'd193: rcp_u8_q16=17'd  340; 8'd194: rcp_u8_q16=17'd  338; 8'd195: rcp_u8_q16=17'd  336; 8'd196: rcp_u8_q16=17'd  334; 8'd197: rcp_u8_q16=17'd  333; 8'd198: rcp_u8_q16=17'd  331; 8'd199: rcp_u8_q16=17'd  329;
+            8'd200: rcp_u8_q16=17'd  328; 8'd201: rcp_u8_q16=17'd  326; 8'd202: rcp_u8_q16=17'd  324; 8'd203: rcp_u8_q16=17'd  323; 8'd204: rcp_u8_q16=17'd  321; 8'd205: rcp_u8_q16=17'd  320; 8'd206: rcp_u8_q16=17'd  318; 8'd207: rcp_u8_q16=17'd  317;
+            8'd208: rcp_u8_q16=17'd  315; 8'd209: rcp_u8_q16=17'd  314; 8'd210: rcp_u8_q16=17'd  312; 8'd211: rcp_u8_q16=17'd  311; 8'd212: rcp_u8_q16=17'd  309; 8'd213: rcp_u8_q16=17'd  308; 8'd214: rcp_u8_q16=17'd  306; 8'd215: rcp_u8_q16=17'd  305;
+            8'd216: rcp_u8_q16=17'd  303; 8'd217: rcp_u8_q16=17'd  302; 8'd218: rcp_u8_q16=17'd  301; 8'd219: rcp_u8_q16=17'd  299; 8'd220: rcp_u8_q16=17'd  298; 8'd221: rcp_u8_q16=17'd  297; 8'd222: rcp_u8_q16=17'd  295; 8'd223: rcp_u8_q16=17'd  294;
+            8'd224: rcp_u8_q16=17'd  293; 8'd225: rcp_u8_q16=17'd  291; 8'd226: rcp_u8_q16=17'd  290; 8'd227: rcp_u8_q16=17'd  289; 8'd228: rcp_u8_q16=17'd  287; 8'd229: rcp_u8_q16=17'd  286; 8'd230: rcp_u8_q16=17'd  285; 8'd231: rcp_u8_q16=17'd  284;
+            8'd232: rcp_u8_q16=17'd  282; 8'd233: rcp_u8_q16=17'd  281; 8'd234: rcp_u8_q16=17'd  280; 8'd235: rcp_u8_q16=17'd  279; 8'd236: rcp_u8_q16=17'd  278; 8'd237: rcp_u8_q16=17'd  277; 8'd238: rcp_u8_q16=17'd  275; 8'd239: rcp_u8_q16=17'd  274;
+            8'd240: rcp_u8_q16=17'd  273; 8'd241: rcp_u8_q16=17'd  272; 8'd242: rcp_u8_q16=17'd  271; 8'd243: rcp_u8_q16=17'd  270; 8'd244: rcp_u8_q16=17'd  269; 8'd245: rcp_u8_q16=17'd  267; 8'd246: rcp_u8_q16=17'd  266; 8'd247: rcp_u8_q16=17'd  265;
+            8'd248: rcp_u8_q16=17'd  264; 8'd249: rcp_u8_q16=17'd  263; 8'd250: rcp_u8_q16=17'd  262; 8'd251: rcp_u8_q16=17'd  261; 8'd252: rcp_u8_q16=17'd  260; 8'd253: rcp_u8_q16=17'd  259; 8'd254: rcp_u8_q16=17'd  258; 8'd255: rcp_u8_q16=17'd  257;
+            default: rcp_u8_q16 = 17'd0;
+        endcase
+    endfunction
+
+    // Write one clock behind read to retain the row from two lines ago.
+    // Neither memory needs a reset or same-address forwarding.
+    logic v;
+    logic [8:0] x_q, y_q;
+    logic [32:0] p, rows [0:1];
+    for (genvar i = 0; i < 2; ++i) begin : gen_rows
+        r3d_sdpram #(.WIDTH(33), .DEPTH(512)) u_line (
+            .clk, .we(v && y_q[0] == 1'(i)), .waddr(x_q), .wdata(p),
+            .re(valid), .raddr(x_in), .rdata(rows[i])
+        );
+    end
+    wire [32:0] right = rows[~y_q[0]];
+    logic [32:0] left, center, above, below;
+    always_ff @(posedge clk) begin
+        v <= !rst && valid;
+        if (valid) begin
+            x_q <= x_in;
+            y_q <= y_in;
+            p   <= pixel;
+        end
+        if (v) begin
+            left   <= center;
+            center <= right;
+            above  <= rows[y_q[0]];
+            below  <= p;
+        end
+    end
+
+    // A marked center with no translucent neighbours composites over
+    // the opaque average. Otherwise only marked neighbours contribute.
+    typedef enum logic [1:0] {COPY, MIX, OVER} mode_t;
+    logic [32:0] nb [0:3];
+    logic [3:0] inside_nb, marked, use_nb;
+    logic [2:0] nmarked;
+    function automatic logic [2:0] count4(input logic [3:0] m);
+        count4 = {2'd0, m[0]} + {2'd0, m[1]} + {2'd0, m[2]} + {2'd0, m[3]};
+    endfunction
+    always_comb begin
+        nb[0] = left; nb[1] = right; nb[2] = above; nb[3] = below;
+        inside_nb = {y_q != 9'd384, y_q != 9'd1, x_q != 9'd496, x_q != 9'd1};
+        marked = inside_nb & {below[32], above[32], right[32], left[32]};
+        nmarked = count4(marked);
+        use_nb = center[32] && nmarked == 3'd0 ? inside_nb : marked;
+    end
+
+    logic [10:0] sum [0:3];
+    logic [2:0] count;
+    logic [31:0] cp, avg;
+    logic center_first;
+    mode_t mode, combine, weighted, finish;
+    logic [3:0] pipe_v;
+    always_ff @(posedge clk) begin
+        pipe_v <= rst ? 4'd0 : {pipe_v[2:0], v && x_q != 9'd0 && y_q != 9'd0};
+        out_valid <= !rst && pipe_v[3];
+        for (int c = 0; c < 4; ++c) begin
+            logic [10:0] accum;
+            accum = 11'd0;
+            for (int i = 0; i < 4; ++i)
+                if (use_nb[i]) accum = accum + {3'd0, nb[i][c*8+:8]};
+            sum[c] <= accum;
+        end
+        count <= count4(use_nb);
+        cp <= center[31:0];
+        if (!center[32] && nmarked < 3'd2) mode <= COPY;
+        else if (center[32] && nmarked != 3'd0) mode <= MIX;
+        else mode <= OVER;
+        // The stored row runs bottom-up. At (x,y) the center is
+        // (x-1,384-y), so layer zero has opposite input parities.
+        center_first <= center[32] && (nmarked == 3'd0 || (x_q[0] ^ y_q[0]));
+    end
+    for (genvar c = 0; c < 4; ++c) begin : gen_avg
+        assign avg[c*8+:8] = div_n4(sum[c], count);
+    end
+
+    logic [31:0] front, back, copy1, copy2, copy3;
+    logic [23:0] rgb0, rgb1;
+    logic [7:0] wt0, wt1, alpha, alpha_q;
+    logic [16:0] num [0:2], inv;
+    always_ff @(posedge clk) begin
+        front   <= center_first ? cp : avg;
+        back    <= center_first ? avg : cp;
+        combine <= mode;
+        copy1   <= cp;
+
+        rgb0     <= front[31:8];
+        rgb1     <= back[31:8];
+        weighted <= combine;
+        copy2    <= copy1;
+        if (combine == MIX) begin
+            logic [8:0] w;
+            w = {1'b0, back[7:0]} + (9'd255 - {1'b0, front[7:0]});
+            wt0   <= 8'd255 - w[8:1];
+            wt1   <= w[8:1];
+            alpha <= 8'd255;
+        end else begin
+            logic [7:0] bg;
+            bg = div255_16(17'(back[7:0]) * 17'(8'd255 - front[7:0]));
+            wt0   <= front[7:0];
+            wt1   <= bg;
+            alpha <= front[7:0] + bg;
+        end
+
+        for (int c = 0; c < 3; ++c)
+            num[c] <= 17'(rgb0[c*8+:8]) * 17'(wt0) + 17'(rgb1[c*8+:8]) * 17'(wt1);
+        inv     <= rcp_u8_q16(alpha);
+        alpha_q <= alpha;
+        finish  <= weighted;
+        copy3   <= copy2;
+
+        rgba[7:0] <= (finish == COPY) ? copy3[7:0] : alpha_q;
+        for (int c = 0; c < 3; ++c) begin
+            logic [33:0] prod;
+            prod = 34'(num[c]) * 34'(inv) + 34'd32768;
+            if (finish == COPY) rgba[8+c*8+:8] <= copy3[8+c*8+:8];
+            else if (finish == MIX) rgba[8+c*8+:8] <= div255_16(num[c]);
+            else if (alpha_q == 8'd0) rgba[8+c*8+:8] <= 8'd0;
+            else rgba[8+c*8+:8] <= (|prod[33:24]) ? 8'd255 : prod[23:16];
+        end
+    end
 endmodule
