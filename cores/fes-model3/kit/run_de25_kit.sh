@@ -380,27 +380,23 @@ CORE_GEN="$(python3 -c 'import json,sys; print((json.loads(sys.argv[1]).get("cor
 log "Session state=$SESSION_STATE id=$SESSION_ID core_gen=$CORE_GEN"
 [[ "$SESSION_STATE" = "active" ]] || { log "ERROR: session did not become active"; exit 1; }
 
-# Check shared CPU-HDMI worker status; start it if not already running
-log "Checking CPU-HDMI worker via POST /api/v1/session/cpu-hdmi (core_gen=$CORE_GEN)"
-curl --noproxy '*' -sS --max-time 30 -X POST \
-  -H 'Content-Type: application/json' \
-  -H "X-FogCast-Session-ID: $SESSION_ID" \
-  -H "X-FogCast-Target-ID: $TARGET_ID" \
-  -H "X-FogCast-Package-ID: $PKG_ID" \
-  -H "X-FogCast-Core-Generation: $CORE_GEN" \
-  -d '{"action":"status"}' \
-  "http://$API/api/v1/session/cpu-hdmi" > "$RUN_DIR/out/cpu-hdmi-start.json" 2>&1 || true
-
-if ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); raise SystemExit(0 if d.get("state")=="running" else 1)' "$RUN_DIR/out/cpu-hdmi-start.json" 2>/dev/null; then
-  log "Starting CPU-HDMI worker via POST /api/v1/session/cpu-hdmi"
-  curl --noproxy '*' -sS --max-time 30 -X POST \
+# Bind worker telemetry to the same DE25 session as the core under test.
+cpu_hdmi_request() {
+  curl --noproxy '*' -sS --max-time 15 -X POST \
     -H 'Content-Type: application/json' \
     -H "X-FogCast-Session-ID: $SESSION_ID" \
+    -H 'X-FogCast-Target: de25' \
     -H "X-FogCast-Target-ID: $TARGET_ID" \
     -H "X-FogCast-Package-ID: $PKG_ID" \
     -H "X-FogCast-Core-Generation: $CORE_GEN" \
-    -d '{"action":"start","mode":"stripe","scale":"bilinear"}' \
-    "http://$API/api/v1/session/cpu-hdmi" > "$RUN_DIR/out/cpu-hdmi-start.json" 2>&1 || true
+    -d "$1" "http://$API/api/v1/session/cpu-hdmi" > "$RUN_DIR/out/cpu-hdmi-$2.json" 2>&1 || true
+}
+
+log "Checking CPU-HDMI worker via POST /api/v1/session/cpu-hdmi (core_gen=$CORE_GEN)"
+cpu_hdmi_request '{"action":"status"}' start
+if ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); raise SystemExit(0 if d.get("state")=="running" else 1)' "$RUN_DIR/out/cpu-hdmi-start.json" 2>/dev/null; then
+  log "Starting CPU-HDMI worker via POST /api/v1/session/cpu-hdmi"
+  cpu_hdmi_request '{"action":"start","mode":"beam","scale":"bilinear"}' start
   sleep 2
 fi
 
@@ -520,12 +516,16 @@ if [[ -n "$VF3_DIR" && -f "$VF3_DIR/fixed_crom.bin" && -f "$VF3_DIR/vrom.bin" &&
 
   log "VF3 input injection: p1_p + start1 (character select -> gameplay)"
   kssh_cmd '/tmp/m3_kit_loader pulse p1_p 250 && sleep 1 && /tmp/m3_kit_loader pulse start1 250' | tee "$RUN_DIR/out/testB-input-game1.txt"
+  cpu_hdmi_request '{"action":"status"}' game1-before
   kssh_cmd '/tmp/m3_kit_loader watch 12' | tee "$RUN_DIR/out/testB-watch-game1.txt"
+  cpu_hdmi_request '{"action":"status"}' game1-after
   kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-game1.txt"
   curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-game1.png" || true
 
   log "VF3 gameplay checkpoint 2"
+  cpu_hdmi_request '{"action":"status"}' game2-before
   kssh_cmd '/tmp/m3_kit_loader watch 12' | tee "$RUN_DIR/out/testB-watch-game2.txt"
+  cpu_hdmi_request '{"action":"status"}' game2-after
   kssh_cmd '/tmp/m3_kit_loader probe' | tee "$RUN_DIR/out/testB-probe-game2.txt"
   curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-game2.png" || true
   curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=display&format=png" -o "$RUN_DIR/frames/vf3-display-game2.png" || true
@@ -638,14 +638,7 @@ PY
 fi
 
 # Capture final CPU-HDMI worker stats if available
-curl --noproxy '*' -sS --max-time 15 -X POST \
-  -H 'Content-Type: application/json' \
-  -H "X-FogCast-Session-ID: $SESSION_ID" \
-  -H "X-FogCast-Target-ID: $TARGET_ID" \
-  -H "X-FogCast-Package-ID: $PKG_ID" \
-  -H "X-FogCast-Core-Generation: $CORE_GEN" \
-  -d '{"action":"status"}' \
-  "http://$API/api/v1/session/cpu-hdmi" > "$RUN_DIR/out/cpu-hdmi-status.json" 2>&1 || true
+cpu_hdmi_request '{"action":"status"}' status
 
 AUDIO_OK=1
 if [[ "$TESTB_SOUND_LOADED" = 1 ]]; then

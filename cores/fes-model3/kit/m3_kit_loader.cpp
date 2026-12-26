@@ -71,6 +71,15 @@ constexpr uint32_t kRegSndAudio  = kRegBase + 0x6C;
 constexpr uint32_t kRegSndSample = kRegBase + 0x70;
 
 constexpr uint32_t kRegFrames   = kRegBase + 0x74;
+constexpr uint32_t kRegVSync    = kRegBase + 0x78;
+constexpr uint32_t kRegTilegen  = kRegBase + 0x7C;
+constexpr uint32_t kRegIcHit    = kRegBase + 0x80;
+constexpr uint32_t kRegIcMiss   = kRegBase + 0x84;
+constexpr uint32_t kRegDcHit    = kRegBase + 0x88;
+constexpr uint32_t kRegDcMiss   = kRegBase + 0x8C;
+constexpr uint32_t kRegIBus     = kRegBase + 0x90;
+constexpr uint32_t kRegDBus     = kRegBase + 0x94;
+constexpr uint32_t kRegR3dClock = kRegBase + 0x98;
 
 constexpr uint32_t kCmdRun      = 0x52554E21u; // "RUN!"
 constexpr uint32_t kCmdStop     = 0x53544F50u; // "STOP"
@@ -138,6 +147,21 @@ struct M3Bridge {
     }
 };
 
+void print_perf(M3Bridge& b) {
+    const uint32_t vsync = b.read32(kRegVSync);
+    const uint32_t tg = b.read32(kRegTilegen);
+    const uint32_t ic_hit = b.read32(kRegIcHit);
+    const uint32_t ic_miss = b.read32(kRegIcMiss);
+    const uint32_t dc_hit = b.read32(kRegDcHit);
+    const uint32_t dc_miss = b.read32(kRegDcMiss);
+    const uint32_t ibus = b.read32(kRegIBus);
+    const uint32_t dbus = b.read32(kRegDBus);
+    const uint32_t r3d = b.read32(kRegR3dClock);
+    std::printf("VSYNC=%u VBL=%u DRAW=%u IC_HIT=%u IC_MISS=%u DC_HIT=%u DC_MISS=%u "
+                "IBUS=%u DBUS=%u R3D_CLK=%u\n",
+                vsync, tg & 0xFFFFu, tg >> 16, ic_hit, ic_miss, dc_hit, dc_miss, ibus, dbus, r3d);
+}
+
 void print_probe(M3Bridge& b) {
     uint32_t hid = b.br_rd(kBrId);
     uint32_t hst = b.br_rd(kBrStatus);
@@ -165,6 +189,7 @@ void print_probe(M3Bridge& b) {
     uint32_t sst = b.read32(kRegSndStat);
     uint32_t sau = b.read32(kRegSndAudio);
     uint32_t ssp = b.read32(kRegSndSample);
+    print_perf(b);
     std::printf(
         "M3H1=0x%08X BR_STATUS=0x%08X (run=%u mem_rdy=%u grant=%u busy=%u hold=%u)\n"
         "M3L1=0x%08X STATUS=0x%08X (mem_rdy=%u run=%u axi_fault=%u checkstop=%u int=%u r3d=%u scsi=%u drop_any=%u)\n"
@@ -565,11 +590,12 @@ int main(int argc, char** argv) {
             uint32_t lst = b.read32(kRegStatus);
             uint32_t sst = b.read32(kRegSndStat);
             uint32_t sau = b.read32(kRegSndAudio);
-            std::printf("t=%4lldms PC=0x%08X INST=0x%08X RET=%u TRI=%u PX=%u FRM=%u SEQ=%u DRP=%u ST=0x%02X SND(b=%u m=%u q=%u sl=%u pk=%u/%u) RENDER=%u FRESH=%u TC_HIT=%u TC_MISS=%u\n",
+            std::printf("t=%4lldms PC=0x%08X INST=0x%08X RET=%u TRI=%u PX=%u FRM=%u SEQ=%u DRP=%u ST=0x%02X SND(b=%u m=%u q=%u sl=%u pk=%u/%u) RENDER=%u FRESH=%u TC_HIT=%u TC_MISS=%u ",
                         static_cast<long long>(ms), pc, ins, ret, tri, px, (cin >> 16) & 0xFFFFu, csq, cdr, lst & 0xFFu,
                         sst & 1u, (sst >> 16) & 0xFFFFu, (sst >> 8) & 0xFFu, (sst >> 1) & 0x7Fu,
                         (sau >> 16) & 0xFFFFu, sau & 0xFFFFu,
                         counts & 0xFFFFu, counts >> 16, hits, misses);
+            print_perf(b);
             std::fflush(stdout);
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
         }

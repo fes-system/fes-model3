@@ -38,6 +38,10 @@
 //     0x6C (R)  : DBG_SND_AUDIO  = {peak_l[15:0], peak_r[15:0]}
 //     0x70 (R)  : DBG_SND_SAMPLE = {audio_left[15:0], audio_right[15:0]}
 //     0x74 (R)  : {new 3D scanouts, completed Real3D frames}, modulo 65536
+//     0x78 (R)  : Last raster beacon frame (22 bits, independent of the guest)
+//     0x7C (R)  : {Tilegen draw requests, VBlank entries}, modulo 65536
+//     0x80..8C  : PPC instruction hits/misses, data hits/misses
+//     0x90..98  : I/D bus request clocks, Real3D frame-busy clocks
 
 module m3_de25_loader #(
     parameter int CLEAR_MAIN_BEATS = 262144,  // 8 MiB @ 32 B/beat (0x0000_0000..0x007F_FFFF)
@@ -85,6 +89,17 @@ module m3_de25_loader #(
     input  logic [31:0] cap_last_seq,
     input  logic [31:0] cap_dropped,
     input  logic        checkstop,
+    input  logic        beacon_valid,
+    input  logic [21:0] beacon_frame,
+    input  logic        dbg_ic_hit,
+    input  logic        dbg_ic_miss,
+    input  logic        dbg_dc_hit,
+    input  logic        dbg_dc_miss,
+    input  logic        dbg_ibus,
+    input  logic        dbg_dbus,
+    input  logic        dbg_render_busy,
+    input  logic        dbg_draw,
+    input  logic        dbg_vblank,
     input  logic        dbg_retire,
     input  logic        fb_frame_done,
     input  logic        fb_scan_sof,
@@ -262,13 +277,54 @@ module m3_de25_loader #(
         end
     end
 
+    // The scanout beacon is already synchronized into machine_clk.
+    // The output raster keeps running through guest resets.
+    logic [21:0] raster_frame;
+    always_ff @(posedge clk) begin
+        if (rst) raster_frame <= 22'd0;
+        else if (beacon_valid) raster_frame <= beacon_frame;
+    end
+
+    // The guest counters share the reset boundary of RENDER and FRESH.
+    // Count bus request clocks including the cycle of acknowledgement.
+    logic [31:0] ic_hit_count, ic_miss_count, dc_hit_count, dc_miss_count;
+    logic [31:0] ibus_count, dbus_count, render_busy_count;
+    logic [15:0] draws, vblanks;
+    logic was_blank;
+    wire clear_perf = rst || !running || guest_hold || memory_reset || !memory_ready ||
+                      (stop_cmd && !host_waitrequest);
+    always_ff @(posedge clk) begin
+        was_blank <= clear_perf || dbg_vblank;
+        if (clear_perf) begin
+            draws <= 16'd0;
+            vblanks <= 16'd0;
+            ic_hit_count      <= 32'd0;
+            ic_miss_count     <= 32'd0;
+            dc_hit_count      <= 32'd0;
+            dc_miss_count     <= 32'd0;
+            ibus_count        <= 32'd0;
+            dbus_count        <= 32'd0;
+            render_busy_count <= 32'd0;
+        end else begin
+            if (dbg_draw) draws <= draws + 16'd1;
+            if (dbg_vblank && !was_blank) vblanks <= vblanks + 16'd1;
+            if (dbg_ic_hit)      ic_hit_count <= ic_hit_count + 32'd1;
+            if (dbg_ic_miss)     ic_miss_count <= ic_miss_count + 32'd1;
+            if (dbg_dc_hit)      dc_hit_count <= dc_hit_count + 32'd1;
+            if (dbg_dc_miss)     dc_miss_count <= dc_miss_count + 32'd1;
+            if (dbg_ibus)        ibus_count <= ibus_count + 32'd1;
+            if (dbg_dbus)        dbus_count <= dbus_count + 32'd1;
+            if (dbg_render_busy) render_busy_count <= render_busy_count + 32'd1;
+        end
+    end
+
     // A scan picks the latest completed slot, including a completion
     // on that clock. Repeated scans count once, superseded frames count
     // only in rendered. Neither counter implies an FVC1 or HDMI delivery.
     logic [15:0] rendered, scanned;
     logic fresh;
     always_ff @(posedge clk) begin
-        if (rst || !running || guest_hold || memory_reset || !memory_ready || (stop_cmd && !host_waitrequest)) begin
+        if (clear_perf) begin
             rendered <= 16'd0;
             scanned  <= 16'd0;
             fresh    <= 1'b0;
@@ -375,8 +431,17 @@ module m3_de25_loader #(
                         8'h68: host_readdata <= {dbg_snd_midi_rx_cnt, dbg_snd_irq_cnt,
                                                  dbg_snd_active_slots, dbg_snd_boot_valid};
                         8'h6C: host_readdata <= {dbg_snd_peak_l, dbg_snd_peak_r};
-                        8'h74: host_readdata <= {scanned, rendered};
                         8'h70: host_readdata <= {dbg_snd_audio_l, dbg_snd_audio_r};
+                        8'h74: host_readdata <= {scanned, rendered};
+                        8'h78: host_readdata <= {10'd0, raster_frame};
+                        8'h7C: host_readdata <= {draws, vblanks};
+                        8'h80: host_readdata <= ic_hit_count;
+                        8'h84: host_readdata <= ic_miss_count;
+                        8'h88: host_readdata <= dc_hit_count;
+                        8'h8C: host_readdata <= dc_miss_count;
+                        8'h90: host_readdata <= ibus_count;
+                        8'h94: host_readdata <= dbus_count;
+                        8'h98: host_readdata <= render_busy_count;
                         default: host_readdata <= 32'h0000_0000;
                     endcase
                 end else if (mem_blocked_wr) begin
