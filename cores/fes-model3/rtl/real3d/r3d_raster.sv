@@ -723,6 +723,16 @@ module r3d_raster
         result_valid <= !rst && reciprocal_valid;
     end
 
+    // Clamp shade to [-1,1] during dequeue. Truncate the unsigned
+    // significand before restoring its sign, as in f32_to_blk at Q12.
+    function automatic logic signed [19:0] shade_q12(input logic [31:0] x);
+        logic [12:0] magnitude;
+        if (x[30:23] >= 8'd127) magnitude = 13'd4096;
+        else if (x[30:23] < 8'd115) magnitude = 0;
+        else magnitude = {1'b1, x[22:11]} >> (4'd15 - x[26:23]);
+        shade_q12 = x[31] ? -$signed({7'd0, magnitude}) : $signed({7'd0, magnitude});
+    endfunction
+
     logic [31:0] old_depth;
     logic head_valid;
     shade_t sample_meta;
@@ -1295,19 +1305,11 @@ module r3d_raster
                 end
 
                 ST_PX_SHADE: begin
-                    logic signed [19:0] sh_q;
-                    sh_q = q12_conv_res;
-                    if (sh_q > 20'sd4096) sh_q = 20'sd4096;
-                    else if (sh_q < -20'sd4096) sh_q = -20'sd4096;
-                    sh_raw_q <= sh_q;
-                    sp_lobe_q <= 0;
                     step <= 6'd2;
                     conv_f_r <= density;
-                    fog_a_q <= 0;
                     spec_cnt <= 0;
-                    spec_q <= 0;
                     if (tri_r.lighting && tri_r.specular && tri_r.smooth_shading) begin
-                        spec_sq_q <= sh_q[19] ? 13'd0 : sh_q[12:0];
+                        spec_sq_q <= sh_raw_q[19] ? 13'd0 : sh_raw_q[12:0];
                         spec_cnt <= 3'd3 + {1'b0, tri_r.shininess};
                         state <= ST_PX_LIGHT;
                     end else begin
@@ -1530,8 +1532,13 @@ module r3d_raster
                     px_depth <= sample_meta.depth;
                     px_vz_f <= sample_meta.vz;
                     tex_colour <= colour;
-                    conv_f_r <= sample_meta.shade;
-                    state <= ST_PX_SHADE;
+                    sh_raw_q <= shade_q12(sample_meta.shade);
+                    sp_lobe_q <= 0;
+                    fog_a_q <= 0;
+                    spec_q <= 0;
+                    if (tri_fog_en || (tri_r.lighting && (tri_r.specular || tri_spot_en)))
+                        state <= ST_PX_SHADE;
+                    else state <= ST_PX_COMB1;
                 end
             end
 

@@ -296,7 +296,6 @@ module r3d_geom
         ST_POLY_VERT_RD  = 7'd38,
         ST_POLY_VERT_CVT = 7'd39,
         ST_POLY_EMIT_SET = 7'd40,
-        ST_TX_FACE_NORM  = 7'd41,
         ST_TX_VERT       = 7'd42,
         ST_TRI_SETUP     = 7'd43,
         ST_CL_LOAD       = 7'd44,
@@ -560,7 +559,9 @@ module r3d_geom
 
     // The same three dot products handle face normals, positions and
     // smooth normals. Translation only applies to the position result.
-    wire face = state == ST_TX_FACE_NORM;
+    // Use the vertex RAM read cycle to launch the face normal. It
+    // reaches dot_face before the first translated position is ready.
+    wire face = state == ST_TX_VERT && sub_step == 0;
     // Fetch a vertex on every even clock. Position and normal launch
     // on consecutive edges using the same dot products. The corresponding
     // output fields land in independent banks at fixed offsets.
@@ -629,7 +630,7 @@ module r3d_geom
     // be sampled at 2 while this vertex is still on the RAM outputs.
     localparam int TX_TIME [0:8] = '{7, 7, 5, 5, 1, 2, 8, 8, 10};
     for (genvar f = 0; f < 9; ++f) begin : gen_tx_write
-        wire [5:0] delay = f == 6 && !poly_hdr[1][3] ? 6'd2 : 6'(TX_TIME[f]);
+        wire [5:0] delay = f == 6 && !poly_hdr[1][3] && poly_hdr[1][5] ? 6'd2 : 6'(TX_TIME[f]);
         wire [5:0] offset = sub_step - delay;
         assign tx_we[f] = transforming && !offset[0] && offset[5:1] < {2'd0, poly_nverts};
         assign tx_index[f] = offset[2:1];
@@ -729,7 +730,15 @@ module r3d_geom
 
         cl_ram_re    = 1'b0;
         cl_ram_raddr = 9'd0;
-        if (state == ST_CL_LOAD && sub_step <= 6'd8) begin
+        if (state == ST_TX_VERT) begin
+            // W reaches the three first vertices at 5, 7 and 9.
+            // Read W in the last six clocks of the transform, leaving
+            // its reciprocal ready for X/Y at division step 7. Clipped
+            // triangles and the second half of a quad start at step 0.
+            rf = sub_step - {2'd0, poly_nverts, 1'b0} - 6'd3;
+            cl_ram_re = rf < 6'd3;
+            cl_ram_raddr = {3'b100, rf[1:0], 4'd0};
+        end else if (state == ST_CL_LOAD && sub_step <= 6'd8) begin
             vi_rd        = tri_vmap(tri_idx[0], cl_i[1:0]);
             cl_ram_re    = 1'b1;
             cl_ram_raddr = {1'b1, 2'b00, vi_rd, sub_step[3:0]};
@@ -2041,58 +2050,48 @@ module r3d_geom
                     state     <= ST_POLY_VERT_RD;
                 end
 
+                // Pack the selected shared vertices in source order. The
+                // new vertices are one contiguous stream of four-word
+                // packets, starting immediately after the header.
                 ST_POLY_VERT_RD: begin
-                    if (sub_step == 0) begin
-                        if (poly_hdr[0][3:0] == 0 || sh_src == 4) begin
-                            poly_vidx <= poly_nshared;
-                            step <= 0;
-                            sub_step <= 1;
-                        end else begin
-                            sh_src <= sh_src + 3'd1;
-                            if (shared_read) poly_vidx <= poly_vidx + 3'd1;
-                        end
+                    if (poly_vidx < poly_nshared && sh_src < 4) begin
+                        sh_src <= sh_src + 3'd1;
+                        if (shared_read) poly_vidx <= poly_vidx + 3'd1;
                     end else if (poly_vidx < poly_nverts) begin
                         logic [23:0] va;
-                        va = model_addr + poly_pos + 24'd7 + {19'd0, (poly_vidx - poly_nshared), 2'b00};
+                        va = model_addr + poly_pos + 24'd7;
                         call_mem(model_is_vrom ? 2'd3 : 2'd2, va[22:0], ST_POLY_VERT_CVT);
                     end else begin
-                        sub_step <= 0;
                         state <= ST_POLY_EMIT_SET;
                     end
                 end
 
                 ST_POLY_VERT_CVT: if (mem_ack) begin
+                    mem_addr <= mem_addr + 23'd1;
                     if (step == 3) begin
-                        mem_req <= 1'b0;
                         poly_vidx <= poly_vidx + 3'd1;
                         step <= 0;
-                        state <= ST_POLY_VERT_RD;
+                        if (poly_vidx + 3'd1 == poly_nverts) begin
+                            mem_req <= 1'b0;
+                            state <= ST_POLY_EMIT_SET;
+                        end
                     end else begin
                         step <= step + 6'd1;
-                        mem_addr <= mem_addr + 23'd1;
                     end
                 end
 
                 ST_POLY_EMIT_SET: begin
                     poly_flip_pass <= poly_hdr[1][4];
-                    state <= poly_match_pass ? ST_TX_FACE_NORM : ST_POLY_NEXT;
-                end
-
-                ST_TX_FACE_NORM: begin
-                    sub_step <= sub_step + 6'd1;
-                    if (sub_step == 6'd3)
-                        for (int i = 0; i < 3; ++i) poly_vfnorm[i] <= rotated[i];
-                    if (sub_step == 6'd6) flat_sun_f <= sun;
-                    if (sub_step == (poly_hdr[0][7] ? 6'd9 : 6'd6)) begin
-                        flat_spec_rz <= poly_hdr[0][7] && !spec_rz[31] ? spec_rz : F32_ZERO;
-                        poly_vidx    <= 3'd0;
-                        sub_step     <= 6'd0;
-                        state        <= ST_TX_VERT;
-                    end
+                    state <= poly_match_pass ? ST_TX_VERT : ST_POLY_NEXT;
                 end
 
                 ST_TX_VERT: begin
                     sub_step <= sub_step + 6'd1;
+                    if (sub_step == 6'd3)
+                        for (int i = 0; i < 3; ++i) poly_vfnorm[i] <= rotated[i];
+                    if (sub_step == 6'd6) flat_sun_f <= sun;
+                    if (sub_step == 6'd9)
+                        flat_spec_rz <= poly_hdr[0][7] && !spec_rz[31] ? spec_rz : F32_ZERO;
                     if (tx_we[0]) begin
                         cvert_t v;
                         v = '0;
@@ -2139,7 +2138,7 @@ module r3d_geom
                         end else if (poly_flip_pass) begin
                             poly_flip_pass <= 1'b0;
                             sub_step       <= 6'd0;
-                            state          <= ST_TX_FACE_NORM;
+                            state          <= ST_TX_VERT;
                         end else begin
                             state <= ST_POLY_NEXT;
                         end
@@ -2148,7 +2147,7 @@ module r3d_geom
                         cl_fast        <= 1'b1;
                         cl_nin         <= 4'd3;
                         cl_i           <= 4'd0;
-                        sub_step       <= 6'd0;
+                        sub_step       <= tri_idx == 0 ? 6'd7 : 6'd0;
                         state          <= ST_TRI_DIV;
                     end else begin
                         cl_fast        <= 1'b0;
@@ -2324,7 +2323,7 @@ module r3d_geom
                                 if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
                                     tri_idx <= 2'd1; state <= ST_TRI_SETUP;
                                 end else if (poly_flip_pass) begin
-                                    poly_flip_pass <= 1'b0; sub_step <= 6'd0; state <= ST_TX_FACE_NORM;
+                                    poly_flip_pass <= 1'b0; sub_step <= 6'd0; state <= ST_TX_VERT;
                                 end else begin
                                     state <= ST_POLY_NEXT;
                                 end
@@ -2356,7 +2355,7 @@ module r3d_geom
                         if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
                             tri_idx <= 2'd1; state <= ST_TRI_SETUP;
                         end else if (poly_flip_pass) begin
-                            poly_flip_pass <= 1'b0; sub_step <= 6'd0; state <= ST_TX_FACE_NORM;
+                            poly_flip_pass <= 1'b0; sub_step <= 6'd0; state <= ST_TX_VERT;
                         end else begin
                             state <= ST_POLY_NEXT;
                         end
@@ -2390,7 +2389,7 @@ module r3d_geom
                         end else if (poly_flip_pass) begin
                             poly_flip_pass <= 1'b0;
                             sub_step       <= 6'd0;
-                            state          <= ST_TX_FACE_NORM;
+                            state          <= ST_TX_VERT;
                         end else begin
                             state <= ST_POLY_NEXT;
                         end
@@ -2458,7 +2457,7 @@ module r3d_geom
                         end else if (poly_flip_pass) begin
                             poly_flip_pass <= 1'b0;
                             sub_step       <= 6'd0;
-                            state          <= ST_TX_FACE_NORM;
+                            state          <= ST_TX_VERT;
                         end else begin
                             state <= ST_POLY_NEXT;
                         end
