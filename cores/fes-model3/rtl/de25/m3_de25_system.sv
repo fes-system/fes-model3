@@ -12,6 +12,7 @@
 
 module m3_de25_system #(
     parameter int          CYCLES_PER_LINE  = 4100,
+    parameter int          RETIRE_PER_LINE  = 1600,
     parameter int          CYCLES_PER_SEC   = 100_000_000,
     parameter int          USART_TX_CYCLES  = 32000,
     parameter int          CLEAR_MAIN_BEATS = 262144,
@@ -217,6 +218,7 @@ module m3_de25_system #(
 
     model3_sys #(
         .CYCLES_PER_LINE     (CYCLES_PER_LINE),
+        .RETIRE_PER_LINE     (RETIRE_PER_LINE),
         .CYCLES_PER_SEC      (CYCLES_PER_SEC),
         .USART_TX_CYCLES     (USART_TX_CYCLES),
         .PVR_VAL             (PVR_VAL),

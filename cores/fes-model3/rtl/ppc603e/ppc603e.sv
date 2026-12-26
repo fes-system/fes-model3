@@ -23,7 +23,8 @@ module ppc603e
     input  logic        mcp_n,    // active-low machine check input (falling-edge latched)
     input  logic        sreset_n, // active-low soft reset input (falling-edge latched)
     input  logic        tb_tick,  // timebase & decrementer tick (bus clk / 4)
-    output logic        checkstop, // asserted and held until rst on MCP with ME=0
+    output logic        checkstop,    // asserted and held until rst on MCP with ME=0
+    output logic        power_halted, // asserted while in DOZE/NAP/SLEEP halt (MSR[POW]=1)
 
     // Instruction fetch port (32-bit aligned, hold req until ack)
     output logic        i_req,
@@ -79,7 +80,8 @@ module ppc603e
     logic        trace_pending;
     logic        power_halt;
     logic        checkstop_r;
-    assign checkstop = checkstop_r;
+    assign checkstop    = checkstop_r;
+    assign power_halted = power_halt;
 
     // -------------------------------------------------------------------------
     // Pipeline registers

@@ -69,7 +69,6 @@ module m3_r3d_host (
     // -------------------------------------------------------------------------
     logic        ping_pong;
     logic        pp_flipped;
-    logic        pp_flip_pend;
     logic        cmd_flush_seen;
     logic        tg_draw_frame_seen;
     logic        flush_pend;
@@ -136,7 +135,6 @@ module m3_r3d_host (
             state              <= ST_IDLE;
             ping_pong          <= 1'b0;
             pp_flipped         <= 1'b0;
-            pp_flip_pend       <= 1'b0;
             cmd_flush_seen     <= 1'b0;
             tg_draw_frame_seen <= 1'b0;
             flush_pend         <= 1'b0;
@@ -215,21 +213,10 @@ module m3_r3d_host (
                 if (tg_ping_pong_flip) begin
                     if (r3d_idle_now) begin
                         ping_pong     <= ~ping_pong;
-                        pp_flip_pend  <= 1'b0;
                         next_pp_flip   = 1'b1;
                         next_cmd_seen  = 1'b0;
                         next_tg_seen   = 1'b0;
-                    end else begin
-                        // Hold ping_pong steady while Real3D is rendering/uploading so
-                        // the CPU does not overwrite dynamic poly_ram/cull_lo mid-frame.
-                        pp_flip_pend  <= 1'b1;
                     end
-                end else if (pp_flip_pend && r3d_idle_now) begin
-                    ping_pong     <= ~ping_pong;
-                    pp_flip_pend  <= 1'b0;
-                    next_pp_flip   = 1'b1;
-                    next_cmd_seen  = 1'b0;
-                    next_tg_seen   = 1'b0;
                 end else if (tg_vbl) begin
                     next_pp_flip = 1'b0;
                     if (next_cmd_seen) flush_pend <= 1'b1;
