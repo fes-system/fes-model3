@@ -135,10 +135,12 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   aliases, line boundaries, invalidation and store ordering.
 - **Register readback.** BATs, SPRGs, HID1, SDR1, EAR, RPA and IABR
   retain the full value written by `mtspr` in a shared readback array.
-  The segment registers have a copy per read port. Writes forward for a
-  cycle while the memory updates. Valid bits hide stale entries after
-  reset. The `tb-spr` target checks reset and readback for all 25 SPRs
-  and all 16 segment registers in addition to the time base aliases.
+  The segment registers have separate instruction and data read ports.
+  Serializing `mfsr` and `mfsrin` instructions and TLB miss handling
+  share the data port with the LSU. Writes forward for a cycle while the
+  memory updates. Valid bits hide stale entries after reset. The `tb-spr`
+  target checks reset and readback for all 25 SPRs, direct and indexed
+  reads of all 16 segment registers, and the time base aliases.
 - **Exceptions.** Full MPC603EUM Table 4-1 set: system reset (`0x0100`),
   machine check (`0x0200`, or `checkstop` when `MSR[ME]=0`), DSI (`0x0300`),
   ISI (`0x0400`), external interrupt (`0x0500`), alignment (`0x0600`), program

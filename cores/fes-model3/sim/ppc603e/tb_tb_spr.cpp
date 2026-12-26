@@ -30,6 +30,7 @@ struct Asm {
     void stwx(int rs, int ra, int rb) { emit((31u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | (uint32_t(rb) << 11) | (151u << 1)); }
     void slwi(int ra, int rs, uint32_t n) { emit((21u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | (n << 11) | ((31u - n) << 1)); }
     void mfsr(unsigned rt, unsigned sr) { emit((31u << 26) | (rt << 21) | (sr << 16) | (595u << 1)); }
+    void mfsrin(unsigned rt, unsigned rb) { emit((31u << 26) | (rt << 21) | (rb << 11) | (659u << 1)); }
     void mtsr(unsigned sr, unsigned rs) { emit((31u << 26) | (rs << 21) | (sr << 16) | (210u << 1)); }
     void mfspr(int rt, uint32_t spr) {
         emit((31u << 26) | (uint32_t(rt) << 21) | ((spr & 0x1Fu) << 16) | (((spr >> 5) & 0x1Fu) << 11) | (339u << 1));
@@ -143,6 +144,11 @@ int main(int argc, char** argv) {
     for (unsigned sr = 0; sr < 16; ++sr) {
         sysv.mfsr(4, sr);
         sysv.stw(4, 0x80 + 4 * sr, 10);
+        // The indexed read selects a different register via the high
+        // four bits of the just-written GPR. Ignore all lower bits.
+        sysv.li32(5, ((15 - sr) << 28) | 0x0a5236e9u);
+        sysv.mfsrin(4, 5);
+        sysv.stw(4, 0xc0 + 4 * sr, 10);
     }
     sysv.li32(3, 0xD04E1234u); sysv.stw(3, 0x1C, 10);
     sysv.b_self();
@@ -218,6 +224,8 @@ int main(int argc, char** argv) {
         chk(label, get_be32(ram, 0x40 + 4 * sr), 0);
         std::snprintf(label, sizeof label, "sr_%u_readback", sr);
         chk(label, get_be32(ram, 0x80 + 4 * sr), pattern(sr));
+        std::snprintf(label, sizeof label, "sr_%u_indexed", 15 - sr);
+        chk(label, get_be32(ram, 0xc0 + 4 * sr), pattern(15 - sr));
     }
     chk("done_sentinel",        get_be32(ram, 0x1C), 0xD04E1234u);
     chk("sup_mtspr_268_tbl",    get_be32(ram, 0x00), 0x12345670u);
