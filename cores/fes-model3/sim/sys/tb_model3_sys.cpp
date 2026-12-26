@@ -546,6 +546,18 @@ static uint32_t build_synthetic_boot(SysMem& m, uint32_t& trap_pc) {
     p.emit((59u << 26) | (11u << 21) | (11u << 16) | (11u << 11) | (11u << 6) | (29u << 1)); // fmadds = 20
     p.emit((59u << 26) | (12u << 21) | (1u << 16) | (11u << 11) | (20u << 1)); // fsubs f12,f1,f11 = -18.5
     p.emit((52u << 26) | (12u << 21) | (27u << 16) | 112);
+    // Cancel three leading bits, then feed the result into a
+    // fused operation with an exponent gap of six. Negating an
+    // exactly cancelling product must preserve negative zero.
+    p.emit((59u << 26) | (16u << 21) | (2u << 16) | (2u << 6) | (25u << 1)); // 0.25
+    p.emit((59u << 26) | (17u << 21) | (16u << 16) | (2u << 6) | (25u << 1)); // 0.125
+    p.emit((59u << 26) | (18u << 21) | (1u << 16) | (17u << 11) | (20u << 1)); // 1.375
+    p.emit((59u << 26) | (18u << 21) | (1u << 16) | (18u << 11) | (20u << 1)); // 0.125
+    p.emit((59u << 26) | (20u << 21) | (18u << 16) | (1u << 11) | (18u << 6) | (29u << 1));
+    p.emit((59u << 26) | (19u << 21) | (1u << 16) | (8u << 11) | (2u << 6) | (30u << 1));
+    p.emit((52u << 26) | (18u << 21) | (27u << 16) | 128);
+    p.emit((52u << 26) | (19u << 21) | (27u << 16) | 132);
+    p.emit((52u << 26) | (20u << 21) | (27u << 16) | 136);
     // Retire through a cached loop with a dependent integer load.
     // The branch can sit in the fetch buffer behind the load. Check
     // both the forwarded word and fall-through after CTR reaches zero.
@@ -1100,6 +1112,9 @@ int main(int argc, char** argv) {
     chk("load_fused_inputs", result(116) == 0x40700000u, result(116));
     chk("load_store_single", result(120) == 0x3F000000u, result(120));
     chk("load_hold_divide", result(124) == 0x40C00000u, result(124));
+    chk("subtract_normalize", result(128) == 0x3E000000u, result(128));
+    chk("fused_negative_zero", result(132) == 0x80000000u, result(132));
+    chk("fused_align", result(136) == 0x3FC20000u, result(136));
     chk("pending_fp_waw", result(104) == 0x3FC00000u, result(104));
     chk("post_store_fp_srr0", result(92) == trap_pc, result(92));
     chk("post_store_fp_srr1", (result(88) & 0x00100000u) != 0, result(88));

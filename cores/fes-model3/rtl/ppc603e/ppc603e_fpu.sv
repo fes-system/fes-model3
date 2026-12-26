@@ -294,7 +294,8 @@ module ppc603e_fpu
 
     // Place the larger magnitude in acc_b on the same edge that
     // accepts the terms. A product has at least four trailing zeros
-    // and an addend has 57, so the first three shifts are lossless.
+    // and an addend has 57. Track the low product bits that a
+    // shift by five, six or seven positions can discard.
     // Normalize zero operands separately to avoid a spurious shift.
     task automatic align_terms(
         input logic sx, sy,
@@ -312,12 +313,14 @@ module ppc603e_fpu
             sign_b     <= swap ? sx : sy;
             exp_b      <= swap ? ex : ey;
             acc_b      <= {2'd0, swap ? mx : my};
-            acc_a      <= {2'd0, smaller >> distance[1:0]};
-            acc_sticky <= 1'b0;
+            acc_a      <= {2'd0, smaller >> distance[2:0]};
+            acc_sticky <= distance[2] &&
+                ((|distance[1:0] && smaller[4]) ||
+                 (distance[1] && smaller[5]) || (&distance[1:0] && smaller[6]));
             al_sub     <= sx != sy;
-            sh_rem     <= {distance[13:2], 2'b00};
+            sh_rem     <= {distance[13:3], 3'b000};
             sh_ret     <= ST_ADD;
-            state      <= distance < 14'd4 ? ST_ADD : ST_SHIFT_R;
+            state      <= distance < 14'd8 ? ST_ADD : ST_SHIFT_R;
         end
     endtask
 
@@ -935,6 +938,11 @@ module ppc603e_fpu
                         acc_a      <= {16'd0, acc_a[111:16]};
                         sh_rem     <= sh_rem - 14'd16;
                         if (sh_rem == 14'd16) state <= sh_ret;
+                    end else if (sh_rem >= 14'd8) begin
+                        acc_sticky <= acc_sticky | (|acc_a[7:0]);
+                        acc_a      <= {8'd0, acc_a[111:8]};
+                        sh_rem     <= sh_rem - 14'd8;
+                        if (sh_rem == 14'd8) state <= sh_ret;
                     end else if (sh_rem >= 14'd4) begin
                         acc_sticky <= acc_sticky | (|acc_a[3:0]);
                         acc_a      <= {4'd0, acc_a[111:4]};
@@ -983,11 +991,46 @@ module ppc603e_fpu
                         rnd_r <= cur_single ? normalized[84] : normalized[55];
                         rnd_s <= acc_sticky || add_sum[0] ||
                                  (cur_single ? |normalized[83:0] : |normalized[54:0]);
-                        if (cur_single && exp_b < 14'sd126) begin
-                            finish_single(sign_b, exp_b + 14'(add_sum[110]),
-                                normalized[108:85], acc_sticky || add_sum[0] ||
-                                |normalized[84:0]);
-                        end else state <= ST_ROUND;
+                        state <= ST_ROUND;
+                    end
+
+                    // The single-precision path needs only a guard
+                    // bit and the OR of the remaining bits. A sum can
+                    // carry by one or cancel several leading digits.
+                    // Keep the exponent normal even after this shift
+                    // and allow one more carry from rounding.
+                    if (cur_single && exp_b >= -14'sd123 && exp_b < 14'sd126 &&
+                        (|add_sum[110:106])) begin
+                        logic signed [13:0] power;
+                        logic [23:0] fraction;
+                        logic tail_bits;
+                        tail_bits = acc_sticky || |add_sum[81:0];
+                        if (add_sum[110]) begin
+                            power = exp_b + 14'sd1;
+                            fraction = add_sum[109:86];
+                            tail_bits = tail_bits || |add_sum[85:82];
+                        end else if (add_sum[109]) begin
+                            power = exp_b;
+                            fraction = add_sum[108:85];
+                            tail_bits = tail_bits || |add_sum[84:82];
+                        end else if (add_sum[108]) begin
+                            power = exp_b - 14'sd1;
+                            fraction = add_sum[107:84];
+                            tail_bits = tail_bits || |add_sum[83:82];
+                        end else if (add_sum[107]) begin
+                            power = exp_b - 14'sd2;
+                            fraction = add_sum[106:83];
+                            tail_bits = tail_bits || add_sum[82];
+                        end else begin
+                            power = exp_b - 14'sd3;
+                            fraction = add_sum[105:82];
+                        end
+                        finish_single(sign_b, power, fraction, tail_bits);
+                    end else if (cur_single && al_sub && add_sum[111:0] == 0 && !acc_sticky) begin
+                        // Exact cancellation. -1023 becomes a zero
+                        // encoded exponent after biasing.
+                        finish_single((cur_fpscr[1:0] == 2'd3) ^ cur_neg_all,
+                                      -14'sd1023, 24'd0, 1'b0);
                     end
                 end
 
