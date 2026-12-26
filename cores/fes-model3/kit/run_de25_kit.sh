@@ -469,6 +469,7 @@ fi
 
 # 7. Test B: real Virtua Fighter 3 ROMs (stream one file at a time to keep /tmp peak <= 64 MiB)
 TESTB_RAN=0
+TESTB_SOUND_LOADED=0
 if [[ -n "$VF3_DIR" && -f "$VF3_DIR/fixed_crom.bin" && -f "$VF3_DIR/vrom.bin" && -f "$VF3_DIR/banked_crom.bin" ]]; then
   log "=== TEST B: Virtua Fighter 3 (vf3-bankb) ==="
   TESTB_RAN=1
@@ -484,6 +485,7 @@ if [[ -n "$VF3_DIR" && -f "$VF3_DIR/fixed_crom.bin" && -f "$VF3_DIR/vrom.bin" &&
   kssh_cmd -i 'cat > /tmp/m3_banked_crom.bin && /tmp/m3_kit_loader load 0x08000000 /tmp/m3_banked_crom.bin && /tmp/m3_kit_loader load 0x0C000000 /tmp/m3_banked_crom.bin; rc=$?; rm -f /tmp/m3_banked_crom.bin; exit $rc' < "$VF3_DIR/banked_crom.bin" | tee -a "$RUN_DIR/out/testB-load.txt"
 
   if [[ -f "$VF3_DIR/sound_prg.bin" && -f "$VF3_DIR/sound_samples.bin" ]]; then
+    TESTB_SOUND_LOADED=1
     log "Streaming sound_prg.bin -> 0x06200000"
     kssh_cmd -i 'cat > /tmp/m3_sound_prg.bin && /tmp/m3_kit_loader load 0x06200000 /tmp/m3_sound_prg.bin; rc=$?; rm -f /tmp/m3_sound_prg.bin; exit $rc' < "$VF3_DIR/sound_prg.bin" | tee -a "$RUN_DIR/out/testB-load.txt"
 
@@ -529,21 +531,22 @@ if [[ -n "$VF3_DIR" && -f "$VF3_DIR/fixed_crom.bin" && -f "$VF3_DIR/vrom.bin" &&
   curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=display&format=png" -o "$RUN_DIR/frames/vf3-display-game2.png" || true
 
   # M5b: Capture 8s of live stereo 48 kHz network PCM2 audio (and physical HDMI I2S audio on J8G)
-  log "VF3 live audio capture (network PCM2 stream, 8s)"
-  HDMI_AUDIO_EXPECTED=0
-  curl --noproxy '*' -sS --max-time 12 -D "$RUN_DIR/out/vf3-network-audio-headers.txt" \
-    "http://$API/api/v1/session/audio/stream?format=wav" \
-    -o "$RUN_DIR/out/vf3-network-audio.wav" || true
-  if [[ "$KIT_SHORT" = "J8G" && -e /proc/asound/S3 ]]; then
-    HDMI_AUDIO_EXPECTED=1
-    log "VF3 physical HDMI I2S audio capture (ALSA hw:CARD=S3,DEV=0, 8s)"
-    ffmpeg -nostdin -hide_banner -loglevel warning \
-      -f alsa -ac 2 -ar 48000 -i hw:CARD=S3,DEV=0 -t 8 -c:a pcm_s16le -y \
-      "$RUN_DIR/out/vf3-hdmi-audio.wav" 2> "$RUN_DIR/logs/hdmi-audio.stderr" || true
-  fi
-  python3 - "$RUN_DIR/out/vf3-network-audio.wav" "$RUN_DIR/out/vf3-network-audio-headers.txt" \
-    "$RUN_DIR/out/testB-audio-verify.json" "$RUN_DIR/out/vf3-hdmi-audio.wav" \
-    "$RUN_DIR/out/testB-hdmi-audio-verify.json" "$HDMI_AUDIO_EXPECTED" <<'PY' || true
+  if [[ "$TESTB_SOUND_LOADED" = 1 ]]; then
+    log "VF3 live audio capture (network PCM2 stream, 8s)"
+    HDMI_AUDIO_EXPECTED=0
+    curl --noproxy '*' -sS --max-time 12 -D "$RUN_DIR/out/vf3-network-audio-headers.txt" \
+      "http://$API/api/v1/session/audio/stream?format=wav" \
+      -o "$RUN_DIR/out/vf3-network-audio.wav" || true
+    if [[ "$KIT_SHORT" = "J8G" && -e /proc/asound/S3 ]]; then
+      HDMI_AUDIO_EXPECTED=1
+      log "VF3 physical HDMI I2S audio capture (ALSA hw:CARD=S3,DEV=0, 8s)"
+      ffmpeg -nostdin -hide_banner -loglevel warning \
+        -f alsa -ac 2 -ar 48000 -i hw:CARD=S3,DEV=0 -t 8 -c:a pcm_s16le -y \
+        "$RUN_DIR/out/vf3-hdmi-audio.wav" 2> "$RUN_DIR/logs/hdmi-audio.stderr" || true
+    fi
+    python3 - "$RUN_DIR/out/vf3-network-audio.wav" "$RUN_DIR/out/vf3-network-audio-headers.txt" \
+      "$RUN_DIR/out/testB-audio-verify.json" "$RUN_DIR/out/vf3-hdmi-audio.wav" \
+      "$RUN_DIR/out/testB-hdmi-audio-verify.json" "$HDMI_AUDIO_EXPECTED" <<'PY' || true
 import json, math, struct, sys
 from pathlib import Path
 
@@ -626,6 +629,9 @@ else:
 hdmi_out.write_text(json.dumps(hres, indent=2) + "\n")
 print("HDMI_AUDIO:", json.dumps(hres))
 PY
+  else
+    log "Skipping Test B live audio verification (sound ROMs not present in vf3-dir)"
+  fi
 
   log "Dumping VF3 Bank B diagnostic words at end of Test B"
   kssh_cmd 'for a in 0x014F8000 0x01500000 0x02400000 0x02400004 0x02000400; do /tmp/m3_kit_loader read32 "$a"; done' | tee "$RUN_DIR/out/testB-diag-words.txt" || true
@@ -642,7 +648,7 @@ curl --noproxy '*' -sS --max-time 15 -X POST \
   "http://$API/api/v1/session/cpu-hdmi" > "$RUN_DIR/out/cpu-hdmi-status.json" 2>&1 || true
 
 AUDIO_OK=1
-if [[ "$TESTB_RAN" = 1 ]]; then
+if [[ "$TESTB_SOUND_LOADED" = 1 ]]; then
   if ! python3 - "$RUN_DIR/out/testB-audio-verify.json" "$RUN_DIR/out/testB-hdmi-audio-verify.json" <<'PY'
 import json, sys
 from pathlib import Path
@@ -660,22 +666,28 @@ PY
   fi
 fi
 
-python3 - "$RUN_DIR/out/test-summary.json" "$TESTA_OK" "$TESTB_RAN" "$AUDIO_OK" "$RUN_DIR/out/testA-verify.json" \
+python3 - "$RUN_DIR/out/test-summary.json" "$TESTA_OK" "$TESTB_RAN" "$TESTB_SOUND_LOADED" "$AUDIO_OK" "$RUN_DIR/out/testA-verify.json" \
   "$RUN_DIR/out/testB-audio-verify.json" "$RUN_DIR/out/testB-hdmi-audio-verify.json" <<'PY'
 import json, sys
 from pathlib import Path
-out, ta, tb, aok, ta_file, ab_file, hb_file = sys.argv[1:]
-doc = {"test_a_pass": ta == "1", "test_b_ran": tb == "1", "test_b_audio_pass": (tb != "1" or aok == "1")}
+out, ta, tb, sl, aok, ta_file, ab_file, hb_file = sys.argv[1:]
+skip_reason = "test B did not run" if tb != "1" else "sound ROMs not present in vf3-dir"
+doc = {
+    "test_a_pass": ta == "1",
+    "test_b_ran": tb == "1",
+    "test_b_sound_loaded": sl == "1",
+    "test_b_audio_pass": (sl != "1" or aok == "1"),
+}
 if Path(ta_file).is_file():
     doc["test_a"] = json.loads(Path(ta_file).read_text())
 if Path(ab_file).is_file():
     doc["test_b_audio"] = json.loads(Path(ab_file).read_text())
-elif tb != "1":
-    doc["test_b_audio"] = {"status": "skipped", "reason": "test B did not run"}
+elif sl != "1":
+    doc["test_b_audio"] = {"status": "skipped", "reason": skip_reason}
 if Path(hb_file).is_file():
     doc["test_b_hdmi_audio"] = json.loads(Path(hb_file).read_text())
-elif tb != "1":
-    doc["test_b_hdmi_audio"] = {"status": "skipped", "reason": "test B did not run"}
+elif sl != "1":
+    doc["test_b_hdmi_audio"] = {"status": "skipped", "reason": skip_reason}
 Path(out).write_text(json.dumps(doc, indent=2) + "\n")
 PY
 
