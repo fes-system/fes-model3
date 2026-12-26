@@ -520,8 +520,10 @@ module r3d_raster
     logic        clr_is_fb;
 
     // Per-pixel working registers
-    logic        z_rd_done, z_mul_done, rcp_got;
+    logic        z_rd_done, z_mul_done, rcp_got, fog_conv_pend;
     logic [1:0]  z_conv_cyc;
+    logic [31:0] conv_f_r;
+    logic [9:0]  conv_eref_r;
     logic [31:0] px_iw_f, px_w_f, px_depth;
     logic [31:0] px_uiw_f, px_viw_f, px_lbiw_f, px_shiw_f, px_vziw_f;
     logic [31:0] px_u_f, px_v_f, px_lb_f, px_sh_f, px_vz_f;
@@ -596,46 +598,17 @@ module r3d_raster
     end
     wire [31:0] blk_conv_res = blk_to_f32(blk_conv_val, blk_conv_exp);
 
-    // Unified 1x shared f32_to_blk (replaces f32_to_blk x3, f32_to_q8 x6, f32_to_q12 x10)
+    // Unified 1x shared f32_to_blk driven strictly by registered (conv_f_r, conv_eref_r)
     // e_ref=155 puts 2^0 at bit 8 (Q8); e_ref=151 puts 2^0 at bit 12 (Q12)
-    logic [31:0] blk_in_f;
-    logic [9:0]  blk_in_eref;
-    always_comb begin
-        blk_in_f    = 32'd0;
-        blk_in_eref = 10'd151;
-        case (state)
-            ST_TRI_SETUP: begin
-                case (step)
-                    6'd50: begin blk_in_f = ps_s_f;             blk_in_eref = blk_exp[ps_idx]; end
-                    6'd51: begin blk_in_f = ps_dx_f;            blk_in_eref = blk_exp[ps_idx]; end
-                    6'd52: begin blk_in_f = ps_dy_f;            blk_in_eref = blk_exp[ps_idx]; end
-                    6'd53: begin blk_in_f = tri_r.v0.sx;        blk_in_eref = 10'd155; end
-                    6'd54: begin blk_in_f = tri_r.v0.sy;        blk_in_eref = 10'd155; end
-                    6'd55: begin blk_in_f = tri_r.v1.sx;        blk_in_eref = 10'd155; end
-                    6'd56: begin blk_in_f = tri_r.v1.sy;        blk_in_eref = 10'd155; end
-                    6'd57: begin blk_in_f = tri_r.v2.sx;        blk_in_eref = 10'd155; end
-                    6'd58: begin blk_in_f = tri_r.v2.sy;        blk_in_eref = 10'd155; end
-                    6'd59: begin blk_in_f = tri_r.col_a;        blk_in_eref = 10'd151; end
-                    6'd60: begin blk_in_f = vp.sun_int;         blk_in_eref = 10'd151; end
-                    6'd61: begin blk_in_f = vp.ambient_int;     blk_in_eref = 10'd151; end
-                    6'd62: begin blk_in_f = vp.fog_start;       blk_in_eref = 10'd151; end
-                    6'd63: begin blk_in_f = tri_r.flat_spec_rz; blk_in_eref = 10'd151; end
-                    default: begin blk_in_f = fpu_res;          blk_in_eref = 10'd151; end
-                endcase
-            end
-            ST_PX_SPOT:   begin blk_in_f = fpu_res; blk_in_eref = 10'd151; end
-            ST_PX_MULW,
-            ST_PX_TEX_WT: begin blk_in_f = m0_res;  blk_in_eref = 10'd151; end
-            default: ;
-        endcase
-    end
-    wire signed [39:0] blk_in_res   = f32_to_blk(blk_in_f, blk_in_eref);
-    wire signed [31:0] q8_conv_res  = (blk_in_res > 40'sd1073741823)  ?  32'sd1073741823 :
-                                      (blk_in_res < -40'sd1073741823) ? -32'sd1073741823 :
-                                      blk_in_res[31:0];
-    wire signed [19:0] q12_conv_res = (blk_in_res > 40'sd524287)      ?  20'sd524287 :
-                                      (blk_in_res < -40'sd524287)     ? -20'sd524287 :
-                                      blk_in_res[19:0];
+    wire signed [39:0] blk_in_res = f32_to_blk(conv_f_r, conv_eref_r);
+    wire signed [31:0] q8_conv_res =
+        (!blk_in_res[39] && (|blk_in_res[38:30])) ?  32'sd1073741823 :
+        ( blk_in_res[39] && (!(&blk_in_res[38:30]) || (blk_in_res[29:0] == 30'd0))) ? -32'sd1073741823 :
+        blk_in_res[31:0];
+    wire signed [19:0] q12_conv_res =
+        (!blk_in_res[39] && (|blk_in_res[38:19])) ?  20'sd524287 :
+        ( blk_in_res[39] && (!(&blk_in_res[38:19]) || (blk_in_res[18:0] == 19'd0))) ? -20'sd524287 :
+        blk_in_res[19:0];
 
     // 1x shared fb_idx (was 10x)
     logic [9:0] fb_x_sel, fb_y_sel;
@@ -894,6 +867,7 @@ module r3d_raster
             cur_x <= 10'd0; cur_y <= 10'd0;
             clr_addr <= 18'd0; clr_end <= 18'd0; clr_is_fb <= 1'b0;
             z_rd_done <= 1'b0; z_mul_done <= 1'b0; rcp_got <= 1'b0; z_conv_cyc <= 2'd0;
+            fog_conv_pend <= 1'b0; conv_f_r <= 32'd0; conv_eref_r <= 10'd151;
             tex_done <= 1'b0; spot_done <= 1'b0; fog_done <= 1'b0; fog_launched <= 1'b0; spec_done <= 1'b0;
             rcp_cyc <= 2'd0; mulw_cyc <= 3'd0; spec_cnt <= 3'd0; spec_sq_q <= 13'd0;
             los_pri_r <= 2'd0;
@@ -1018,9 +992,11 @@ module r3d_raster
                             fog_amb_b      <= d255_res2;
                             fog_int_q      <= $signed({7'd0, tri_in.fog_mod, 8'd0});
                             spec_gain_q    <= 20'sd0;
-                            z_bias_f <= tri_in.layered ? R3D_LAYER_DEPTH_BIAS : F32_ONE;
-                            step     <= 6'd53;
-                            state    <= ST_TRI_SETUP;
+                            z_bias_f    <= tri_in.layered ? R3D_LAYER_DEPTH_BIAS : F32_ONE;
+                            conv_f_r    <= tri_in.v0.sx;
+                            conv_eref_r <= 10'd155;
+                            step        <= 6'd53;
+                            state       <= ST_TRI_SETUP;
                         end
                     end
                 end
@@ -1256,12 +1232,17 @@ module r3d_raster
                                 endcase
                                 step <= 6'd28; call_fpu(FP32_MUL, fpu_res, sm, ST_TRI_SETUP);
                             end else begin
-                                spec_gain_q <= q12_conv_res;
-                                ps_idx      <= 3'd0;
-                                step        <= 6'd40;
+                                conv_f_r    <= fpu_res;
+                                conv_eref_r <= 10'd151;
+                                step        <= 6'd29;
                             end
                         end
                         6'd28: begin
+                            conv_f_r    <= fpu_res;
+                            conv_eref_r <= 10'd151;
+                            step        <= 6'd29;
+                        end
+                        6'd29: begin
                             spec_gain_q <= q12_conv_res;
                             ps_idx      <= 3'd0;
                             step        <= 6'd40;
@@ -1369,16 +1350,20 @@ module r3d_raster
                             e2 = f32_eff_exp(fpu_res, 10'd9);
                             em = (e0 > e1) ? ((e0 > e2) ? e0 : e2) : ((e1 > e2) ? e1 : e2);
                             blk_exp[ps_idx] <= em;
-                            step <= 6'd50;
+                            conv_f_r        <= ps_s_f;
+                            conv_eref_r     <= em;
+                            step            <= 6'd50;
                         end
                         6'd50: begin
                             blk_row[ps_idx] <= blk_in_res;
                             blk_cur[ps_idx] <= blk_in_res;
-                            step <= 6'd51;
+                            conv_f_r        <= ps_dx_f;
+                            step            <= 6'd51;
                         end
                         6'd51: begin
                             blk_dx[ps_idx] <= blk_in_res;
-                            step <= 6'd52;
+                            conv_f_r       <= ps_dy_f;
+                            step           <= 6'd52;
                         end
                         6'd52: begin
                             blk_dy[ps_idx] <= blk_in_res;
@@ -1389,23 +1374,29 @@ module r3d_raster
                                 step   <= 6'd40;
                             end
                         end
-                        // Shared sequential f32_to_blk (Q8 coords + Q12 constants) & u8_to_q12 fog color
-                        6'd53: begin sx_q[0] <= q8_conv_res; step <= 6'd54; end
-                        6'd54: begin sy_q[0] <= q8_conv_res; step <= 6'd55; end
-                        6'd55: begin sx_q[1] <= q8_conv_res; step <= 6'd56; end
-                        6'd56: begin sy_q[1] <= q8_conv_res; step <= 6'd57; end
-                        6'd57: begin sx_q[2] <= q8_conv_res; step <= 6'd58; end
-                        6'd58: begin sy_q[2] <= q8_conv_res; step <= 6'd59; end
+                        // Shared sequential registered f32_to_blk (Q8 coords + Q12 constants) & u8_to_q12 fog color
+                        6'd53: begin sx_q[0] <= q8_conv_res; conv_f_r <= tri_r.v0.sy; step <= 6'd54; end
+                        6'd54: begin sy_q[0] <= q8_conv_res; conv_f_r <= tri_r.v1.sx; step <= 6'd55; end
+                        6'd55: begin sx_q[1] <= q8_conv_res; conv_f_r <= tri_r.v1.sy; step <= 6'd56; end
+                        6'd56: begin sy_q[1] <= q8_conv_res; conv_f_r <= tri_r.v2.sx; step <= 6'd57; end
+                        6'd57: begin sx_q[2] <= q8_conv_res; conv_f_r <= tri_r.v2.sy; step <= 6'd58; end
+                        6'd58: begin
+                            sy_q[2]     <= q8_conv_res;
+                            conv_f_r    <= tri_r.col_a;
+                            conv_eref_r <= 10'd151;
+                            step        <= 6'd59;
+                        end
                         6'd59: begin
                             tri_ca_q <= q12_conv_res;
                             fog_cr_q <= u8q_res0;
                             fog_cg_q <= u8q_res1;
                             fog_cb_q <= u8q_res2;
+                            conv_f_r <= vp.sun_int;
                             step     <= 6'd60;
                         end
-                        6'd60: begin sun_int_q   <= q12_conv_res; step <= 6'd61; end
-                        6'd61: begin amb_int_q   <= q12_conv_res; step <= 6'd62; end
-                        6'd62: begin fog_start_q <= q12_conv_res; step <= 6'd63; end
+                        6'd60: begin sun_int_q   <= q12_conv_res; conv_f_r <= vp.ambient_int;     step <= 6'd61; end
+                        6'd61: begin amb_int_q   <= q12_conv_res; conv_f_r <= vp.fog_start;       step <= 6'd62; end
+                        6'd62: begin fog_start_q <= q12_conv_res; conv_f_r <= tri_r.flat_spec_rz; step <= 6'd63; end
                         6'd63: begin flat_spec_q <= q12_conv_res; step <= 6'd0;  end
                         default: state <= ST_IDLE;
                     endcase
@@ -1566,15 +1557,11 @@ module r3d_raster
                         end
                         3'd3: begin
                             if (m0_ov) begin
-                                logic signed [19:0] sh_q;
-                                logic signed [19:0] sf_p;
-                                px_sh_f <= m0_res;
-                                px_vz_f <= m1_res;
-                                sh_q = q12_conv_res;
-                                if (sh_q > 20'sd4096)       sh_q = 20'sd4096;
-                                else if (sh_q < -20'sd4096) sh_q = -20'sd4096;
-                                sh_raw_q <= sh_q;
-                                sf_p = sh_q[19] ? 20'sd0 : sh_q;
+                                px_sh_f     <= m0_res;
+                                px_vz_f     <= m1_res;
+                                conv_f_r    <= m0_res;
+                                conv_eref_r <= 10'd151;
+                                fog_conv_pend <= 1'b0;
                                 // Launch fog density multiply overlapped with tex_sample / specular
                                 if (tri_fog_en) begin
                                     m0_v         <= 1'b1;
@@ -1587,25 +1574,35 @@ module r3d_raster
                                     fog_done     <= 1'b1;
                                     fog_a_q      <= 20'sd0;
                                 end
-                                // Setup fixed-point specular squarings
-                                if (tri_r.lighting && tri_r.specular) begin
-                                    if (tri_r.smooth_shading) begin
-                                        spec_sq_q <= sf_p[12:0];
-                                        spec_cnt  <= 3'd3 + {1'b0, tri_r.shininess};
-                                        spec_done <= 1'b0;
-                                    end else begin
-                                        spec_q    <= mq0_res;
-                                        spec_done <= 1'b1;
-                                    end
+                                mulw_cyc <= 3'd4;
+                            end
+                        end
+                        3'd4: begin
+                            logic signed [19:0] sh_q;
+                            logic signed [19:0] sf_p;
+                            sh_q = q12_conv_res;
+                            if (sh_q > 20'sd4096)       sh_q = 20'sd4096;
+                            else if (sh_q < -20'sd4096) sh_q = -20'sd4096;
+                            sh_raw_q <= sh_q;
+                            sf_p = sh_q[19] ? 20'sd0 : sh_q;
+                            // Setup fixed-point specular squarings
+                            if (tri_r.lighting && tri_r.specular) begin
+                                if (tri_r.smooth_shading) begin
+                                    spec_sq_q <= sf_p[12:0];
+                                    spec_cnt  <= 3'd3 + {1'b0, tri_r.shininess};
+                                    spec_done <= 1'b0;
                                 end else begin
-                                    spec_q    <= 20'sd0;
+                                    spec_q    <= mq0_res;
                                     spec_done <= 1'b1;
                                 end
-                                sp_lobe_q <= 20'sd0;
-                                spot_done <= !(tri_r.lighting && tri_spot_en);
-                                step      <= 6'd2;
-                                state     <= ST_PX_TEX_WT;
+                            end else begin
+                                spec_q    <= 20'sd0;
+                                spec_done <= 1'b1;
                             end
+                            sp_lobe_q <= 20'sd0;
+                            spot_done <= !(tri_r.lighting && tri_spot_en);
+                            step      <= 6'd2;
+                            state     <= ST_PX_TEX_WT;
                         end
                         default: state <= ST_PX_TEX_WT;
                     endcase
@@ -1627,9 +1624,15 @@ module r3d_raster
                         if (ts_out_discard) t_disc = 1'b1;
                     end
                     if (!fog_done && fog_launched && m0_ov) begin
-                        fog_a_q  <= mq0_res;
-                        fog_done <= 1'b1;
-                        f_ok      = 1'b1;
+                        conv_f_r      <= m0_res;
+                        conv_eref_r   <= 10'd151;
+                        fog_conv_pend <= 1'b1;
+                        fog_launched  <= 1'b0;
+                    end else if (fog_conv_pend) begin
+                        fog_a_q       <= mq0_res;
+                        fog_conv_pend <= 1'b0;
+                        fog_done      <= 1'b1;
+                        f_ok           = 1'b1;
                     end
                     if (!spec_done) begin
                         if (spec_cnt <= 3'd1) begin
@@ -1643,7 +1646,8 @@ module r3d_raster
                     end
 
                     if (t_disc) begin
-                        do_advance = 1'b1;
+                        fog_conv_pend <= 1'b0;
+                        do_advance     = 1'b1;
                     end else if (t_ok && f_ok && s_ok) begin
                         if (!sp_ok) begin
                             step  <= 6'd2;
@@ -1701,6 +1705,11 @@ module r3d_raster
                                 spot_done <= 1'b1;
                                 state     <= ST_PX_COMB1;
                             end
+                        end
+                        6'd24: begin
+                            conv_f_r    <= fpu_res;
+                            conv_eref_r <= 10'd151;
+                            step        <= 6'd25;
                         end
                         default: begin
                             sp_lobe_q <= q12_conv_res;
