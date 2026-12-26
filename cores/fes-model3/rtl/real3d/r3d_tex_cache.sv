@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// 2-way set-associative M20K texture cache for the Model 3 Step 1.0 Real3D renderer.
-// 2048 sets x 2 ways x 8 texels x 16 bits = 64 KiB.
-// Each page maps 256 x 64 texel rectangles onto the same sets.
-// RAM reads (IDLE) and writes (lookup, refill, flush) are mutually exclusive.
-
+// 64 KiB texture cache. Each of the 128 entries holds a 16x16 tile.
+// Hits accept a new lookup every cycle. A miss blocks the next lookup
+// until all 16 rows of the aligned, 512-byte AXI burst have arrived.
 module r3d_tex_cache (
     input  logic         clk,
     input  logic         rst,
     input  logic         flush,
 
-    // Single-texel lookup interface
+    // Hold req_* until !busy. The second texel is the next one in this row.
     input  logic         req_valid,
     input  logic         req_page,
     input  logic [10:0]  req_x,
@@ -19,214 +17,102 @@ module r3d_tex_cache (
     output logic [15:0]  resp_texel1,
     output logic         busy,
 
-    // 128-bit (8-texel) memory refill interface
+    // Tile address {page, y[9:4], x[10:4]}. mem_ack qualifies one row.
     output logic         mem_req,
-    output logic [18:0]  mem_addr,   // {page, y[9:0], x[10:3]}
+    output logic [13:0]  mem_addr,
     input  logic         mem_ack,
-    input  logic [127:0] mem_rdata,
+    input  logic [3:0]   mem_row,
+    input  logic [255:0] mem_rdata,
 
-    // Telemetry
     output logic [31:0]  dbg_hits,
     output logic [31:0]  dbg_misses
 );
 
-    typedef enum logic [1:0] {
-        ST_IDLE   = 2'd0,
-        ST_LOOKUP = 2'd1,
-        ST_REFILL = 2'd2,
-        ST_FLUSH  = 2'd3
+    typedef enum logic [2:0] {
+        ST_FLUSH, ST_IDLE, ST_LOOKUP, ST_REFILL, ST_RETRY
     } state_t;
-
     state_t state;
 
-    // 2048 sets x 2 ways of 128-bit cache lines + {lru, val1, val0, tag1, tag0} in M20K
-    logic         way0_we, way1_we, tag_we, ram_re;
-    logic [10:0]   ram_waddr, ram_raddr;
-    logic [127:0] ram_wdata, way0_rdata, way1_rdata;
-    logic [18:0]  tag_wdata, tag_rdata;
+    // Fold high bits of the tile coordinates into the index to separate
+    // textures sharing aligned origins. The seven unindexed bits form the tag.
+    wire [13:0] tile = {req_page, req_y[9:4], req_x[10:4]};
+    wire [6:0] index_in = {tile[11:7], tile[1:0]} ^
+                          {tile[2], 3'd0, tile[13:12], 1'b0};
+    logic [6:0] index_q, flush_idx;
+    logic [3:0] row_q, x_q;
+    logic [7:0] tag_q;
+    logic replay_q;
+    logic [255:0] data_q;
+    wire [7:0] tag = {1'b1, mem_addr[13:12], mem_addr[6:2]};
+    wire hit = (tag_q == tag);
+    wire retry = state == ST_RETRY;
+    wire refill = mem_req && mem_ack && !rst && !flush;
+    wire last = refill && (&mem_row);
+    wire scrubbing = state == ST_FLUSH;
+    assign busy = rst || flush || !(state == ST_IDLE || (state == ST_LOOKUP && hit));
+    assign mem_req = state == ST_REFILL;
+    wire accept = req_valid && !busy;
+    wire [6:0] rd_index = retry ? index_q : index_in;
+    wire [3:0] rd_row = retry ? row_q : req_y[3:0];
 
-    r3d_sdpram #(.WIDTH(128), .DEPTH(2048), .RAM_STYLE("M20K, no_rw_check")) u_way0 (
-        .clk   (clk),
-        .we    (way0_we),
-        .waddr (ram_waddr),
-        .wdata (ram_wdata),
-        .re    (ram_re),
-        .raddr (ram_raddr),
-        .rdata (way0_rdata)
+    // Lookup, refill and scrub cycles are mutually exclusive. ST_RETRY
+    // deliberately re-reads after the last write (no mixed-port bypass).
+    r3d_sdpram #(.WIDTH(256), .DEPTH(2048), .RAM_STYLE("M20K, no_rw_check")) u_data (
+        .clk(clk),
+        .we(refill), .waddr({index_q, mem_row}), .wdata(mem_rdata),
+        .re(accept || retry), .raddr({rd_index, rd_row}), .rdata(data_q)
     );
-
-    r3d_sdpram #(.WIDTH(128), .DEPTH(2048), .RAM_STYLE("M20K, no_rw_check")) u_way1 (
-        .clk   (clk),
-        .we    (way1_we),
-        .waddr (ram_waddr),
-        .wdata (ram_wdata),
-        .re    (ram_re),
-        .raddr (ram_raddr),
-        .rdata (way1_rdata)
+    r3d_sdpram #(.WIDTH(8), .DEPTH(128), .RAM_STYLE("M20K, no_rw_check")) u_tags (
+        .clk(clk),
+        .we(scrubbing || last), .waddr(scrubbing ? flush_idx : index_q),
+        .wdata(scrubbing ? 8'd0 : tag),
+        .re(accept || retry), .raddr(rd_index), .rdata(tag_q)
     );
-
-    r3d_sdpram #(.WIDTH(19), .DEPTH(2048), .RAM_STYLE("M20K, no_rw_check")) u_tags (
-        .clk   (clk),
-        .we    (tag_we),
-        .waddr (ram_waddr),
-        .wdata (tag_wdata),
-        .re    (ram_re),
-        .raddr (ram_raddr),
-        .rdata (tag_rdata)
-    );
-
-    // Saved metadata for tag write-back on refill & flush walk state
-    logic [7:0]  other_tag;
-    logic         other_val;
-    logic [10:0]   flush_idx;
-    logic         pend_req;
-
-    logic        cur_page;
-    logic [10:0] cur_x;
-    logic [9:0]  cur_y;
-    logic [10:0]  cur_set;
-    logic [7:0] cur_tag;
-    logic [2:0]  cur_off;
-    logic        repl_way;
-
-    wire [10:0]  req_set = {req_y[5:0], req_x[7:3]};
-    wire [7:0] req_tag = {req_page, req_y[9:6], req_x[10:8]};
-    wire        hit0          = tag_rdata[16] && (tag_rdata[7:0]  == cur_tag);
-    wire        hit1          = tag_rdata[17] && (tag_rdata[15:8] == cur_tag);
-    wire        flush_we      = !rst && !flush && (state == ST_FLUSH);
-    wire        hit_lru_we    = !rst && !flush && (state == ST_LOOKUP) && (hit0 || hit1);
-    wire        refill_commit = !rst && !flush && (state == ST_REFILL) && mem_ack;
-
-    assign ram_re    = (state == ST_IDLE) && req_valid && !flush;
-    assign ram_raddr = req_set;
-    assign way0_we   = refill_commit && !repl_way;
-    assign way1_we   = refill_commit &&  repl_way;
-    assign tag_we    = flush_we || hit_lru_we || refill_commit;
-    assign ram_waddr = flush_we ? flush_idx : cur_set;
-    assign ram_wdata = mem_rdata;
-    assign tag_wdata = flush_we   ? 19'd0 :
-                       hit_lru_we ? {hit0 ? 1'b1 : 1'b0, tag_rdata[17:0]} :
-                       repl_way   ? {1'b0, 1'b1, other_val, cur_tag, other_tag} :
-                                    {1'b1, other_val, 1'b1, other_tag, cur_tag};
-    assign busy      = (state != ST_IDLE);
 
     always_ff @(posedge clk) begin
-        if (rst) begin
+        resp_valid <= 1'b0;
+        if (rst || flush) begin
             state       <= ST_FLUSH;
             flush_idx   <= '0;
-            pend_req    <= 1'b0;
-            other_tag   <= '0;
-            other_val   <= 1'b0;
-            resp_valid  <= 1'b0;
-            resp_texel  <= 16'd0;
-            resp_texel1 <= 16'd0;
-            mem_req     <= 1'b0;
-            mem_addr    <= 19'd0;
-            cur_page    <= 1'b0;
-            cur_x       <= 11'd0;
-            cur_y       <= 10'd0;
-            cur_set     <= '0;
-            cur_tag     <= '0;
-            cur_off     <= 3'd0;
-            repl_way    <= 1'b0;
-            dbg_hits    <= 32'd0;
-            dbg_misses  <= 32'd0;
+            index_q     <= '0;
+            row_q       <= '0;
+            x_q         <= '0;
+            mem_addr    <= '0;
+            replay_q    <= 1'b0;
+            dbg_hits    <= '0;
+            dbg_misses  <= '0;
+            resp_texel  <= '0;
+            resp_texel1 <= '0;
         end else begin
-            resp_valid <= 1'b0;
-
-            if (flush) begin
-                state      <= ST_FLUSH;
-                flush_idx  <= '0;
-                pend_req   <= 1'b0;
-                mem_req    <= 1'b0;
-                dbg_hits   <= 32'd0;
-                dbg_misses <= 32'd0;
-            end else begin
-                unique case (state)
-                    ST_FLUSH: begin
-                        if (req_valid && !pend_req) begin
-                            pend_req <= 1'b1;
-                            cur_page <= req_page;
-                            cur_x    <= req_x;
-                            cur_y    <= req_y;
-                            cur_set  <= req_set;
-                            cur_tag  <= req_tag;
-                            cur_off  <= req_x[2:0];
-                        end
-                        if (flush_idx == 11'd2047) begin
-                            if (pend_req || req_valid) begin
-                                repl_way   <= 1'b0;
-                                other_tag  <= '0;
-                                other_val  <= 1'b0;
-                                mem_req    <= 1'b1;
-                                mem_addr   <= pend_req ? {cur_page, cur_y, cur_x[10:3]} :
-                                                         {req_page, req_y, req_x[10:3]};
-                                pend_req   <= 1'b0;
-                                dbg_misses <= dbg_misses + 32'd1;
-                                state      <= ST_REFILL;
-                            end else begin
-                                state <= ST_IDLE;
-                            end
-                        end else begin
-                            flush_idx <= flush_idx + 11'd1;
-                        end
-                    end
-
-                    ST_IDLE: begin
-                        if (req_valid) begin
-                            cur_page <= req_page;
-                            cur_x    <= req_x;
-                            cur_y    <= req_y;
-                            cur_set  <= req_set;
-                            cur_tag  <= req_tag;
-                            cur_off  <= req_x[2:0];
-                            state    <= ST_LOOKUP;
-                        end
-                    end
-
-                    ST_LOOKUP: begin
-                        if (hit0 || hit1) begin
-                            logic [127:0] line;
-                            logic [2:0]   off1;
-                            line = hit0 ? way0_rdata : way1_rdata;
-                            off1 = cur_off + 3'd1;
-                            resp_texel   <= line[{cur_off, 4'b0000} +: 16];
-                            resp_texel1  <= line[{off1,    4'b0000} +: 16];
-                            resp_valid   <= 1'b1;
-                            dbg_hits     <= dbg_hits + 32'd1;
-                            state        <= ST_IDLE;
-                        end else begin
-                            // Miss: pick invalid way if available, else LRU way
-                            logic w;
-                            if (!tag_rdata[16])      w = 1'b0;
-                            else if (!tag_rdata[17]) w = 1'b1;
-                            else                     w = tag_rdata[18];
-                            repl_way   <= w;
-                            other_tag  <= w ? tag_rdata[7:0]  : tag_rdata[15:8];
-                            other_val  <= w ? tag_rdata[16]    : tag_rdata[17];
-                            mem_req    <= 1'b1;
-                            mem_addr   <= {cur_page, cur_y, cur_x[10:3]};
-                            dbg_misses <= dbg_misses + 32'd1;
-                            state      <= ST_REFILL;
-                        end
-                    end
-
-                    ST_REFILL: begin
-                        if (mem_ack) begin
-                            logic [2:0] off1;
-                            off1 = cur_off + 3'd1;
-                            mem_req     <= 1'b0;
-                            resp_texel  <= mem_rdata[{cur_off, 4'b0000} +: 16];
-                            resp_texel1 <= mem_rdata[{off1,    4'b0000} +: 16];
-                            resp_valid  <= 1'b1;
-                            state       <= ST_IDLE;
-                        end
-                    end
-
-                    default: state <= ST_IDLE;
-                endcase
+            replay_q <= retry;
+            if (accept) begin
+                index_q  <= index_in;
+                row_q    <= req_y[3:0];
+                x_q      <= req_x[3:0];
+                mem_addr <= tile;
             end
+            case (state)
+                ST_FLUSH: begin
+                    flush_idx <= flush_idx + 7'd1;
+                    if (&flush_idx) state <= ST_IDLE;
+                end
+                ST_IDLE: if (accept) state <= ST_LOOKUP;
+                ST_LOOKUP: begin
+                    if (hit) begin
+                        resp_valid  <= 1'b1;
+                        resp_texel  <= data_q[{x_q, 4'd0} +: 16];
+                        resp_texel1 <= data_q[{(x_q + 4'd1), 4'd0} +: 16];
+                        if (!replay_q) dbg_hits <= dbg_hits + 32'd1;
+                        state       <= accept ? ST_LOOKUP : ST_IDLE;
+                    end else begin
+                        dbg_misses <= dbg_misses + 32'd1;
+                        state      <= ST_REFILL;
+                    end
+                end
+                ST_REFILL: if (last) state <= ST_RETRY;
+                ST_RETRY: state <= ST_LOOKUP;
+                default: state <= ST_FLUSH;
+            endcase
         end
     end
-
 endmodule

@@ -29,9 +29,10 @@ module tex_sample_tb_top (
     input  logic [31:0]  lod_base_f32,
 
     output logic         mem_req,
-    output logic [18:0]  mem_addr,
+    output logic [13:0]  mem_addr,
     input  logic         mem_ack,
-    input  logic [127:0] mem_rdata,
+    input  logic [3:0]   mem_row,
+    input  logic [255:0] mem_rdata,
 
     output logic         resp_valid,
     output logic [7:0]   out_r,
@@ -77,6 +78,7 @@ module tex_sample_tb_top (
         .tc_req_page   (tc_req_page),
         .tc_req_x      (tc_req_x),
         .tc_req_y      (tc_req_y),
+        .tc_busy       (tc_busy),
         .tc_resp_valid (tc_resp_valid),
         .tc_resp_texel (tc_resp_texel),
         .tc_resp_texel1(tc_resp_texel1),
@@ -103,6 +105,7 @@ module tex_sample_tb_top (
         .mem_req    (mem_req),
         .mem_addr   (mem_addr),
         .mem_ack    (mem_ack),
+        .mem_row    (mem_row),
         .mem_rdata  (mem_rdata),
         .dbg_hits   (dbg_hits),
         .dbg_misses (dbg_misses)

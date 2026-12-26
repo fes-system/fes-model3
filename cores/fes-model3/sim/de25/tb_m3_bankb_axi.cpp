@@ -246,18 +246,20 @@ int main(int argc, char** argv) {
             ++cycles;
             if (!ar) continue;
             ++bursts;
-            correct &= addr == 0x01800000u + (pixel & ~15u) * 8 && top->axi_arlen == 3;
+            unsigned tile = (pixel / 496 / 8) * 62 + (pixel % 496 / 8);
+            correct &= addr == 0x01800000u + tile * 512 && top->axi_arlen == 15;
             for (int delay = 0; delay < 20; ++delay) { tick(); ++cycles; }
-            for (unsigned beat = 0; beat < 4; ++beat) {
+            for (unsigned beat = 0; beat < 16; ++beat) {
                 tick();
                 ++cycles;
                 for (unsigned lane = 0; lane < 4; ++lane) {
-                    unsigned p = (addr - 0x01800000u) / 8 + beat * 4 + lane;
+                    unsigned p = (tile / 62 * 8 + beat / 2) * 496
+                               + tile % 62 * 8 + (beat % 2) * 4 + lane;
                     top->axi_rdata[2 * lane] = p ^ 0xabcdef00u;
                     top->axi_rdata[2 * lane + 1] = p & 511;
                 }
                 top->axi_rvalid = 1;
-                top->axi_rlast = beat == 3;
+                top->axi_rlast = beat == 15;
                 correct &= top->axi_rready;
                 tick();
                 ++cycles;
@@ -274,13 +276,13 @@ int main(int argc, char** argv) {
             for (unsigned x = 0; x < 64; ++x)
                 read_depth(y * 496 + x);
     std::printf("depth tile: 1024 reads, %u bursts, %u request cycles\n", bursts, cycles);
-    chk("depth_tile", correct && bursts == 32 && !top->axi_fault, bursts);
+    chk("depth_tile", correct && bursts == 8 && !top->axi_fault, bursts);
 
-    // Replace a line, then update a single lane in its last beat through
+    // Replace a tile, then update a single lane through
     // both the depth-only and combined color/depth write paths.
-    read_depth(4096 + 15);
+    read_depth(16 * 496 + 37 * 8 + 7); // tile 161 hashes to the same set as tile 1
     read_depth(15);
-    chk("depth_tag_replacement", correct && bursts == 34, bursts);
+    chk("depth_tag_replacement", correct && bursts == 10, bursts);
     for (unsigned dual = 0; dual <= 1; ++dual) {
         top->fb_wr_addr = 15;
         top->fb_wr_depth = 0x12345678u + dual;
@@ -296,8 +298,16 @@ int main(int argc, char** argv) {
         read_depth(14);
         read_depth(0);
         chk(dual ? "dual_write_hit" : "depth_write_hit",
-            correct && bursts == 34 && !top->axi_fault, bursts);
+            correct && bursts == 10 && !top->axi_fault, bursts);
     }
+
+    // Check both ends of all rows, including the final lane and the
+    // non-power-of-two pitch. This also covers every 4 KiB boundary.
+    for (unsigned y = 0; y < 384; ++y) {
+        read_depth(y * 496);
+        read_depth(y * 496 + 495);
+    }
+    chk("depth_all_row_edges", correct && !top->axi_fault, bursts);
 
     // Tile patterns, names and line masks alternate. Check all lanes,
     // a conflicting tag, a posted byte write, and the post-reset tag walk.
@@ -389,17 +399,50 @@ int main(int argc, char** argv) {
         tick();
     }
     chk("concurrent_video_hits_during_ar_stall",
-        scan_hits == 128 && tile_hits == 128 && top->axi_arvalid && top->axi_araddr == 0x02000220u &&
-        !top->axi_fault, (scan_hits << 16) | tile_hits);
-    top->axi_arready = 1;
+        scan_hits == 128 && tile_hits == 128 && top->axi_arvalid && top->axi_araddr == 0x02000200u &&
+        top->axi_arlen == 15 && !top->axi_fault, (scan_hits << 16) | tile_hits);
+    bool geo_ok = true;
+    auto geo_burst = [&](unsigned base) {
+        top->axi_arready = 1;
+        for (int i = 0; i < 50 && !top->axi_arvalid; ++i) tick();
+        geo_ok &= top->axi_arvalid && top->axi_araddr == 0x02000200u && top->axi_arlen == 15;
+        tick();
+        for (unsigned row = 0; row < 16; ++row) {
+            top->axi_rvalid = 1;
+            top->axi_rlast = row == 15;
+            for (unsigned i = 0; i < 8; ++i) top->axi_rdata[i] = base + row * 8 + i;
+            geo_ok &= top->axi_rready;
+            tick();
+            geo_ok &= !top->r3d_mem_ack;
+        }
+        top->axi_rvalid = 0;
+        tick();
+        geo_ok &= top->r3d_mem_ack && top->r3d_mem_rdata == base + 8;
+        top->r3d_mem_req = 0;
+        tick();
+    };
+    geo_burst(0x7000);
+    for (unsigned i = 0; i < 128; ++i) {
+        top->r3d_mem_addr = 0x80 + i;
+        top->r3d_mem_req = 1;
+        tick();
+        geo_ok &= top->r3d_mem_ack && top->r3d_mem_rdata == 0x7000 + i && !top->axi_arvalid;
+        top->r3d_mem_req = 0;
+        tick();
+    }
+    chk("r3d_read_after_stall", geo_ok && !top->axi_fault, top->r3d_mem_rdata);
+    top->r3d_mem_addr = 0x88;
+    top->r3d_mem_req = 1;
+    top->r3d_mem_we = 1;
+    top->r3d_mem_be = 1;
+    top->r3d_mem_wdata = 0x48;
+    for (int i = 0; i < 64 && !top->r3d_mem_ack; ++i) tick();
+    geo_ok &= top->r3d_mem_ack;
+    top->r3d_mem_req = top->r3d_mem_we = 0;
     tick();
-    top->axi_rvalid = 1;
-    tick();
-    chk("r3d_read_after_stall", top->r3d_mem_ack && !top->axi_fault, top->r3d_mem_rdata);
-
-    top->r3d_mem_req = 0;
-    top->axi_rvalid = 0;
-    tick();
+    top->r3d_mem_req = 1;
+    geo_burst(0x7040);
+    chk("r3d_posted_write_invalidates", geo_ok && !top->axi_fault, top->r3d_mem_rdata);
 
     // A translucent colour written before the next priority's depth clear
     // must keep its mark. Exercise the last lane of the final clear beat,
@@ -489,6 +532,85 @@ int main(int argc, char** argv) {
     scan(0, false);
     scan(190463, false);
     chk("marks_follow_front_slot_and_clear", marks_ok && !top->axi_fault, marks_ok);
+
+    // Last texel of page one, high byte only. An immediately following
+    // refill must drain this write before reading the tile, including when
+    // ARREADY or RVALID deasserts halfway through the transaction.
+    bool tex_ok = true;
+    top->tex_req = 1;
+    top->tex_addr = 0x3fffff;
+    top->tex_be = 2;
+    top->tex_wdata = 0xface;
+    top->axi_awready = top->axi_wready = top->axi_arready = 0;
+    for (unsigned i = 0; i < 32 && !top->tex_ack; ++i) tick();
+    tex_ok &= top->tex_ack;
+    top->tex_req = 0;
+    top->tc_mem_req = 1;
+    top->tc_mem_addr = 0x3fff;
+    for (int i = 0; i < 8; ++i) {
+        tick();
+        tex_ok &= !top->axi_arvalid;
+    }
+    tex_ok &= top->axi_awvalid && top->axi_awaddr == 0x037fffe0u
+           && top->axi_wvalid && top->axi_wstrb == 0x80000000u
+           && (top->axi_wdata[7] >> 16) == 0xfaceu;
+    top->axi_awready = top->axi_wready = 1;
+    auto accept_tile = [&] {
+        for (int i = 0; i < 64 && !top->axi_arvalid; ++i) tick();
+        for (int i = 0; i < 4; ++i) {
+            tex_ok &= top->axi_arvalid && top->axi_araddr == 0x037ffe00u
+                   && top->axi_arlen == 15 && !top->tc_mem_ack;
+            tick();
+        }
+        top->axi_arready = 1;
+        tick();
+        top->axi_arready = 0;
+    };
+    auto send_row = [&](unsigned row, bool last, bool error) {
+        top->axi_rvalid = 0;
+        for (unsigned i = 0; i < row % 3; ++i) {
+            tick();
+            tex_ok &= !top->tc_mem_ack;
+        }
+        for (unsigned i = 0; i < 8; ++i) top->axi_rdata[i] = 8 * row + i;
+        top->axi_rvalid = 1;
+        top->axi_rresp = error ? 2 : 0;
+        top->axi_rlast = last;
+        tex_ok &= top->axi_rready;
+        tick();
+        top->axi_rvalid = 0;
+        top->axi_rresp = 0;
+    };
+    accept_tile();
+    for (unsigned row = 0; row < 16; ++row) {
+        send_row(row, row == 15, false);
+        tex_ok &= top->tc_mem_ack && top->tc_mem_row == row;
+        for (unsigned i = 0; i < 8; ++i)
+            tex_ok &= top->tc_mem_rdata[i] == 8 * row + i;
+    }
+    tick(); // requester observes the last row
+    top->tc_mem_req = 0;
+    tick();
+    chk("texture_page_last_tile", tex_ok && !top->axi_fault && top->axi_idle, tex_ok);
+
+    // Interrupted bursts must never qualify the row which commits the tag.
+    top->tc_mem_req = 1;
+    accept_tile();
+    send_row(0, true, false);
+    tex_ok &= top->axi_fault && !top->tc_mem_ack;
+    accept_tile();
+    for (unsigned row = 0; row < 16; ++row) {
+        send_row(row, row == 15, row == 6);
+        tex_ok &= bool(top->tc_mem_ack) == (row < 6);
+    }
+    accept_tile();
+    for (unsigned row = 0; row < 16; ++row) {
+        send_row(row, row == 15, false);
+        tex_ok &= top->tc_mem_ack && top->tc_mem_row == row;
+    }
+    top->tc_mem_req = 0;
+    tick();
+    chk("texture_error_blocks_publication", tex_ok && top->axi_idle, tex_ok);
 
     std::printf("%s: m3_bankb_axi (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     delete top;

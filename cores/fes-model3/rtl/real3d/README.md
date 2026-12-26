@@ -18,10 +18,16 @@ references; no source code or ROM data is copied or included.
 | `r3d_fp32.sv` | Area-folded, 2-stage pipelined IEEE-754 FP32 multi-op ALU (shared ADD/SUB, single 24×24 MUL, Newton-Raphson `RCP`/`RSQRT`, LUT `LOG2`, `ITOF`/`FTOI`/`PF16`/`CMP`). |
 | `r3d_tex_upload.sv` | VROM-to-`tex_ram` texture uploader and de-swizzler (8 MiB `tex_ram` byte-enabled writes). |
 | `r3d_geom.sv` | Viewport traversal, frustum culling, LOD selection, matrix/traversal stacks, pipelined position and normal transforms, flat/smooth lighting, and near-plane Sutherland-Hodgman clipper. |
-| `r3d_tex_cache.sv` | 64 KiB 2-way set-associative M20K texture cache (2048 sets × 2 ways × 8 × 16-bit texels, M20K tag pair RAM, LRU replacement). |
+| `r3d_tex_cache.sv` | 64 KiB direct-mapped M20K texture cache with 128 hashed 16×16 tiles. Accepts one horizontal pair per clock on hits. |
 | `r3d_tex_sample.sv` | All 12 Step 1.0 texture formats, repeat/clamp/mirror wrapping, bilinear/trilinear/micro-texturing, pixel dilation, contour alpha discard, inverted RGB, and `transEdge`. |
 | `r3d_raster.sv` | Immediate-mode Q12.8 top-left edge rasteriser, reverse-Z test, perspective-correct interpolation, spotlight/specular/lighting, per-pixel fog, ambient fog rect, LOS capture, and pipelined 4-neighbour scanout resolve. |
 | `r3d_top.sv` | Top-level Real3D core integrating uploader, geometry, texture cache, sampler, rasteriser, and a single shared `r3d_fp32` ALU (arbitrated between `u_geom` and `u_rast`). |
+
+## Texture refills
+
+The sampler holds each request until the cache accepts it. It can issue the second row before the first row returns. At a tile boundary or a wrap it fetches the individual texels in order. Telemetry counts one hit or miss per lookup, including a pair served together. Replaying a lookup after refill does not count twice.
+
+The refill port holds `tc_mem_req` and the tile number `{page, y[9:4], x[10:4]}` until row 15 arrives. Each `tc_mem_ack` qualifies one 256-bit row, indexed by `tc_mem_row`. Gaps are allowed. The tag becomes visible only after the final row. Texture uploads still use linear texel addresses and byte enables. Upload completion flushes all tags.
 
 ## Rendering and scanout
 
