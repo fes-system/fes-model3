@@ -88,7 +88,9 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   The arithmetic unit aligns the first seven positions while selecting the
   larger magnitude. It records any discarded product bits for rounding.
   Common single-precision products and sums round on their final arithmetic
-  edge. Underflow, overflow and deep cancellation use the full normalizer.
+  edge. After a coarse cancellation shift, a single-precision result
+  can also round as soon as its leading bit enters the same four-bit
+  window. Underflow and overflow still use the full normalizer.
 - **MMU.** Separate 4-entry IBAT/DBAT arrays and 64-entry (32 sets × 2 ways)
   software-loaded ITLB/DTLB in M20K, plus a 1-entry instruction micro-TLB.
   Populates `DMISS`/`DCMP`/`IMISS`/`ICMP`/`HASH1`/`HASH2`/`RPA` and `SRR1`
@@ -108,9 +110,14 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   A normal hit returns at tag lookup. Instruction hits also read the next
   word in the same line. A matching physical tag and page offset let the
   next fetch complete in one clock. A branch to a different word, a
-  bypass or invalidation discards that prediction. Write-through stores
-  still wait for the external bus. Run the `icache` target in
-  `sim/ppc603e` to check latency, aliases, line boundaries and invalidation.
+  bypass or invalidation discards that prediction.
+  In coherent write-through mode, the Model 3 core can post two cacheable
+  main RAM stores. The older address, byte mask and data stay on the
+  port through acknowledgement. A cache hit can supply updated bytes
+  during the wait. Misses, bypasses, cache maintenance and serializing
+  instructions wait for both stores. MMIO and reservations stay synchronous.
+  The `icache` and `dcache` targets in `sim/ppc603e` check latency,
+  aliases, line boundaries, invalidation and store ordering.
 - **Exceptions.** Full MPC603EUM Table 4-1 set: system reset (`0x0100`),
   machine check (`0x0200`, or `checkstop` when `MSR[ME]=0`), DSI (`0x0300`),
   ISI (`0x0400`), external interrupt (`0x0500`), alignment (`0x0600`), program

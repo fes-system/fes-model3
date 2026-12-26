@@ -357,6 +357,44 @@ module ppc603e_fpu
         end
     endtask
 
+    // Share the same normal single-precision rounding rules after the
+    // main adder and after coarse cancellation shifts. The callers
+    // bound the leading one to bits 110..106 and exclude exceptional
+    // exponents before entering this path.
+    task automatic finish_aligned(
+        input logic negative,
+        input logic signed [13:0] power_in,
+        input logic [110:0] mag
+    );
+        begin
+            logic signed [13:0] power;
+            logic [23:0] fraction;
+            logic tail_bits;
+            tail_bits = acc_sticky || |mag[81:0];
+            if (mag[110]) begin
+                power = power_in + 14'sd1;
+                fraction = mag[109:86];
+                tail_bits = tail_bits || |mag[85:82];
+            end else if (mag[109]) begin
+                power = power_in;
+                fraction = mag[108:85];
+                tail_bits = tail_bits || |mag[84:82];
+            end else if (mag[108]) begin
+                power = power_in - 14'sd1;
+                fraction = mag[107:84];
+                tail_bits = tail_bits || |mag[83:82];
+            end else if (mag[107]) begin
+                power = power_in - 14'sd2;
+                fraction = mag[106:83];
+                tail_bits = tail_bits || mag[82];
+            end else begin
+                power = power_in - 14'sd3;
+                fraction = mag[105:82];
+            end
+            finish_single(negative, power, fraction, tail_bits);
+        end
+    endtask
+
     // The result and exception inputs are already registered. Use
     // them at the commit edge and accept a new operation on that
     // same edge. Moves leave FPSCR unchanged. Status instructions
@@ -1001,31 +1039,7 @@ module ppc603e_fpu
                     // and allow one more carry from rounding.
                     if (cur_single && exp_b >= -14'sd123 && exp_b < 14'sd126 &&
                         (|add_sum[110:106])) begin
-                        logic signed [13:0] power;
-                        logic [23:0] fraction;
-                        logic tail_bits;
-                        tail_bits = acc_sticky || |add_sum[81:0];
-                        if (add_sum[110]) begin
-                            power = exp_b + 14'sd1;
-                            fraction = add_sum[109:86];
-                            tail_bits = tail_bits || |add_sum[85:82];
-                        end else if (add_sum[109]) begin
-                            power = exp_b;
-                            fraction = add_sum[108:85];
-                            tail_bits = tail_bits || |add_sum[84:82];
-                        end else if (add_sum[108]) begin
-                            power = exp_b - 14'sd1;
-                            fraction = add_sum[107:84];
-                            tail_bits = tail_bits || |add_sum[83:82];
-                        end else if (add_sum[107]) begin
-                            power = exp_b - 14'sd2;
-                            fraction = add_sum[106:83];
-                            tail_bits = tail_bits || add_sum[82];
-                        end else begin
-                            power = exp_b - 14'sd3;
-                            fraction = add_sum[105:82];
-                        end
-                        finish_single(sign_b, power, fraction, tail_bits);
+                        finish_aligned(sign_b, exp_b, add_sum[110:0]);
                     end else if (cur_single && al_sub && add_sum[111:0] == 0 && !acc_sticky) begin
                         // Exact cancellation. -1023 becomes a zero
                         // encoded exponent after biasing.
@@ -1045,6 +1059,9 @@ module ppc603e_fpu
                         acc_sticky <= acc_sticky | acc_a[0];
                         acc_a      <= {1'b0, acc_a[111:1]};
                         exp_a      <= exp_a + 14'sd1;
+                    end else if (cur_single && exp_a >= -14'sd123 && exp_a < 14'sd126 &&
+                                 (|acc_a[109:106])) begin
+                        finish_aligned(sign_a, exp_a, acc_a[110:0]);
                     end else if (acc_a[109:94] == 16'd0) begin
                         acc_a <= {acc_a[95:0], 16'd0};
                         exp_a <= exp_a - 14'sd16;

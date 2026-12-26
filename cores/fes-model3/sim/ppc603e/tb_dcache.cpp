@@ -89,29 +89,85 @@ int main() {
     check(d.cpu_ack && d.cpu_rdata == 0xa423456789abcd00ULL, "lost partial store");
     tick();
 
-    // Replace a on the same edge as its acknowledgement. Check b
-    // remains external until its own ack, including a same-set probe.
+    // A second partial store updates b while a still owns the port.
     request(b, true);
+    held(a);
+    check(d.cpu_ack, "second store blocked");
+    tick();
+    probe(b);
+    request(b);
+    held(a);
+    check(!d.cpu_ack, "read-during-write incorrectly used");
+    tick();
+    probe(b);
+    request(b);
+    held(a);
+    check(d.cpu_ack && d.cpu_rdata == 0xa423456789abcd00ULL, "lost second store");
+    tick();
+
+    // Fill both slots. A third, different payload can replace the
+    // oldest only on its ack. Check every byte until all three drain.
+    constexpr uint32_t c = 0x1678;
+    constexpr uint64_t other = 0x452010238992c810ULL;
+    request(c, true);
+    d.cpu_wdata = other;
+    d.cpu_be = 0x72;
     for (int i = 0; i < 8; ++i) {
         held(a);
-        check(!d.cpu_ack, "second store accepted too early");
+        check(!d.cpu_ack, "third store accepted too early");
         tick();
     }
     d.mem_ack = 1;
     held(a);
-    check(d.cpu_ack, "did not replace store on ack");
+    check(d.cpu_ack, "did not replace oldest on ack");
+    tick();
+    d.cpu_req = d.mem_ack = 0;
+    held(b);
+    tick();
+    held(b);
+    // A cache-inhibited read cannot take either write's ack.
+    d.cpu_wimg = 4;
+    request(c);
+    d.mem_ack = 1;
+    held(b);
+    check(!d.cpu_ack, "second ack completed bypass load");
     tick();
     d.mem_ack = 0;
+    for (int i = 0; i < 3; ++i) {
+        d.eval();
+        check(d.store_pending && d.mem_req && d.mem_we && !d.cpu_ack &&
+              d.mem_addr == (c >> 3) && d.mem_wdata == other && d.mem_be == 0x72,
+              "last payload changed");
+        tick();
+    }
+    d.mem_ack = 1;
+    d.eval();
+    check(!d.cpu_ack, "last ack completed bypass load");
+    tick();
+    d.mem_ack = 0;
+    d.eval();
+    check(!d.store_pending && d.mem_req && !d.mem_we && !d.cpu_ack, "lost read");
+    d.mem_ack = 1;
+    tick();
+    d.mem_ack = d.cpu_req = d.cpu_wimg = 0;
+    tick();
+
+    // Replace the only pending store on its final ack.
+    store(a);
     probe(b);
-    request(b);
+    request(b, true);
+    d.mem_ack = 1;
+    held(a);
+    check(d.cpu_ack, "did not replace only store on ack");
+    tick();
+    d.mem_ack = 0;
+    probe(a);
     held(b);
-    check(!d.cpu_ack, "read-during-write incorrectly used");
     d.mem_ack = 1;
     tick();
     d.mem_ack = 0;
     d.eval();
-    check(d.cpu_ack && !d.mem_req && d.cpu_rdata == 0xa423456789abcd00ULL, "lost second store");
-    tick();
+    check(!d.store_pending && !d.mem_req, "repeated replacement");
 
     // A conflicting invalidation wins, even with a valid probe.
     store(a);
