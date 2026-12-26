@@ -1031,7 +1031,7 @@ int main(int argc, char** argv) {
     chk("fvc1_3d_red_triangle", is_red(p_3d), p_3d);
     chk("fvc1_2d_bg_below_3d", is_blu(p_bg), p_bg);
     chk("fast_clear_exact_once",
-        sim.axi.clr_fb_bursts == 1488u && sim.axi.clr_ds_bursts == 2976u,
+        sim.axi.clr_fb_bursts == 1488u && sim.axi.clr_ds_bursts == 1488u,
         uint32_t((sim.axi.clr_fb_bursts << 16) | (sim.axi.clr_ds_bursts & 0xFFFFu)));
 
     // 8a. Native FES PCM2 stereo 48 kHz audio ring CRC check
