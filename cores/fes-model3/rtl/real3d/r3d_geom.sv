@@ -158,14 +158,139 @@ module r3d_geom
         .rdata (tstk_rdata)
     );
 
-    // Active matrix, coordinate rotation, viewport projection parameters
-    logic [31:0] cur_mat [0:15];
-    logic [31:0] tmp_mat [0:15];
-    logic [31:0] arg_mat [0:15];
-    logic [31:0] coord_rot [0:8]; // top-left 3x3 only
+    // -------------------------------------------------------------------------
+    // M20K Matrix / Frustum / LOD Scratchpads (2 M20K total)
+    //   u_mram_a (32x64):
+    //     6'h00..6'h0F : mat bank 0 (cur_mat or tmp_mat)
+    //     6'h10..6'h1F : mat bank 1 (tmp_mat or cur_mat)
+    //     6'h20..6'h28 : coord_rot[0..8]
+    //     6'h2C..6'h2F : lod_ptrs[0..3]
+    //     6'h30..6'h37 : frust_p[0..7]
+    //     6'h38..6'h3F : lod_tbl[0..7]
+    //   u_mram_b (32x32):
+    //     5'h00..5'h0F : arg_mat[0..15]
+    // -------------------------------------------------------------------------
+    logic        mram_a_we, mram_a_re;
+    logic [5:0]  mram_a_waddr, mram_a_raddr;
+    logic [31:0] mram_a_wdata, mram_a_rdata;
+    logic        mram_b_we, mram_b_re;
+    logic [4:0]  mram_b_waddr, mram_b_raddr;
+    logic [31:0] mram_b_wdata, mram_b_rdata;
+    logic        mat_bank;
+    logic [31:0] inv_t0, inv_t1, inv_t2;
+
+    // Combinational read-ahead of u_mram_a for zero-overhead cur_mat reads in ST_TX_FACE_NORM / ST_TX_VERT
+    function automatic logic [3:0] tx_mat_idx(input logic is_fn, input logic [5:0] ss);
+        if (is_fn) begin
+            case (ss)
+                6'd0:    tx_mat_idx = 4'd0;
+                6'd1:    tx_mat_idx = 4'd4;
+                6'd3:    tx_mat_idx = 4'd8;
+                6'd5:    tx_mat_idx = 4'd1;
+                6'd6:    tx_mat_idx = 4'd5;
+                6'd8:    tx_mat_idx = 4'd9;
+                6'd10:   tx_mat_idx = 4'd2;
+                6'd11:   tx_mat_idx = 4'd6;
+                6'd13:   tx_mat_idx = 4'd10;
+                default: tx_mat_idx = 4'd0;
+            endcase
+        end else begin
+            case (ss)
+                6'd0, 6'd31, 6'd54: tx_mat_idx = 4'd0;
+                6'd1, 6'd32:        tx_mat_idx = 4'd4;
+                6'd3, 6'd34:        tx_mat_idx = 4'd8;
+                6'd5:               tx_mat_idx = 4'd12;
+                6'd6, 6'd36:        tx_mat_idx = 4'd1;
+                6'd7, 6'd37:        tx_mat_idx = 4'd5;
+                6'd9, 6'd39:        tx_mat_idx = 4'd9;
+                6'd11:              tx_mat_idx = 4'd13;
+                6'd12, 6'd41:       tx_mat_idx = 4'd2;
+                6'd13, 6'd42:       tx_mat_idx = 4'd6;
+                6'd15, 6'd44:       tx_mat_idx = 4'd10;
+                6'd17:              tx_mat_idx = 4'd14;
+                default:            tx_mat_idx = 4'd0;
+            endcase
+        end
+    endfunction
+
+    logic        mram_a_re_eff;
+    logic [5:0]  mram_a_raddr_eff;
+    always_comb begin
+        mram_a_re_eff    = mram_a_re;
+        mram_a_raddr_eff = mram_a_raddr;
+        if (!mram_a_re) begin
+            if (state == ST_FPU_WAIT && (fpu_ret == ST_TX_FACE_NORM || fpu_ret == ST_TX_VERT)) begin
+                mram_a_re_eff    = 1'b1;
+                mram_a_raddr_eff = {1'b0, mat_bank, tx_mat_idx(fpu_ret == ST_TX_FACE_NORM, sub_step)};
+            end else if (state == ST_TX_VERT && (sub_step == 6'd29 || sub_step == 6'd54)) begin
+                mram_a_re_eff    = 1'b1;
+                mram_a_raddr_eff = {1'b0, mat_bank, 4'd0};
+            end else if (state == ST_TX_VERT_LD && sub_step == 6'd8) begin
+                mram_a_re_eff    = 1'b1;
+                mram_a_raddr_eff = {1'b0, mat_bank, 4'd0};
+            end else if (state == ST_POLY_EMIT_SET && sub_step == 6'd11) begin
+                mram_a_re_eff    = 1'b1;
+                mram_a_raddr_eff = {1'b0, mat_bank, 4'd0};
+            end else if (poly_flip_pass && (
+                (state == ST_TRI_SETUP) ||
+                (state == ST_TRI_CLIP && sub_step == 6'd50) ||
+                (state == ST_TRI_DIV && cl_nin < 4'd3) ||
+                (state == ST_TRI_EMIT && cl_ld_slot == 2'd3))) begin
+                mram_a_re_eff    = 1'b1;
+                mram_a_raddr_eff = {1'b0, mat_bank, 4'd0};
+            end
+        end
+    end
+
+    r3d_sdpram #(.WIDTH(32), .DEPTH(64)) u_mram_a (
+        .clk   (clk),
+        .we    (mram_a_we),
+        .waddr (mram_a_waddr),
+        .wdata (mram_a_wdata),
+        .re    (mram_a_re_eff),
+        .raddr (mram_a_raddr_eff),
+        .rdata (mram_a_rdata)
+    );
+
+    r3d_sdpram #(.WIDTH(32), .DEPTH(32)) u_mram_b (
+        .clk   (clk),
+        .we    (mram_b_we),
+        .waddr (mram_b_waddr),
+        .wdata (mram_b_wdata),
+        .re    (mram_b_re),
+        .raddr (mram_b_raddr),
+        .rdata (mram_b_rdata)
+    );
+
+    // -------------------------------------------------------------------------
+    // M20K Vertex Cache (1 M20K, 32x64): {bank, v[1:0], f[2:0]}
+    //   bank == vc_bank  : current polygon vc[0..3]
+    //   bank == ~vc_bank : previous polygon pv[0..3]
+    //   f: 0=px, 1=py, 2=pz, 3=nx, 4=ny, 5=nz, 6=fx, 7={ru[15:0], rv[15:0]}
+    // -------------------------------------------------------------------------
+    logic        vram_we, vram_re;
+    logic [5:0]  vram_waddr, vram_raddr;
+    logic [31:0] vram_wdata, vram_rdata;
+    logic        vc_bank;
+    logic [2:0]  sh_src;
+
+    r3d_sdpram #(.WIDTH(32), .DEPTH(64)) u_vram (
+        .clk   (clk),
+        .we    (vram_we),
+        .waddr (vram_waddr),
+        .wdata (vram_wdata),
+        .re    (vram_re),
+        .raddr (vram_raddr),
+        .rdata (vram_rdata)
+    );
+
+    // Single active vertex unpacked from u_vram for ST_TX_VERT
+    logic [31:0] cv_px, cv_py, cv_pz, cv_nx, cv_ny, cv_nz, cv_fx;
+    logic [15:0] cv_ru, cv_rv;
+
+    // Viewport projection parameters
     logic [31:0] p00, p11, p02, p12;
     logic [31:0] vp_xf, vp_yf, vp_wf, vp_hf;
-    logic [31:0] frust_p [0:7]; // bnlu..bnbw
     logic [23:0] vp_next_addr, vp_child_addr, vp_mat_base, vp_lod_base;
     logic [2:0]  vp_child_kind;
     logic        vp_next_end;
@@ -173,6 +298,28 @@ module r3d_geom
     logic        vp_disabled;
     logic [23:0] color_table_addr;
     logic [31:0] cur_alpha;
+
+    // Helper: map 0..8 -> row-major 3x3 index inside 4x4 matrix
+    function automatic logic [3:0] crot_idx(input logic [3:0] k);
+        case (k)
+            4'd0:    crot_idx = 4'd0;
+            4'd1:    crot_idx = 4'd1;
+            4'd2:    crot_idx = 4'd2;
+            4'd3:    crot_idx = 4'd4;
+            4'd4:    crot_idx = 4'd5;
+            4'd5:    crot_idx = 4'd6;
+            4'd6:    crot_idx = 4'd8;
+            4'd7:    crot_idx = 4'd9;
+            default: crot_idx = 4'd10;
+        endcase
+    endfunction
+
+    // Operand source mux codes for ST_FPU_RD1 -> ST_FPU_RD2
+    localparam logic [1:0] SRC_IMM = 2'd0;
+    localparam logic [1:0] SRC_MA  = 2'd1;
+    localparam logic [1:0] SRC_MB  = 2'd2;
+    logic [1:0]  fpu_a_src, fpu_b_src;
+    logic [31:0] fpu_a_imm, fpu_b_imm;
 
     // Helper: decode 24-bit culling RAM word address into {region, addr}
     function automatic logic cull_addr_ok(input logic [23:0] a);
@@ -250,7 +397,10 @@ module r3d_geom
         ST_TRI_EMIT      = 7'd47,
         ST_POLY_NEXT     = 7'd48,
         ST_VP_NEXT       = 7'd49,
-        ST_DONE          = 7'd50
+        ST_DONE          = 7'd50,
+        ST_FPU_RD1       = 7'd51,
+        ST_FPU_RD2       = 7'd52,
+        ST_TX_VERT_LD    = 7'd53
     } state_t;
 
     state_t state, mem_ret, fpu_ret, mm_ret;
@@ -265,8 +415,6 @@ module r3d_geom
     logic [11:0] cur_plist_idx;
     logic        node_body_resume;
     logic [31:0] node_w [0:7];
-    logic [31:0] lod_tbl [0:7]; // 4x {del_sz, blend_fac}
-    logic [31:0] lod_ptrs [0:3];
     logic [31:0] lod_scale, cull_r, blend_r, node_alpha_val, saved_alpha_tmp;
     logic [1:0]  mlod;
     logic        no_lod_tbl, is_inv_mat, mat_is_env, mat_to_reset;
@@ -292,37 +440,26 @@ module r3d_geom
     logic [31:0] poly_vfnorm [0:2]; // view-space face normal
     logic        poly_match_pass;
 
-    // 4-entry vertex cache (local/raw coords)
-    logic [31:0] vc_px [0:3], vc_py [0:3], vc_pz [0:3];
-    logic [31:0] vc_nx [0:3], vc_ny [0:3], vc_nz [0:3];
-    logic [31:0] vc_fx [0:3];
-    logic [15:0] vc_ru [0:3], vc_rv [0:3];
-
-    // Previous polygon vertex cache (for SharedVertex)
-    logic [31:0] pv_px [0:3], pv_py [0:3], pv_pz [0:3];
-    logic [31:0] pv_nx [0:3], pv_ny [0:3], pv_nz [0:3];
-    logic [31:0] pv_fx [0:3];
-    logic [15:0] pv_ru [0:3], pv_rv [0:3];
-
     // Raw 4 words of vertex read
     logic [31:0] vraw [0:3];
 
-    // Transformed 4 vertices of current polygon (view/clip space)
-    logic [31:0] tv_cx [0:3], tv_cy [0:3], tv_cw [0:3];
-    logic [31:0] tvx, tvy, tv_vz [0:3];
+    // Transformed-vertex flags only (coords/attrs live in u_cl_ram[9'h100..9'h13F])
+    logic [4:0]  tv_inp [0:3];
+    logic [3:0]  tv_pos_w, tv_bf_pos;
+    logic [31:0] tvx, tvy;
     logic [31:0] tnx, tny, tnz;
-    logic [31:0] tv_u  [0:3], tv_v  [0:3];
-    logic [31:0] tv_fd [0:3], tv_lb [0:3], tv_sh [0:3];
     logic [31:0] flat_sun_f, flat_spec_rz;
     logic [1:0]  tri_idx; // 0 = (0,1,2), 1 = (0,2,3)
 
-    // 5-plane Sutherland-Hodgman clipper (2 ping-pong x 8 verts x 9 fields in 1 M20K)
+    // 5-plane Sutherland-Hodgman clipper + tv[0..3] (fits in 1 M20K: 32x512)
+    //   9'h000..9'h0FF: {1'b0, cl_bank, v[2:0], f[3:0]} (2 ping-pong x 8 verts x 9 fields)
+    //   9'h100..9'h13F: {1'b1, 2'b00,  vi[1:0], f[3:0]} (transformed polygon verts tv[0..3])
     typedef struct packed {
         logic [31:0] cx, cy, cw, vz, u, v, sh, fd, lb;
     } cvert_t;
     cvert_t cl_prv_v, cl_cur_v;
     logic        cl_ram_we, cl_ram_re;
-    logic [7:0]  cl_ram_waddr, cl_ram_raddr;
+    logic [8:0]  cl_ram_waddr, cl_ram_raddr;
     logic [31:0] cl_ram_wdata, cl_ram_rdata;
     logic        cl_bank;
     logic        cl_trivial_acc;
@@ -332,7 +469,7 @@ module r3d_geom
     logic [1:0]  cl_ld_slot;
     logic [31:0] cl_t;
 
-    r3d_sdpram #(.WIDTH(32), .DEPTH(256)) u_cl_ram (
+    r3d_sdpram #(.WIDTH(32), .DEPTH(512)) u_cl_ram (
         .clk   (clk),
         .we    (cl_ram_we),
         .waddr (cl_ram_waddr),
@@ -384,6 +521,33 @@ module r3d_geom
         state     <= ST_FPU_WAIT;
     endtask
 
+    task automatic call_fpu_m(
+        input r3d_fp32_op_t op_i,
+        input logic [1:0]   a_src_i,
+        input logic [31:0]  a_imm_i,
+        input logic [1:0]   b_src_i,
+        input logic [31:0]  b_imm_i,
+        input logic [5:0]   ma_addr_i,
+        input logic [4:0]   mb_addr_i,
+        input state_t       ret_i
+    );
+        fpu_op    <= op_i;
+        fpu_a_src <= a_src_i;
+        fpu_a_imm <= a_imm_i;
+        fpu_b_src <= b_src_i;
+        fpu_b_imm <= b_imm_i;
+        fpu_ret   <= ret_i;
+        if (a_src_i == SRC_MA || b_src_i == SRC_MA) begin
+            mram_a_re    <= 1'b1;
+            mram_a_raddr <= ma_addr_i;
+        end
+        if (a_src_i == SRC_MB || b_src_i == SRC_MB) begin
+            mram_b_re    <= 1'b1;
+            mram_b_raddr <= mb_addr_i;
+        end
+        state <= ST_FPU_RD1;
+    endtask
+
     task automatic call_mem(
         input logic [1:0]  reg_i,
         input logic [22:0] addr_i,
@@ -407,39 +571,69 @@ module r3d_geom
         else        tri_vmap = (k == 2'd0) ? 2'd0 : ((k == 2'd1) ? 2'd2 : 2'd3);
     endfunction
 
-    // Combinational read address for clipper M20K + selected field lerp
+    // Combinational read address for u_vram (shared-vert copy & vertex load)
+    always_comb begin
+        vram_re    = 1'b0;
+        vram_raddr = 6'd0;
+        if (state == ST_POLY_VERT_RD && sub_step == 6'd0 && sh_src < 3'd4 &&
+            poly_hdr[0][{3'd0, sh_src[1:0]}] && poly_vidx < 3'd4 && step <= 6'd7) begin
+            vram_re    = 1'b1;
+            vram_raddr = {~vc_bank, sh_src[1:0], step[2:0]};
+        end else if (state == ST_TX_VERT_LD && sub_step <= 6'd7) begin
+            vram_re    = 1'b1;
+            vram_raddr = {vc_bank, poly_vidx[1:0], sub_step[2:0]};
+        end
+    end
+
+    // Combinational read address for clipper/tv M20K + selected field lerp
     logic [31:0] cl_a_val, cl_b_val;
     always_comb begin
         logic [3:0] p_idx;
         logic [5:0] rf;
         logic [3:0] ev;
+        logic [1:0] vi_rd;
         p_idx        = 4'd0;
         rf           = 6'd0;
         ev           = 4'd0;
+        vi_rd        = 2'd0;
         cl_a_val     = cvert_get(cl_prv_v, cl_f);
         cl_b_val     = cvert_get(cl_cur_v, cl_f);
 
         cl_ram_re    = 1'b0;
-        cl_ram_raddr = 8'd0;
-        if (state == ST_TRI_CLIP) begin
+        cl_ram_raddr = 9'd0;
+        if (state == ST_CL_LOAD && sub_step <= 6'd8) begin
+            vi_rd        = tri_vmap(tri_idx[0], cl_i[1:0]);
+            cl_ram_re    = 1'b1;
+            cl_ram_raddr = {1'b1, 2'b00, vi_rd, sub_step[3:0]};
+        end else if (state == ST_TRI_CLIP) begin
             if (sub_step <= 6'd8) begin
                 p_idx        = cl_nin - 4'd1;
                 cl_ram_re    = 1'b1;
-                cl_ram_raddr = {cl_bank, p_idx[2:0], sub_step[3:0]};
+                cl_ram_raddr = {1'b0, cl_bank, p_idx[2:0], sub_step[3:0]};
             end else if (sub_step >= 6'd10 && sub_step <= 6'd18) begin
                 rf           = sub_step - 6'd10;
                 cl_ram_re    = 1'b1;
-                cl_ram_raddr = {cl_bank, cl_i[2:0], rf[3:0]};
+                cl_ram_raddr = {1'b0, cl_bank, cl_i[2:0], rf[3:0]};
             end
-        end else if (state == ST_TRI_DIV && !cl_fast && sub_step <= 6'd2) begin
+        end else if (state == ST_TRI_DIV && (cl_fast ? (sub_step <= 6'd8) : (sub_step <= 6'd2))) begin
             cl_ram_re    = 1'b1;
-            cl_ram_raddr = {cl_bank, cl_i[2:0], sub_step[3:0]};
+            if (cl_fast) begin
+                vi_rd        = tri_vmap(tri_idx[0], cl_i[1:0]);
+                cl_ram_raddr = {1'b1, 2'b00, vi_rd, sub_step[3:0]};
+            end else begin
+                cl_ram_raddr = {1'b0, cl_bank, cl_i[2:0], sub_step[3:0]};
+            end
         end else if (state == ST_TRI_EMIT && cl_ld_slot != 2'd3 && sub_step <= 6'd8) begin
-            if (cl_ld_slot == 2'd0)      ev = 4'd0;
-            else if (cl_ld_slot == 2'd1) ev = cl_emitted + 4'd1;
-            else                         ev = cl_emitted + 4'd2;
-            cl_ram_re    = 1'b1;
-            cl_ram_raddr = {cl_bank, ev[2:0], sub_step[3:0]};
+            cl_ram_re = 1'b1;
+            if (cl_fast) begin
+                vi_rd        = tri_vmap(tri_idx[0], cl_ld_slot);
+                cl_ram_raddr = {1'b1, 2'b00, vi_rd, sub_step[3:0]};
+            end else begin
+                if (cl_ld_slot == 2'd0)      ev = 4'd0;
+                else if (cl_ld_slot == 2'd1) ev = cl_emitted + 4'd1;
+                else                         ev = cl_emitted + 4'd2;
+                cl_ram_raddr = {1'b0, cl_bank, ev[2:0], sub_step[3:0]};
+            end
         end
     end
 
@@ -474,6 +668,38 @@ module r3d_geom
             tstk_we           <= 1'b0;
             tstk_waddr        <= 7'd0;
             tstk_wdata        <= 96'd0;
+            mram_a_we         <= 1'b0;
+            mram_a_re         <= 1'b0;
+            mram_a_waddr      <= 6'd0;
+            mram_a_raddr      <= 6'd0;
+            mram_a_wdata      <= 32'd0;
+            mram_b_we         <= 1'b0;
+            mram_b_re         <= 1'b0;
+            mram_b_waddr      <= 5'd0;
+            mram_b_raddr      <= 5'd0;
+            mram_b_wdata      <= 32'd0;
+            mat_bank          <= 1'b0;
+            inv_t0            <= 32'd0;
+            inv_t1            <= 32'd0;
+            inv_t2            <= 32'd0;
+            fpu_a_src         <= SRC_IMM;
+            fpu_b_src         <= SRC_IMM;
+            fpu_a_imm         <= 32'd0;
+            fpu_b_imm         <= 32'd0;
+            vram_we           <= 1'b0;
+            vram_waddr        <= 6'd0;
+            vram_wdata        <= 32'd0;
+            vc_bank           <= 1'b0;
+            sh_src            <= 3'd0;
+            cv_px             <= 32'd0;
+            cv_py             <= 32'd0;
+            cv_pz             <= 32'd0;
+            cv_nx             <= 32'd0;
+            cv_ny             <= 32'd0;
+            cv_nz             <= 32'd0;
+            cv_fx             <= 32'd0;
+            cv_ru             <= 16'd0;
+            cv_rv             <= 16'd0;
             mat_sp            <= 7'd0;
             trav_sp           <= 8'd0;
             dbg_nodes_visited <= 32'd0;
@@ -506,7 +732,7 @@ module r3d_geom
             cur_plist_addr    <= 24'd0;
             cur_plist_idx     <= 12'd0;
             cl_ram_we         <= 1'b0;
-            cl_ram_waddr      <= 8'd0;
+            cl_ram_waddr      <= 9'd0;
             cl_ram_wdata      <= 32'd0;
             cl_bank           <= 1'b0;
             cl_trivial_acc    <= 1'b0;
@@ -524,19 +750,18 @@ module r3d_geom
             mlod              <= 2'd0;
             tvx               <= 32'd0;
             tvy               <= 32'd0;
-            for (int i = 0; i < 16; i++) begin cur_mat[i] <= 32'd0; tmp_mat[i] <= 32'd0; arg_mat[i] <= 32'd0; end
-            for (int i = 0; i < 9;  i++) coord_rot[i] <= 32'd0;
-            for (int i = 0; i < 4;  i++) begin
-                pv_px[i] <= 32'd0; pv_py[i] <= 32'd0; pv_pz[i] <= 32'd0;
-                pv_nx[i] <= 32'd0; pv_ny[i] <= 32'd0; pv_nz[i] <= 32'd0;
-                pv_fx[i] <= 32'd0; pv_ru[i] <= 16'd0; pv_rv[i] <= 16'd0;
-            end
+            tv_pos_w          <= 4'd0;
+            tv_bf_pos         <= 4'd0;
+            for (int i = 0; i < 4; i++) tv_inp[i] <= 5'd0;
         end else begin
             done      <= 1'b0;
             vp_valid  <= 1'b0;
             mstk_we   <= 1'b0;
             tstk_we   <= 1'b0;
             cl_ram_we <= 1'b0;
+            mram_a_we <= 1'b0;
+            mram_b_we <= 1'b0;
+            vram_we   <= 1'b0;
             if (!EXT_FPU || state != ST_FPU_WAIT || fpu_gnt) fpu_start <= 1'b0;
 
             unique case (state)
@@ -560,6 +785,21 @@ module r3d_geom
                         mem_req <= 1'b0;
                         state   <= mem_ret;
                     end
+                end
+
+                ST_FPU_RD1: begin
+                    mram_a_re <= 1'b0;
+                    mram_b_re <= 1'b0;
+                    state     <= ST_FPU_RD2;
+                end
+
+                ST_FPU_RD2: begin
+                    fpu_start <= 1'b1;
+                    fpu_a     <= (fpu_a_src == SRC_MA) ? mram_a_rdata :
+                                 (fpu_a_src == SRC_MB) ? mram_b_rdata : fpu_a_imm;
+                    fpu_b     <= (fpu_b_src == SRC_MA) ? mram_a_rdata :
+                                 (fpu_b_src == SRC_MB) ? mram_b_rdata : fpu_b_imm;
+                    state     <= ST_FPU_WAIT;
                 end
 
                 ST_FPU_WAIT: begin
@@ -598,14 +838,12 @@ module r3d_geom
                         6'h09: vp_cw <= mem_rdata;
                         6'h0A: vp_io <= mem_rdata;
                         6'h0B: vp_jo <= mem_rdata;
-                        6'h0C: frust_p[0] <= mem_rdata;
-                        6'h0D: frust_p[1] <= mem_rdata;
-                        6'h0E: frust_p[2] <= mem_rdata;
-                        6'h0F: frust_p[3] <= mem_rdata;
-                        6'h10: frust_p[4] <= mem_rdata;
-                        6'h11: frust_p[5] <= mem_rdata;
-                        6'h12: frust_p[6] <= mem_rdata;
-                        6'h13: frust_p[7] <= mem_rdata;
+                        6'h0C, 6'h0D, 6'h0E, 6'h0F,
+                        6'h10, 6'h11, 6'h12, 6'h13: begin
+                            mram_a_we    <= 1'b1;
+                            mram_a_waddr <= 6'd48 + (step - 6'h0C);
+                            mram_a_wdata <= mem_rdata;
+                        end
                         6'h14: begin
                             vp_cfg.vp_w <= {2'd0, mem_rdata[15:2]};
                             vp_cfg.vp_h <= {2'd0, mem_rdata[31:18]};
@@ -774,93 +1012,141 @@ module r3d_geom
                             if (vp_disabled) begin
                                 state <= ST_VP_NEXT;
                             end else begin
-                                state <= ST_VP_MAT_INIT;
+                                step     <= 6'd0;
+                                sub_step <= 6'd0;
+                                state    <= ST_VP_MAT_INIT;
                             end
                         end
-                        default: state <= ST_VP_MAT_INIT;
+                        default: begin
+                            step     <= 6'd0;
+                            sub_step <= 6'd0;
+                            state    <= ST_VP_MAT_INIT;
+                        end
                     endcase
                 end
 
                 ST_VP_MAT_INIT: begin
-                    // Load Real3D Z,X,Y fix-up matrix into cur_mat
-                    for (int i = 0; i < 16; i++) cur_mat[i] <= F32_ZERO;
-                    cur_mat[2]  <= F32_MONE;
-                    cur_mat[4]  <= F32_ONE;
-                    cur_mat[9]  <= F32_MONE;
-                    cur_mat[15] <= F32_ONE;
-                    cur_alpha   <= F32_ONE;
-                    mat_sp      <= 7'd0;
-                    trav_sp     <= 8'd0;
-                    if (vp_env_idx == 12'd0) begin
-                        is_inv_mat <= 1'b0;
-                        mat_is_env <= 1'b1;
-                        step       <= 6'd0;
-                        call_mem(cull_region(vp_mat_base), cull_offset(vp_mat_base), ST_MAT_RD);
+                    // Sequential init of Real3D Z,X,Y fix-up matrix in cur_mat (+ coord_rot when env_idx!=0)
+                    if (sub_step == 6'd0) begin
+                        mram_a_we    <= 1'b1;
+                        mram_a_waddr <= {1'b0, mat_bank, step[3:0]};
+                        case (step[3:0])
+                            4'd2:    mram_a_wdata <= F32_MONE;
+                            4'd4:    mram_a_wdata <= F32_ONE;
+                            4'd9:    mram_a_wdata <= F32_MONE;
+                            4'd15:   mram_a_wdata <= F32_ONE;
+                            default: mram_a_wdata <= F32_ZERO;
+                        endcase
+                        if (step == 6'd15) begin
+                            cur_alpha <= F32_ONE;
+                            mat_sp    <= 7'd0;
+                            trav_sp   <= 8'd0;
+                            step      <= 6'd0;
+                            if (vp_env_idx == 12'd0) begin
+                                is_inv_mat <= 1'b0;
+                                mat_is_env <= 1'b1;
+                                call_mem(cull_region(vp_mat_base), cull_offset(vp_mat_base), ST_MAT_RD);
+                            end else begin
+                                sub_step <= 6'd1;
+                            end
+                        end else begin
+                            step <= step + 6'd1;
+                        end
                     end else begin
-                        coord_rot[0] <= F32_ZERO; coord_rot[1] <= F32_ZERO; coord_rot[2] <= F32_MONE;
-                        coord_rot[3] <= F32_ONE;  coord_rot[4] <= F32_ZERO; coord_rot[5] <= F32_ZERO;
-                        coord_rot[6] <= F32_ZERO; coord_rot[7] <= F32_MONE; coord_rot[8] <= F32_ZERO;
-                        is_inv_mat   <= 1'b1;
-                        mat_is_env   <= 1'b1;
-                        step         <= 6'd0;
-                        call_mem(cull_region(vp_mat_base + {12'd0, vp_env_idx} * 24'd12),
-                                 cull_offset(vp_mat_base + {12'd0, vp_env_idx} * 24'd12), ST_MAT_RD);
+                        mram_a_we    <= 1'b1;
+                        mram_a_waddr <= 6'h20 + {2'd0, step[3:0]};
+                        case (step[3:0])
+                            4'd2:    mram_a_wdata <= F32_MONE;
+                            4'd3:    mram_a_wdata <= F32_ONE;
+                            4'd7:    mram_a_wdata <= F32_MONE;
+                            default: mram_a_wdata <= F32_ZERO;
+                        endcase
+                        if (step == 6'd8) begin
+                            is_inv_mat <= 1'b1;
+                            mat_is_env <= 1'b1;
+                            step       <= 6'd0;
+                            sub_step   <= 6'd0;
+                            call_mem(cull_region(vp_mat_base + {12'd0, vp_env_idx} * 24'd12),
+                                     cull_offset(vp_mat_base + {12'd0, vp_env_idx} * 24'd12), ST_MAT_RD);
+                        end else begin
+                            step <= step + 6'd1;
+                        end
                     end
                 end
 
                 ST_MAT_RD: begin
-                    if (!is_inv_mat) begin
-                        case (step[3:0])
-                            4'd0:  arg_mat[12] <= mem_rdata;
-                            4'd1:  arg_mat[13] <= mem_rdata;
-                            4'd2:  arg_mat[14] <= mem_rdata;
-                            4'd3:  arg_mat[0]  <= mem_rdata;
-                            4'd4:  arg_mat[4]  <= mem_rdata;
-                            4'd5:  arg_mat[8]  <= mem_rdata;
-                            4'd6:  arg_mat[1]  <= mem_rdata;
-                            4'd7:  arg_mat[5]  <= mem_rdata;
-                            4'd8:  arg_mat[9]  <= mem_rdata;
-                            4'd9:  arg_mat[2]  <= mem_rdata;
-                            4'd10: arg_mat[6]  <= mem_rdata;
-                            default: arg_mat[10] <= mem_rdata;
-                        endcase
-                    end else begin
-                        case (step[3:0])
-                            4'd0:  tmp_mat[0]  <= mem_rdata;
-                            4'd1:  tmp_mat[1]  <= mem_rdata;
-                            4'd2:  tmp_mat[2]  <= mem_rdata;
-                            4'd3:  arg_mat[0]  <= mem_rdata;
-                            4'd4:  arg_mat[1]  <= mem_rdata;
-                            4'd5:  arg_mat[2]  <= mem_rdata;
-                            4'd6:  arg_mat[4]  <= mem_rdata;
-                            4'd7:  arg_mat[5]  <= mem_rdata;
-                            4'd8:  arg_mat[6]  <= mem_rdata;
-                            4'd9:  arg_mat[8]  <= mem_rdata;
-                            4'd10: arg_mat[9]  <= mem_rdata;
-                            default: arg_mat[10] <= mem_rdata;
-                        endcase
-                    end
-                    if (step == 6'd11) begin
-                        arg_mat[3]  <= F32_ZERO;
-                        arg_mat[7]  <= F32_ZERO;
-                        arg_mat[11] <= F32_ZERO;
-                        arg_mat[15] <= F32_ONE;
+                    if (step < 6'd12) begin
                         if (!is_inv_mat) begin
-                            mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0; acc <= F32_ZERO;
-                            sub_step <= 6'd0;
-                            mm_ret <= mat_is_env ? ST_VP_NEXT : (mat_to_reset ? ST_RESET_MAT : ST_FRUST_CALC);
-                            state  <= ST_MM_STEP;
+                            mram_b_we    <= 1'b1;
+                            mram_b_wdata <= mem_rdata;
+                            case (step[3:0])
+                                4'd0:    mram_b_waddr <= 5'd12;
+                                4'd1:    mram_b_waddr <= 5'd13;
+                                4'd2:    mram_b_waddr <= 5'd14;
+                                4'd3:    mram_b_waddr <= 5'd0;
+                                4'd4:    mram_b_waddr <= 5'd4;
+                                4'd5:    mram_b_waddr <= 5'd8;
+                                4'd6:    mram_b_waddr <= 5'd1;
+                                4'd7:    mram_b_waddr <= 5'd5;
+                                4'd8:    mram_b_waddr <= 5'd9;
+                                4'd9:    mram_b_waddr <= 5'd2;
+                                4'd10:   mram_b_waddr <= 5'd6;
+                                default: mram_b_waddr <= 5'd10;
+                            endcase
                         end else begin
-                            sub_step <= 6'd0;
-                            state    <= ST_MAT_INV_CALC;
+                            case (step[3:0])
+                                4'd0: inv_t0 <= mem_rdata;
+                                4'd1: inv_t1 <= mem_rdata;
+                                4'd2: inv_t2 <= mem_rdata;
+                                default: begin
+                                    mram_b_we    <= 1'b1;
+                                    mram_b_wdata <= mem_rdata;
+                                    case (step[3:0])
+                                        4'd3:    mram_b_waddr <= 5'd0;
+                                        4'd4:    mram_b_waddr <= 5'd1;
+                                        4'd5:    mram_b_waddr <= 5'd2;
+                                        4'd6:    mram_b_waddr <= 5'd4;
+                                        4'd7:    mram_b_waddr <= 5'd5;
+                                        4'd8:    mram_b_waddr <= 5'd6;
+                                        4'd9:    mram_b_waddr <= 5'd8;
+                                        4'd10:   mram_b_waddr <= 5'd9;
+                                        default: mram_b_waddr <= 5'd10;
+                                    endcase
+                                end
+                            endcase
+                        end
+                        if (step == 6'd11) begin
+                            step <= 6'd12;
+                        end else begin
+                            logic [23:0] mbase;
+                            mbase = mat_is_env ? (vp_mat_base + {12'd0, vp_env_idx} * 24'd12)
+                                               : (vp_mat_base + {12'd0, node_w[1][11:0]} * 24'd12);
+                            step <= step + 6'd1;
+                            call_mem(cull_region(mbase + {18'd0, step + 6'd1}),
+                                     cull_offset(mbase + {18'd0, step + 6'd1}), ST_MAT_RD);
                         end
                     end else begin
-                        logic [23:0] mbase;
-                        mbase = mat_is_env ? (vp_mat_base + {12'd0, vp_env_idx} * 24'd12)
-                                           : (vp_mat_base + {12'd0, node_w[1][11:0]} * 24'd12);
-                        step <= step + 6'd1;
-                        call_mem(cull_region(mbase + {18'd0, step + 6'd1}),
-                                 cull_offset(mbase + {18'd0, step + 6'd1}), ST_MAT_RD);
+                        mram_b_we <= 1'b1;
+                        case (step[3:0])
+                            4'd12:   begin mram_b_waddr <= 5'd3;  mram_b_wdata <= F32_ZERO; end
+                            4'd13:   begin mram_b_waddr <= 5'd7;  mram_b_wdata <= F32_ZERO; end
+                            4'd14:   begin mram_b_waddr <= 5'd11; mram_b_wdata <= F32_ZERO; end
+                            default: begin mram_b_waddr <= 5'd15; mram_b_wdata <= F32_ONE;  end
+                        endcase
+                        if (step == 6'd15) begin
+                            step <= 6'd0;
+                            if (!is_inv_mat) begin
+                                mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0; acc <= F32_ZERO;
+                                sub_step <= 6'd0;
+                                mm_ret <= mat_is_env ? ST_VP_NEXT : (mat_to_reset ? ST_RESET_MAT : ST_FRUST_CALC);
+                                state  <= ST_MM_STEP;
+                            end else begin
+                                sub_step <= 6'd0;
+                                state    <= ST_MAT_INV_CALC;
+                            end
+                        end else begin
+                            step <= step + 6'd1;
+                        end
                     end
                 end
 
@@ -870,24 +1156,31 @@ module r3d_geom
 
                 ST_MAT_INV_CALC: begin
                     case (sub_step)
-                        6'd0:  begin sub_step <= 6'd1; call_fpu(FP32_MUL, arg_mat[0], tmp_mat[0], ST_MAT_INV_CALC); end
-                        6'd1:  begin acc <= fpu_res; sub_step <= 6'd2; call_fpu(FP32_MUL, arg_mat[4], tmp_mat[1], ST_MAT_INV_CALC); end
-                        6'd2:  begin sub_step <= 6'd3; call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
-                        6'd3:  begin acc <= fpu_res; sub_step <= 6'd4; call_fpu(FP32_MUL, arg_mat[8], tmp_mat[2], ST_MAT_INV_CALC); end
-                        6'd4:  begin sub_step <= 6'd5; call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
-                        6'd5:  begin arg_mat[12] <= {~fpu_res[31], fpu_res[30:0]}; sub_step <= 6'd6; call_fpu(FP32_MUL, arg_mat[1], tmp_mat[0], ST_MAT_INV_CALC); end
-                        6'd6:  begin acc <= fpu_res; sub_step <= 6'd7; call_fpu(FP32_MUL, arg_mat[5], tmp_mat[1], ST_MAT_INV_CALC); end
-                        6'd7:  begin sub_step <= 6'd8; call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
-                        6'd8:  begin acc <= fpu_res; sub_step <= 6'd9; call_fpu(FP32_MUL, arg_mat[9], tmp_mat[2], ST_MAT_INV_CALC); end
+                        6'd0:  begin sub_step <= 6'd1;  call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t0, 6'd0, 5'd0, ST_MAT_INV_CALC); end
+                        6'd1:  begin acc <= fpu_res; sub_step <= 6'd2;  call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t1, 6'd0, 5'd4, ST_MAT_INV_CALC); end
+                        6'd2:  begin sub_step <= 6'd3;  call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
+                        6'd3:  begin acc <= fpu_res; sub_step <= 6'd4;  call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t2, 6'd0, 5'd8, ST_MAT_INV_CALC); end
+                        6'd4:  begin sub_step <= 6'd5;  call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
+                        6'd5:  begin
+                            mram_b_we <= 1'b1; mram_b_waddr <= 5'd12; mram_b_wdata <= {~fpu_res[31], fpu_res[30:0]};
+                            sub_step <= 6'd6;  call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t0, 6'd0, 5'd1, ST_MAT_INV_CALC);
+                        end
+                        6'd6:  begin acc <= fpu_res; sub_step <= 6'd7;  call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t1, 6'd0, 5'd5, ST_MAT_INV_CALC); end
+                        6'd7:  begin sub_step <= 6'd8;  call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
+                        6'd8:  begin acc <= fpu_res; sub_step <= 6'd9;  call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t2, 6'd0, 5'd9, ST_MAT_INV_CALC); end
                         6'd9:  begin sub_step <= 6'd10; call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
-                        6'd10: begin arg_mat[13] <= {~fpu_res[31], fpu_res[30:0]}; sub_step <= 6'd11; call_fpu(FP32_MUL, arg_mat[2], tmp_mat[0], ST_MAT_INV_CALC); end
-                        6'd11: begin acc <= fpu_res; sub_step <= 6'd12; call_fpu(FP32_MUL, arg_mat[6], tmp_mat[1], ST_MAT_INV_CALC); end
+                        6'd10: begin
+                            mram_b_we <= 1'b1; mram_b_waddr <= 5'd13; mram_b_wdata <= {~fpu_res[31], fpu_res[30:0]};
+                            sub_step <= 6'd11; call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t0, 6'd0, 5'd2, ST_MAT_INV_CALC);
+                        end
+                        6'd11: begin acc <= fpu_res; sub_step <= 6'd12; call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t1, 6'd0, 5'd6, ST_MAT_INV_CALC); end
                         6'd12: begin sub_step <= 6'd13; call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
-                        6'd13: begin acc <= fpu_res; sub_step <= 6'd14; call_fpu(FP32_MUL, arg_mat[10], tmp_mat[2], ST_MAT_INV_CALC); end
+                        6'd13: begin acc <= fpu_res; sub_step <= 6'd14; call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t2, 6'd0, 5'd10, ST_MAT_INV_CALC); end
                         6'd14: begin sub_step <= 6'd15; call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
                         6'd15: begin
-                            arg_mat[14] <= {~fpu_res[31], fpu_res[30:0]};
+                            mram_b_we <= 1'b1; mram_b_waddr <= 5'd14; mram_b_wdata <= {~fpu_res[31], fpu_res[30:0]};
                             mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0; acc <= F32_ZERO;
+                            sub_step <= 6'd0;
                             mm_ret <= ST_VP_NEXT;
                             state  <= ST_MM_STEP;
                         end
@@ -895,14 +1188,15 @@ module r3d_geom
                     endcase
                 end
 
-                // Shared 4x4 matrix multiply: tmp_mat = cur_mat * arg_mat, then copy to cur_mat
+                // Shared 4x4 matrix multiply: u_mram_a[~mat_bank] = u_mram_a[mat_bank] * u_mram_b
                 ST_MM_STEP: begin
-                    call_fpu(FP32_MUL, cur_mat[{mm_k, mm_i}], arg_mat[{mm_j, mm_k}], ST_MM_MUL_DONE);
+                    call_fpu_m(FP32_MUL, SRC_MA, 32'd0, SRC_MB, 32'd0,
+                               {1'b0, mat_bank, mm_k, mm_i}, {1'b0, mm_j, mm_k}, ST_MM_MUL_DONE);
                 end
                 ST_MM_MUL_DONE: begin
                     if (mm_k == 2'd0) begin
-                        acc  <= fpu_res;
-                        mm_k <= 2'd1;
+                        acc   <= fpu_res;
+                        mm_k  <= 2'd1;
                         state <= ST_MM_STEP;
                     end else begin
                         call_fpu(FP32_ADD, acc, fpu_res, ST_MM_ADD_DONE);
@@ -910,14 +1204,15 @@ module r3d_geom
                 end
                 ST_MM_ADD_DONE: begin
                     if (mm_k == 2'd3) begin
-                        tmp_mat[{mm_j, mm_i}] <= fpu_res;
+                        mram_a_we    <= 1'b1;
+                        mram_a_waddr <= {1'b0, ~mat_bank, mm_j, mm_i};
+                        mram_a_wdata <= fpu_res;
                         mm_k <= 2'd0;
                         if (mm_i == 2'd3) begin
                             mm_i <= 2'd0;
                             if (mm_j == 2'd3) begin
-                                for (int i = 0; i < 15; i++) cur_mat[i] <= tmp_mat[i];
-                                cur_mat[15] <= fpu_res;
-                                state <= mm_ret;
+                                mat_bank <= ~mat_bank;
+                                state    <= mm_ret;
                             end else begin
                                 mm_j  <= mm_j + 2'd1;
                                 state <= ST_MM_STEP;
@@ -935,17 +1230,42 @@ module r3d_geom
 
                 ST_VP_NEXT: begin
                     if (mat_is_env) begin
-                        mat_is_env <= 1'b0;
                         if (vp_env_idx == 12'd0) begin
-                            coord_rot[0] <= cur_mat[0]; coord_rot[1] <= cur_mat[1]; coord_rot[2] <= cur_mat[2];
-                            coord_rot[3] <= cur_mat[4]; coord_rot[4] <= cur_mat[5]; coord_rot[5] <= cur_mat[6];
-                            coord_rot[6] <= cur_mat[8]; coord_rot[7] <= cur_mat[9]; coord_rot[8] <= cur_mat[10];
+                            // Copy cur_mat[0,1,2,4,5,6,8,9,10] -> coord_rot[0..8] in u_mram_a
+                            case (sub_step)
+                                6'd0: begin
+                                    mram_a_re    <= 1'b1;
+                                    mram_a_raddr <= {1'b0, mat_bank, crot_idx(step[3:0])};
+                                    sub_step     <= 6'd1;
+                                end
+                                6'd1: begin
+                                    mram_a_re <= 1'b0;
+                                    sub_step  <= 6'd2;
+                                end
+                                default: begin
+                                    mram_a_we    <= 1'b1;
+                                    mram_a_waddr <= 6'h20 + {2'd0, step[3:0]};
+                                    mram_a_wdata <= mram_a_rdata;
+                                    sub_step     <= 6'd0;
+                                    if (step == 6'd8) begin
+                                        step             <= 6'd0;
+                                        mat_is_env       <= 1'b0;
+                                        cur_node_addr    <= vp_child_addr;
+                                        sub_step         <= {3'd0, vp_child_kind};
+                                        node_body_resume <= 1'b0;
+                                        state            <= ST_DESC_PTR;
+                                    end else begin
+                                        step <= step + 6'd1;
+                                    end
+                                end
+                            endcase
+                        end else begin
+                            mat_is_env       <= 1'b0;
+                            cur_node_addr    <= vp_child_addr;
+                            sub_step         <= {3'd0, vp_child_kind};
+                            node_body_resume <= 1'b0;
+                            state            <= ST_DESC_PTR;
                         end
-                        // Start descending viewport child!
-                        cur_node_addr    <= vp_child_addr;
-                        sub_step         <= {3'd0, vp_child_kind};
-                        node_body_resume <= 1'b0;
-                        state            <= ST_DESC_PTR;
                     end else begin
                         cur_vp_addr <= vp_next_addr;
                         if (vp_next_addr == 24'd0 || vp_next_end)
@@ -1054,35 +1374,62 @@ module r3d_geom
                     if (mat_sp >= 7'd63 || trav_sp >= 8'd126) begin
                         state <= ST_TRAV_POP;
                     end else begin
-                        step  <= 6'd0;
-                        state <= ST_PUSH_MAT;
+                        step     <= 6'd0;
+                        sub_step <= 6'd0;
+                        state    <= ST_PUSH_MAT;
                     end
                 end
 
                 ST_PUSH_MAT: begin
-                    mstk_we    <= 1'b1;
-                    mstk_waddr <= {mat_sp[5:0], step[3:0]};
-                    mstk_wdata <= cur_mat[step[3:0]];
-                    if (step == 6'd15) begin
-                        mat_sp <= mat_sp + 7'd1;
-                        tstk_push({1'b0, 24'd0, cur_alpha, 12'd0, 24'd0, FRM_POP_MAT});
-                        mat_to_reset <= node_w[0][7];
-                        state        <= ST_NODE_XFORM;
+                    // Pipelined 18-cycle copy u_mram_a[mat_bank, 0..15] -> u_mat_stk[mat_sp, 0..15]
+                    if (sub_step == 6'd0) begin
+                        mram_a_re    <= 1'b1;
+                        mram_a_raddr <= {1'b0, mat_bank, 4'd0};
+                        sub_step     <= 6'd1;
+                    end else if (sub_step == 6'd1) begin
+                        mram_a_raddr <= {1'b0, mat_bank, 4'd1};
+                        step         <= 6'd0;
+                        sub_step     <= 6'd2;
                     end else begin
-                        step <= step + 6'd1;
+                        mstk_we    <= 1'b1;
+                        mstk_waddr <= {mat_sp[5:0], step[3:0]};
+                        mstk_wdata <= mram_a_rdata;
+                        if (step == 6'd15) begin
+                            mram_a_re    <= 1'b0;
+                            mat_sp       <= mat_sp + 7'd1;
+                            tstk_push({1'b0, 24'd0, cur_alpha, 12'd0, 24'd0, FRM_POP_MAT});
+                            mat_to_reset <= node_w[0][7];
+                            step         <= 6'd0;
+                            sub_step     <= 6'd0;
+                            state        <= ST_NODE_XFORM;
+                        end else begin
+                            mram_a_raddr <= {1'b0, mat_bank, step[3:0] + 4'd2};
+                            step         <= step + 6'd1;
+                        end
                     end
                 end
 
                 ST_NODE_XFORM: begin
                     if (node_w[0][4]) begin
-                        // Translate(node_w[2], node_w[3], node_w[4])
-                        for (int i = 0; i < 16; i++) arg_mat[i] <= F32_ZERO;
-                        arg_mat[0]  <= F32_ONE; arg_mat[5]  <= F32_ONE; arg_mat[10] <= F32_ONE; arg_mat[15] <= F32_ONE;
-                        arg_mat[12] <= node_w[2]; arg_mat[13] <= node_w[3]; arg_mat[14] <= node_w[4];
-                        mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0;
-                        sub_step <= 6'd0;
-                        mm_ret <= mat_to_reset ? ST_RESET_MAT : ST_FRUST_CALC;
-                        state  <= ST_MM_STEP;
+                        // Translate(node_w[2], node_w[3], node_w[4]) into u_mram_b (16 cycles)
+                        mram_b_we    <= 1'b1;
+                        mram_b_waddr <= {1'b0, step[3:0]};
+                        case (step[3:0])
+                            4'd0, 4'd5, 4'd10, 4'd15: mram_b_wdata <= F32_ONE;
+                            4'd12:   mram_b_wdata <= node_w[2];
+                            4'd13:   mram_b_wdata <= node_w[3];
+                            4'd14:   mram_b_wdata <= node_w[4];
+                            default: mram_b_wdata <= F32_ZERO;
+                        endcase
+                        if (step == 6'd15) begin
+                            step     <= 6'd0;
+                            sub_step <= 6'd0;
+                            mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0;
+                            mm_ret <= mat_to_reset ? ST_RESET_MAT : ST_FRUST_CALC;
+                            state  <= ST_MM_STEP;
+                        end else begin
+                            step <= step + 6'd1;
+                        end
                     end else if (node_w[1][11:0] != 12'd0) begin
                         is_inv_mat <= 1'b0;
                         mat_is_env <= 1'b0;
@@ -1091,112 +1438,179 @@ module r3d_geom
                         call_mem(cull_region(vp_mat_base + {12'd0, node_w[1][11:0]} * 24'd12),
                                  cull_offset(vp_mat_base + {12'd0, node_w[1][11:0]} * 24'd12), ST_MAT_RD);
                     end else if (mat_to_reset) begin
+                        step     <= 6'd0;
                         sub_step <= 6'd0;
                         state    <= ST_RESET_MAT;
                     end else begin
+                        step     <= 6'd0;
                         sub_step <= 6'd0;
                         state    <= ST_FRUST_CALC;
                     end
                 end
 
                 ST_RESET_MAT: begin
-                    // Normalize transposed 3x3 columns and multiply by coord_rot (sub_step 0..29)
-                    if (sub_step == 6'd0) begin
-                        for (int i = 0; i < 16; i++) arg_mat[i] <= F32_ZERO;
-                        arg_mat[15] <= F32_ONE;
-                        reg_a <= cur_mat[0]; reg_b <= cur_mat[4]; reg_c <= cur_mat[8];
-                        sub_step <= 6'd1;
-                        call_fpu(FP32_MUL, cur_mat[0], cur_mat[0], ST_RESET_MAT);
-                    end else if (sub_step == 6'd1) begin acc <= fpu_res; sub_step <= 6'd2; call_fpu(FP32_MUL, reg_b, reg_b, ST_RESET_MAT); end
-                    else if (sub_step == 6'd2) begin sub_step <= 6'd3; call_fpu(FP32_ADD, acc, fpu_res, ST_RESET_MAT); end
-                    else if (sub_step == 6'd3) begin acc <= fpu_res; sub_step <= 6'd4; call_fpu(FP32_MUL, reg_c, reg_c, ST_RESET_MAT); end
-                    else if (sub_step == 6'd4) begin sub_step <= 6'd5; call_fpu(FP32_ADD, acc, fpu_res, ST_RESET_MAT); end
-                    else if (sub_step == 6'd5) begin sub_step <= 6'd6; call_fpu(FP32_RSQRT, (fpu_res[30:23] == 8'd0) ? F32_ONE : fpu_res, 32'd0, ST_RESET_MAT); end
-                    else if (sub_step == 6'd6) begin reg_d <= fpu_res; sub_step <= 6'd7; call_fpu(FP32_MUL, reg_a, fpu_res, ST_RESET_MAT); end
-                    else if (sub_step == 6'd7) begin arg_mat[0] <= fpu_res; sub_step <= 6'd8; call_fpu(FP32_MUL, reg_b, reg_d, ST_RESET_MAT); end
-                    else if (sub_step == 6'd8) begin arg_mat[1] <= fpu_res; sub_step <= 6'd9; call_fpu(FP32_MUL, reg_c, reg_d, ST_RESET_MAT); end
-                    else if (sub_step == 6'd9) begin
-                        arg_mat[2] <= fpu_res;
-                        reg_a <= cur_mat[1]; reg_b <= cur_mat[5]; reg_c <= cur_mat[9];
-                        sub_step <= 6'd10;
-                        call_fpu(FP32_MUL, cur_mat[1], cur_mat[1], ST_RESET_MAT);
-                    end else if (sub_step == 6'd10) begin acc <= fpu_res; sub_step <= 6'd11; call_fpu(FP32_MUL, reg_b, reg_b, ST_RESET_MAT); end
-                    else if (sub_step == 6'd11) begin sub_step <= 6'd12; call_fpu(FP32_ADD, acc, fpu_res, ST_RESET_MAT); end
-                    else if (sub_step == 6'd12) begin acc <= fpu_res; sub_step <= 6'd13; call_fpu(FP32_MUL, reg_c, reg_c, ST_RESET_MAT); end
-                    else if (sub_step == 6'd13) begin sub_step <= 6'd14; call_fpu(FP32_ADD, acc, fpu_res, ST_RESET_MAT); end
-                    else if (sub_step == 6'd14) begin sub_step <= 6'd15; call_fpu(FP32_RSQRT, (fpu_res[30:23] == 8'd0) ? F32_ONE : fpu_res, 32'd0, ST_RESET_MAT); end
-                    else if (sub_step == 6'd15) begin reg_d <= fpu_res; sub_step <= 6'd16; call_fpu(FP32_MUL, reg_a, fpu_res, ST_RESET_MAT); end
-                    else if (sub_step == 6'd16) begin arg_mat[4] <= fpu_res; sub_step <= 6'd17; call_fpu(FP32_MUL, reg_b, reg_d, ST_RESET_MAT); end
-                    else if (sub_step == 6'd17) begin arg_mat[5] <= fpu_res; sub_step <= 6'd18; call_fpu(FP32_MUL, reg_c, reg_d, ST_RESET_MAT); end
-                    else if (sub_step == 6'd18) begin
-                        arg_mat[6] <= fpu_res;
-                        reg_a <= cur_mat[2]; reg_b <= cur_mat[6]; reg_c <= cur_mat[10];
-                        sub_step <= 6'd19;
-                        call_fpu(FP32_MUL, cur_mat[2], cur_mat[2], ST_RESET_MAT);
-                    end else if (sub_step == 6'd19) begin acc <= fpu_res; sub_step <= 6'd20; call_fpu(FP32_MUL, reg_b, reg_b, ST_RESET_MAT); end
-                    else if (sub_step == 6'd20) begin sub_step <= 6'd21; call_fpu(FP32_ADD, acc, fpu_res, ST_RESET_MAT); end
-                    else if (sub_step == 6'd21) begin acc <= fpu_res; sub_step <= 6'd22; call_fpu(FP32_MUL, reg_c, reg_c, ST_RESET_MAT); end
-                    else if (sub_step == 6'd22) begin sub_step <= 6'd23; call_fpu(FP32_ADD, acc, fpu_res, ST_RESET_MAT); end
-                    else if (sub_step == 6'd23) begin sub_step <= 6'd24; call_fpu(FP32_RSQRT, (fpu_res[30:23] == 8'd0) ? F32_ONE : fpu_res, 32'd0, ST_RESET_MAT); end
-                    else if (sub_step == 6'd24) begin reg_d <= fpu_res; sub_step <= 6'd25; call_fpu(FP32_MUL, reg_a, fpu_res, ST_RESET_MAT); end
-                    else if (sub_step == 6'd25) begin arg_mat[8] <= fpu_res; sub_step <= 6'd26; call_fpu(FP32_MUL, reg_b, reg_d, ST_RESET_MAT); end
-                    else if (sub_step == 6'd26) begin arg_mat[9] <= fpu_res; sub_step <= 6'd27; call_fpu(FP32_MUL, reg_c, reg_d, ST_RESET_MAT); end
-                    else if (sub_step == 6'd27) begin
-                        arg_mat[10] <= fpu_res;
-                        sub_step <= 6'd28;
-                        mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0;
-                        mm_ret <= ST_RESET_MAT;
-                        state  <= ST_MM_STEP;
-                    end else if (sub_step == 6'd28) begin
-                        for (int i = 0; i < 16; i++) arg_mat[i] <= F32_ZERO;
-                        arg_mat[0] <= coord_rot[0]; arg_mat[1] <= coord_rot[1]; arg_mat[2] <= coord_rot[2];
-                        arg_mat[4] <= coord_rot[3]; arg_mat[5] <= coord_rot[4]; arg_mat[6] <= coord_rot[5];
-                        arg_mat[8] <= coord_rot[6]; arg_mat[9] <= coord_rot[7]; arg_mat[10] <= coord_rot[8];
-                        arg_mat[15] <= F32_ONE;
-                        sub_step <= 6'd0;
-                        mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0;
-                        mm_ret <= ST_FRUST_CALC;
-                        state  <= ST_MM_STEP;
-                    end
+                    // Folded 3-row normalize of transposed 3x3 columns, then multiply by coord_rot
+                    case (sub_step)
+                        6'd0: begin
+                            mram_b_we    <= 1'b1;
+                            mram_b_waddr <= {1'b0, step[3:0]};
+                            mram_b_wdata <= (step == 6'd15) ? F32_ONE : F32_ZERO;
+                            if (step == 6'd15) begin
+                                step     <= 6'd0;
+                                mm_i     <= 2'd0;
+                                sub_step <= 6'd1;
+                            end else begin
+                                step <= step + 6'd1;
+                            end
+                        end
+                        6'd1: begin
+                            mram_a_re    <= 1'b1;
+                            mram_a_raddr <= {1'b0, mat_bank, 2'b00, mm_i};
+                            sub_step     <= 6'd2;
+                        end
+                        6'd2: begin
+                            mram_a_raddr <= {1'b0, mat_bank, 2'b01, mm_i};
+                            sub_step     <= 6'd3;
+                        end
+                        6'd3: begin
+                            reg_a        <= mram_a_rdata;
+                            mram_a_raddr <= {1'b0, mat_bank, 2'b10, mm_i};
+                            sub_step     <= 6'd4;
+                        end
+                        6'd4: begin
+                            reg_b     <= mram_a_rdata;
+                            mram_a_re <= 1'b0;
+                            sub_step  <= 6'd5;
+                        end
+                        6'd5: begin
+                            reg_c    <= mram_a_rdata;
+                            sub_step <= 6'd6;
+                            call_fpu(FP32_MUL, reg_a, reg_a, ST_RESET_MAT);
+                        end
+                        6'd6:  begin acc <= fpu_res; sub_step <= 6'd7;  call_fpu(FP32_MUL, reg_b, reg_b, ST_RESET_MAT); end
+                        6'd7:  begin sub_step <= 6'd8;  call_fpu(FP32_ADD, acc, fpu_res, ST_RESET_MAT); end
+                        6'd8:  begin acc <= fpu_res; sub_step <= 6'd9;  call_fpu(FP32_MUL, reg_c, reg_c, ST_RESET_MAT); end
+                        6'd9:  begin sub_step <= 6'd10; call_fpu(FP32_ADD, acc, fpu_res, ST_RESET_MAT); end
+                        6'd10: begin sub_step <= 6'd11; call_fpu(FP32_RSQRT, (fpu_res[30:23] == 8'd0) ? F32_ONE : fpu_res, 32'd0, ST_RESET_MAT); end
+                        6'd11: begin reg_d <= fpu_res; sub_step <= 6'd12; call_fpu(FP32_MUL, reg_a, fpu_res, ST_RESET_MAT); end
+                        6'd12: begin
+                            mram_b_we <= 1'b1; mram_b_waddr <= {1'b0, mm_i, 2'd0}; mram_b_wdata <= fpu_res;
+                            sub_step <= 6'd13; call_fpu(FP32_MUL, reg_b, reg_d, ST_RESET_MAT);
+                        end
+                        6'd13: begin
+                            mram_b_we <= 1'b1; mram_b_waddr <= {1'b0, mm_i, 2'd1}; mram_b_wdata <= fpu_res;
+                            sub_step <= 6'd14; call_fpu(FP32_MUL, reg_c, reg_d, ST_RESET_MAT);
+                        end
+                        6'd14: begin
+                            mram_b_we <= 1'b1; mram_b_waddr <= {1'b0, mm_i, 2'd2}; mram_b_wdata <= fpu_res;
+                            if (mm_i == 2'd2) begin
+                                step     <= 6'd0;
+                                sub_step <= 6'd15;
+                                mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0;
+                                mm_ret <= ST_RESET_MAT;
+                                state  <= ST_MM_STEP;
+                            end else begin
+                                mm_i     <= mm_i + 2'd1;
+                                sub_step <= 6'd1;
+                            end
+                        end
+                        6'd15: begin
+                            // Clear u_mram_b with identity before loading coord_rot[0..8]
+                            mram_b_we    <= 1'b1;
+                            mram_b_waddr <= {1'b0, step[3:0]};
+                            mram_b_wdata <= (step == 6'd15) ? F32_ONE : F32_ZERO;
+                            if (step == 6'd15) begin
+                                step     <= 6'd0;
+                                sub_step <= 6'd16;
+                            end else begin
+                                step <= step + 6'd1;
+                            end
+                        end
+                        6'd16: begin
+                            mram_a_re    <= 1'b1;
+                            mram_a_raddr <= 6'h20 + {2'd0, step[3:0]};
+                            sub_step     <= 6'd17;
+                        end
+                        6'd17: begin
+                            mram_a_re <= 1'b0;
+                            sub_step  <= 6'd18;
+                        end
+                        default: begin
+                            mram_b_we    <= 1'b1;
+                            mram_b_waddr <= {1'b0, crot_idx(step[3:0])};
+                            mram_b_wdata <= mram_a_rdata;
+                            if (step == 6'd8) begin
+                                step     <= 6'd0;
+                                sub_step <= 6'd0;
+                                mm_i <= 2'd0; mm_j <= 2'd0; mm_k <= 2'd0;
+                                mm_ret <= ST_FRUST_CALC;
+                                state  <= ST_MM_STEP;
+                            end else begin
+                                step     <= step + 6'd1;
+                                sub_step <= 6'd16;
+                            end
+                        end
+                    endcase
                 end
 
                 ST_FRUST_CALC: begin
+                    // Prefetch cur_mat[12,13,14] into reg_a, reg_b, reg_c (reused by ST_LOD_CALC)
                     case (sub_step)
                         6'd0: begin
+                            mram_a_re    <= 1'b1;
+                            mram_a_raddr <= {1'b0, mat_bank, 4'd12};
+                            sub_step     <= 6'd1;
+                        end
+                        6'd1: begin
+                            mram_a_raddr <= {1'b0, mat_bank, 4'd13};
+                            sub_step     <= 6'd2;
+                        end
+                        6'd2: begin
+                            reg_a        <= mram_a_rdata;
+                            mram_a_raddr <= {1'b0, mat_bank, 4'd14};
+                            sub_step     <= 6'd3;
+                        end
+                        6'd3: begin
+                            reg_b     <= mram_a_rdata;
+                            mram_a_re <= 1'b0;
+                            sub_step  <= 6'd4;
+                        end
+                        6'd4: begin
+                            reg_c      <= mram_a_rdata;
                             cull_r     <= r3d_pf16_to_f32(node_w[7][15:0]);
                             blend_r    <= r3d_pf16_to_f32(node_w[7][31:16]);
                             no_lod_tbl <= (node_w[1][18:12] == 7'h7F);
                             // Plane 0: tz*bnlu - tx*bnlv > cull_r
-                            sub_step <= 6'd1; call_fpu(FP32_MUL, cur_mat[14], frust_p[0], ST_FRUST_CALC);
+                            sub_step <= 6'd5; call_fpu_m(FP32_MUL, SRC_IMM, mram_a_rdata, SRC_MA, 32'd0, 6'd48, 5'd0, ST_FRUST_CALC);
                         end
-                        6'd1: begin acc <= fpu_res; sub_step <= 6'd2; call_fpu(FP32_MUL, cur_mat[12], frust_p[1], ST_FRUST_CALC); end
-                        6'd2: begin sub_step <= 6'd3; call_fpu(FP32_SUB, acc, fpu_res, ST_FRUST_CALC); end
-                        6'd3: begin sub_step <= 6'd4; call_fpu(FP32_CMP, fpu_res, cull_r, ST_FRUST_CALC); end
-                        6'd4: begin
-                            if (fcmp_gt) begin dbg_nodes_culled <= dbg_nodes_culled + 32'd1; state <= ST_TRAV_POP; end
-                            else begin sub_step <= 6'd5; call_fpu(FP32_MUL, cur_mat[14], frust_p[2], ST_FRUST_CALC); end
-                        end
-                        // Plane 1: tz*bntu + ty*bntw > cull_r
-                        6'd5: begin acc <= fpu_res; sub_step <= 6'd6; call_fpu(FP32_MUL, cur_mat[13], frust_p[3], ST_FRUST_CALC); end
-                        6'd6: begin sub_step <= 6'd7; call_fpu(FP32_ADD, acc, fpu_res, ST_FRUST_CALC); end
+                        6'd5: begin acc <= fpu_res; sub_step <= 6'd6; call_fpu_m(FP32_MUL, SRC_IMM, reg_a, SRC_MA, 32'd0, 6'd49, 5'd0, ST_FRUST_CALC); end
+                        6'd6: begin sub_step <= 6'd7; call_fpu(FP32_SUB, acc, fpu_res, ST_FRUST_CALC); end
                         6'd7: begin sub_step <= 6'd8; call_fpu(FP32_CMP, fpu_res, cull_r, ST_FRUST_CALC); end
                         6'd8: begin
                             if (fcmp_gt) begin dbg_nodes_culled <= dbg_nodes_culled + 32'd1; state <= ST_TRAV_POP; end
-                            else begin sub_step <= 6'd9; call_fpu(FP32_MUL, cur_mat[14], frust_p[4], ST_FRUST_CALC); end
+                            else begin sub_step <= 6'd9; call_fpu_m(FP32_MUL, SRC_IMM, reg_c, SRC_MA, 32'd0, 6'd50, 5'd0, ST_FRUST_CALC); end
                         end
-                        // Plane 2: tz*bnru - tx*bnrv > cull_r
-                        6'd9:  begin acc <= fpu_res; sub_step <= 6'd10; call_fpu(FP32_MUL, cur_mat[12], frust_p[5], ST_FRUST_CALC); end
-                        6'd10: begin sub_step <= 6'd11; call_fpu(FP32_SUB, acc, fpu_res, ST_FRUST_CALC); end
+                        // Plane 1: tz*bntu + ty*bntw > cull_r
+                        6'd9:  begin acc <= fpu_res; sub_step <= 6'd10; call_fpu_m(FP32_MUL, SRC_IMM, reg_b, SRC_MA, 32'd0, 6'd51, 5'd0, ST_FRUST_CALC); end
+                        6'd10: begin sub_step <= 6'd11; call_fpu(FP32_ADD, acc, fpu_res, ST_FRUST_CALC); end
                         6'd11: begin sub_step <= 6'd12; call_fpu(FP32_CMP, fpu_res, cull_r, ST_FRUST_CALC); end
                         6'd12: begin
                             if (fcmp_gt) begin dbg_nodes_culled <= dbg_nodes_culled + 32'd1; state <= ST_TRAV_POP; end
-                            else begin sub_step <= 6'd13; call_fpu(FP32_MUL, cur_mat[14], frust_p[6], ST_FRUST_CALC); end
+                            else begin sub_step <= 6'd13; call_fpu_m(FP32_MUL, SRC_IMM, reg_c, SRC_MA, 32'd0, 6'd52, 5'd0, ST_FRUST_CALC); end
                         end
-                        // Plane 3: tz*bnbu + ty*bnbw > cull_r
-                        6'd13: begin acc <= fpu_res; sub_step <= 6'd14; call_fpu(FP32_MUL, cur_mat[13], frust_p[7], ST_FRUST_CALC); end
-                        6'd14: begin sub_step <= 6'd15; call_fpu(FP32_ADD, acc, fpu_res, ST_FRUST_CALC); end
+                        // Plane 2: tz*bnru - tx*bnrv > cull_r
+                        6'd13: begin acc <= fpu_res; sub_step <= 6'd14; call_fpu_m(FP32_MUL, SRC_IMM, reg_a, SRC_MA, 32'd0, 6'd53, 5'd0, ST_FRUST_CALC); end
+                        6'd14: begin sub_step <= 6'd15; call_fpu(FP32_SUB, acc, fpu_res, ST_FRUST_CALC); end
                         6'd15: begin sub_step <= 6'd16; call_fpu(FP32_CMP, fpu_res, cull_r, ST_FRUST_CALC); end
                         6'd16: begin
+                            if (fcmp_gt) begin dbg_nodes_culled <= dbg_nodes_culled + 32'd1; state <= ST_TRAV_POP; end
+                            else begin sub_step <= 6'd17; call_fpu_m(FP32_MUL, SRC_IMM, reg_c, SRC_MA, 32'd0, 6'd54, 5'd0, ST_FRUST_CALC); end
+                        end
+                        // Plane 3: tz*bnbu + ty*bnbw > cull_r
+                        6'd17: begin acc <= fpu_res; sub_step <= 6'd18; call_fpu_m(FP32_MUL, SRC_IMM, reg_b, SRC_MA, 32'd0, 6'd55, 5'd0, ST_FRUST_CALC); end
+                        6'd18: begin sub_step <= 6'd19; call_fpu(FP32_ADD, acc, fpu_res, ST_FRUST_CALC); end
+                        6'd19: begin sub_step <= 6'd20; call_fpu(FP32_CMP, fpu_res, cull_r, ST_FRUST_CALC); end
+                        6'd20: begin
                             if (fcmp_gt) begin
                                 dbg_nodes_culled <= dbg_nodes_culled + 32'd1;
                                 state <= ST_TRAV_POP;
@@ -1214,7 +1628,9 @@ module r3d_geom
                 end
 
                 ST_LOD_RD: begin
-                    lod_tbl[step[2:0]] <= mem_rdata;
+                    mram_a_we    <= 1'b1;
+                    mram_a_waddr <= {3'b111, step[2:0]};
+                    mram_a_wdata <= mem_rdata;
                     if (step == 6'd7) begin
                         sub_step <= 6'd0;
                         state    <= ST_LOD_CALC;
@@ -1227,10 +1643,10 @@ module r3d_geom
 
                 ST_LOD_CALC: begin
                     case (sub_step)
-                        6'd0: begin sub_step <= 6'd1; call_fpu(FP32_MUL, cur_mat[12], cur_mat[12], ST_LOD_CALC); end
-                        6'd1: begin acc <= fpu_res; sub_step <= 6'd2; call_fpu(FP32_MUL, cur_mat[13], cur_mat[13], ST_LOD_CALC); end
+                        6'd0: begin sub_step <= 6'd1; call_fpu(FP32_MUL, reg_a, reg_a, ST_LOD_CALC); end
+                        6'd1: begin acc <= fpu_res; sub_step <= 6'd2; call_fpu(FP32_MUL, reg_b, reg_b, ST_LOD_CALC); end
                         6'd2: begin sub_step <= 6'd3; call_fpu(FP32_ADD, acc, fpu_res, ST_LOD_CALC); end
-                        6'd3: begin acc <= fpu_res; sub_step <= 6'd4; call_fpu(FP32_MUL, cur_mat[14], cur_mat[14], ST_LOD_CALC); end
+                        6'd3: begin acc <= fpu_res; sub_step <= 6'd4; call_fpu(FP32_MUL, reg_c, reg_c, ST_LOD_CALC); end
                         6'd4: begin sub_step <= 6'd5; call_fpu(FP32_ADD, acc, fpu_res, ST_LOD_CALC); end
                         6'd5: begin
                             if (fpu_res[30:23] == 8'd0) begin
@@ -1264,13 +1680,15 @@ module r3d_geom
                             state            <= ST_DESC_PTR;
                         end
                     end else begin
-                        call_fpu(FP32_CMP, lod_scale, lod_tbl[6], ST_LOD_PICK);
                         sub_step <= 6'd0;
+                        call_fpu_m(FP32_CMP, SRC_IMM, lod_scale, SRC_MA, 32'd0, 6'd62, 5'd0, ST_LOD_PICK);
                     end
                 end
 
                 ST_LOD_TBL_RD: begin
-                    lod_ptrs[step[1:0]] <= mem_rdata;
+                    mram_a_we    <= 1'b1;
+                    mram_a_waddr <= {4'b1011, step[1:0]};
+                    mram_a_wdata <= mem_rdata;
                     if (step == 6'd3) begin
                         mlod     <= 2'd0;
                         sub_step <= 6'd10;
@@ -1295,10 +1713,10 @@ module r3d_geom
                                 call_mem(cull_region(node_w[5][23:0]), cull_offset(node_w[5][23:0]), ST_LOD_TBL_RD);
                             end else begin
                                 sub_step <= 6'd1;
-                                call_fpu(FP32_SUB, lod_scale, lod_tbl[6], ST_LOD_PICK);
+                                call_fpu_m(FP32_SUB, SRC_IMM, lod_scale, SRC_MA, 32'd0, 6'd62, 5'd0, ST_LOD_PICK);
                             end
                         end
-                        6'd1: begin sub_step <= 6'd2; call_fpu(FP32_MUL, lod_tbl[7], fpu_res, ST_LOD_PICK); end
+                        6'd1: begin sub_step <= 6'd2; call_fpu_m(FP32_MUL, SRC_MA, 32'd0, SRC_IMM, fpu_res, 6'd63, 5'd0, ST_LOD_PICK); end
                         6'd2: begin
                             logic [31:0] na;
                             na = fpu_res[31] ? F32_ZERO : (({1'b0, fpu_res[30:0]} > F32_ONE) ? F32_ONE : fpu_res);
@@ -1321,22 +1739,33 @@ module r3d_geom
                                 sub_step        <= 6'd15;
                             end else if (mlod == 2'd3) begin
                                 sub_step <= 6'd12;
-                                call_fpu(FP32_SUB, lod_scale, lod_tbl[{mlod, 1'b0}], ST_LOD_PICK);
+                                call_fpu_m(FP32_SUB, SRC_IMM, lod_scale, SRC_MA, 32'd0, {3'b111, mlod, 1'b0}, 5'd0, ST_LOD_PICK);
                             end else begin
                                 sub_step <= 6'd11;
-                                call_fpu(FP32_CMP, lod_scale, lod_tbl[{mlod, 1'b0}], ST_LOD_PICK);
+                                call_fpu_m(FP32_CMP, SRC_IMM, lod_scale, SRC_MA, 32'd0, {3'b111, mlod, 1'b0}, 5'd0, ST_LOD_PICK);
                             end
                         end
                         6'd11: begin
-                            if (!fcmp_lt && lod_ptrs[mlod][24]) begin
+                            if (fcmp_lt) begin
+                                mlod     <= mlod + 2'd1;
+                                sub_step <= 6'd10;
+                            end else begin
+                                mram_a_re    <= 1'b1;
+                                mram_a_raddr <= {4'b1011, mlod};
+                                sub_step     <= 6'd20;
+                            end
+                        end
+                        6'd20: begin mram_a_re <= 1'b0; sub_step <= 6'd21; end
+                        6'd21: begin
+                            if (mram_a_rdata[24]) begin
                                 sub_step <= 6'd12;
-                                call_fpu(FP32_SUB, lod_scale, lod_tbl[{mlod, 1'b0}], ST_LOD_PICK);
+                                call_fpu_m(FP32_SUB, SRC_IMM, lod_scale, SRC_MA, 32'd0, {3'b111, mlod, 1'b0}, 5'd0, ST_LOD_PICK);
                             end else begin
                                 mlod     <= mlod + 2'd1;
                                 sub_step <= 6'd10;
                             end
                         end
-                        6'd12: begin sub_step <= 6'd13; call_fpu(FP32_MUL, lod_tbl[{mlod, 1'b1}], fpu_res, ST_LOD_PICK); end
+                        6'd12: begin sub_step <= 6'd13; call_fpu_m(FP32_MUL, SRC_MA, 32'd0, SRC_IMM, fpu_res, {3'b111, mlod, 1'b1}, 5'd0, ST_LOD_PICK); end
                         6'd13: begin
                             logic [31:0] na;
                             na = fpu_res[31] ? F32_ZERO : (({1'b0, fpu_res[30:0]} > F32_ONE) ? F32_ONE : fpu_res);
@@ -1353,16 +1782,35 @@ module r3d_geom
                                 sub_step <= 6'd16;
                                 call_fpu(FP32_SUB, F32_ONE, node_alpha_val, ST_LOD_PICK);
                             end else begin
-                                cur_node_addr    <= lod_ptrs[mlod][23:0];
-                                sub_step         <= lod_is_model ? 6'd1 : 6'd0;
-                                node_body_resume <= 1'b0;
-                                state            <= ST_DESC_PTR;
+                                mram_a_re    <= 1'b1;
+                                mram_a_raddr <= {4'b1011, mlod};
+                                sub_step     <= 6'd22;
                             end
+                        end
+                        6'd22: begin mram_a_re <= 1'b0; sub_step <= 6'd23; end
+                        6'd23: begin
+                            cur_node_addr    <= mram_a_rdata[23:0];
+                            sub_step         <= lod_is_model ? 6'd1 : 6'd0;
+                            node_body_resume <= 1'b0;
+                            state            <= ST_DESC_PTR;
                         end
                         6'd16: begin sub_step <= 6'd17; call_fpu(FP32_MUL, saved_alpha_tmp, fpu_res, ST_LOD_PICK); end
                         6'd17: begin
-                            tstk_push({lod_is_model, 24'd0, fpu_res, 12'd0, lod_ptrs[mlod + 2'd1][23:0], FRM_LOD_SECOND});
-                            cur_node_addr    <= lod_ptrs[mlod][23:0];
+                            reg_a        <= fpu_res;
+                            mram_a_re    <= 1'b1;
+                            mram_a_raddr <= {4'b1011, mlod + 2'd1};
+                            sub_step     <= 6'd24;
+                        end
+                        6'd24: begin mram_a_re <= 1'b0; sub_step <= 6'd25; end
+                        6'd25: begin
+                            tstk_push({lod_is_model, 24'd0, reg_a, 12'd0, mram_a_rdata[23:0], FRM_LOD_SECOND});
+                            mram_a_re    <= 1'b1;
+                            mram_a_raddr <= {4'b1011, mlod};
+                            sub_step     <= 6'd26;
+                        end
+                        6'd26: begin mram_a_re <= 1'b0; sub_step <= 6'd27; end
+                        6'd27: begin
+                            cur_node_addr    <= mram_a_rdata[23:0];
                             sub_step         <= lod_is_model ? 6'd1 : 6'd0;
                             node_body_resume <= 1'b0;
                             state            <= ST_DESC_PTR;
@@ -1417,7 +1865,9 @@ module r3d_geom
                 end
 
                 ST_POP_MAT_WAIT: begin
-                    cur_mat[step[3:0]] <= mstk_rdata;
+                    mram_a_we    <= 1'b1;
+                    mram_a_waddr <= {1'b0, mat_bank, step[3:0]};
+                    mram_a_wdata <= mstk_rdata;
                     if (step == 6'd15) state <= ST_TRAV_POP;
                     else begin step <= step + 6'd1; state <= ST_POP_MAT; end
                 end
@@ -1484,6 +1934,8 @@ module r3d_geom
                             poly_g <= poly_hdr[4][23:16];
                             poly_b <= poly_hdr[4][15:8];
                             poly_vidx <= 3'd0;
+                            sh_src    <= 3'd0;
+                            step      <= 6'd0;
                             sub_step  <= 6'd0;
                             state     <= ST_POLY_VERT_RD;
                         end else begin
@@ -1499,27 +1951,36 @@ module r3d_geom
                     poly_g    <= mem_rdata[15:8];
                     poly_b    <= mem_rdata[7:0];
                     poly_vidx <= 3'd0;
+                    sh_src    <= 3'd0;
+                    step      <= 6'd0;
                     sub_step  <= 6'd0;
                     state     <= ST_POLY_VERT_RD;
                 end
 
-                // Read shared verts into vc_* then fetch new verts from memory
+                // Copy shared verts sequentially from u_vram[~vc_bank] -> u_vram[vc_bank], then fetch new verts
                 ST_POLY_VERT_RD: begin
                     if (sub_step == 6'd0) begin
-                        // Populate shared verts in one step
-                        int j;
-                        j = 0;
-                        for (int i = 0; i < 4; i++) begin
-                            if (poly_hdr[0][i] && j < 4) begin
-                                vc_px[j] <= pv_px[i]; vc_py[j] <= pv_py[i]; vc_pz[j] <= pv_pz[i];
-                                vc_nx[j] <= pv_nx[i]; vc_ny[j] <= pv_ny[i]; vc_nz[j] <= pv_nz[i];
-                                vc_fx[j] <= pv_fx[i]; vc_ru[j] <= pv_ru[i]; vc_rv[j] <= pv_rv[i];
-                                j = j + 1;
+                        if (poly_hdr[0][3:0] == 4'd0 || sh_src == 3'd4) begin
+                            poly_vidx <= poly_nshared;
+                            step      <= 6'd0;
+                            sub_step  <= 6'd1;
+                        end else if (!poly_hdr[0][{3'd0, sh_src[1:0]}] || poly_vidx >= 3'd4) begin
+                            sh_src <= sh_src + 3'd1;
+                            step   <= 6'd0;
+                        end else if (step == 6'd0) begin
+                            step <= 6'd1; // comb read of field 0
+                        end else begin
+                            vram_we    <= 1'b1;
+                            vram_waddr <= {vc_bank, poly_vidx[1:0], step[2:0] - 3'd1};
+                            vram_wdata <= vram_rdata;
+                            if (step == 6'd8) begin
+                                sh_src    <= sh_src + 3'd1;
+                                poly_vidx <= poly_vidx + 3'd1;
+                                step      <= 6'd0;
+                            end else begin
+                                step <= step + 6'd1;
                             end
                         end
-                        poly_vidx <= poly_nshared;
-                        step      <= 6'd0;
-                        sub_step  <= 6'd1;
                     end else if (poly_vidx < poly_nverts) begin
                         logic [23:0] va;
                         va = model_addr + poly_pos + 24'd7 + {19'd0, (poly_vidx - poly_nshared), 2'b00} + {22'd0, step[1:0]};
@@ -1534,8 +1995,12 @@ module r3d_geom
                     if (step < 6'd4) begin
                         vraw[step[1:0]] <= mem_rdata;
                         if (step == 6'd3) begin
-                            step     <= 6'd4;
-                            sub_step <= 6'd1;
+                            // Write {ru, rv} directly to u_vram while converting ix
+                            vram_we    <= 1'b1;
+                            vram_waddr <= {vc_bank, poly_vidx[1:0], 3'd7};
+                            vram_wdata <= mem_rdata;
+                            step       <= 6'd4;
+                            sub_step   <= 6'd1;
                             // Convert ix >> 8 to float
                             call_fpu(FP32_ITOF, {{8{vraw[0][31]}}, vraw[0][31:8]}, 32'd0, ST_POLY_VERT_CVT);
                         end else begin
@@ -1546,12 +2011,16 @@ module r3d_geom
                         end
                     end else begin
                         case (step)
-                            6'd4:  begin vc_px[poly_vidx[1:0]] <= f32_exp_sub(fpu_res, 5'd7); step <= 6'd6; call_fpu(FP32_ITOF, {{8{vraw[1][31]}}, vraw[1][31:8]}, 32'd0, ST_POLY_VERT_CVT); end
-                            6'd6:  begin vc_py[poly_vidx[1:0]] <= f32_exp_sub(fpu_res, 5'd7); step <= 6'd8; call_fpu(FP32_ITOF, {{8{vraw[2][31]}}, vraw[2][31:8]}, 32'd0, ST_POLY_VERT_CVT); end
+                            6'd4: begin
+                                vram_we <= 1'b1; vram_waddr <= {vc_bank, poly_vidx[1:0], 3'd0}; vram_wdata <= f32_exp_sub(fpu_res, 5'd7);
+                                step <= 6'd6; call_fpu(FP32_ITOF, {{8{vraw[1][31]}}, vraw[1][31:8]}, 32'd0, ST_POLY_VERT_CVT);
+                            end
+                            6'd6: begin
+                                vram_we <= 1'b1; vram_waddr <= {vc_bank, poly_vidx[1:0], 3'd1}; vram_wdata <= f32_exp_sub(fpu_res, 5'd7);
+                                step <= 6'd8; call_fpu(FP32_ITOF, {{8{vraw[2][31]}}, vraw[2][31:8]}, 32'd0, ST_POLY_VERT_CVT);
+                            end
                             6'd8: begin
-                                vc_pz[poly_vidx[1:0]] <= f32_exp_sub(fpu_res, 5'd7);
-                                vc_ru[poly_vidx[1:0]] <= vraw[3][31:16];
-                                vc_rv[poly_vidx[1:0]] <= vraw[3][15:0];
+                                vram_we <= 1'b1; vram_waddr <= {vc_bank, poly_vidx[1:0], 3'd2}; vram_wdata <= f32_exp_sub(fpu_res, 5'd7);
                                 if (poly_hdr[1][3]) begin
                                     step <= 6'd10; call_fpu(FP32_ITOF, s8_to_2bp1(vraw[0][7:0]), 32'd0, ST_POLY_VERT_CVT);
                                 end else if (poly_hdr[1][5]) begin
@@ -1562,21 +2031,29 @@ module r3d_geom
                                 end
                             end
                             6'd10: begin step <= 6'd11; call_fpu(FP32_MUL, fpu_res, F32_INV255, ST_POLY_VERT_CVT); end
-                            6'd11: begin vc_nx[poly_vidx[1:0]] <= fpu_res; step <= 6'd12; call_fpu(FP32_ITOF, s8_to_2bp1(vraw[1][7:0]), 32'd0, ST_POLY_VERT_CVT); end
+                            6'd11: begin
+                                vram_we <= 1'b1; vram_waddr <= {vc_bank, poly_vidx[1:0], 3'd3}; vram_wdata <= fpu_res;
+                                step <= 6'd12; call_fpu(FP32_ITOF, s8_to_2bp1(vraw[1][7:0]), 32'd0, ST_POLY_VERT_CVT);
+                            end
                             6'd12: begin step <= 6'd13; call_fpu(FP32_MUL, fpu_res, F32_INV255, ST_POLY_VERT_CVT); end
-                            6'd13: begin vc_ny[poly_vidx[1:0]] <= fpu_res; step <= 6'd14; call_fpu(FP32_ITOF, s8_to_2bp1(vraw[2][7:0]), 32'd0, ST_POLY_VERT_CVT); end
+                            6'd13: begin
+                                vram_we <= 1'b1; vram_waddr <= {vc_bank, poly_vidx[1:0], 3'd4}; vram_wdata <= fpu_res;
+                                step <= 6'd14; call_fpu(FP32_ITOF, s8_to_2bp1(vraw[2][7:0]), 32'd0, ST_POLY_VERT_CVT);
+                            end
                             6'd14: begin step <= 6'd15; call_fpu(FP32_MUL, fpu_res, F32_INV255, ST_POLY_VERT_CVT); end
                             6'd15: begin
-                                if (poly_hdr[1][3]) vc_nz[poly_vidx[1:0]] <= fpu_res;
-                                else                vc_fx[poly_vidx[1:0]] <= fpu_res;
-                                if (!poly_hdr[1][3]) begin
-                                    step <= 6'd17; call_fpu(FP32_MUL, fpu_res, F32_INV255, ST_POLY_VERT_CVT);
-                                end else begin
+                                if (poly_hdr[1][3]) begin
+                                    vram_we <= 1'b1; vram_waddr <= {vc_bank, poly_vidx[1:0], 3'd5}; vram_wdata <= fpu_res;
                                     step <= 6'd18;
+                                end else begin
+                                    step <= 6'd17; call_fpu(FP32_MUL, fpu_res, F32_INV255, ST_POLY_VERT_CVT);
                                 end
                             end
                             6'd16: begin step <= 6'd17; call_fpu(FP32_MUL, fpu_res, F32_INV255, ST_POLY_VERT_CVT); end
-                            6'd17: begin vc_fx[poly_vidx[1:0]] <= fpu_res; step <= 6'd18; end
+                            6'd17: begin
+                                vram_we <= 1'b1; vram_waddr <= {vc_bank, poly_vidx[1:0], 3'd6}; vram_wdata <= fpu_res;
+                                step <= 6'd18;
+                            end
                             6'd18: begin
                                 poly_vidx <= poly_vidx + 3'd1;
                                 step      <= 6'd0;
@@ -1589,13 +2066,8 @@ module r3d_geom
                 end
 
                 ST_POLY_EMIT_SET: begin
-                    // Save prev_verts for next polygon's SharedVertex mask
+                    // prev_verts are retained in u_vram[~vc_bank] via vc_bank toggle in ST_POLY_NEXT
                     if (sub_step == 6'd0) begin
-                        for (int i = 0; i < 4; i++) begin
-                            pv_px[i] <= vc_px[i]; pv_py[i] <= vc_py[i]; pv_pz[i] <= vc_pz[i];
-                            pv_nx[i] <= vc_nx[i]; pv_ny[i] <= vc_ny[i]; pv_nz[i] <= vc_nz[i];
-                            pv_fx[i] <= vc_fx[i]; pv_ru[i] <= vc_ru[i]; pv_rv[i] <= vc_rv[i];
-                        end
                         if (!poly_match_pass) begin
                             state <= ST_POLY_NEXT;
                         end else begin
@@ -1623,26 +2095,27 @@ module r3d_geom
                 end
 
                 // Transform face normal into view space + compute flat sun/spec scalars
+                // cur_mat[*] is prefetched in mram_a_rdata during ST_FPU_WAIT (0 extra cycles)
                 ST_TX_FACE_NORM: begin
                     logic [31:0] fn0, fn1, fn2;
                     fn0 = poly_flip_pass ? {~poly_fnorm[0][31], poly_fnorm[0][30:0]} : poly_fnorm[0];
                     fn1 = poly_flip_pass ? {~poly_fnorm[1][31], poly_fnorm[1][30:0]} : poly_fnorm[1];
                     fn2 = poly_flip_pass ? {~poly_fnorm[2][31], poly_fnorm[2][30:0]} : poly_fnorm[2];
                     case (sub_step)
-                        6'd0:  begin sub_step <= 6'd1;  call_fpu(FP32_MUL, cur_mat[0], fn0, ST_TX_FACE_NORM); end
-                        6'd1:  begin acc <= fpu_res; sub_step <= 6'd2;  call_fpu(FP32_MUL, cur_mat[4], fn1, ST_TX_FACE_NORM); end
+                        6'd0:  begin sub_step <= 6'd1;  call_fpu(FP32_MUL, mram_a_rdata, fn0, ST_TX_FACE_NORM); end
+                        6'd1:  begin acc <= fpu_res; sub_step <= 6'd2;  call_fpu(FP32_MUL, mram_a_rdata, fn1, ST_TX_FACE_NORM); end
                         6'd2:  begin sub_step <= 6'd3;  call_fpu(FP32_ADD, acc, fpu_res, ST_TX_FACE_NORM); end
-                        6'd3:  begin acc <= fpu_res; sub_step <= 6'd4;  call_fpu(FP32_MUL, cur_mat[8], fn2, ST_TX_FACE_NORM); end
+                        6'd3:  begin acc <= fpu_res; sub_step <= 6'd4;  call_fpu(FP32_MUL, mram_a_rdata, fn2, ST_TX_FACE_NORM); end
                         6'd4:  begin sub_step <= 6'd5;  call_fpu(FP32_ADD, acc, fpu_res, ST_TX_FACE_NORM); end
-                        6'd5:  begin poly_vfnorm[0] <= fpu_res; sub_step <= 6'd6;  call_fpu(FP32_MUL, cur_mat[1], fn0, ST_TX_FACE_NORM); end
-                        6'd6:  begin acc <= fpu_res; sub_step <= 6'd7;  call_fpu(FP32_MUL, cur_mat[5], fn1, ST_TX_FACE_NORM); end
+                        6'd5:  begin poly_vfnorm[0] <= fpu_res; sub_step <= 6'd6;  call_fpu(FP32_MUL, mram_a_rdata, fn0, ST_TX_FACE_NORM); end
+                        6'd6:  begin acc <= fpu_res; sub_step <= 6'd7;  call_fpu(FP32_MUL, mram_a_rdata, fn1, ST_TX_FACE_NORM); end
                         6'd7:  begin sub_step <= 6'd8;  call_fpu(FP32_ADD, acc, fpu_res, ST_TX_FACE_NORM); end
-                        6'd8:  begin acc <= fpu_res; sub_step <= 6'd9;  call_fpu(FP32_MUL, cur_mat[9], fn2, ST_TX_FACE_NORM); end
+                        6'd8:  begin acc <= fpu_res; sub_step <= 6'd9;  call_fpu(FP32_MUL, mram_a_rdata, fn2, ST_TX_FACE_NORM); end
                         6'd9:  begin sub_step <= 6'd10; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_FACE_NORM); end
-                        6'd10: begin poly_vfnorm[1] <= fpu_res; sub_step <= 6'd11; call_fpu(FP32_MUL, cur_mat[2], fn0, ST_TX_FACE_NORM); end
-                        6'd11: begin acc <= fpu_res; sub_step <= 6'd12; call_fpu(FP32_MUL, cur_mat[6], fn1, ST_TX_FACE_NORM); end
+                        6'd10: begin poly_vfnorm[1] <= fpu_res; sub_step <= 6'd11; call_fpu(FP32_MUL, mram_a_rdata, fn0, ST_TX_FACE_NORM); end
+                        6'd11: begin acc <= fpu_res; sub_step <= 6'd12; call_fpu(FP32_MUL, mram_a_rdata, fn1, ST_TX_FACE_NORM); end
                         6'd12: begin sub_step <= 6'd13; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_FACE_NORM); end
-                        6'd13: begin acc <= fpu_res; sub_step <= 6'd14; call_fpu(FP32_MUL, cur_mat[10], fn2, ST_TX_FACE_NORM); end
+                        6'd13: begin acc <= fpu_res; sub_step <= 6'd14; call_fpu(FP32_MUL, mram_a_rdata, fn2, ST_TX_FACE_NORM); end
                         6'd14: begin sub_step <= 6'd15; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_FACE_NORM); end
                         6'd15: begin
                             poly_vfnorm[2] <= fpu_res;
@@ -1661,7 +2134,7 @@ module r3d_geom
                                 flat_spec_rz <= F32_ZERO;
                                 poly_vidx    <= 3'd0;
                                 sub_step     <= 6'd0;
-                                state        <= ST_TX_VERT;
+                                state        <= ST_TX_VERT_LD;
                             end
                         end
                         6'd21: begin sub_step <= 6'd22; call_fpu(FP32_MUL, fpu_res, F32_TWO, ST_TX_FACE_NORM); end
@@ -1670,107 +2143,163 @@ module r3d_geom
                             flat_spec_rz <= fpu_res[31] ? F32_ZERO : fpu_res;
                             poly_vidx    <= 3'd0;
                             sub_step     <= 6'd0;
-                            state        <= ST_TX_VERT;
+                            state        <= ST_TX_VERT_LD;
                         end
-                        default: state <= ST_TX_VERT;
+                        default: state <= ST_TX_VERT_LD;
                     endcase
                 end
 
+                // Load vertex poly_vidx from u_vram[vc_bank] into scalar cv_* regs
+                // Skips nx,ny,nz,fx (fields 3..6) when flat-shaded (5 cycles vs 9)
+                ST_TX_VERT_LD: begin
+                    if (sub_step == 6'd0) begin
+                        sub_step <= 6'd1;
+                    end else begin
+                        case (sub_step)
+                            6'd1: cv_px <= vram_rdata;
+                            6'd2: cv_py <= vram_rdata;
+                            6'd3: cv_pz <= vram_rdata;
+                            6'd4: cv_nx <= vram_rdata;
+                            6'd5: cv_ny <= vram_rdata;
+                            6'd6: cv_nz <= vram_rdata;
+                            6'd7: cv_fx <= vram_rdata;
+                            default: begin cv_ru <= vram_rdata[31:16]; cv_rv <= vram_rdata[15:0]; end
+                        endcase
+                        if (sub_step == 6'd3 && !poly_hdr[1][3] && !poly_hdr[1][5]) begin
+                            sub_step <= 6'd7; // comb read field 7 ({ru, rv}) next
+                        end else if (sub_step == 6'd8) begin
+                            sub_step <= 6'd0;
+                            state    <= ST_TX_VERT;
+                        end else begin
+                            sub_step <= sub_step + 6'd1;
+                        end
+                    end
+                end
+
                 // Transform each vertex (view_pos, clip, normal, face_dot, lod_base, u, v, shade)
+                // cur_mat[*] is prefetched in mram_a_rdata during ST_FPU_WAIT (0 extra cycles)
                 ST_TX_VERT: begin
                     logic [1:0] vi;
                     logic [31:0] vn0, vn1, vn2;
                     vi  = poly_vidx[1:0];
-                    vn0 = poly_flip_pass ? {~vc_nx[vi][31], vc_nx[vi][30:0]} : vc_nx[vi];
-                    vn1 = poly_flip_pass ? {~vc_ny[vi][31], vc_ny[vi][30:0]} : vc_ny[vi];
-                    vn2 = poly_flip_pass ? {~vc_nz[vi][31], vc_nz[vi][30:0]} : vc_nz[vi];
+                    vn0 = poly_flip_pass ? {~cv_nx[31], cv_nx[30:0]} : cv_nx;
+                    vn1 = poly_flip_pass ? {~cv_ny[31], cv_ny[30:0]} : cv_ny;
+                    vn2 = poly_flip_pass ? {~cv_nz[31], cv_nz[30:0]} : cv_nz;
                     case (sub_step)
                         // view_x = m0*x + m4*y + m8*z + m12
-                        6'd0:  begin sub_step <= 6'd1;  call_fpu(FP32_MUL, cur_mat[0], vc_px[vi], ST_TX_VERT); end
-                        6'd1:  begin acc <= fpu_res; sub_step <= 6'd2;  call_fpu(FP32_MUL, cur_mat[4], vc_py[vi], ST_TX_VERT); end
+                        6'd0:  begin sub_step <= 6'd1;  call_fpu(FP32_MUL, mram_a_rdata, cv_px, ST_TX_VERT); end
+                        6'd1:  begin acc <= fpu_res; sub_step <= 6'd2;  call_fpu(FP32_MUL, mram_a_rdata, cv_py, ST_TX_VERT); end
                         6'd2:  begin sub_step <= 6'd3;  call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
-                        6'd3:  begin acc <= fpu_res; sub_step <= 6'd4;  call_fpu(FP32_MUL, cur_mat[8], vc_pz[vi], ST_TX_VERT); end
+                        6'd3:  begin acc <= fpu_res; sub_step <= 6'd4;  call_fpu(FP32_MUL, mram_a_rdata, cv_pz, ST_TX_VERT); end
                         6'd4:  begin sub_step <= 6'd5;  call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
-                        6'd5:  begin sub_step <= 6'd6;  call_fpu(FP32_ADD, fpu_res, cur_mat[12], ST_TX_VERT); end
-                        6'd6:  begin tvx <= fpu_res; sub_step <= 6'd7;  call_fpu(FP32_MUL, cur_mat[1], vc_px[vi], ST_TX_VERT); end
+                        6'd5:  begin sub_step <= 6'd6;  call_fpu(FP32_ADD, fpu_res, mram_a_rdata, ST_TX_VERT); end
+                        6'd6:  begin tvx <= fpu_res; sub_step <= 6'd7;  call_fpu(FP32_MUL, mram_a_rdata, cv_px, ST_TX_VERT); end
                         // view_y
-                        6'd7:  begin acc <= fpu_res; sub_step <= 6'd8;  call_fpu(FP32_MUL, cur_mat[5], vc_py[vi], ST_TX_VERT); end
+                        6'd7:  begin acc <= fpu_res; sub_step <= 6'd8;  call_fpu(FP32_MUL, mram_a_rdata, cv_py, ST_TX_VERT); end
                         6'd8:  begin sub_step <= 6'd9;  call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
-                        6'd9:  begin acc <= fpu_res; sub_step <= 6'd10; call_fpu(FP32_MUL, cur_mat[9], vc_pz[vi], ST_TX_VERT); end
+                        6'd9:  begin acc <= fpu_res; sub_step <= 6'd10; call_fpu(FP32_MUL, mram_a_rdata, cv_pz, ST_TX_VERT); end
                         6'd10: begin sub_step <= 6'd11; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
-                        6'd11: begin sub_step <= 6'd12; call_fpu(FP32_ADD, fpu_res, cur_mat[13], ST_TX_VERT); end
-                        6'd12: begin tvy <= fpu_res; sub_step <= 6'd13; call_fpu(FP32_MUL, cur_mat[2], vc_px[vi], ST_TX_VERT); end
+                        6'd11: begin sub_step <= 6'd12; call_fpu(FP32_ADD, fpu_res, mram_a_rdata, ST_TX_VERT); end
+                        6'd12: begin tvy <= fpu_res; sub_step <= 6'd13; call_fpu(FP32_MUL, mram_a_rdata, cv_px, ST_TX_VERT); end
                         // view_z
-                        6'd13: begin acc <= fpu_res; sub_step <= 6'd14; call_fpu(FP32_MUL, cur_mat[6], vc_py[vi], ST_TX_VERT); end
+                        6'd13: begin acc <= fpu_res; sub_step <= 6'd14; call_fpu(FP32_MUL, mram_a_rdata, cv_py, ST_TX_VERT); end
                         6'd14: begin sub_step <= 6'd15; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
-                        6'd15: begin acc <= fpu_res; sub_step <= 6'd16; call_fpu(FP32_MUL, cur_mat[10], vc_pz[vi], ST_TX_VERT); end
+                        6'd15: begin acc <= fpu_res; sub_step <= 6'd16; call_fpu(FP32_MUL, mram_a_rdata, cv_pz, ST_TX_VERT); end
                         6'd16: begin sub_step <= 6'd17; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
-                        6'd17: begin sub_step <= 6'd18; call_fpu(FP32_ADD, fpu_res, cur_mat[14], ST_TX_VERT); end
+                        6'd17: begin sub_step <= 6'd18; call_fpu(FP32_ADD, fpu_res, mram_a_rdata, ST_TX_VERT); end
                         6'd18: begin
-                            tv_vz[vi] <= fpu_res;
-                            tv_cw[vi] <= {~fpu_res[31], fpu_res[30:0]}; // clip_w = -view_z
-                            sub_step <= 6'd19; call_fpu(FP32_MUL, p00, tvx, ST_TX_VERT);
+                            cl_cur_v.vz  <= fpu_res;
+                            cl_cur_v.cw  <= {~fpu_res[31], fpu_res[30:0]}; // clip_w = -view_z
+                            cl_ram_we    <= 1'b1;
+                            cl_ram_waddr <= {1'b1, 2'b00, vi, 4'd3};
+                            cl_ram_wdata <= fpu_res;
+                            sub_step     <= 6'd19;
+                            call_fpu(FP32_MUL, p00, tvx, ST_TX_VERT);
                         end
                         // clip_x = p00*vx + p02*vz, clip_y = p11*vy + p12*vz
-                        6'd19: begin acc <= fpu_res; sub_step <= 6'd20; call_fpu(FP32_MUL, p02, tv_vz[vi], ST_TX_VERT); end
+                        6'd19: begin
+                            cl_ram_we    <= 1'b1;
+                            cl_ram_waddr <= {1'b1, 2'b00, vi, 4'd2};
+                            cl_ram_wdata <= cl_cur_v.cw;
+                            acc <= fpu_res; sub_step <= 6'd20; call_fpu(FP32_MUL, p02, cl_cur_v.vz, ST_TX_VERT);
+                        end
                         6'd20: begin sub_step <= 6'd21; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
-                        6'd21: begin tv_cx[vi] <= fpu_res; sub_step <= 6'd22; call_fpu(FP32_MUL, p11, tvy, ST_TX_VERT); end
-                        6'd22: begin acc <= fpu_res; sub_step <= 6'd23; call_fpu(FP32_MUL, p12, tv_vz[vi], ST_TX_VERT); end
+                        6'd21: begin
+                            cl_cur_v.cx  <= fpu_res;
+                            cl_ram_we    <= 1'b1;
+                            cl_ram_waddr <= {1'b1, 2'b00, vi, 4'd0};
+                            cl_ram_wdata <= fpu_res;
+                            sub_step     <= 6'd22;
+                            call_fpu(FP32_MUL, p11, tvy, ST_TX_VERT);
+                        end
+                        6'd22: begin acc <= fpu_res; sub_step <= 6'd23; call_fpu(FP32_MUL, p12, cl_cur_v.vz, ST_TX_VERT); end
                         6'd23: begin sub_step <= 6'd24; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
                         6'd24: begin
-                            tv_cy[vi] <= fpu_res;
+                            cl_cur_v.cy  <= fpu_res;
+                            cl_ram_we    <= 1'b1;
+                            cl_ram_waddr <= {1'b1, 2'b00, vi, 4'd1};
+                            cl_ram_wdata <= fpu_res;
                             // face_dot = dot(vpos, vfnorm)
-                            sub_step <= 6'd25; call_fpu(FP32_MUL, tvx, poly_vfnorm[0], ST_TX_VERT);
+                            sub_step     <= 6'd25;
+                            call_fpu(FP32_MUL, tvx, poly_vfnorm[0], ST_TX_VERT);
                         end
                         6'd25: begin acc <= fpu_res; sub_step <= 6'd26; call_fpu(FP32_MUL, tvy, poly_vfnorm[1], ST_TX_VERT); end
                         6'd26: begin sub_step <= 6'd27; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
-                        6'd27: begin acc <= fpu_res; sub_step <= 6'd28; call_fpu(FP32_MUL, tv_vz[vi], poly_vfnorm[2], ST_TX_VERT); end
+                        6'd27: begin acc <= fpu_res; sub_step <= 6'd28; call_fpu(FP32_MUL, cl_cur_v.vz, poly_vfnorm[2], ST_TX_VERT); end
                         6'd28: begin sub_step <= 6'd29; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
                         6'd29: begin
-                            tv_fd[vi] <= fpu_res;
+                            cl_cur_v.fd  <= fpu_res;
+                            cl_ram_we    <= 1'b1;
+                            cl_ram_waddr <= {1'b1, 2'b00, vi, 4'd7};
+                            cl_ram_wdata <= fpu_res;
                             if (poly_hdr[6][10]) begin
                                 // lod_base = face_dot * (-cota) * tex_np
                                 sub_step <= 6'd30; call_fpu(FP32_MUL, fpu_res, {~vp_cfg.cota[31], vp_cfg.cota[30:0]}, ST_TX_VERT);
                             end else begin
-                                tv_lb[vi] <= F32_ZERO;
-                                if (poly_hdr[1][3]) begin
-                                    sub_step <= 6'd32; call_fpu(FP32_MUL, cur_mat[0], vn0, ST_TX_VERT);
-                                end else if (poly_hdr[1][5]) begin
-                                    tv_sh[vi] <= vc_fx[vi];
-                                    sub_step  <= 6'd52;
-                                end else begin
-                                    tv_sh[vi] <= flat_sun_f;
-                                    sub_step  <= 6'd52;
-                                end
+                                sub_step <= 6'd54;
+                            end
+                        end
+                        6'd54: begin
+                            cl_ram_we    <= 1'b1;
+                            cl_ram_waddr <= {1'b1, 2'b00, vi, 4'd8};
+                            cl_ram_wdata <= F32_ZERO;
+                            if (poly_hdr[1][3]) begin
+                                sub_step <= 6'd32; call_fpu(FP32_MUL, mram_a_rdata, vn0, ST_TX_VERT);
+                            end else begin
+                                sub_step <= 6'd55;
                             end
                         end
                         6'd30: begin sub_step <= 6'd31; call_fpu(FP32_MUL, fpu_res, poly_tex_np, ST_TX_VERT); end
                         6'd31: begin
-                            tv_lb[vi] <= fpu_res;
+                            cl_ram_we    <= 1'b1;
+                            cl_ram_waddr <= {1'b1, 2'b00, vi, 4'd8};
+                            cl_ram_wdata <= fpu_res;
                             if (poly_hdr[1][3]) begin
                                 // Smooth shading: transform vertex normal
-                                sub_step <= 6'd32; call_fpu(FP32_MUL, cur_mat[0], vn0, ST_TX_VERT);
-                            end else if (poly_hdr[1][5]) begin
-                                tv_sh[vi] <= vc_fx[vi];
-                                sub_step  <= 6'd52;
+                                sub_step <= 6'd32; call_fpu(FP32_MUL, mram_a_rdata, vn0, ST_TX_VERT);
                             end else begin
-                                tv_sh[vi] <= flat_sun_f;
-                                sub_step  <= 6'd52;
+                                sub_step <= 6'd55;
                             end
                         end
-                        6'd32: begin acc <= fpu_res; sub_step <= 6'd33; call_fpu(FP32_MUL, cur_mat[4], vn1, ST_TX_VERT); end
+                        6'd55: begin
+                            cl_ram_we    <= 1'b1;
+                            cl_ram_waddr <= {1'b1, 2'b00, vi, 4'd6};
+                            cl_ram_wdata <= poly_hdr[1][5] ? cv_fx : flat_sun_f;
+                            sub_step     <= 6'd52;
+                        end
+                        6'd32: begin acc <= fpu_res; sub_step <= 6'd33; call_fpu(FP32_MUL, mram_a_rdata, vn1, ST_TX_VERT); end
                         6'd33: begin sub_step <= 6'd34; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
-                        6'd34: begin acc <= fpu_res; sub_step <= 6'd35; call_fpu(FP32_MUL, cur_mat[8], vn2, ST_TX_VERT); end
+                        6'd34: begin acc <= fpu_res; sub_step <= 6'd35; call_fpu(FP32_MUL, mram_a_rdata, vn2, ST_TX_VERT); end
                         6'd35: begin sub_step <= 6'd36; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
-                        6'd36: begin tnx <= fpu_res; sub_step <= 6'd37; call_fpu(FP32_MUL, cur_mat[1], vn0, ST_TX_VERT); end
-                        6'd37: begin acc <= fpu_res; sub_step <= 6'd38; call_fpu(FP32_MUL, cur_mat[5], vn1, ST_TX_VERT); end
+                        6'd36: begin tnx <= fpu_res; sub_step <= 6'd37; call_fpu(FP32_MUL, mram_a_rdata, vn0, ST_TX_VERT); end
+                        6'd37: begin acc <= fpu_res; sub_step <= 6'd38; call_fpu(FP32_MUL, mram_a_rdata, vn1, ST_TX_VERT); end
                         6'd38: begin sub_step <= 6'd39; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
-                        6'd39: begin acc <= fpu_res; sub_step <= 6'd40; call_fpu(FP32_MUL, cur_mat[9], vn2, ST_TX_VERT); end
+                        6'd39: begin acc <= fpu_res; sub_step <= 6'd40; call_fpu(FP32_MUL, mram_a_rdata, vn2, ST_TX_VERT); end
                         6'd40: begin sub_step <= 6'd41; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
-                        6'd41: begin tny <= fpu_res; sub_step <= 6'd42; call_fpu(FP32_MUL, cur_mat[2], vn0, ST_TX_VERT); end
-                        6'd42: begin acc <= fpu_res; sub_step <= 6'd43; call_fpu(FP32_MUL, cur_mat[6], vn1, ST_TX_VERT); end
+                        6'd41: begin tny <= fpu_res; sub_step <= 6'd42; call_fpu(FP32_MUL, mram_a_rdata, vn0, ST_TX_VERT); end
+                        6'd42: begin acc <= fpu_res; sub_step <= 6'd43; call_fpu(FP32_MUL, mram_a_rdata, vn1, ST_TX_VERT); end
                         6'd43: begin sub_step <= 6'd44; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
-                        6'd44: begin acc <= fpu_res; sub_step <= 6'd45; call_fpu(FP32_MUL, cur_mat[10], vn2, ST_TX_VERT); end
+                        6'd44: begin acc <= fpu_res; sub_step <= 6'd45; call_fpu(FP32_MUL, mram_a_rdata, vn2, ST_TX_VERT); end
                         6'd45: begin sub_step <= 6'd46; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
                         6'd46: begin
                             tnz <= fpu_res;
@@ -1780,34 +2309,64 @@ module r3d_geom
                         6'd48: begin sub_step <= 6'd49; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
                         6'd49: begin acc <= fpu_res; sub_step <= 6'd50; call_fpu(FP32_MUL, vp_cfg.sun_dir_z, tnz, ST_TX_VERT); end
                         6'd50: begin sub_step <= 6'd51; call_fpu(FP32_ADD, acc, fpu_res, ST_TX_VERT); end
-                        6'd51: begin tv_sh[vi] <= fpu_res; sub_step <= 6'd52; end
+                        6'd51: begin
+                            cl_ram_we    <= 1'b1;
+                            cl_ram_waddr <= {1'b1, 2'b00, vi, 4'd6};
+                            cl_ram_wdata <= fpu_res;
+                            sub_step     <= 6'd52;
+                        end
                         // Texture coordinates u, v
                         6'd52: begin
                             if (poly_hdr[6][10]) begin
-                                sub_step <= 6'd53; call_fpu(FP32_ITOF, {16'd0, vc_ru[vi]}, 32'd0, ST_TX_VERT);
+                                sub_step <= 6'd53; call_fpu(FP32_ITOF, {16'd0, cv_ru}, 32'd0, ST_TX_VERT);
                             end else begin
-                                tv_u[vi] <= F32_ZERO; tv_v[vi] <= F32_ZERO; sub_step <= 6'd60;
+                                cl_ram_we    <= 1'b1;
+                                cl_ram_waddr <= {1'b1, 2'b00, vi, 4'd4};
+                                cl_ram_wdata <= F32_ZERO;
+                                sub_step     <= 6'd59;
                             end
+                        end
+                        6'd59: begin
+                            cl_ram_we    <= 1'b1;
+                            cl_ram_waddr <= {1'b1, 2'b00, vi, 4'd5};
+                            cl_ram_wdata <= F32_ZERO;
+                            sub_step     <= 6'd60;
                         end
                         6'd53: begin
                             logic [31:0] us;
                             us = poly_hdr[1][6] ? fpu_res : f32_exp_sub(fpu_res, 5'd3);
                             sub_step <= 6'd56; call_fpu(FP32_MUL, us, poly_inv_tex_w_f, ST_TX_VERT);
                         end
-                        6'd56: begin tv_u[vi] <= fpu_res; sub_step <= 6'd57; call_fpu(FP32_ITOF, {16'd0, vc_rv[vi]}, 32'd0, ST_TX_VERT); end
+                        6'd56: begin
+                            cl_ram_we    <= 1'b1;
+                            cl_ram_waddr <= {1'b1, 2'b00, vi, 4'd4};
+                            cl_ram_wdata <= fpu_res;
+                            sub_step     <= 6'd57;
+                            call_fpu(FP32_ITOF, {16'd0, cv_rv}, 32'd0, ST_TX_VERT);
+                        end
                         6'd57: begin
                             logic [31:0] vs;
                             vs = poly_hdr[1][6] ? fpu_res : f32_exp_sub(fpu_res, 5'd3);
                             sub_step <= 6'd60; call_fpu(FP32_MUL, vs, poly_inv_tex_h_f, ST_TX_VERT);
                         end
                         6'd60: begin
-                            if (poly_hdr[6][10]) tv_v[vi] <= fpu_res;
-                            sub_step <= 6'd0;
+                            if (poly_hdr[6][10]) begin
+                                cl_ram_we    <= 1'b1;
+                                cl_ram_waddr <= {1'b1, 2'b00, vi, 4'd5};
+                                cl_ram_wdata <= fpu_res;
+                            end
+                            // Precompute frustum in-plane + backface flags once per vertex (5x vs 15x)
+                            for (int p = 0; p < 5; p++)
+                                tv_inp[vi][p] <= f32_in_plane(cl_cur_v, 3'(p));
+                            tv_pos_w[vi]  <= !cl_cur_v.cw[31];
+                            tv_bf_pos[vi] <= !cl_cur_v.fd[31] && (cl_cur_v.fd[30:23] != 8'd0);
+                            sub_step      <= 6'd0;
                             if (poly_vidx + 3'd1 >= poly_nverts) begin
                                 tri_idx <= 2'd0;
                                 state   <= ST_TRI_SETUP;
                             end else begin
                                 poly_vidx <= poly_vidx + 3'd1;
+                                state     <= ST_TX_VERT_LD;
                             end
                         end
                         default: state <= ST_TRI_SETUP;
@@ -1816,24 +2375,16 @@ module r3d_geom
 
                 ST_TRI_SETUP: begin
                     logic [1:0] i0, i1, i2;
-                    cvert_t     vv0, vv1, vv2;
                     logic [4:0] inp0, inp1, inp2;
                     logic       all_pos_w, t_rej, t_acc, bf_cull;
-                    i0  = tri_vmap(tri_idx[0], 2'd0);
-                    i1  = tri_vmap(tri_idx[0], 2'd1);
-                    i2  = tri_vmap(tri_idx[0], 2'd2);
-                    vv0 = '{tv_cx[i0], tv_cy[i0], tv_cw[i0], tv_vz[i0], tv_u[i0], tv_v[i0], tv_sh[i0], tv_fd[i0], tv_lb[i0]};
-                    vv1 = '{tv_cx[i1], tv_cy[i1], tv_cw[i1], tv_vz[i1], tv_u[i1], tv_v[i1], tv_sh[i1], tv_fd[i1], tv_lb[i1]};
-                    vv2 = '{tv_cx[i2], tv_cy[i2], tv_cw[i2], tv_vz[i2], tv_u[i2], tv_v[i2], tv_sh[i2], tv_fd[i2], tv_lb[i2]};
-                    for (int p = 0; p < 5; p++) begin
-                        inp0[p] = f32_in_plane(vv0, 3'(p));
-                        inp1[p] = f32_in_plane(vv1, 3'(p));
-                        inp2[p] = f32_in_plane(vv2, 3'(p));
-                    end
-                    all_pos_w = !vv0.cw[31] && !vv1.cw[31] && !vv2.cw[31];
-                    bf_cull = !tv_fd[i0][31] && (tv_fd[i0][30:23] != 8'd0) &&
-                              !tv_fd[i1][31] && (tv_fd[i1][30:23] != 8'd0) &&
-                              !tv_fd[i2][31] && (tv_fd[i2][30:23] != 8'd0);
+                    i0   = tri_vmap(tri_idx[0], 2'd0);
+                    i1   = tri_vmap(tri_idx[0], 2'd1);
+                    i2   = tri_vmap(tri_idx[0], 2'd2);
+                    inp0 = tv_inp[i0];
+                    inp1 = tv_inp[i1];
+                    inp2 = tv_inp[i2];
+                    all_pos_w = tv_pos_w[i0] && tv_pos_w[i1] && tv_pos_w[i2];
+                    bf_cull   = tv_bf_pos[i0] && tv_bf_pos[i1] && tv_bf_pos[i2];
                     t_rej = !(inp0[0] || inp1[0] || inp2[0]) ||
                             (all_pos_w && (
                                 !(inp0[1] || inp1[1] || inp2[1]) ||
@@ -1853,7 +2404,7 @@ module r3d_geom
                             state <= ST_POLY_NEXT;
                         end
                     end else if (t_acc) begin
-                        // Fast path: all 3 vertices inside all 5 frustum planes -> skip clipper M20K
+                        // Fast path: all 3 vertices inside all 5 frustum planes -> skip clipper banks
                         cl_trivial_acc <= 1'b1;
                         cl_fast        <= 1'b1;
                         cl_nin         <= 4'd3;
@@ -1874,26 +2425,25 @@ module r3d_geom
                     end
                 end
 
-                // Load triangle's 3 vertices into clipper M20K bank 0 (27 cycles)
+                // Pipelined copy of triangle's 3 vertices from u_cl_ram[9'h1xx] -> clipper bank 0 (30 cycles)
                 ST_CL_LOAD: begin
-                    logic [1:0] vi;
-                    cvert_t     vv;
-                    vi = tri_vmap(tri_idx[0], cl_i[1:0]);
-                    vv = '{tv_cx[vi], tv_cy[vi], tv_cw[vi], tv_vz[vi], tv_u[vi], tv_v[vi], tv_sh[vi], tv_fd[vi], tv_lb[vi]};
-                    cl_ram_we    <= 1'b1;
-                    cl_ram_waddr <= {1'b0, cl_i[2:0], cl_f};
-                    cl_ram_wdata <= cvert_get(vv, cl_f);
-                    if (cl_f == 4'd8) begin
-                        cl_f <= 4'd0;
-                        if (cl_i == 4'd2) begin
-                            cl_i     <= 4'd0;
-                            sub_step <= 6'd0;
-                            state    <= cl_trivial_acc ? ST_TRI_DIV : ST_TRI_CLIP;
-                        end else begin
-                            cl_i <= cl_i + 4'd1;
-                        end
+                    if (sub_step == 6'd0) begin
+                        sub_step <= 6'd1; // comb read field 0
                     end else begin
-                        cl_f <= cl_f + 4'd1;
+                        cl_ram_we    <= 1'b1;
+                        cl_ram_waddr <= {1'b0, 1'b0, cl_i[2:0], sub_step[3:0] - 4'd1};
+                        cl_ram_wdata <= cl_ram_rdata;
+                        if (sub_step == 6'd9) begin
+                            sub_step <= 6'd0;
+                            if (cl_i == 4'd2) begin
+                                cl_i  <= 4'd0;
+                                state <= cl_trivial_acc ? ST_TRI_DIV : ST_TRI_CLIP;
+                            end else begin
+                                cl_i <= cl_i + 4'd1;
+                            end
+                        end else begin
+                            sub_step <= sub_step + 6'd1;
+                        end
                     end
                 end
 
@@ -1988,7 +2538,7 @@ module r3d_geom
                     end else if (sub_step == 6'd28) begin
                         if (cl_plane == 3'd0 && cl_f == 4'd2) begin
                             cl_ram_we    <= 1'b1;
-                            cl_ram_waddr <= {~cl_bank, cl_nout[2:0], 4'd2};
+                            cl_ram_waddr <= {1'b0, ~cl_bank, cl_nout[2:0], 4'd2};
                             cl_ram_wdata <= R3D_NEAR_PLANE;
                             cl_f         <= 4'd3;
                         end else begin
@@ -2003,7 +2553,7 @@ module r3d_geom
                         call_fpu(FP32_ADD, cl_a_val, fpu_res, ST_TRI_CLIP);
                     end else if (sub_step == 6'd31) begin
                         cl_ram_we    <= 1'b1;
-                        cl_ram_waddr <= {~cl_bank, cl_nout[2:0], cl_f};
+                        cl_ram_waddr <= {1'b0, ~cl_bank, cl_nout[2:0], cl_f};
                         cl_ram_wdata <= fpu_res;
                         if (cl_f == 4'd8) begin
                             cl_nout  <= cl_nout + 4'd1;
@@ -2021,7 +2571,7 @@ module r3d_geom
                         end
                     end else if (sub_step == 6'd40) begin
                         cl_ram_we    <= 1'b1;
-                        cl_ram_waddr <= {~cl_bank, cl_nout[2:0], cl_f};
+                        cl_ram_waddr <= {1'b0, ~cl_bank, cl_nout[2:0], cl_f};
                         cl_ram_wdata <= cvert_get(cl_cur_v, cl_f);
                         if (cl_f == 4'd8) begin
                             cl_nout  <= cl_nout + 4'd1;
@@ -2061,7 +2611,7 @@ module r3d_geom
                     end
                 end
 
-                // Perspective divide & viewport transform for all cl_nin verts (fast path bypasses M20K)
+                // Perspective divide & viewport transform for all cl_nin verts (reads cx,cy,cw from u_cl_ram)
                 ST_TRI_DIV: begin
                     if (cl_nin < 4'd3) begin
                         if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
@@ -2077,110 +2627,128 @@ module r3d_geom
                         sub_step   <= 6'd0;
                         state      <= ST_TRI_EMIT;
                     end else begin
-                        logic [1:0] fvi;
-                        fvi = tri_vmap(tri_idx[0], cl_i[1:0]);
                         case (sub_step)
-                            6'd0: begin
-                                if (cl_fast) begin
-                                    cl_cur_v.cx <= tv_cx[fvi];
-                                    cl_cur_v.cy <= tv_cy[fvi];
-                                    cl_cur_v.cw <= tv_cw[fvi];
-                                    sub_step    <= 6'd4;
-                                    call_fpu(FP32_RCP, tv_cw[fvi], 32'd0, ST_TRI_DIV);
-                                end else begin
-                                    sub_step <= 6'd1; // comb read field 0 (cx)
-                                end
-                            end
+                            6'd0:  begin sub_step <= 6'd1; end // comb read field 0 (cx)
                             6'd1:  begin cl_cur_v.cx <= cl_ram_rdata; sub_step <= 6'd2; end // comb read 1 (cy)
                             6'd2:  begin cl_cur_v.cy <= cl_ram_rdata; sub_step <= 6'd3; end // comb read 2 (cw)
                             6'd3:  begin cl_cur_v.cw <= cl_ram_rdata; sub_step <= 6'd4; call_fpu(FP32_RCP, cl_ram_rdata, 32'd0, ST_TRI_DIV); end
-                            6'd4:  begin cl_cur_v.cw <= fpu_res; sub_step <= 6'd5; call_fpu(FP32_MUL, cl_cur_v.cx, fpu_res, ST_TRI_DIV); end
-                            6'd5:  begin sub_step <= 6'd6; call_fpu(FP32_ADD, f32_exp_sub(fpu_res, 5'd1), F32_HALF, ST_TRI_DIV); end
-                            6'd6:  begin sub_step <= 6'd7; call_fpu(FP32_MUL, fpu_res, vp_wf, ST_TRI_DIV); end
-                            6'd7:  begin sub_step <= 6'd8; call_fpu(FP32_ADD, fpu_res, vp_xf, ST_TRI_DIV); end
+                            6'd4:  begin
+                                if (cl_fast) begin
+                                    case (cl_i[1:0])
+                                        2'd0:    tri_out.v0.view_z <= cl_ram_rdata;
+                                        2'd1:    tri_out.v1.view_z <= cl_ram_rdata;
+                                        default: tri_out.v2.view_z <= cl_ram_rdata;
+                                    endcase
+                                end
+                                cl_cur_v.cw <= fpu_res; sub_step <= 6'd5; call_fpu(FP32_MUL, cl_cur_v.cx, fpu_res, ST_TRI_DIV);
+                            end
+                            6'd5:  begin
+                                if (cl_fast) begin
+                                    case (cl_i[1:0])
+                                        2'd0:    tri_out.v0.u <= cl_ram_rdata;
+                                        2'd1:    tri_out.v1.u <= cl_ram_rdata;
+                                        default: tri_out.v2.u <= cl_ram_rdata;
+                                    endcase
+                                end
+                                sub_step <= 6'd6; call_fpu(FP32_ADD, f32_exp_sub(fpu_res, 5'd1), F32_HALF, ST_TRI_DIV);
+                            end
+                            6'd6:  begin
+                                if (cl_fast) begin
+                                    case (cl_i[1:0])
+                                        2'd0:    tri_out.v0.v <= cl_ram_rdata;
+                                        2'd1:    tri_out.v1.v <= cl_ram_rdata;
+                                        default: tri_out.v2.v <= cl_ram_rdata;
+                                    endcase
+                                end
+                                sub_step <= 6'd7; call_fpu(FP32_MUL, fpu_res, vp_wf, ST_TRI_DIV);
+                            end
+                            6'd7:  begin
+                                if (cl_fast) begin
+                                    case (cl_i[1:0])
+                                        2'd0:    tri_out.v0.shade <= cl_ram_rdata;
+                                        2'd1:    tri_out.v1.shade <= cl_ram_rdata;
+                                        default: tri_out.v2.shade <= cl_ram_rdata;
+                                    endcase
+                                end
+                                sub_step <= 6'd8; call_fpu(FP32_ADD, fpu_res, vp_xf, ST_TRI_DIV);
+                            end
                             6'd8:  begin
                                 if (cl_fast) begin
                                     case (cl_i[1:0])
-                                        2'd0:    tri_out.v0.sx <= fpu_res;
-                                        2'd1:    tri_out.v1.sx <= fpu_res;
-                                        default: tri_out.v2.sx <= fpu_res;
+                                        2'd0:    begin tri_out.v0.sx <= fpu_res; tri_out.v0.face_dot <= cl_ram_rdata; end
+                                        2'd1:    begin tri_out.v1.sx <= fpu_res; tri_out.v1.face_dot <= cl_ram_rdata; end
+                                        default: begin tri_out.v2.sx <= fpu_res; tri_out.v2.face_dot <= cl_ram_rdata; end
                                     endcase
                                 end else begin
                                     cl_ram_we    <= 1'b1;
-                                    cl_ram_waddr <= {cl_bank, cl_i[2:0], 4'd0};
+                                    cl_ram_waddr <= {1'b0, cl_bank, cl_i[2:0], 4'd0};
                                     cl_ram_wdata <= fpu_res;
                                 end
                                 sub_step <= 6'd9;
                                 call_fpu(FP32_MUL, cl_cur_v.cy, cl_cur_v.cw, ST_TRI_DIV);
                             end
-                            6'd9:  begin sub_step <= 6'd10; call_fpu(FP32_ADD, f32_exp_sub(fpu_res, 5'd1), F32_HALF, ST_TRI_DIV); end
+                            6'd9:  begin
+                                if (cl_fast) begin
+                                    case (cl_i[1:0])
+                                        2'd0:    tri_out.v0.lod_base <= cl_ram_rdata;
+                                        2'd1:    tri_out.v1.lod_base <= cl_ram_rdata;
+                                        default: tri_out.v2.lod_base <= cl_ram_rdata;
+                                    endcase
+                                end
+                                sub_step <= 6'd10; call_fpu(FP32_ADD, f32_exp_sub(fpu_res, 5'd1), F32_HALF, ST_TRI_DIV);
+                            end
                             6'd10: begin sub_step <= 6'd11; call_fpu(FP32_MUL, fpu_res, vp_hf, ST_TRI_DIV); end
                             6'd11: begin sub_step <= 6'd12; call_fpu(FP32_ADD, fpu_res, vp_yf, ST_TRI_DIV); end
                             6'd12: begin
                                 if (cl_fast) begin
                                     case (cl_i[1:0])
                                         2'd0: begin
-                                            tri_out.v0.sy       <= fpu_res;
-                                            tri_out.v0.inv_w    <= cl_cur_v.cw;
-                                            tri_out.v0.u        <= tv_u[fvi];
-                                            tri_out.v0.v        <= tv_v[fvi];
-                                            tri_out.v0.shade    <= tv_sh[fvi];
-                                            tri_out.v0.view_z   <= tv_vz[fvi];
-                                            tri_out.v0.face_dot <= tv_fd[fvi];
-                                            tri_out.v0.lod_base <= tv_lb[fvi];
+                                            tri_out.v0.sy    <= fpu_res;
+                                            tri_out.v0.inv_w <= cl_cur_v.cw;
                                         end
                                         2'd1: begin
-                                            tri_out.v1.sy       <= fpu_res;
-                                            tri_out.v1.inv_w    <= cl_cur_v.cw;
-                                            tri_out.v1.u        <= tv_u[fvi];
-                                            tri_out.v1.v        <= tv_v[fvi];
-                                            tri_out.v1.shade    <= tv_sh[fvi];
-                                            tri_out.v1.view_z   <= tv_vz[fvi];
-                                            tri_out.v1.face_dot <= tv_fd[fvi];
-                                            tri_out.v1.lod_base <= tv_lb[fvi];
+                                            tri_out.v1.sy    <= fpu_res;
+                                            tri_out.v1.inv_w <= cl_cur_v.cw;
                                         end
                                         default: begin
-                                            tri_out.v2.sy       <= fpu_res;
-                                            tri_out.v2.inv_w    <= cl_cur_v.cw;
-                                            tri_out.v2.u        <= tv_u[fvi];
-                                            tri_out.v2.v        <= tv_v[fvi];
-                                            tri_out.v2.shade    <= tv_sh[fvi];
-                                            tri_out.v2.view_z   <= tv_vz[fvi];
-                                            tri_out.v2.face_dot <= tv_fd[fvi];
-                                            tri_out.v2.lod_base <= tv_lb[fvi];
+                                            tri_out.v2.sy    <= fpu_res;
+                                            tri_out.v2.inv_w <= cl_cur_v.cw;
                                         end
                                     endcase
                                     cl_i     <= cl_i + 4'd1;
                                     sub_step <= 6'd0;
                                 end else begin
                                     cl_ram_we    <= 1'b1;
-                                    cl_ram_waddr <= {cl_bank, cl_i[2:0], 4'd1};
+                                    cl_ram_waddr <= {1'b0, cl_bank, cl_i[2:0], 4'd1};
                                     cl_ram_wdata <= fpu_res;
                                     sub_step     <= 6'd13;
                                 end
                             end
                             6'd13: begin
                                 cl_ram_we    <= 1'b1;
-                                cl_ram_waddr <= {cl_bank, cl_i[2:0], 4'd2};
+                                cl_ram_waddr <= {1'b0, cl_bank, cl_i[2:0], 4'd2};
                                 cl_ram_wdata <= cl_cur_v.cw;
                                 cl_i         <= cl_i + 4'd1;
                                 sub_step     <= 6'd0;
                             end
                             default: begin
                                 cl_emitted <= 4'd0;
-                                cl_ld_slot <= cl_fast ? 2'd3 : 2'd0;
-                                sub_step   <= 6'd0;
+                                cl_ld_slot <= 2'd0;
+                                sub_step   <= cl_fast ? 6'd3 : 6'd0;
                                 state      <= ST_TRI_EMIT;
                             end
                         endcase
                     end
                 end
 
-                // Stream triangle fan (0, k+1, k+2) for k = 0 .. cl_nin - 3 from cl_ram[cl_bank]
+                // Stream triangle fan (0, k+1, k+2) for k = 0 .. cl_nin - 3 from u_cl_ram
+                // When cl_fast=1, sx/sy/inv_w are already loaded so sub_step starts at 3 (reads fields 3..8)
                 ST_TRI_EMIT: begin
                     if (cl_ld_slot != 2'd3) begin
                         if (sub_step == 6'd0) begin
                             sub_step <= 6'd1; // comb read field 0
+                        end else if (cl_fast && sub_step == 6'd3) begin
+                            sub_step <= 6'd4; // comb read field 3 (vz)
                         end else if (sub_step >= 6'd1 && sub_step <= 6'd9) begin
                             case (cl_ld_slot)
                                 2'd0: case (sub_step)
@@ -2218,7 +2786,7 @@ module r3d_geom
                                 endcase
                             endcase
                             if (sub_step == 6'd9) begin
-                                sub_step <= 6'd0;
+                                sub_step <= cl_fast ? 6'd3 : 6'd0;
                                 if (cl_ld_slot == 2'd0)      cl_ld_slot <= 2'd1;
                                 else if (cl_ld_slot == 2'd1) cl_ld_slot <= 2'd2;
                                 else                         cl_ld_slot <= 2'd3;
@@ -2319,6 +2887,8 @@ module r3d_geom
                 end
 
                 ST_POLY_NEXT: begin
+                    // Toggle vc_bank so current polygon vertices become prev_verts for next polygon
+                    vc_bank <= ~vc_bank;
                     if (poly_hdr[1][2]) begin
                         state <= ST_TRAV_POP;
                     end else begin
