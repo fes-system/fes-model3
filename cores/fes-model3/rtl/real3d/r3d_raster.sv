@@ -111,7 +111,7 @@ module r3d_raster
     input  logic        fb_wr_ack,
 
     // Telemetry
-    output logic [31:0] dbg_px_tested,
+    output logic [31:0] pix_trace, dbg_px_tested,
     output logic [31:0] dbg_px_passed_z,
     output logic [31:0] dbg_px_shaded
 );
@@ -1620,6 +1620,10 @@ module r3d_raster
         end
     end
 
+    always_ff @(posedge clk) pix_trace <= {
+        state,prep_step,walking,has_room,issue,waiting,launch_depth,fb_rd_req,fb_rd_ack,
+        fb_wr_req,fb_wr_ack,head_valid,pass_z,ts_req_valid,ts_busy,ts_resp_valid,
+        dispatch,output_valid,sample_pending,sent != received,consumed != returned,calculated != consumed,tri_valid};
 endmodule
 
 // Resolve checkerboard transparency on the scan stream. Feed consecutive

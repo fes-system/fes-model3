@@ -37,6 +37,7 @@ module m3_bankb_axi (
     input  logic         guest_rst,
     input  logic         memory_ready,
     output logic         axi_fault,
+    output logic [31:0]  bus_trace,
     output logic         axi_idle,
 
     // model3_sys: 64-bit BE system memory
@@ -2186,4 +2187,8 @@ module m3_bankb_axi (
         end
     end
 
+    always_ff @(posedge clk) bus_trace <= {
+        rd_state,rd_client,wr_state,wf_cnt,req_sys_wr,req_sys_rd,sys_outstanding,sys_mem_ack,
+        req_fb_wr,fb_wr_ack,fb_rd_req,fb_rd_ack,tc_mem_req,tc_mem_ack,req_r3d_rd,r3d_mem_ack,
+        axi_wvalid,axi_wready,axi_rvalid,axi_rready};
 endmodule
