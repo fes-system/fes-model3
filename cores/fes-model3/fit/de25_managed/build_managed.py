@@ -72,7 +72,7 @@ M68K_SRCS = (
 )
 SOUND_SRCS = (
     "m3_scsp_pkg.sv", "m3_scsp_sdpram.sv", "m3_scsp_timers.sv", "m3_scsp_dsp.sv",
-    "m3_scsp_voice.sv", "m3_sound_board.sv",
+    "m3_scsp_voice.sv", "m3_sound_board.sv", "m3_audio_resampler.sv",
 )
 DE25_CORE_SRCS = (
     "m3_bankb_axi.sv", "m3_fvc1_capture.sv",
@@ -594,6 +594,8 @@ def main():
         for n in M68K_SRCS:
             (m3_m68k_dir / n).write_bytes(git_read(fes_root, fes_rev, COMMON + "rtl/m68000/" + n))
             m3_sv_files.append(f"model3/m68000/{n}")
+        (m3_proj / "fes_de25_pcm_capture.v").write_bytes(
+            git_read(fes_root, fes_rev, BOARD + "shared-rtl/fes_de25_pcm_capture.v"))
         for subdir, names in (
             ("ppc603e", PPC_SRCS),
             ("real3d", R3D_SRCS),
@@ -817,6 +819,7 @@ qsys_top soc_inst (
         extra_qsf += "set_global_assignment -name IP_FILE model3/ip/EMIF_Qsys/EMIF_Qsys_emif_ddr4a_0.ip\n"
         extra_qsf += "set_global_assignment -name IP_FILE model3/ip/EMIF_Qsys/EMIF_Qsys_reset_in.ip\n"
         extra_qsf += "set_global_assignment -name SYSTEMVERILOG_FILE model3/axil_driver_calibration.sv\n"
+        extra_qsf += "set_global_assignment -name VERILOG_FILE model3/fes_de25_pcm_capture.v\n"
         for sv in m3_sv_files:
             extra_qsf += f"set_global_assignment -name SYSTEMVERILOG_FILE {sv}\n"
         extra_qsf += "set_global_assignment -name SEARCH_PATH model3\n"

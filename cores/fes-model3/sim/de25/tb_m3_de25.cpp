@@ -38,6 +38,10 @@ static constexpr uint32_t CAP_WIN_BYTES  = CAP_SLOTS * CAP_SLOT_BYTES;
 static constexpr uint32_t CAP_STRIDE_B   = 200u * 16u;
 static constexpr uint32_t FVC1_MAGIC     = 0x31435646u;
 static constexpr uint32_t RAST_MAGIC     = 0x52415354u;
+static constexpr uint32_t PCM2_BASE_WORD = 0x00100500u;
+static constexpr uint32_t PCM2_HEAD_WORD = PCM2_BASE_WORD + 4096u;
+static constexpr uint32_t PCM2_BYTES     = (4096u + 1u) * 16u;
+static constexpr uint32_t PCM2_MAGIC     = 0x324D4350u;
 
 static constexpr uint32_t BANKB_SIZE      = 256u * 1024 * 1024;
 static constexpr uint32_t REG_BASE        = 0x10000000u;
@@ -275,16 +279,18 @@ struct AxiBankB {
 // -----------------------------------------------------------------------------
 struct Fvc1CaptureWin {
     std::vector<uint8_t> mem;
+    std::vector<uint8_t> pcm2_mem;
     uint32_t rng = 0x51F7A321u;
     int      burst_rem = 0;
     uint32_t burst_addr = 0;
     uint64_t beats_written = 0;
+    uint64_t pcm2_beats = 0;
     uint64_t bursts_seen = 0;
     uint32_t page_violations = 0;
     uint32_t range_violations = 0;
     uint32_t beacon_sent = 0;
 
-    Fvc1CaptureWin() : mem(CAP_WIN_BYTES, 0) {}
+    Fvc1CaptureWin() : mem(CAP_WIN_BYTES, 0), pcm2_mem(PCM2_BYTES, 0) {}
 
     uint32_t rnd() {
         rng ^= rng << 13;
@@ -297,6 +303,12 @@ struct Fvc1CaptureWin {
         if (byte_off + 4 > mem.size()) return 0;
         return uint32_t(mem[byte_off]) | (uint32_t(mem[byte_off + 1]) << 8) |
                (uint32_t(mem[byte_off + 2]) << 16) | (uint32_t(mem[byte_off + 3]) << 24);
+    }
+
+    uint32_t pcm2_rd32(uint32_t byte_off) const {
+        if (byte_off + 4 > pcm2_mem.size()) return 0;
+        return uint32_t(pcm2_mem[byte_off]) | (uint32_t(pcm2_mem[byte_off + 1]) << 8) |
+               (uint32_t(pcm2_mem[byte_off + 2]) << 16) | (uint32_t(pcm2_mem[byte_off + 3]) << 24);
     }
 
     void drive_wait(Vm3_de25_system* top) {
@@ -317,6 +329,17 @@ struct Fvc1CaptureWin {
         } else {
             burst_rem--;
             burst_addr++;
+        }
+        if (eff_word >= PCM2_BASE_WORD && eff_word <= PCM2_HEAD_WORD) {
+            uint32_t boff = (eff_word - PCM2_BASE_WORD) * 16u;
+            for (int b = 0; b < 16; b++) {
+                if ((be >> b) & 1u) {
+                    uint32_t w = wdata[b / 4];
+                    pcm2_mem[boff + uint32_t(b)] = uint8_t(w >> ((b % 4) * 8));
+                }
+            }
+            pcm2_beats++;
+            return;
         }
         if (eff_word < CAP_BASE_WORD || eff_word >= CAP_BASE_WORD + CAP_SLOTS * CAP_SLOT_WORDS) {
             range_violations++;
@@ -1007,6 +1030,24 @@ int main(int argc, char** argv) {
     chk("fast_clear_exact_once",
         sim.axi.clr_fb_bursts == 1488u && sim.axi.clr_ds_bursts == 2976u,
         uint32_t((sim.axi.clr_fb_bursts << 16) | (sim.axi.clr_ds_bursts & 0xFFFFu)));
+
+    // 8a. Native FES PCM2 stereo 48 kHz audio ring CRC check
+    uint32_t p2_head_seq = sim.cap.pcm2_rd32(4096u * 16u + 0u);
+    uint32_t p2_head_mag = sim.cap.pcm2_rd32(4096u * 16u + 4u);
+    uint32_t p2_slot     = (p2_head_seq > 0) ? ((p2_head_seq - 1u) & 63u) : 0u;
+    uint32_t p2_sb       = p2_slot * 1024u;
+    uint32_t p2_s_seq    = sim.cap.pcm2_rd32(p2_sb + 0u);
+    uint32_t p2_s_mag    = sim.cap.pcm2_rd32(p2_sb + 4u);
+    uint32_t p2_s_rate   = sim.cap.pcm2_rd32(p2_sb + 20u);
+    uint32_t p2_s_crc    = sim.cap.pcm2_rd32(p2_sb + 24u);
+    uint32_t p2_s_ch     = sim.cap.pcm2_rd32(p2_sb + 28u);
+    uint32_t p2_want_crc = uint32_t(::crc32(0L, Z_NULL, 0));
+    p2_want_crc = uint32_t(::crc32(p2_want_crc, &sim.cap.pcm2_mem[p2_sb + 64u], 512u));
+    bool pcm2_ok = (p2_head_seq >= 1u) && (p2_head_mag == PCM2_MAGIC) &&
+                   (p2_s_seq == p2_head_seq) && (p2_s_mag == PCM2_MAGIC) &&
+                   (p2_s_rate == 48000u) && (p2_s_ch == 2u) &&
+                   (p2_s_crc == p2_want_crc);
+    chk("pcm2_audio_ring_crc_ok", pcm2_ok, p2_head_seq);
 
     // 8b. Verify guest_hold halts running guest while keeping loader accessible
     top->guest_hold = 1;

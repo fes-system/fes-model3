@@ -15,6 +15,9 @@ M68K_PATH  := sources/misteross/cores/fes-common/rtl/m68000
 M68K_NAMES := m68000_pkg.sv m68000_ucode.sv m68000_decode.sv m68000_alu.sv \
               m68000_muldiv.sv m68000_bus.sv m68000.sv
 M68K_SRCS  := $(addprefix $(M68K_DIR)/,$(M68K_NAMES))
+FES_SHR_DIR := $(BUILD)/fes
+PCM_CAP_SRC := $(FES_SHR_DIR)/fes_de25_pcm_capture.v
+PCM_CAP_PATH := sources/misteross/boards/de25nano/shared-rtl/fes_de25_pcm_capture.v
 
 PPC_SRCS := $(addprefix $(PPC_DIR)/, \
 	ppc603e_fp_cvt.sv ppc603e_pkg.sv ppc603e_mmu.sv ppc603e_sdpram.sv ppc603e_regfile.sv ppc603e_fpr.sv \
@@ -59,9 +62,11 @@ SOUND_SRCS := \
 	$(SOUND_DIR)/m3_scsp_timers.sv \
 	$(SOUND_DIR)/m3_scsp_dsp.sv \
 	$(SOUND_DIR)/m3_scsp_voice.sv \
-	$(SOUND_DIR)/m3_sound_board.sv
+	$(SOUND_DIR)/m3_sound_board.sv \
+	$(SOUND_DIR)/m3_audio_resampler.sv
 
 DE25_SRCS := \
+	$(PCM_CAP_SRC) \
 	$(DE25_DIR)/m3_bankb_axi.sv \
 	$(DE25_DIR)/m3_fvc1_capture.sv \
 	$(DE25_DIR)/m3_de25_loader.sv \
@@ -77,10 +82,11 @@ LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDP
 all: test
 
 fetch-m68k:
-	@mkdir -p $(M68K_DIR)
+	@mkdir -p $(M68K_DIR) $(FES_SHR_DIR)
 	@for f in $(M68K_NAMES); do \
 		git -C $(FES_ROOT) show $(FES_REF):$(M68K_PATH)/$$f > $(M68K_DIR)/$$f; \
 	done
+	@git -C $(FES_ROOT) show $(FES_REF):$(PCM_CAP_PATH) > $(PCM_CAP_SRC)
 
 lint: fetch-m68k
 	@mkdir -p $(BUILD)
@@ -130,6 +136,7 @@ test-de25: fetch-m68k
 		$(LINT_FLAGS) --top-module m3_de25_system \
 		-GCLEAR_MAIN_BEATS=128 -GCLEAR_GFX_BEATS=128 -GCLEAR_SND_BEATS=128 \
 		-GCYCLES_PER_LINE=2706 -GCYCLES_PER_SEC=66000000 -GUSART_TX_CYCLES=21120 \
+		-GPCM_ACC_INC=16\'d8 -GPCM_ACC_MOD=16\'d11000 \
 		-CFLAGS "-O2 -std=c++17" -LDFLAGS "-lz" \
 		--Mdir $(BUILD)/de25 $(ALL_SRCS) $(CURDIR)/tb_m3_de25.cpp > $(BUILD)/de25.log \
 		|| { tail -40 $(BUILD)/de25.log; exit 1; }

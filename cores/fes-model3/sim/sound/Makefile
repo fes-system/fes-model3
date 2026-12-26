@@ -17,13 +17,14 @@ SOUND_SRCS := \
 	$(SOUND_DIR)/m3_scsp_timers.sv \
 	$(SOUND_DIR)/m3_scsp_dsp.sv \
 	$(SOUND_DIR)/m3_scsp_voice.sv \
-	$(SOUND_DIR)/m3_sound_board.sv
+	$(SOUND_DIR)/m3_sound_board.sv \
+	$(SOUND_DIR)/m3_audio_resampler.sv
 
 ALL_SRCS   := $(M68K_SRCS) $(SOUND_SRCS)
 INC_FLAGS  := -I$(M68K_DIR) -I$(SOUND_DIR)
 LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM $(INC_FLAGS) verilator.vlt
 
-.PHONY: all fetch-m68k lint test test-sound clean
+.PHONY: all fetch-m68k lint test test-sound test-resampler clean
 
 all: test
 
@@ -48,7 +49,16 @@ test-sound: fetch-m68k
 		|| { tail -50 $(BUILD)/sound.log; exit 1; }
 	./$(BUILD)/sound/Vm3_sound_board $(VF3_ARGS)
 
-test: lint test-sound
+test-resampler:
+	@mkdir -p $(BUILD)/resampler
+	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
+		$(LINT_FLAGS) --top-module m3_audio_resampler \
+		-CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/resampler $(SOUND_DIR)/m3_audio_resampler.sv $(CURDIR)/tb_m3_resampler.cpp > $(BUILD)/resampler.log \
+		|| { tail -40 $(BUILD)/resampler.log; exit 1; }
+	./$(BUILD)/resampler/Vm3_audio_resampler
+
+test: lint test-sound test-resampler
 
 clean:
 	rm -rf $(BUILD)

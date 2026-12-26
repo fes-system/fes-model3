@@ -17,6 +17,8 @@ module m3_de25_system #(
     parameter int          CLEAR_MAIN_BEATS = 262144,
     parameter int          CLEAR_GFX_BEATS  = 1179648,
     parameter int          CLEAR_SND_BEATS  = 65536,
+    parameter logic [15:0] PCM_ACC_INC      = 16'd3,
+    parameter logic [15:0] PCM_ACC_MOD      = 16'd6250,
     parameter logic [31:0] PVR_VAL          = 32'h0007_1202
 ) (
     input  logic         clk,
@@ -193,12 +195,21 @@ module m3_de25_system #(
     wire [1:0]  snd_mem_region, snd_mem_be;
     wire [23:1] snd_mem_addr;
     wire [15:0] snd_mem_wdata, snd_mem_rdata;
+    wire signed [15:0] snd_raw_left, snd_raw_right;
     wire        snd_audio_valid;
     wire        dbg_snd_boot_valid;
     wire [31:0] dbg_snd_pc;
     wire [15:0] dbg_snd_midi_rx_cnt, dbg_snd_peak_l, dbg_snd_peak_r;
     wire [7:0]  dbg_snd_irq_cnt;
     wire [6:0]  dbg_snd_active_slots;
+
+    // Internal FVC1 Avalon-MM write wires (muxed with PCM2 in u_pcm_cap)
+    wire [27:0]  fvc_avm_address;
+    wire [7:0]   fvc_avm_burstcount;
+    wire         fvc_avm_write;
+    wire [127:0] fvc_avm_writedata;
+    wire [15:0]  fvc_avm_byteenable;
+    wire         fvc_avm_waitrequest;
 
     model3_sys #(
         .CYCLES_PER_LINE     (CYCLES_PER_LINE),
@@ -349,8 +360,8 @@ module m3_de25_system #(
         .snd_mem_wdata    (snd_mem_wdata),
         .snd_mem_ack      (snd_mem_ack),
         .snd_mem_rdata    (snd_mem_rdata),
-        .audio_left       (audio_left),
-        .audio_right      (audio_right),
+        .audio_left       (snd_raw_left),
+        .audio_right      (snd_raw_right),
         .audio_valid      (snd_audio_valid),
         .dbg_boot_valid   (dbg_snd_boot_valid),
         .dbg_m68k_pc      (dbg_snd_pc),
@@ -359,6 +370,19 @@ module m3_de25_system #(
         .dbg_active_slots (dbg_snd_active_slots),
         .dbg_peak_l       (dbg_snd_peak_l),
         .dbg_peak_r       (dbg_snd_peak_r)
+    );
+
+    m3_audio_resampler #(
+        .PERIOD_CYCLES (CYCLES_PER_SEC / 44100)
+    ) u_resampler (
+        .clk       (clk),
+        .rst       (rst),
+        .mute      (guest_rst || guest_hold),
+        .in_valid  (snd_audio_valid),
+        .in_left   (snd_raw_left),
+        .in_right  (snd_raw_right),
+        .out_left  (audio_left),
+        .out_right (audio_right)
     );
 
     m3_bankb_axi u_bankb (
@@ -492,16 +516,40 @@ module m3_de25_system #(
         .beacon_valid       (beacon_valid),
         .beacon_word        (beacon_word),
         .clocks             (clocks),
-        .cap_avm_address    (cap_avm_address),
-        .cap_avm_burstcount (cap_avm_burstcount),
-        .cap_avm_write      (cap_avm_write),
-        .cap_avm_writedata  (cap_avm_writedata),
-        .cap_avm_byteenable (cap_avm_byteenable),
-        .cap_avm_waitrequest(cap_avm_waitrequest),
+        .cap_avm_address    (fvc_avm_address),
+        .cap_avm_burstcount (fvc_avm_burstcount),
+        .cap_avm_write      (fvc_avm_write),
+        .cap_avm_writedata  (fvc_avm_writedata),
+        .cap_avm_byteenable (fvc_avm_byteenable),
+        .cap_avm_waitrequest(fvc_avm_waitrequest),
         .cap_frame_count    (cap_frame_count),
         .cap_last_slot      (cap_last_slot),
         .cap_last_seq       (cap_last_seq),
         .cap_dropped        (cap_dropped)
+    );
+
+    fes_de25_pcm_capture #(
+        .BASE_WORD      (28'h0010_0500),
+        .SAMPLE_ACC_INC (PCM_ACC_INC),
+        .SAMPLE_ACC_MOD (PCM_ACC_MOD)
+    ) u_pcm_cap (
+        .clk          (clk),
+        .reset        (rst || cap_rst),
+        .clocks       (clocks),
+        .left_sample  (audio_left),
+        .right_sample (audio_right),
+        .s_address    (fvc_avm_address),
+        .s_burstcount (fvc_avm_burstcount),
+        .s_write      (fvc_avm_write),
+        .s_writedata  (fvc_avm_writedata),
+        .s_byteenable (fvc_avm_byteenable),
+        .s_waitrequest(fvc_avm_waitrequest),
+        .m_address    (cap_avm_address),
+        .m_burstcount (cap_avm_burstcount),
+        .m_write      (cap_avm_write),
+        .m_writedata  (cap_avm_writedata),
+        .m_byteenable (cap_avm_byteenable),
+        .m_waitrequest(cap_avm_waitrequest)
     );
 
     m3_de25_loader #(
