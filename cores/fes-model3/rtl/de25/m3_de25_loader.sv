@@ -42,6 +42,7 @@
 //     0x7C (R)  : {Tilegen draw requests, VBlank entries}, modulo 65536
 //     0x80..8C  : PPC instruction hits/misses, data hits/misses
 //     0x90..98  : I/D bus request clocks, Real3D frame-busy clocks
+//     0x9C..A0  : EX stall clocks with a load/store or FP instruction
 
 module m3_de25_loader #(
     parameter int CLEAR_MAIN_BEATS = 262144,  // 8 MiB @ 32 B/beat (0x0000_0000..0x007F_FFFF)
@@ -97,6 +98,8 @@ module m3_de25_loader #(
     input  logic        dbg_dc_miss,
     input  logic        dbg_ibus,
     input  logic        dbg_dbus,
+    input  logic        dbg_lsu_stall,
+    input  logic        dbg_fpu_stall,
     input  logic        dbg_render_busy,
     input  logic        dbg_draw,
     input  logic        dbg_vblank,
@@ -289,6 +292,7 @@ module m3_de25_loader #(
     // Count bus request clocks including the cycle of acknowledgement.
     logic [31:0] ic_hit_count, ic_miss_count, dc_hit_count, dc_miss_count;
     logic [31:0] ibus_count, dbus_count, render_busy_count;
+    logic [31:0] lsu_wait_count, fpu_wait_count;
     logic [15:0] draws, vblanks;
     logic was_blank;
     wire clear_perf = rst || !running || guest_hold || memory_reset || !memory_ready ||
@@ -305,6 +309,8 @@ module m3_de25_loader #(
             ibus_count        <= 32'd0;
             dbus_count        <= 32'd0;
             render_busy_count <= 32'd0;
+            lsu_wait_count    <= 32'd0;
+            fpu_wait_count    <= 32'd0;
         end else begin
             if (dbg_draw) draws <= draws + 16'd1;
             if (dbg_vblank && !was_blank) vblanks <= vblanks + 16'd1;
@@ -314,6 +320,8 @@ module m3_de25_loader #(
             if (dbg_dc_miss)     dc_miss_count <= dc_miss_count + 32'd1;
             if (dbg_ibus)        ibus_count <= ibus_count + 32'd1;
             if (dbg_dbus)        dbus_count <= dbus_count + 32'd1;
+            if (dbg_lsu_stall)   lsu_wait_count <= lsu_wait_count + 32'd1;
+            if (dbg_fpu_stall)   fpu_wait_count <= fpu_wait_count + 32'd1;
             if (dbg_render_busy) render_busy_count <= render_busy_count + 32'd1;
         end
     end
@@ -442,6 +450,8 @@ module m3_de25_loader #(
                         8'h90: host_readdata <= ibus_count;
                         8'h94: host_readdata <= dbus_count;
                         8'h98: host_readdata <= render_busy_count;
+                        8'h9C: host_readdata <= lsu_wait_count;
+                        8'hA0: host_readdata <= fpu_wait_count;
                         default: host_readdata <= 32'h0000_0000;
                     endcase
                 end else if (mem_blocked_wr) begin

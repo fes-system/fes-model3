@@ -273,12 +273,21 @@ module ppc603e_dcache #(
             end
 
             ST_TAG: begin
+                // A write-through store goes to memory on both a hit
+                // and a miss. Launch in parallel with the tag check.
+                if (wt_issue) begin
+                    mem_req  = 1'b1;
+                    mem_we   = 1'b1;
+                    mem_addr = {req_ptag, req_set, req_beat};
+                    mem_be   = req_be;
+                    cpu_ack  = mem_ack;
+                end
                 if (!op_aborted && !flash_inv) begin
                     if (req_cmo == CMO_NONE && any_hit) begin
                         // Loads and resident write-back stores complete
                         // with the tag check. A write-through store still
                         // waits for the downstream memory acknowledgement.
-                        cpu_ack    = !req_we || !req_w_bit;
+                        cpu_ack    = !req_we || !req_w_bit || mem_ack;
                         meta_we    = 1'b1;
                         meta_wdata = {valid_q, (req_we && !req_w_bit) ? d_set_hit : dirty_q, next_plru(plru_q, hit_way)};
                         if (req_we) begin
@@ -358,6 +367,7 @@ module ppc603e_dcache #(
             end
 
             ST_BYPASS: begin
+                cpu_ack  = mem_ack;
                 mem_req  = 1'b1;
                 mem_we   = req_we;
                 mem_addr = {req_ptag, req_set, req_beat};
@@ -372,12 +382,15 @@ module ppc603e_dcache #(
         endcase
     end
 
+    wire wt_issue = state == ST_TAG && !op_aborted && !flash_inv &&
+                    req_cmo == CMO_NONE && req_we && req_w_bit;
+
     // Separate continuous assigns avoid false UNOPTFLAT loop through LSU's shared rotator.
     assign mem_wdata = (state == ST_WB_WR) ? data_q[wb_way] :
-                       (state == ST_BYPASS) ? req_wdata :
+                       (state == ST_BYPASS || wt_issue) ? req_wdata :
                        (state == ST_DCBZ_FILL) ? 64'd0 :
                        cpu_wdata;
-    assign cpu_rdata = (state == ST_IDLE && bypass_now) ? mem_rdata :
+    assign cpu_rdata = (state == ST_BYPASS || bypass_now) ? mem_rdata :
                        (state == ST_TAG) ? data_q[hit_way] : resp_data;
 
     always_ff @(posedge clk) begin
@@ -505,11 +518,11 @@ module ppc603e_dcache #(
                             default: begin // CMO_NONE
                                 if (any_hit) begin
                                     stat_hit <= 1'b1;
-                                    state <= req_we && req_w_bit ? ST_BYPASS : ST_IDLE;
+                                    state <= req_we && req_w_bit && !mem_ack ? ST_BYPASS : ST_IDLE;
                                 end else begin
                                     stat_miss <= 1'b1;
                                     if (dlock || (req_we && req_w_bit)) begin
-                                        state <= ST_BYPASS;
+                                        state <= (wt_issue && mem_ack) ? ST_IDLE : ST_BYPASS;
                                     end else begin
                                         fill_way  <= victim_way;
                                         fill_beat <= 2'd0;
@@ -566,12 +579,7 @@ module ppc603e_dcache #(
                     end
                 end
 
-                ST_BYPASS: begin
-                    if (mem_ack) begin
-                        resp_data <= mem_rdata;
-                        state     <= ST_RESP;
-                    end
-                end
+                ST_BYPASS: if (mem_ack) state <= ST_IDLE;
 
                 ST_RESP: begin
                     state <= ST_IDLE;

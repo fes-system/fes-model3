@@ -51,6 +51,8 @@ module ppc603e
     output logic        dbg_ic_miss,
     output logic        dbg_dc_hit,
     output logic        dbg_dc_miss,
+    output logic        dbg_lsu_stall,
+    output logic        dbg_fpu_stall,
     output logic [31:0] dbg_srr0,
     output logic [31:0] dbg_srr1,
     output logic [31:0] dbg_dar,
@@ -159,10 +161,6 @@ module ppc603e
         logic [9:0]  spr_addr;
         logic        wr_sr;
         logic [3:0]  sr_addr;
-        logic        wr_fpr;
-        logic [4:0]  fpr_rd;
-        logic [63:0] fpr_val;
-        logic        wr_fpscr;
     } pipe_wb_t;
 
     pipe_wb_t ex_mem, mem_wb;
@@ -310,17 +308,19 @@ module ppc603e
     logic        fpr_we;
     logic [4:0]  fpr_waddr;
     logic [63:0] fpr_wdata;
-    logic        fp_trap_wr_fpr;
-    // On OE/UE/XE enabled traps, MPCFPE32B still writes the adjusted/rounded result to frD.
-    assign fp_trap_wr_fpr = ex_take_exc && (ex_exc == EXC_PROG_FP) && fpu_wr_fpr;
-    assign fpr_we    = lsu_fp_rf_we || fp_trap_wr_fpr || (mem_wb.valid && mem_wb.wr_fpr);
-    assign fpr_waddr = lsu_fp_rf_we ? lsu_fp_rf_waddr : (fp_trap_wr_fpr ? id_ex_dec.rd : mem_wb.fpr_rd);
-    assign fpr_wdata = lsu_fp_rf_we ? lsu_fp_rf_wdata : (fp_trap_wr_fpr ? fpu_fpr_res : mem_wb.fpr_val);
+    // FP and load results are final at completion in EX. Both units
+    // hold EX until done. Only one can write, including the adjusted
+    // result on an enabled OE/UE/XE trap. CR updates still use WB.
+    wire fpu_finish = fpu_started && fpu_done;
+    assign fpr_we    = lsu_fp_rf_we || (fpu_finish && fpu_wr_fpr);
+    assign fpr_waddr = lsu_fp_rf_we ? lsu_fp_rf_waddr : id_ex_dec.rd;
+    assign fpr_wdata = lsu_fp_rf_we ? lsu_fp_rf_wdata : fpu_fpr_res;
 
     // stf*/stfiwx encode frS in inst[25:21] (id_dec.rs); FP ops read frA/frB/frC.
-    // Registered read enable matches the ID->EX capture condition exactly.
+    // Issue reads only for instructions that use the FPR file.
+    wire [4:0] id_frc = id_dec.unit == UNIT_LSU ? id_dec.rs : id_dec.frc;
     logic fpr_re;
-    assign fpr_re = !ex_redirect && !ex_stall && if_id_valid && !id_stall;
+    assign fpr_re = !ex_redirect && if_id_valid && !id_stall && id_dec.rd_fpr;
 
     ppc603e_fpr u_fpr (
         .clk     (clk),
@@ -329,7 +329,7 @@ module ppc603e
         .ra_data (fpr_ra_data),
         .rb_addr (id_dec.rb),
         .rb_data (fpr_rb_data),
-        .rc_addr ((id_dec.unit == UNIT_LSU) ? id_dec.rs : id_dec.frc),
+        .rc_addr (id_frc),
         .rc_data (fpr_rc_data),
         .we      (fpr_we),
         .waddr   (fpr_waddr),
@@ -912,15 +912,26 @@ module ppc603e
     assign is_rfi = id_ex_valid && (id_ex_dec.unit == UNIT_SYS && id_ex_dec.sys_op == SYS_RFI);
     assign is_fpu = id_ex_valid && (id_ex_dec.unit == UNIT_FPU);
 
-    // Start LSU/FPU only when older pipeline stages are drained (avoids RF write-port conflict
-    // and guarantees exact precise exceptions and clean FPSCR state).
+    // A regular LSU transaction cannot raise an exception or write
+    // the register file before the cycle following its first request.
+    // Forward its operands and use those two clocks to retire MEM and
+    // WB. String and atomic ops can complete at launch, or need an
+    // extra RF port. Keep them at the clean boundary. FP control ops
+    // can trap at launch only with exceptions enabled.
+    wire simple_mem = !id_ex_dec.is_ext &&
+                      (id_ex_dec.lsu_op == LSU_LOAD || id_ex_dec.lsu_op == LSU_STORE ||
+                       id_ex_dec.lsu_op == LSU_FLOAD || id_ex_dec.lsu_op == LSU_FSTORE ||
+                       id_ex_dec.lsu_op == LSU_STFIWX);
+    wire fp_may_trap = msr[MSR_FE0] || msr[MSR_FE1];
     logic ex_block_exec;
     assign ex_block_exec = ex_take_exc || async_irq_ok || trace_pending ||
                            iabr_hit || power_halt || checkstop_r || checkstop_enter ||
                            (!sreset_pend && mcp_pend && hid0[HID0_EMCP] && !msr[MSR_ME]);
     assign md_start  = is_md  && !md_started  && !ex_block_exec;
-    assign lsu_start = is_lsu && !lsu_started && pipe_drained && !ex_block_exec;
-    assign fpu_start = is_fpu && !fpu_started && pipe_drained && !ex_block_exec;
+    assign lsu_start = is_lsu && !lsu_started && (pipe_drained || simple_mem) &&
+                       !async_irq_any && !ex_block_exec;
+    assign fpu_start = is_fpu && !fpu_started && (!ex_mem.valid || !fp_may_trap) &&
+                       !async_irq_any && !ex_block_exec;
 
     // Stall EX while waiting for sync exception drain, POW halt, muldiv, FPU, or LSU completion.
     logic ex_stall;
@@ -934,13 +945,14 @@ module ppc603e
         (is_lsu && !(lsu_started && lsu_done))
     );
 
-    // FPR/FPSCR/CR1 scoreboard in ID: stall any FP consumer/producer while an older
-    // FPR/FPSCR writer is in EX, MEM, or WB (no FP forwarding).
-    logic fp_pipe_busy;
-    assign fp_pipe_busy =
-        (id_ex_valid && (id_ex_dec.wr_fpr || id_ex_dec.wr_fpscr || id_ex_dec.unit == UNIT_FPU)) ||
-        (ex_mem.valid && (ex_mem.wr_fpr || ex_mem.wr_fpscr)) ||
-        (mem_wb.valid && (mem_wb.wr_fpr || mem_wb.wr_fpscr));
+    assign dbg_lsu_stall = ex_stall && is_lsu;
+    assign dbg_fpu_stall = ex_stall && is_fpu;
+
+    // A same-address read/write to any port of the synchronous FPR
+    // RAM is undefined. Interlock just that issue. An independent
+    // operation can enter EX directly and sees the new FPSCR.
+    wire fp_conflict = id_dec.rd_fpr && fpr_we &&
+                       (id_dec.ra == fpr_waddr || id_dec.rb == fpr_waddr || id_frc == fpr_waddr);
 
     // Serialising instructions wait in ID until EX, MEM, WB are all empty.
     // Also hold ID while an MSR/SPR write is still propagating through MEM/WB so
@@ -950,7 +962,7 @@ module ppc603e
                       (ex_mem.valid && (ex_mem.wr_msr || ex_mem.wr_spr)) ||
                       (mem_wb.valid && (mem_wb.wr_msr || mem_wb.wr_spr)) ||
                       (if_id_valid && id_dec.is_serial && (id_ex_valid || ex_mem.valid || mem_wb.valid)) ||
-                      (if_id_valid && (id_dec.rd_fpr || id_dec.rd_fpscr || id_dec.is_fp) && fp_pipe_busy) ||
+                      (if_id_valid && fp_conflict) ||
                       (id_ex_valid && id_ex_dec.is_serial);
 
     // Branch / rfi / exception redirects.
@@ -1201,15 +1213,6 @@ module ppc603e
                 UNIT_FPU: begin
                     logic [31:0] eff_fpscr;
                     eff_fpscr = fpu_wr_fpscr ? fpu_fpscr_out : fpscr;
-                    if (fpu_wr_fpr) begin
-                        ex_out.wr_fpr  = 1'b1;
-                        ex_out.fpr_rd  = id_ex_dec.rd;
-                        ex_out.fpr_val = fpu_fpr_res;
-                    end
-                    if (fpu_wr_fpscr) begin
-                        ex_out.wr_fpscr = 1'b1;
-                        ex_out.rd_val   = fpu_fpscr_out;
-                    end
                     if (fpu_wr_crf) begin
                         cr_next[31 - 4*int'(id_ex_dec.crf_d) -: 4] = fpu_crf_out;
                         wr_cr_n = 1'b1;
@@ -1343,11 +1346,9 @@ module ppc603e
             dbg_pc     <= mem_wb.pc;
             dbg_inst   <= mem_wb.inst;
 
-            // Update FPSCR in WB, or immediately when an FP-enabled trap fires.
-            if (ex_take_exc && ex_exc == EXC_PROG_FP && fpu_wr_fpscr)
+            // Includes the architecturally required trap update.
+            if (fpu_finish && fpu_wr_fpscr)
                 fpscr <= fpu_fpscr_out;
-            else if (mem_wb.valid && mem_wb.wr_fpscr)
-                fpscr <= mem_wb.rd_val;
 
             // Advance MEM -> WB and EX -> MEM.
             mem_wb <= ex_mem;

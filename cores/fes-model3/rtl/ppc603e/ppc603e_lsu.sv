@@ -171,7 +171,6 @@ module ppc603e_lsu
         end
     end
 
-    assign d_wimg = d_wimg_r;
 
     // DBAT match for cur_ea
     logic        dbat_hit;
@@ -276,6 +275,18 @@ module ppc603e_lsu
     assign dcbz_ci  = ci_en && ((cur_pa & ci_mask) == (ci_base & ci_mask));
     assign dcbz_bad = !dce || dlock || d_wimg_r[3] || d_wimg_r[2] || dcbz_ci;
 
+    // A permitted, cacheable BAT translation can start the tag RAMs
+    // on the translation edge. These requests always have at least one
+    // tag cycle. Uncached or cache-inhibited requests can acknowledge
+    // immediately and must wait for ST_REQ. Keep reservation checks
+    // and translation faults in the normal sequence.
+    wire bat_ok = (dbat_pp == 2'b10) || (dbat_pp[0] && !cur_is_store);
+    wire bat_ci = ci_en && ((dbat_pa & ci_mask) == (ci_base & ci_mask));
+    wire bat_lookup = state == ST_XLATE && xlate_ret == ST_REQ &&
+                      dbat_hit && bat_ok && !cur_is_larx_sc &&
+                      dce && !dbat_wimg[2] && !bat_ci;
+    assign d_wimg = bat_lookup ? dbat_wimg : d_wimg_r;
+
     // Compute bus signals from current state.
     always_comb begin
         d_req     = 1'b0;
@@ -298,10 +309,10 @@ module ppc603e_lsu
             rf_raddr = cur_reg;
 
         unique case (state)
-            ST_REQ: begin
-                d_req   = 1'b1;
+            ST_REQ, ST_XLATE: begin
+                d_req   = state == ST_REQ || bat_lookup;
                 d_we    = st_req_we;
-                d_addr  = cur_pa[31:3];
+                d_addr  = bat_lookup ? dbat_pa[31:3] : cur_pa[31:3];
                 d_wdata = rot_out;
                 d_be    = split_second ? (8'hFF << 3'(4'd8 - {1'b0, byte_off})) : (st_mask >> cur_ea[2:0]);
             end
@@ -594,8 +605,6 @@ module ppc603e_lsu
                     last_ea = cur_ea + ((access_len == 32'd0) ? 32'd0 : (access_len - 32'd1));
 
                     if (dbat_hit) begin
-                        logic bat_ok;
-                        bat_ok = (dbat_pp == 2'b10) || (dbat_pp[0] && !cur_is_store);
                         if (!bat_ok) begin
                             dsi_exc     <= 1'b1;
                             align_dar   <= cur_ea;

@@ -90,6 +90,8 @@ module ppc603e_ooc_top
         .tb_tick    (tb_tick_q),
         .checkstop    (checkstop_w),
         .power_halted (),
+        .dbg_lsu_stall (),
+        .dbg_fpu_stall (),
         .i_req      (i_req_w),
         .i_addr     (i_addr_w),
         .i_ack      (i_ack_q),

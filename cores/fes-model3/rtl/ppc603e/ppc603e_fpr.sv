@@ -4,11 +4,8 @@
 // implemented as three ppc603e_sdpram instances so all three banks map to M20K
 // on Agilex 5 instead of falling back to flip-flops.
 //
-// No read-during-write bypass is needed: the core's FP scoreboard
-// (fp_pipe_busy) stalls any FP reader in ID while an FPR writer (including an
-// LSU FP load, which sets wr_fpr in id_ex) is in EX, MEM, or WB. fp_trap_wr_fpr
-// coincides with a redirect (ex_redirect=1), which deasserts re, so an FP
-// reader never captures in the same cycle as an FPR write.
+// The ID interlock suppresses re when any of the three read
+// addresses matches a concurrent write by an FP op or load.
 
 module ppc603e_fpr (
     input  logic        clk,

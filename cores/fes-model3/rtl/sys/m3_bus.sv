@@ -426,6 +426,11 @@ module m3_bus (
                                 if (arb_sel == 2'd0) d_ack <= 1'b1;
                                 else if (arb_sel == 2'd2) scsi_dma_ack <= 1'b1;
                             end else begin
+                                // The bus owns the RAM write from this edge
+                                // until memory acknowledges it. No read, DMA
+                                // or MMIO access can pass it. Release only the
+                                // CPU store, retaining the registered payload.
+                                if (arb_sel == 2'd0 && swe) d_ack <= 1'b1;
                                 sys_mem_req    <= 1'b1;
                                 sys_mem_we     <= swe;
                                 sys_mem_region <= sreg;
@@ -458,7 +463,7 @@ module m3_bus (
                         sys_mem_we  <= 1'b0;
                         if (owner == 2'd0) begin
                             d_rdata <= sys_mem_rdata;
-                            d_ack   <= 1'b1;
+                            d_ack   <= !sys_mem_we;
                         end else if (owner == 2'd1) begin
                             i_rdata <= tx_dbe[7] ? sys_mem_rdata[63:32] : sys_mem_rdata[31:0];
                             i_ack   <= 1'b1;

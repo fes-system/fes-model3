@@ -2,7 +2,7 @@
 // Area-folded, sequenced IEEE 754 FP64 FPU for the PowerPC 603e core.
 //
 // Datapath sharing for Agilex 5 area:
-//   - Single 27x27 multiplier (ppc603e_fp_mul, 4 cycles)
+//   - Four parallel 27-bit partial products (ppc603e_fp_mul, 3 cycles)
 //   - Single radix-2 restoring divider (ppc603e_fp_div, shared by fdiv/fdivs/fres)
 //   - Multi-cycle {16, 4, 1} shifter operating only on acc_a (shared by
 //     ST_ALIGN, ST_NORM, ST_DENORM, ST_CTIW, and single-subnormal repack)
@@ -93,7 +93,9 @@ module ppc603e_fpu
     logic [3:0]  fin_crf_val;
 
     // Sub-unit interfaces
-    logic         mul_start, mul_busy, mul_done;
+    logic         mul_done;
+    wire mul_start = state == ST_PRENORM && pn_step == 2'd2 &&
+                     (cur_is_mul || cur_is_fma) && (mc[52] || c_zero);
     logic [105:0] mul_prod;
     ppc603e_fp_mul u_mul (
         .clk     (clk),
@@ -101,7 +103,6 @@ module ppc603e_fpu
         .start   (mul_start),
         .a       (ma),
         .b       (mc),
-        .busy    (mul_busy),
         .done    (mul_done),
         .product (mul_prod)
     );
@@ -297,7 +298,6 @@ module ppc603e_fpu
             wr_crf       <= 1'b0;
             crf_out      <= 4'd0;
             fp_trap      <= 1'b0;
-            mul_start    <= 1'b0;
             div_start    <= 1'b0;
             cur_op       <= FP_NONE;
             cur_fpscr    <= 32'd0;
@@ -323,7 +323,6 @@ module ppc603e_fpu
             wr_fpscr  <= 1'b0;
             wr_crf    <= 1'b0;
             fp_trap   <= 1'b0;
-            mul_start <= 1'b0;
             div_start <= 1'b0;
 
             unique case (state)
@@ -659,7 +658,11 @@ module ppc603e_fpu
                                         fin_wr_fpr   <= !vz_trap;
                                         state        <= ST_FINISH;
                                     end else begin
-                                        pn_step <= 2'd0;
+                                        // Only a nonzero subnormal needs a shift.
+                                        // Stage 2 also dispatches the operation.
+                                        if (has_a && e_a == 0 && !az) pn_step <= 2'd0;
+                                        else if (has_b && e_b == 0 && !bz) pn_step <= 2'd1;
+                                        else pn_step <= 2'd2;
                                         state   <= ST_PRENORM;
                                     end
                                 end
@@ -747,7 +750,6 @@ module ppc603e_fpu
                                 div_start <= 1'b1;
                                 state     <= ST_DIV_WAIT;
                             end else if (cur_is_mul || cur_is_fma) begin
-                                mul_start <= 1'b1;
                                 state     <= ST_MUL_WAIT;
                             end else begin
                                 sign_a <= sa;
