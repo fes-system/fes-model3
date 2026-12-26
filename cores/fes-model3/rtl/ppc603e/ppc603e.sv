@@ -28,12 +28,14 @@ module ppc603e
 
     // Instruction fetch port (32-bit aligned, hold req until ack)
     output logic        i_req,
+    output logic        i_fill,
     output logic [31:2] i_addr,
     input  logic        i_ack,
     input  logic [31:0] i_rdata,
 
     // Data port (64-bit big-endian, hold req until ack)
     output logic        d_req,
+    output logic        d_fill,
     output logic        d_we,
     output logic [31:3] d_addr,
     output logic [7:0]  d_be,
@@ -640,6 +642,7 @@ module ppc603e
         .icbi_ptag (icbi_ptag),
         .icbi_ack  (icbi_ack),
         .mem_req   (i_req),
+        .mem_fill  (i_fill),
         .mem_addr  (i_addr),
         .mem_ack   (i_ack),
         .mem_rdata (i_rdata),
@@ -679,6 +682,7 @@ module ppc603e
         .cpu_ack   (dc_cpu_ack),
         .cpu_rdata (dc_cpu_rdata),
         .mem_req   (d_req),
+        .mem_fill  (d_fill),
         .mem_we    (d_we),
         .mem_addr  (d_addr),
         .mem_be    (d_be),

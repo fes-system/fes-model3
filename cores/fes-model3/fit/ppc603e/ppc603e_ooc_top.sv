@@ -16,11 +16,13 @@ module ppc603e_ooc_top
     output logic        checkstop,
 
     output logic        i_req,
+    output logic        i_fill,
     output logic [31:2] i_addr,
     input  logic        i_ack,
     input  logic [31:0] i_rdata,
 
     output logic        d_req,
+    output logic        d_fill,
     output logic        d_we,
     output logic [31:3] d_addr,
     output logic [7:0]  d_be,
@@ -43,7 +45,7 @@ module ppc603e_ooc_top
     logic [63:0] d_rdata_q;
 
     logic        checkstop_w;
-    logic        i_req_w, d_req_w, d_we_w, dbg_retire_w;
+    logic        i_req_w, i_fill_w, d_req_w, d_fill_w, d_we_w, dbg_retire_w;
     logic [31:2] i_addr_w;
     logic [31:3] d_addr_w;
     logic [7:0]  d_be_w;
@@ -65,8 +67,10 @@ module ppc603e_ooc_top
 
         checkstop  <= checkstop_w;
         i_req      <= i_req_w;
+        i_fill     <= i_fill_w;
         i_addr     <= i_addr_w;
         d_req      <= d_req_w;
+        d_fill     <= d_fill_w;
         d_we       <= d_we_w;
         d_addr     <= d_addr_w;
         d_be       <= d_be_w;
@@ -93,10 +97,12 @@ module ppc603e_ooc_top
         .dbg_lsu_stall (),
         .dbg_fpu_stall (),
         .i_req      (i_req_w),
+        .i_fill     (i_fill_w),
         .i_addr     (i_addr_w),
         .i_ack      (i_ack_q),
         .i_rdata    (i_rdata_q),
         .d_req      (d_req_w),
+        .d_fill     (d_fill_w),
         .d_we       (d_we_w),
         .d_addr     (d_addr_w),
         .d_be       (d_be_w),

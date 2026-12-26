@@ -48,6 +48,7 @@ module m3_bankb_axi (
     input  logic [63:0]  sys_mem_wdata,
     output logic         sys_mem_ack,
     output logic [63:0]  sys_mem_rdata,
+    output logic [255:0] sys_mem_line,
 
     // model3_sys: 32-bit LE Real3D memory
     input  logic         r3d_mem_req,
@@ -311,6 +312,12 @@ module m3_bankb_axi (
     logic [27:5]  sys_buf_tag, fbc_buf_tag, snd_rom_buf_tag, snd_ram_buf_tag;
     logic [255:0] sys_buf_data, fbc_buf_data, snd_rom_buf_data, snd_ram_buf_data;
 
+    // The full line stays stable from the registered read acknowledgement
+    // until the next system read. No other client overwrites sys_buf_data.
+    // Present bytes in ascending address order from the MSB as on the PPC.
+    assign sys_mem_line = {ext_sys64(sys_buf_data, 2'd0), ext_sys64(sys_buf_data, 2'd1),
+                           ext_sys64(sys_buf_data, 2'd2), ext_sys64(sys_buf_data, 2'd3)};
+
     // -------------------------------------------------------------------------
     // 128 direct-mapped depth/stencil tiles. Four independently
     // writable lanes per beat allow single-pixel write-through updates.
@@ -396,6 +403,11 @@ module m3_bankb_axi (
     // Depth writes carry the low tile bits in the otherwise unused
     // slot field. A miss only needs to drain its own group of tiles.
     logic [5:0] ds_wr_cnt [0:3];
+    // Posted system writes retain a two-bit group through the B response.
+    // Hash only physical line bits, so all lanes and aliases of a refill
+    // see the same fence. Unrelated groups can issue reads in parallel.
+    wire [1:0] sys_group = sys_byte_addr[6:5] ^ sys_byte_addr[11:10] ^ sys_byte_addr[18:17];
+    logic [5:0] sys_wr_cnt [0:3];
 
     // -------------------------------------------------------------------------
     // States
@@ -437,6 +449,14 @@ module m3_bankb_axi (
     rd_state_t  rd_state;
     wr_state_t  wr_state;
     rclient_t   rd_client;
+    // All reads use ARID zero. While receiving a graphics burst the
+    // address channel can carry one more request. Keep its AR payload
+    // stable through backpressure and accept its data only after RLAST.
+    logic       sys_follow;
+    logic [1:0] follow_lane;
+    logic       sys_aborted;
+    wire sys_outstanding = sys_follow ||
+        ((rd_state == RD_AR || rd_state == RD_R) && rd_client == RCL_SYS);
     logic [2:0] rd_rr_ptr;
     logic [2:0] wr_rr_ptr;
 
@@ -447,6 +467,10 @@ module m3_bankb_axi (
     logic        rd_fb_need_rgba_r;
     logic [1:0]  rd_scan_slot_r;
     logic [12:0] rd_scan_tag_r;
+
+    wire stream_active = rd_state == RD_R3D_FILL || rd_state == RD_TC_FILL ||
+                         rd_state == RD_FBS_FILL ||
+                        (rd_state == RD_FBDS_FILL && !rd_fb_need_rgba_r);
 
     // Captured fb_ds data for fb_rd when need_rgba=1
     logic [31:0] fbrd_depth_r;
@@ -492,7 +516,7 @@ module m3_bankb_axi (
     logic [2:0]  pal_clr_idx;
     logic        ldr_wr_b_pend;
 
-    assign axi_idle = (rd_state == RD_IDLE) && !fbs_hit_pending && !fbds_checked &&
+    assign axi_idle = !sys_follow && (rd_state == RD_IDLE) && !fbs_hit_pending && !fbds_checked &&
                       (wr_state == WR_IDLE) &&
                       (wf_cnt == 5'd0) &&
                       (b_cnt == 6'd0) &&
@@ -624,7 +648,7 @@ module m3_bankb_axi (
                                : (snd_ram_buf_v && (snd_ram_buf_tag == snd_byte_addr[27:5]));
     wire fbs_rd_hit   = fbs_valid && (fbs_tag == {scan_slot, fb_scan_addr[17:7]});
 
-    wire sys_rd_elig  = req_sys_rd && !sys_rd_hit && (sys_ro || (wr_cls_cnt[CLS_SYS] == 6'd0));
+    wire sys_rd_elig  = req_sys_rd && !sys_rd_hit && (sys_ro || (sys_wr_cnt[sys_group] == 6'd0));
     wire r3d_rd_elig  = req_r3d_rd && !r3d_rd_hit && (r3d_ro || (wr_cls_cnt[CLS_R3D] == 6'd0));
     wire tc_rd_elig   = req_tc     && (wr_cls_cnt[CLS_TEX] == 6'd0);
     // A write can change the beat-valid mask in its tile tag.
@@ -689,7 +713,7 @@ module m3_bankb_axi (
 
     // Write-push arbiter (round-robin among 7 guest write clients)
     wire [6:0] wr_reqv = {
-        req_snd_wr, req_tgp_wr, req_tgv_wr, req_fb_wr, req_tex, req_r3d_wr, req_sys_wr
+        req_snd_wr, req_tgp_wr, req_tgv_wr, req_fb_wr, req_tex, req_r3d_wr, req_sys_wr && !sys_outstanding
     };
 
     logic       wr_found;
@@ -740,7 +764,8 @@ module m3_bankb_axi (
                     if (!sys_ro) begin
                         wf_push_c      = 1'b1;
                         wf_push_cls_c  = CLS_SYS;
-                        wf_push_data_c = {2'd0, CLS_SYS, sys_byte_addr[27:5],
+                        wf_push_slot_c = sys_group;
+                        wf_push_data_c = {sys_group, CLS_SYS, sys_byte_addr[27:5],
                                           ({24'd0, swap8(sys_mem_be)} << {sys_byte_addr[4:3], 3'b000}),
                                           {4{swap64(sys_mem_wdata)}}};
                     end
@@ -983,6 +1008,9 @@ module m3_bankb_axi (
 
         if (rst) begin
             rd_state          <= RD_IDLE;
+            sys_follow        <= 1'b0;
+            follow_lane       <= 2'd0;
+            sys_aborted       <= 1'b0;
             wr_state          <= WR_IDLE;
             rd_client         <= RCL_SYS;
             rd_rr_ptr         <= 3'd0;
@@ -1052,6 +1080,7 @@ module m3_bankb_axi (
             b_wr_ptr          <= 5'd0;
             b_rd_ptr          <= 5'd0;
             b_cnt             <= 6'd0;
+            for (int i = 0; i < 4; i++) sys_wr_cnt[i] <= 6'd0;
             for (int i = 0; i < 4; i++) ds_wr_cnt[i] <= 6'd0;
             for (int i = 0; i < 9; i++) wr_cls_cnt[i]  <= 6'd0;
             for (int i = 0; i < 4; i++) slot_wr_cnt[i] <= 6'd0;
@@ -1091,7 +1120,7 @@ module m3_bankb_axi (
             end
             // A 32-byte PPC line refill repeats accesses to one beat.
             // Buffer hits use no AR bandwidth and can run beside a burst.
-            if (req_sys_rd && sys_rd_hit && !guest_rst && memory_ready &&
+            if (req_sys_rd && sys_rd_hit && !sys_outstanding && !guest_rst && memory_ready &&
                 !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight) begin
                 sys_mem_rdata <= ext_sys64(sys_buf_data, sys_byte_addr[4:3]);
                 sys_mem_ack   <= 1'b1;
@@ -1312,7 +1341,7 @@ module m3_bankb_axi (
                                          !fb_ds_pend && !ds_upd_active) begin
                                 wr_state <= WR_CLR_DRAIN;
                             end else if (req_ldr && ldr_we && (wf_cnt == 5'd0) && !wf_q_valid &&
-                                         (b_cnt == 6'd0) && (rd_state == RD_IDLE) && !fb_ds_pend &&
+                                         (b_cnt == 6'd0) && (rd_state == RD_IDLE) && !sys_follow && !fb_ds_pend &&
                                          !ds_upd_active && !pal_clr_active && !ldr_wr_b_pend) begin
                                 ldr_started     <= 1'b1;
                                 ldr_wr_inflight <= 1'b1;
@@ -1494,6 +1523,12 @@ module m3_bankb_axi (
 
                 for (int s = 0; s < 4; s++) begin
                     logic si, sd;
+                    case ({cnt_inc_cls && inc_cls == CLS_SYS && inc_slot == 2'(s),
+                           cnt_dec_cls && dec_cls == CLS_SYS && dec_slot == 2'(s)})
+                        2'b10: sys_wr_cnt[s] <= sys_wr_cnt[s] + 6'd1;
+                        2'b01: sys_wr_cnt[s] <= sys_wr_cnt[s] - 6'd1;
+                        default: ;
+                    endcase
                     case ({cnt_inc_cls && inc_cls == CLS_FB_DS && inc_slot == 2'(s),
                            cnt_dec_cls && dec_cls == CLS_FB_DS && dec_slot == 2'(s)})
                         2'b10: ds_wr_cnt[s] <= ds_wr_cnt[s] + 6'd1;
@@ -1513,13 +1548,40 @@ module m3_bankb_axi (
             // -----------------------------------------------------------------
             // AXI4 Read Engine (independent of Write Engine)
             // -----------------------------------------------------------------
+            if (sys_outstanding && (guest_rst || !memory_ready))
+                sys_aborted <= 1'b1;
+            if (stream_active && !sys_follow && sys_rd_elig && memory_ready &&
+                !guest_rst && !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight) begin
+                sys_follow  <= 1'b1;
+                follow_lane <= sys_byte_addr[4:3];
+                sys_aborted <= 1'b0;
+                axi_araddr  <= {sys_byte_addr[27:5], 5'b00000};
+                axi_arlen   <= 8'd0;
+                axi_arvalid <= 1'b1;
+            end else if (sys_follow && axi_arready) begin
+                axi_arvalid <= 1'b0;
+            end
             unique case (rd_state)
                 RD_IDLE: begin
                     axi_arvalid <= 1'b0;
                     axi_arlen   <= 8'd0;
                     axi_rready  <= 1'b0;
 
-                    if (memory_ready) begin
+                    if (sys_follow) begin
+                        // The previous read has drained. If AR is still
+                        // stalled, finish the outstanding handshake first.
+                        sys_follow  <= 1'b0;
+                        rd_client   <= RCL_SYS;
+                        rd_beat     <= axi_araddr[27:5];
+                        rd_sub      <= {2'b0, follow_lane};
+                        if (axi_arvalid && !axi_arready) begin
+                            axi_arvalid <= 1'b1;
+                            rd_state    <= RD_AR;
+                        end else begin
+                            axi_rready  <= 1'b1;
+                            rd_state    <= RD_R;
+                        end
+                    end else if (memory_ready) begin
                         if (req_ldr && !ldr_we && (wf_cnt == 5'd0) && !wf_q_valid &&
                             (b_cnt == 6'd0) && (wr_state == WR_IDLE) && !fb_ds_pend &&
                             !ds_upd_active && !pal_clr_active && !ldr_wr_b_pend) begin
@@ -1537,6 +1599,7 @@ module m3_bankb_axi (
                             unique case (rd_pick)
                                 3'd0: begin // sys_rd
                                     rd_client <= RCL_SYS;
+                                    sys_aborted <= 1'b0;
                                     rd_beat   <= sys_byte_addr[27:5];
                                     rd_sub    <= {2'b00, sys_byte_addr[4:3]};
                                     axi_araddr  <= {sys_byte_addr[27:5], 5'b00000};
@@ -1664,8 +1727,8 @@ module m3_bankb_axi (
                         if ((axi_rresp != 2'b00) || !axi_rlast) axi_fault <= 1'b1;
                         axi_rready <= 1'b0;
                         unique case (rd_client)
-                            RCL_SYS: begin
-                                sys_buf_v     <= 1'b1;
+                            RCL_SYS: if (!sys_aborted && memory_ready && !guest_rst) begin
+                                sys_buf_v     <= axi_rresp == 2'b00 && axi_rlast;
                                 sys_buf_tag   <= rd_beat;
                                 sys_buf_data  <= axi_rdata;
                                 sys_mem_rdata <= ext_sys64(axi_rdata, rd_sub[1:0]);

@@ -56,6 +56,7 @@ module model3_sys #(
     output logic [63:0] sys_mem_wdata,
     input  logic        sys_mem_ack,
     input  logic [63:0] sys_mem_rdata,
+    input  logic [255:0] sys_mem_line,
 
     // Arbitrated 32-bit LE Real3D memory port
     // Regions: 0=cull_lo, 1=cull_hi, 2=poly_ram, 3=vrom, 4=tex_fifo
@@ -287,10 +288,10 @@ module model3_sys #(
     // Internal interconnects
     // -------------------------------------------------------------------------
     logic        ppc_int_n;
-    logic        ppc_i_req, ppc_i_ack;
+    logic        ppc_i_req, ppc_i_ack, ppc_i_fill;
     logic [31:2] ppc_i_addr;
     logic [31:0] ppc_i_rdata;
-    logic        ppc_d_req, ppc_d_we, ppc_d_ack;
+    logic        ppc_d_req, ppc_d_we, ppc_d_ack, ppc_d_fill;
     logic [31:3] ppc_d_addr;
     logic [7:0]  ppc_d_be;
     logic [63:0] ppc_d_wdata, ppc_d_rdata;
@@ -422,10 +423,12 @@ module model3_sys #(
         .checkstop    (checkstop),
         .power_halted (ppc_power_halted),
         .i_req       (ppc_i_req),
+        .i_fill      (ppc_i_fill),
         .i_addr      (ppc_i_addr),
         .i_ack       (ppc_i_ack),
         .i_rdata     (ppc_i_rdata),
         .d_req       (ppc_d_req),
+        .d_fill      (ppc_d_fill),
         .d_we        (ppc_d_we),
         .d_addr      (ppc_d_addr),
         .d_be        (ppc_d_be),
@@ -697,6 +700,7 @@ module model3_sys #(
         .clk                (clk),
         .rst                (rst),
         .d_req              (ppc_d_req),
+        .d_fill             (ppc_d_fill),
         .d_we               (ppc_d_we),
         .d_addr             (ppc_d_addr),
         .d_be               (ppc_d_be),
@@ -704,6 +708,7 @@ module model3_sys #(
         .d_ack              (ppc_d_ack),
         .d_rdata            (ppc_d_rdata),
         .i_req              (ppc_i_req),
+        .i_fill             (ppc_i_fill),
         .i_addr             (ppc_i_addr),
         .i_ack              (ppc_i_ack),
         .i_rdata            (ppc_i_rdata),
@@ -723,6 +728,7 @@ module model3_sys #(
         .sys_mem_wdata      (sys_mem_wdata),
         .sys_mem_ack        (sys_mem_ack),
         .sys_mem_rdata      (sys_mem_rdata),
+        .sys_mem_line       (sys_mem_line),
         .r3d_bus_req        (r3d_bus_req),
         .r3d_bus_we         (r3d_bus_we),
         .r3d_bus_region     (r3d_bus_region),

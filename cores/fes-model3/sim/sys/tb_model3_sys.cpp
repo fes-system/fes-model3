@@ -493,8 +493,8 @@ static uint32_t build_synthetic_boot(SysMem& m) {
     p.li32(3, 0xF000002Au); p.mtspr(541, 3); // DBAT2L: W=0, I=1, M=0, G=1, RW
     p.li32(3, 0x80000002u); p.mtspr(542, 3); // DBAT3U: 128 KiB, Vs
     p.li(3, 0); p.mtspr(543, 3);              // DBAT3L: no access
-    p.li32(3, 0x00004400u); p.mtspr(1008, 3); // HID0: DCE | DCFI
-    p.li32(3, 0x00004000u); p.mtspr(1008, 3); // HID0: DCE
+    p.li32(3, 0x0000CC00u); p.mtspr(1008, 3); // HID0: ICE | DCE | ICFI | DCFI
+    p.li32(3, 0x0000C000u); p.mtspr(1008, 3); // HID0: ICE | DCE
     p.mfmsr(3); p.ori(3, 3, 0x0010u); p.mtmsr(3); p.sync(); // MSR.DR=1
     // Exercise RAM write-through misses, hits and partial stores
     // with an external memory that holds off acknowledgement.
@@ -778,7 +778,7 @@ int main(int argc, char** argv) {
     bool r3d_seen = false;
     uint64_t cyc = 0;
 
-    unsigned delay = 0, stores = 0;
+    unsigned delay = 0, stores = 0, fills = 0, code_reads = 0;
     uint64_t held_data = 0;
     uint32_t held_addr = 0, held_be = 0;
     for (; cyc < max_cycles; cyc++) {
@@ -812,9 +812,17 @@ int main(int argc, char** argv) {
                     if ((be >> (7 - b)) & 1) (*buf)[(off + b) & mask] = uint8_t(w >> (56 - b * 8));
                 }
             } else {
+                if (reg == 1 && (off >> 5) == ((fault_pc & 0x7FFFFFu) >> 5)) ++code_reads;
+                if (reg == 0 && (off >> 5) == (ISSUE_DATA >> 5)) ++fills;
                 uint64_t r = 0;
                 for (int b = 0; b < 8; b++) r = (r << 8) | (*buf)[(off + b) & mask];
                 top->sys_mem_rdata = r;
+                for (unsigned j = 0; j < 8; ++j) {
+                    uint32_t word = 0;
+                    for (unsigned b = 0; b < 4; ++b)
+                        word = (word << 8) | (*buf)[((off & ~31u) + 4*j + b) & mask];
+                    top->sys_mem_line[7-j] = word;
+                }
             }
             top->sys_mem_ack = 1;
         }
@@ -1004,6 +1012,8 @@ int main(int argc, char** argv) {
     chk("midi_usart_tx_0x90", !midi_rx.empty() && midi_rx[0] == 0x90u, midi_rx.empty() ? 0 : midi_rx[0]);
     uint32_t dcoh  = SysMem::get_be32(m.backup_ram, 0x1C);
     auto result = [&](int off) { return SysMem::get_be32(m.main_ram, ISSUE_DATA + off); };
+    chk("i_refill_one_system_read", code_reads == 1, code_reads);
+    chk("d_refill_one_system_read", fills == 1, fills);
     chk("post_store_count", stores == 8 && delay == 0, stores);
     chk("pending_fp_dsi_srr0", result(12) == fault_pc, result(12));
     chk("pending_fp_dsi_dar", result(8) == BLOCKED_DATA, result(8));

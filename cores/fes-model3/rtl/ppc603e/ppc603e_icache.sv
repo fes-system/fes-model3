@@ -37,6 +37,7 @@ module ppc603e_icache (
 
     // External 32-bit instruction bus
     output logic        mem_req,
+    output logic        mem_fill, // complete 32-byte line in ascending address order
     output logic [31:2] mem_addr,
     input  logic        mem_ack,
     input  logic [31:0] mem_rdata,
@@ -57,6 +58,7 @@ module ppc603e_icache (
     } state_t;
 
     state_t      state;
+    assign mem_fill = state == ST_FILL;
     logic [6:0]  req_set;
     logic [2:0]  req_word;
     logic [19:0] req_ptag;

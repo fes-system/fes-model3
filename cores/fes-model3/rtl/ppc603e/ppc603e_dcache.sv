@@ -41,6 +41,7 @@ module ppc603e_dcache #(
 
     // External 64-bit big-endian data bus
     output logic        mem_req,
+    output logic        mem_fill, // complete 32-byte line in ascending address order
     output logic        mem_we,
     output logic [31:3] mem_addr,
     output logic [7:0]  mem_be,
@@ -71,6 +72,7 @@ module ppc603e_dcache #(
     } state_t;
 
     state_t      state, wb_after;
+    assign mem_fill = state == ST_FILL;
     logic        req_we, req_w_bit;
     logic [2:0]  req_cmo;
     logic [6:0]  req_set;
