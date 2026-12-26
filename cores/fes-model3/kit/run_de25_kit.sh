@@ -469,6 +469,7 @@ fi
 
 # 7. Test B: real Virtua Fighter 3 ROMs (stream one file at a time to keep /tmp peak <= 64 MiB)
 TESTB_RAN=0
+TESTB_SOUND_LOADED=0
 if [[ -n "$VF3_DIR" && -f "$VF3_DIR/fixed_crom.bin" && -f "$VF3_DIR/vrom.bin" && -f "$VF3_DIR/banked_crom.bin" ]]; then
   log "=== TEST B: Virtua Fighter 3 (vf3-bankb) ==="
   TESTB_RAN=1
@@ -484,6 +485,7 @@ if [[ -n "$VF3_DIR" && -f "$VF3_DIR/fixed_crom.bin" && -f "$VF3_DIR/vrom.bin" &&
   kssh_cmd -i 'cat > /tmp/m3_banked_crom.bin && /tmp/m3_kit_loader load 0x08000000 /tmp/m3_banked_crom.bin && /tmp/m3_kit_loader load 0x0C000000 /tmp/m3_banked_crom.bin; rc=$?; rm -f /tmp/m3_banked_crom.bin; exit $rc' < "$VF3_DIR/banked_crom.bin" | tee -a "$RUN_DIR/out/testB-load.txt"
 
   if [[ -f "$VF3_DIR/sound_prg.bin" && -f "$VF3_DIR/sound_samples.bin" ]]; then
+    TESTB_SOUND_LOADED=1
     log "Streaming sound_prg.bin -> 0x06200000"
     kssh_cmd -i 'cat > /tmp/m3_sound_prg.bin && /tmp/m3_kit_loader load 0x06200000 /tmp/m3_sound_prg.bin; rc=$?; rm -f /tmp/m3_sound_prg.bin; exit $rc' < "$VF3_DIR/sound_prg.bin" | tee -a "$RUN_DIR/out/testB-load.txt"
 
@@ -528,6 +530,109 @@ if [[ -n "$VF3_DIR" && -f "$VF3_DIR/fixed_crom.bin" && -f "$VF3_DIR/vrom.bin" &&
   curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=raw&format=png" -o "$RUN_DIR/frames/vf3-raw-game2.png" || true
   curl --noproxy '*' -fsS --max-time 15 "http://$API/api/v1/session/frame?source=display&format=png" -o "$RUN_DIR/frames/vf3-display-game2.png" || true
 
+  # M5b: Capture 8s of live stereo 48 kHz network PCM2 audio (and physical HDMI I2S audio on J8G)
+  if [[ "$TESTB_SOUND_LOADED" = 1 ]]; then
+    log "VF3 live audio capture (network PCM2 stream, 8s)"
+    HDMI_AUDIO_EXPECTED=0
+    curl --noproxy '*' -sS --max-time 12 -D "$RUN_DIR/out/vf3-network-audio-headers.txt" \
+      "http://$API/api/v1/session/audio/stream?format=wav" \
+      -o "$RUN_DIR/out/vf3-network-audio.wav" || true
+    if [[ "$KIT_SHORT" = "J8G" && -e /proc/asound/S3 ]]; then
+      HDMI_AUDIO_EXPECTED=1
+      log "VF3 physical HDMI I2S audio capture (ALSA hw:CARD=S3,DEV=0, 8s)"
+      ffmpeg -nostdin -hide_banner -loglevel warning \
+        -f alsa -ac 2 -ar 48000 -i hw:CARD=S3,DEV=0 -t 8 -c:a pcm_s16le -y \
+        "$RUN_DIR/out/vf3-hdmi-audio.wav" 2> "$RUN_DIR/logs/hdmi-audio.stderr" || true
+    fi
+    python3 - "$RUN_DIR/out/vf3-network-audio.wav" "$RUN_DIR/out/vf3-network-audio-headers.txt" \
+      "$RUN_DIR/out/testB-audio-verify.json" "$RUN_DIR/out/vf3-hdmi-audio.wav" \
+      "$RUN_DIR/out/testB-hdmi-audio-verify.json" "$HDMI_AUDIO_EXPECTED" <<'PY' || true
+import json, math, struct, sys
+from pathlib import Path
+
+def analyze_wav(wav_path: Path):
+    if not wav_path.is_file() or wav_path.stat().st_size < 44:
+        return {"ok": False, "error": "missing or truncated wav"}
+    data = wav_path.read_bytes()
+    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return {"ok": False, "error": "not RIFF/WAVE"}
+    # Walk RIFF chunks to find fmt and data
+    pos = 12
+    fmt = None
+    pcm = None
+    while pos + 8 <= len(data):
+        cid = data[pos:pos+4]
+        csz = struct.unpack_from("<I", data, pos + 4)[0]
+        pos += 8
+        if cid == b"fmt " and csz >= 16:
+            fmt = struct.unpack_from("<HHIIHH", data, pos)
+        elif cid == b"data":
+            end = len(data) if csz in (0, 0xFFFFFFFF) else min(len(data), pos + csz)
+            pcm = data[pos:end]
+            break
+        pos += csz + (csz & 1)
+    if fmt is None or pcm is None:
+        return {"ok": False, "error": "missing fmt or data chunk"}
+    audio_fmt, ch, rate, _, _, bits = fmt
+    frame_bytes = ch * (bits // 8)
+    frames = len(pcm) // frame_bytes if frame_bytes else 0
+    if audio_fmt != 1 or ch != 2 or rate != 48000 or bits != 16:
+        return {"ok": False, "error": f"bad fmt {audio_fmt}/{ch}/{rate}/{bits}"}
+    sum_l = sum_r = 0.0
+    peak_l = peak_r = 0
+    diff_cnt = 0
+    usable = frames * 4
+    for i in range(0, usable, 4):
+        l, r = struct.unpack_from("<hh", pcm, i)
+        al, ar = abs(l), abs(r)
+        if al > peak_l: peak_l = al
+        if ar > peak_r: peak_r = ar
+        sum_l += float(l) * float(l)
+        sum_r += float(r) * float(r)
+        if l != r:
+            diff_cnt += 1
+    rms_l = math.sqrt(sum_l / frames) if frames else 0.0
+    rms_r = math.sqrt(sum_r / frames) if frames else 0.0
+    return {
+        "frames": frames,
+        "seconds": round(frames / 48000.0, 3),
+        "sample_rate": rate,
+        "channels": ch,
+        "bits": bits,
+        "peak_l": peak_l,
+        "peak_r": peak_r,
+        "rms_l": round(rms_l, 2),
+        "rms_r": round(rms_r, 2),
+        "stereo_diff_frames": diff_cnt,
+        "ok": frames >= 192000 and peak_l > 500 and peak_r > 500 and rms_l > 50.0 and rms_r > 50.0 and diff_cnt > 0,
+    }
+
+net_wav, net_hdr, net_out, hdmi_wav, hdmi_out = map(Path, sys.argv[1:6])
+hdmi_expected = sys.argv[6] == "1"
+source = ""
+if net_hdr.is_file():
+    for ln in net_hdr.read_text(errors="replace").splitlines():
+        if ln.lower().startswith("x-fes-audio-source:"):
+            source = ln.split(":", 1)[1].strip().lower()
+res = analyze_wav(net_wav)
+res["status"] = "checked"
+res["source"] = source
+res["ok"] = bool(res.get("ok")) and (source == "pcm2")
+net_out.write_text(json.dumps(res, indent=2) + "\n")
+print("NET_AUDIO:", json.dumps(res))
+
+if hdmi_expected:
+    hres = analyze_wav(hdmi_wav)
+    hres["status"] = "checked"
+else:
+    hres = {"status": "skipped", "reason": "not J8G or /proc/asound/S3 absent", "ok": True}
+hdmi_out.write_text(json.dumps(hres, indent=2) + "\n")
+print("HDMI_AUDIO:", json.dumps(hres))
+PY
+  else
+    log "Skipping Test B live audio verification (sound ROMs not present in vf3-dir)"
+  fi
+
   log "Dumping VF3 Bank B diagnostic words at end of Test B"
   kssh_cmd 'for a in 0x014F8000 0x01500000 0x02400000 0x02400004 0x02000400; do /tmp/m3_kit_loader read32 "$a"; done' | tee "$RUN_DIR/out/testB-diag-words.txt" || true
 fi
@@ -542,17 +647,51 @@ curl --noproxy '*' -sS --max-time 15 -X POST \
   -d '{"action":"status"}' \
   "http://$API/api/v1/session/cpu-hdmi" > "$RUN_DIR/out/cpu-hdmi-status.json" 2>&1 || true
 
-python3 - "$RUN_DIR/out/test-summary.json" "$TESTA_OK" "$TESTB_RAN" "$RUN_DIR/out/testA-verify.json" <<'PY'
+AUDIO_OK=1
+if [[ "$TESTB_SOUND_LOADED" = 1 ]]; then
+  if ! python3 - "$RUN_DIR/out/testB-audio-verify.json" "$RUN_DIR/out/testB-hdmi-audio-verify.json" <<'PY'
 import json, sys
 from pathlib import Path
-out, ta, tb, ta_file = sys.argv[1:]
-doc = {"test_a_pass": ta == "1", "test_b_ran": tb == "1"}
+net_p, hdmi_p = Path(sys.argv[1]), Path(sys.argv[2])
+net_ok = net_p.is_file() and bool(json.loads(net_p.read_text()).get("ok"))
+hdmi_d = json.loads(hdmi_p.read_text()) if hdmi_p.is_file() else {"status": "missing", "ok": False}
+hdmi_ok = hdmi_d.get("status") == "skipped" or bool(hdmi_d.get("ok"))
+raise SystemExit(0 if (net_ok and hdmi_ok) else 1)
+PY
+  then
+    AUDIO_OK=0
+    log "TEST B AUDIO VERIFICATION FAILED"
+  else
+    log "TEST B AUDIO VERIFICATION PASSED"
+  fi
+fi
+
+python3 - "$RUN_DIR/out/test-summary.json" "$TESTA_OK" "$TESTB_RAN" "$TESTB_SOUND_LOADED" "$AUDIO_OK" "$RUN_DIR/out/testA-verify.json" \
+  "$RUN_DIR/out/testB-audio-verify.json" "$RUN_DIR/out/testB-hdmi-audio-verify.json" <<'PY'
+import json, sys
+from pathlib import Path
+out, ta, tb, sl, aok, ta_file, ab_file, hb_file = sys.argv[1:]
+skip_reason = "test B did not run" if tb != "1" else "sound ROMs not present in vf3-dir"
+doc = {
+    "test_a_pass": ta == "1",
+    "test_b_ran": tb == "1",
+    "test_b_sound_loaded": sl == "1",
+    "test_b_audio_pass": (sl != "1" or aok == "1"),
+}
 if Path(ta_file).is_file():
     doc["test_a"] = json.loads(Path(ta_file).read_text())
+if Path(ab_file).is_file():
+    doc["test_b_audio"] = json.loads(Path(ab_file).read_text())
+elif sl != "1":
+    doc["test_b_audio"] = {"status": "skipped", "reason": skip_reason}
+if Path(hb_file).is_file():
+    doc["test_b_hdmi_audio"] = json.loads(Path(hb_file).read_text())
+elif sl != "1":
+    doc["test_b_hdmi_audio"] = {"status": "skipped", "reason": skip_reason}
 Path(out).write_text(json.dumps(doc, indent=2) + "\n")
 PY
 
-if [[ "$TESTA_OK" = 1 ]]; then
+if [[ "$TESTA_OK" = 1 && "$AUDIO_OK" = 1 ]]; then
   VERDICT="PASS"
   exit 0
 else

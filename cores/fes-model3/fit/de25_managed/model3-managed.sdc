@@ -128,16 +128,18 @@ foreach {label sources sinks launches_min launches_max captures_min captures_max
     set_min_delay 0.000 -from $launches -to $captures
 }
 
-# Coherent PCM crossing (guarded: audio_sample is muted 16'sd0 in M4b, so Quartus may fold data bits).
-set audio_sample [get_registers -nowarn {fes_audio_inst|audio|held_sample[*]}]
-set audio_pcm [get_registers -nowarn {fes_audio_inst|audio|pcm[*]}]
-if {[get_collection_size $audio_sample] > 0 && [get_collection_size $audio_pcm] > 0} {
-    set_net_delay -max 10.000 -from $audio_sample -to $audio_pcm
-    set_data_delay 10.000 -from $audio_sample -to $audio_pcm
-    set_max_skew 10.000 -from $audio_sample -to $audio_pcm
-    set_max_delay 10.000 -from $audio_sample -to $audio_pcm
-    set_min_delay 0.000 -from $audio_sample -to $audio_pcm
+# Coherent PCM crossing (live stereo PCM from m3_sound_board via m3_audio_resampler).
+set audio_sample [get_registers {fes_audio_inst|audio|held_sample[*]}]
+set audio_pcm [get_registers {fes_audio_inst|audio|pcm[*]}]
+if {[get_collection_size $audio_sample] == 0 || [get_collection_size $audio_sample] > 32 ||
+    [get_collection_size $audio_pcm] == 0 || [get_collection_size $audio_pcm] > 32} {
+    error "DE25 Model 3 audio crossing endpoints changed (src=[get_collection_size $audio_sample] dst=[get_collection_size $audio_pcm])"
 }
+set_net_delay -max 10.000 -from $audio_sample -to $audio_pcm
+set_data_delay 10.000 -from $audio_sample -to $audio_pcm
+set_max_skew 10.000 -from $audio_sample -to $audio_pcm
+set_max_delay 10.000 -from $audio_sample -to $audio_pcm
+set_min_delay 0.000 -from $audio_sample -to $audio_pcm
 foreach {label source head} {
     pcm_request     {fes_audio_inst|audio|request}     {fes_audio_inst|audio|request_meta}
     pcm_acknowledge {fes_audio_inst|audio|acknowledge} {fes_audio_inst|audio|ack_meta}
