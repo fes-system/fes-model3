@@ -361,8 +361,10 @@ module r3d_geom
     logic [23:0] poly_pos;
     assign tstk_re    = (state == ST_TRAV_POP) && (trav_sp != 8'd0);
     assign tstk_raddr = trav_sp[6:0] - 7'd1;
-    assign mstk_re    = (state == ST_POP_MAT);
-    assign mstk_raddr = {mat_sp[5:0], step[3:0]};
+    // After priming word 0, stream the rest of the matrix one word
+    // per clock. The previous word goes to the separate matrix RAM.
+    assign mstk_re    = state == ST_POP_MAT || (state == ST_POP_MAT_WAIT && step != 15);
+    assign mstk_raddr = {mat_sp[5:0], state == ST_POP_MAT ? 4'd0 : step[3:0] + 4'd1};
 
     logic [31:0] poly_hdr [0:6];
     logic [2:0]  poly_nverts, poly_nshared, poly_vidx;
@@ -467,7 +469,14 @@ module r3d_geom
 
     // Transformed-vertex flags only (coords/attrs live in u_cl_ram[9'h100..9'h13F])
     logic [4:0]  tv_inp [0:3];
-    logic [3:0]  tv_pos_w, tv_bf_pos;
+    logic [3:0]  tv_pos_w, tv_bf_pos, tv_bf_neg;
+    // The second orientation negates every term in the face dot
+    // products. With round-to-nearest a strictly negative finite dot
+    // becomes strictly positive. If all vertices agree, both halves
+    // of a quad would take the pre-clip backface cull. Keep both
+    // passes for zero, exceptional values and mixed orientations.
+    wire repeat_orientation = poly_flip_pass &&
+                              !(&tv_bf_neg[2:0] && (poly_nverts == 3 || tv_bf_neg[3]));
     logic [31:0] flat_sun_f, flat_spec_rz;
     logic [1:0]  tri_idx; // 0 = (0,1,2), 1 = (0,2,3)
 
@@ -514,6 +523,18 @@ module r3d_geom
     logic [31:0] inv, inv_q [0:3];
     logic [31:0] unit_y, scaled_y;
     r3d_svert_t projected;
+    logic quad_prepared;
+    // The projected fourth vertex emerges on the first emit clock.
+    // Only the projection pipeline advances under backpressure. The
+    // other fields stay on the clip RAM outputs through TRI_SETUP.
+    logic [31:0] fourth_x, fourth_y, fourth_iw;
+    always_ff @(posedge clk) begin
+        if (state == ST_TRI_EMIT && !tri_valid && quad_prepared) begin
+            fourth_x  <= projected.sx;
+            fourth_y  <= projected.sy;
+            fourth_iw <= projected.inv_w;
+        end
+    end
     r3d_rcp_pipe divide (.clk, .a(cl_fields[2]), .q(inv));
     always_ff @(posedge clk) begin
         inv_q[0] <= inv;
@@ -779,7 +800,7 @@ module r3d_geom
             // its reciprocal ready for X/Y at division step 7. Clipped
             // triangles and the second half of a quad start at step 0.
             rf = sub_step - {2'd0, poly_nverts, 1'b0} - 6'd3;
-            cl_ram_re = rf < 6'd3;
+            cl_ram_re = rf < {3'd0, poly_nverts};
             cl_ram_raddr = {3'b100, rf[1:0]};
         end else if (state == ST_TRI_CLIP) begin
             // Start the chain with the closing edge. The first plane
@@ -800,6 +821,10 @@ module r3d_geom
             ev = vi_rd == 2'd0 ? 4'd0 : cl_emitted + {2'd0, vi_rd};
             cl_ram_raddr = cl_fast ? {1'b1, 2'b00, tri_vmap(tri_idx[0], vi_rd)} :
                                      {1'b0, cl_bank, ev[2:0]};
+            if (quad_prepared && (sub_step == 10 || sub_step == 14)) begin
+                cl_ram_re = 1'b1;
+                cl_ram_raddr = 5'b10011;
+            end
         end
     end
 
@@ -875,6 +900,7 @@ module r3d_geom
             vp_child_kind     <= 3'd0;
             vp_next_end       <= 1'b0;
             poly_flip_pass    <= 1'b0;
+            quad_prepared     <= 1'b0;
             poly_match_pass   <= 1'b0;
             no_lod_tbl        <= 1'b0;
             is_inv_mat        <= 1'b0;
@@ -912,7 +938,7 @@ module r3d_geom
             // vacated registers. Wait for any tail in ST_POLY_HDR_RD.
             if (!last_polygon &&
                 ((state == ST_TX_VERT && !poly_flip_pass && sub_step == 0) ||
-                 (state == ST_POLY_NEXT && !poly_match_pass))) begin
+                 (state == ST_POLY_NEXT && (!poly_match_pass || poly_flip_pass)))) begin
                 mem_req <= 1'b1;
                 mem_region <= model_is_vrom ? 2'd3 : 2'd2;
                 mem_addr <= model_addr[22:0] + poly_pos[22:0];
@@ -1972,7 +1998,7 @@ module r3d_geom
                     mram_a_waddr <= {1'b0, mat_bank, step[3:0]};
                     mram_a_wdata <= mstk_rdata;
                     if (step == 6'd15) state <= ST_TRAV_POP;
-                    else begin step <= step + 6'd1; state <= ST_POP_MAT; end
+                    else step <= step + 6'd1;
                 end
 
                 // =============================================================
@@ -2166,8 +2192,11 @@ module r3d_geom
                             tv_inp[tx_index[0]][p] <= f32_in_plane(v, 3'(p));
                         tv_pos_w[tx_index[0]] <= !tx_w_q[31];
                     end
-                    if (tx_we[7])
+                    if (tx_we[7]) begin
                         tv_bf_pos[tx_index[7]] <= !face_dot[31] && (face_dot[30:23] != 8'd0);
+                        tv_bf_neg[tx_index[7]] <= face_dot[31] && (face_dot[30:23] != 8'd0) &&
+                                                  (face_dot[30:23] != 8'hff);
+                    end
                     if (sub_step == 6'd8 + {2'd0, poly_nverts, 1'b0}) begin
                         tri_idx <= 2'd0;
                         sub_step <= 6'd0;
@@ -2196,16 +2225,26 @@ module r3d_geom
                                 !(inp0[4] || inp1[4] || inp2[4])));
                     t_acc = (inp0 == 5'h1F) && (inp1 == 5'h1F) && (inp2 == 5'h1F);
 
+                    quad_prepared <= !tri_idx[0] && poly_nverts == 4 && t_acc && !bf_cull;
                     if (bf_cull || t_rej) begin
                         if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
                             tri_idx <= 2'd1;
-                        end else if (poly_flip_pass) begin
+                        end else if (repeat_orientation) begin
                             poly_flip_pass <= 1'b0;
                             sub_step       <= 6'd0;
                             state          <= ST_TX_VERT;
                         end else begin
                             state <= ST_POLY_NEXT;
                         end
+                    end else if (t_acc && tri_idx == 1 && quad_prepared) begin
+                        r3d_svert_t fourth;
+                        fourth = projected;
+                        fourth.sx = fourth_x;
+                        fourth.sy = fourth_y;
+                        fourth.inv_w = fourth_iw;
+                        tri_out.v1 <= tri_out.v2;
+                        tri_out.v2 <= fourth;
+                        state <= ST_TRI_EMIT;
                     end else if (t_acc) begin
                         // Fast path: all 3 vertices inside all 5 frustum planes -> skip clipper banks
                         cl_fast        <= 1'b1;
@@ -2311,7 +2350,7 @@ module r3d_geom
                             if (cl_nout < 4'd3) begin
                                 if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
                                     tri_idx <= 2'd1; state <= ST_TRI_SETUP;
-                                end else if (poly_flip_pass) begin
+                                end else if (repeat_orientation) begin
                                     poly_flip_pass <= 1'b0; sub_step <= 6'd0; state <= ST_TX_VERT;
                                 end else begin
                                     state <= ST_POLY_NEXT;
@@ -2343,7 +2382,7 @@ module r3d_geom
                     if (cl_nin < 4'd3) begin
                         if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
                             tri_idx <= 2'd1; state <= ST_TRI_SETUP;
-                        end else if (poly_flip_pass) begin
+                        end else if (repeat_orientation) begin
                             poly_flip_pass <= 1'b0; sub_step <= 6'd0; state <= ST_TX_VERT;
                         end else begin
                             state <= ST_POLY_NEXT;
@@ -2352,8 +2391,10 @@ module r3d_geom
                         sub_step <= sub_step + 6'd1;
                         case (sub_step)
                             6'd12: tri_out.v0 <= projected;
-                            6'd13: tri_out.v1 <= projected;
+                            // Use the same shift for (0,1,2) and (0,2,3).
+                            6'd13: tri_out.v2 <= projected;
                             6'd14: begin
+                                tri_out.v1 <= tri_out.v2;
                                 tri_out.v2 <= projected;
                                 state <= ST_TRI_EMIT;
                             end
@@ -2375,7 +2416,7 @@ module r3d_geom
                         end else if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
                             tri_idx <= 2'd1;
                             state   <= ST_TRI_SETUP;
-                        end else if (poly_flip_pass) begin
+                        end else if (repeat_orientation) begin
                             poly_flip_pass <= 1'b0;
                             sub_step       <= 6'd0;
                             state          <= ST_TX_VERT;
@@ -2398,7 +2439,7 @@ module r3d_geom
                         end else if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
                             tri_idx <= 2'd1;
                             state   <= ST_TRI_SETUP;
-                        end else if (poly_flip_pass) begin
+                        end else if (repeat_orientation) begin
                             poly_flip_pass <= 1'b0;
                             sub_step       <= 6'd0;
                             state          <= ST_TX_VERT;
@@ -2411,7 +2452,9 @@ module r3d_geom
                 ST_POLY_NEXT: begin
                     vc_bank <= ~vc_bank;
                     if (last_polygon) state <= ST_TRAV_POP;
-                    else state <= !poly_match_pass || (reading_header && !header_last) ? ST_POLY_HDR_RD : ST_POLY_HDR_EVAL;
+                    else if (!poly_match_pass || poly_flip_pass || (reading_header && !header_last))
+                        state <= ST_POLY_HDR_RD;
+                    else state <= ST_POLY_HDR_EVAL;
                 end
 
                 ST_DONE: begin

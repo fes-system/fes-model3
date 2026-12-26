@@ -285,13 +285,14 @@ module r3d_raster
         state     <= ST_FPU_WAIT;
     endtask
 
+    logic [17:0] direct_addr;
     task automatic call_fb_rd(
         input logic [17:0] addr_i,
         input state_t      ret_i,
         input logic        need_rgba_i
     );
         fb_rd_req       <= 1'b1;
-        fb_rd_addr      <= addr_i;
+        direct_addr     <= addr_i;
         fb_rd_need_rgba <= need_rgba_i;
         rd_ret          <= ret_i;
         state           <= ST_FB_RD_WAIT;
@@ -396,6 +397,30 @@ module r3d_raster
         (!prep_blk_in_res[39] && (|prep_blk_in_res[38:19])) ?  20'sd524287 :
         ( prep_blk_in_res[39] && (!(&prep_blk_in_res[38:19]) || (prep_blk_in_res[18:0] == 19'd0))) ? -20'sd524287 :
         prep_blk_in_res[19:0];
+
+    // The sample lattice is (i+1/2, j+1/2) in the same Q8 used by
+    // the edge tests. A triangle strictly between two adjacent rows
+    // or columns cannot cover a sample. Leave ties to the top-left
+    // rule. In [0,512) all vertex and sample differences fit in
+    // 18 signed bits, so the 40-bit edge accumulators cannot wrap.
+    logic signed [31:0] coord;
+    logic [9:0] band_x, band_y;
+    logic narrow_x, narrow_y, bounded;
+    wire [9:0] band = {1'b0, coord[16:8]} + {9'd0, coord[7]};
+    wire between_centers = coord[7:0] != 8'h80;
+    always_ff @(posedge clk) begin
+        coord <= q8_conv_res;
+        if (prep_step == 6'd54) bounded <= !(|coord[31:17]);
+        else if (prep_step >= 6'd55 && prep_step <= 6'd59)
+            bounded <= bounded && !(|coord[31:17]);
+        case (prep_step)
+            6'd54: begin band_x <= band; narrow_x <= between_centers; end
+            6'd55: begin band_y <= band; narrow_y <= between_centers; end
+            6'd56, 6'd58: narrow_x <= narrow_x && between_centers && band == band_x;
+            6'd57, 6'd59: narrow_y <= narrow_y && between_centers && band == band_y;
+            default: ;
+        endcase
+    end
 
     wire signed [39:0] blk_in_res = f32_to_blk(conv_f_r, 10'd151);
     wire signed [19:0] q12_conv_res =
@@ -644,8 +669,29 @@ module r3d_raster
     wire face_ok = !blk_cur[0][39] && |blk_cur[0] &&
                    (!tri_need_fd || blk_cur[6][39] || !(|blk_cur[6]));
     wire has_room = (reserved + 1'b1) != consumed;
-    wire issue = walking && &covered && face_ok &&
-                 has_room && (!fb_rd_req || fb_rd_ack);
+    wire issue = walking && &covered && face_ok && has_room;
+    // Buffer each covered address under the same reservation as its
+    // attributes. A busy read port need not stall span traversal.
+    // Bypass an empty queue, including on an acknowledgement edge.
+    // Both the address and selection hold until the reply.
+    logic [FRAG_BITS-1:0] requested;
+    wire waiting = requested != reserved;
+    wire launch_depth = drawing && (!fb_rd_req || fb_rd_ack) && (waiting || issue);
+    logic queued;
+    logic [17:0] queued_addr;
+    r3d_sdpram #(.WIDTH(18), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_addresses (
+        .clk, .we(issue), .waddr(reserved), .wdata(fb_idx_w),
+        .re(launch_depth && waiting), .raddr(requested), .rdata(queued_addr));
+    assign fb_rd_addr = queued ? queued_addr : direct_addr;
+    always_ff @(posedge clk) begin
+        if (rst || !drawing) begin
+            requested <= '0;
+            queued <= 1'b0;
+        end else if (launch_depth) begin
+            requested <= requested + 1'b1;
+            queued <= waiting;
+        end
+    end
     wire advance = walking && (issue || !(&covered) || !face_ok);
 
     // All six lanes now accept consecutive fragments. Coordinates and
@@ -864,7 +910,7 @@ module r3d_raster
             cmd_done        <= 1'b0;
             fb_rd_req       <= 1'b0;
             fb_rd_need_rgba <= 1'b0;
-            fb_rd_addr      <= 18'd0;
+            direct_addr     <= 18'd0;
             fb_clr_req      <= 1'b0;
             fb_clr_is_fb    <= 1'b0;
             bg_uniform      <= 1'b0;
@@ -915,9 +961,9 @@ module r3d_raster
                     dbg_px_tested <= dbg_px_tested + 32'd1;
                 if (dispatch) dbg_px_passed_z <= dbg_px_passed_z + 32'd1;
                 if (z_ack) fb_rd_req <= 1'b0;
-                if (issue) begin
+                if (launch_depth) begin
                     fb_rd_req <= 1'b1;
-                    fb_rd_addr <= fb_idx_w;
+                    direct_addr <= fb_idx_w;
                     fb_rd_need_rgba <= 1'b0;
                 end
                 if (fb_wr_ack) begin
@@ -1015,7 +1061,7 @@ module r3d_raster
                     prep_amb_int_q <= prep_q12_conv_res;
                     prep_conv_f_r <= vp.fog_start;
                     area_q16 = sm_p0 - sm_p1;
-                    if (area_q16 == 48'sd0) begin
+                    if (area_q16 == 48'sd0 || (bounded && (narrow_x || narrow_y))) begin
                         prep_step <= PREP_SKIP;
                     end else begin
                         if (area_q16 < 48'sd0) begin

@@ -289,11 +289,19 @@ module m3_bankb_axi (
     // 496 = 31*16. For all 14-bit q, (q*16913)>>19 == floor(q/31):
     // 16913*31 = 2^19 + 15 and 15*q < 2^19.
     function automatic logic [17:0] depth_pixel(input logic [17:0] pixel);
+        logic [13:0] q;
+        logic [19:0] hi;
+        logic [18:0] lo;
         logic [28:0] prod;
         logic [8:0] y;
         logic [4:0] col;
         logic [10:0] tile;
-        prod = pixel[17:4] * 15'd16913;
+        // 16913 = 33*512 + 17. Keep the two address maps out of
+        // the DSP columns used by geometry and shading.
+        q = pixel[17:4];
+        hi = {1'b0, q, 5'b0} + {6'b0, q};
+        lo = {1'b0, q, 4'b0} + {5'b0, q};
+        prod = {hi, 9'b0} + {10'b0, lo};
         y = prod[27:19];
         col = pixel[8:4] + y[4:0];
         tile = {y[8:3], col} - {5'b0, y[8:3]};
@@ -526,7 +534,19 @@ module m3_bankb_axi (
     logic [2:0]  pal_clr_idx;
     logic        ldr_wr_b_pend;
 
-    assign axi_idle = !has_follow && (rd_state == RD_IDLE) && !fbs_hit_pending && !fbds_checked &&
+    // During a frame, prepare the unused third slot for the initial
+    // transparent clear of the next frame. The scan must already be on
+    // the latest frame before any burst can claim the spare slot.
+    logic [1:0] spare_slot;
+    logic [10:0] spare_bursts;
+    logic frame_open, preparing, prepared, background;
+    wire start_spare = wr_state == WR_IDLE && preparing && spare_bursts != 11'd1488 &&
+                       !guest_rst && memory_ready && !axi_fault && !fb_frame_done && !fb_frame_start &&
+                       !ldr_req && !ldr_wr_inflight && !ldr_rd_inflight && !pal_clr_active &&
+                       !fb_clr_req && !clr_pending && b_cnt < 6'd32 && wf_cnt == 0 &&
+                       !wf_q_valid && !fb_ds_pend && scan_slot == latest_slot &&
+                       spare_slot != latest_slot && spare_slot != work_slot;
+    assign axi_idle = !start_spare && !has_follow && (rd_state == RD_IDLE) && !fbs_hit_pending && !fbds_checked &&
                       (wr_state == WR_IDLE) &&
                       (wf_cnt == 5'd0) &&
                       (b_cnt == 6'd0) &&
@@ -809,7 +829,7 @@ module m3_bankb_axi (
     // Write-push arbiter (round-robin among 7 guest write clients)
     wire clearing = wr_state == WR_CLR_BURST || interleaved;
     wire [6:0] wr_reqv = {
-        req_snd_wr, req_tgp_wr, req_tgv_wr, req_fb_wr && !clearing, req_tex, req_r3d_wr, req_sys_wr && !sys_outstanding
+        req_snd_wr, req_tgp_wr, req_tgv_wr, req_fb_wr && (!clearing || background), req_tex, req_r3d_wr, req_sys_wr && !sys_outstanding
     };
 
     logic       wr_found;
@@ -983,7 +1003,7 @@ module m3_bankb_axi (
     // Bounded from the first pixel even for continuous writes to one
     // address. Close on reset or a fence so that the queue can drain.
     wire close_groups = guest_rst || !memory_ready || req_ldr || fb_clr_req ||
-                        clr_pending || fb_frame_done || wf_cnt >= 5'd14;
+                        clr_pending || fb_frame_done;
     for (genvar j = 0; j < 2; j++) begin : gen_group
         combine_t group_q;
         wire add = (j == 0) ? add_col : add_ds;
@@ -1037,12 +1057,12 @@ module m3_bankb_axi (
     (* ramstyle = "M20K, no_rw_check" *) logic ds_written [0:2047];
     logic ds_written_q, ds_map_valid, ds_map_collision;
     wire [10:0] ds_upd_tile = {ds_upd_tag, ds_upd_set[9:4] ^ {ds_upd_tag[1:0], 4'd0}};
-    wire ds_clear_tile = wr_state == WR_CLR_BURST && !clr_is_fb_r && axi_awvalid && axi_awready;
+    wire ds_clear_tile = wr_state == WR_CLR_BURST && !background && !clr_is_fb_r && axi_awvalid && axi_awready;
     wire [10:0] ds_map_addr = ds_clear_tile ? axi_awaddr[19:9] : ds_upd_tile;
     // The rasterizer issues a clear in place of depth requests.
     // Look up the next tile during the current burst. A skipped
     // tile only needs the synchronous tag lookup and advance.
-    wire check_clear = clearing && !clr_is_fb_r && ds_map_valid;
+    wire check_clear = clearing && !background && !clr_is_fb_r && ds_map_valid;
     logic [10:0] checked_tile;
     logic checked_clear;
     wire check_ready = checked_clear && checked_tile == clr_next_beat[19:9];
@@ -1137,7 +1157,7 @@ module m3_bankb_axi (
     // The scan slot is read-only. The work slot has a cycle between
     // accepted colour writes (fb_wr_ack or fb_ds_pend), so use that cycle
     // to commit a read-modify-write with no mixed-port RAM collisions.
-    wire mark_clear = wr_state == WR_CLR_BURST && clr_is_fb_r && axi_wvalid && axi_wready;
+    wire mark_clear = wr_state == WR_CLR_BURST && (background || clr_is_fb_r) && axi_wvalid && axi_wready;
     wire mark_write = wf_push_c && wf_push_cls_c == CLS_FB_COL;
     wire [14:0] clear_word = {axi_awaddr[19:9], clr_beat_cnt};
     logic [14:0] mark_addr_q;
@@ -1155,7 +1175,7 @@ module m3_bankb_axi (
         (* ramstyle = "M20K, no_rw_check" *) logic [7:0] bits [0:23807];
         logic update;
         wire patch = mark_write && work_slot == 2'(i);
-        wire clear = mark_clear && work_slot == 2'(i);
+        wire clear = mark_clear && axi_awaddr[21:20] == 2'(i);
         wire scan = req_fb_scn && scan_slot == 2'(i);
         wire [7:0] changed = (mark_q[i] & ~mark_mask_q) | ({8{mark_bit_q}} & mark_mask_q);
         always_ff @(posedge clk) begin
@@ -1206,6 +1226,12 @@ module m3_bankb_axi (
             follow_lane       <= 2'd0;
             sys_aborted       <= 1'b0;
             wr_state          <= WR_IDLE;
+            spare_slot        <= 2'd2;
+            spare_bursts      <= 11'd0;
+            preparing         <= 1'b0;
+            frame_open         <= 1'b0;
+            prepared          <= 1'b0;
+            background        <= 1'b0;
             rd_client         <= RCL_SYS;
             rd_rr_ptr         <= 3'd0;
             wr_rr_ptr         <= 3'd0;
@@ -1418,6 +1444,10 @@ module m3_bankb_axi (
                     snd_ram_buf_v <= 1'b0;
                     fbds_valid  <= 64'd0;
                     fbs_valid   <= 1'b0;
+                    frame_open   <= 1'b0;
+                    preparing    <= 1'b0;
+                    prepared     <= 1'b0;
+                    spare_bursts <= 11'd0;
                     scan_slot   <= 2'd0;
                     latest_slot <= 2'd0;
                     work_slot   <= 2'd1;
@@ -1434,9 +1464,32 @@ module m3_bankb_axi (
                         scan_slot <= eff_latest;
                         fbs_valid <= 1'b0;
                     end
+                    // Start only once geometry has reached its first
+                    // depth pass. A colour clear alone may be a fill.
+                    if (frame_open && fb_clr_ack && !clr_is_fb_r) preparing <= 1'b1;
+                    if (fb_frame_done) begin
+                        frame_open <= 1'b0;
+                        preparing <= 1'b0;
+                    end
+                    if (fb_clr_ack || (fb_wr_req && fb_wr_rgba_we)) prepared <= 1'b0;
                     if (fb_frame_start) begin
-                        work_slot <= pick_free_slot(eff_scan, eff_latest);
+                        logic [1:0] target;
+                        logic ready;
+                        ready = spare_bursts == 11'd1488 && spare_slot != eff_scan && spare_slot != eff_latest;
+                        target = ready ? spare_slot : pick_free_slot(eff_scan, eff_latest);
+                        work_slot <= target;
+                        prepared <= ready;
+                        frame_open <= 1'b1;
+                        preparing <= 1'b0;
+                        spare_slot <= pick_free_slot(target, eff_latest);
+                        spare_bursts <= 11'd0;
                         fbc_buf_v <= 1'b0;
+                    end
+                    if ((ldr_req && ldr_we) || axi_fault) begin
+                        frame_open <= 1'b0;
+                        preparing <= 1'b0;
+                        prepared <= 1'b0;
+                        spare_bursts <= 11'd0;
                     end
                     if (fb_clr_req && !fb_clr_ack && !interleaved && !clr_pending && (wr_state != WR_CLR_DRAIN) &&
                         (wr_state != WR_CLR_BURST) && (wr_state != WR_CLR_WAIT)) begin
@@ -1586,6 +1639,20 @@ module m3_bankb_axi (
                                     axi_wstrb <= {28'd0, ldr_be} << {ldr_addr[4:2], 2'b00};
                                 end
                                 wr_state <= WR_ISSUE;
+                            end else if (start_spare) begin
+                                wr_state <= WR_CLR_BURST;
+                                background <= 1'b1;
+                                spare_bursts <= spare_bursts + 1'b1;
+                                axi_awaddr <= {6'b0001_11, spare_slot, spare_bursts, 9'd0};
+                                axi_awlen <= 8'd15;
+                                axi_awvalid <= 1'b1;
+                                axi_wvalid <= 1'b1;
+                                axi_wdata <= 256'd0;
+                                axi_wstrb <= '1;
+                                axi_wlast <= 1'b0;
+                                aw_done <= 1'b0;
+                                w_done <= 1'b0;
+                                clr_beat_cnt <= 0;
                             end
                         end
                     end
@@ -1614,7 +1681,8 @@ module m3_bankb_axi (
                             if (clr_is_fb_r) begin
                                 fbc_buf_v     <= 1'b0;
                                 clr_next_beat <= {6'b0001_11, work_slot, 15'd0};
-                                clr_burst_rem <= 12'd1488; // 1488 x 16 x 8 px = 190,464
+                                clr_burst_rem <= prepared && clr_color == 0 && clr_width == 9'd496 ?
+                                                 12'd0 : 12'd1488; // 1488 x 16 x 8 px = 190,464
                             end else begin
                                 fbds_valid    <= 64'd0;
                                 clr_next_beat <= 23'h0C_0000; // 0x0180_0000 >> 5
@@ -1661,8 +1729,10 @@ module m3_bankb_axi (
                                 aw_done     <= 1'b1;
                             end
                             if (axi_wvalid && axi_wready) begin
-                                clr_word <= clr_next_word;
-                                axi_wstrb <= clr_strobe;
+                                if (!background) begin
+                                    clr_word <= clr_next_word;
+                                    axi_wstrb <= clr_strobe;
+                                end
                                 if (clr_beat_cnt == 4'd15) begin
                                     axi_wvalid <= 1'b0;
                                     axi_wlast  <= 1'b0;
@@ -1677,6 +1747,10 @@ module m3_bankb_axi (
                                 // Bulk clear suppresses wr_cls_cnt decrement (bit 5=1) and ldr_ack (cls!=CLS_LDR).
                                 push_b_meta = {1'b1, 2'd0, CLS_SYS};
                                 clear_gap <= 3'd4;
+                                if (background) begin
+                                    background <= 1'b0;
+                                    wr_state <= WR_IDLE;
+                                end
                                 aw_done     <= 1'b0;
                             end
                         end
