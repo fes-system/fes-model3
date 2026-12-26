@@ -85,7 +85,37 @@ int main(int argc, char** argv) {
         tex_row = (tex_row + 1) % 16;
     };
     FbMem fb;
+    const bool bulk = argc > 1 && std::strcmp(argv[1], "--bulk") == 0;
+    unsigned fill_count = 0;
+    auto serve_clear = [&] {
+        top->fb_clr_ack = top->fb_clr_req;
+        if (!top->fb_clr_req) return;
+        if (!top->fb_clr_is_fb) {
+            std::fill(fb.depth.begin(), fb.depth.end(), 0);
+            std::fill(fb.stencil.begin(), fb.stencil.end(), 0);
+        } else {
+            if (top->fb_clr_width > W) std::abort();
+            if (top->fb_clr_width == W - 1 && top->fb_clr_rgba != 0) ++fill_count;
+            for (int y = 0; y < H; ++y) {
+                std::fill_n(fb.rgba.begin() + y * W, top->fb_clr_width, top->fb_clr_rgba);
+                std::fill_n(fb.mark.begin() + y * W, top->fb_clr_width, 0);
+            }
+        }
+    };
     auto scenes = r3d_ref::get_all_scenes();
+    // A non-aligned right edge leaves the last column transparent.
+    // It must not be rounded to an entire 256-bit write beat.
+    scenes.push_back({"fog_prefix", false, false, [](r3d_ref::RefRenderer& r) {
+        r3d_ref::get_all_scenes().front().build(r);
+        r.cull_hi[1] = 0x01000000u;
+        r.cull_hi[2] = 0;
+        r.cull_hi[0x14] = (unsigned(H) << 18) | ((W - 1) << 2);
+        r.cull_hi[0x1a] = 0;
+        r.cull_hi[0x20] = 119;
+        r.cull_hi[0x22] = 0x2050d0;
+        r.cull_hi[0x23] = 0x3d000000;
+        r.cull_hi[0x25] = 0xb50000;
+    }, nullptr});
     int fails = 0;
 
     std::printf("r3d_top end-to-end verification across %zu synthetic Step 1.0 scenes\n", scenes.size());
@@ -144,6 +174,7 @@ int main(int argc, char** argv) {
             }
             serve_tile();
             // Serve framebuffer read port
+            serve_clear();
             top->fb_rd_ack = 0;
             if (top->fb_rd_req && stall_depth && !top->fb_rd_need_rgba &&
                 depth_wait < (top->fb_rd_addr & 15u)) {
@@ -292,6 +323,7 @@ int main(int argc, char** argv) {
                 top->geom_mem_ack = 1;
             }
             serve_tile();
+            serve_clear();
             top->fb_rd_ack = 0;
             if (top->fb_rd_req) {
                 uint32_t a = top->fb_rd_addr;
@@ -376,6 +408,7 @@ int main(int argc, char** argv) {
                 top->geom_mem_ack = 1;
             }
             serve_tile();
+            serve_clear();
             top->fb_rd_ack = 0;
             if (top->fb_rd_req) {
                 uint32_t a = top->fb_rd_addr;
@@ -455,6 +488,10 @@ int main(int argc, char** argv) {
         std::printf("  scan_edges_%d   %s  max_d=%d\n", pass, ok ? "PASS" : "FAIL", delta);
     }
 
+    if (bulk && !fill_count) {
+        std::fprintf(stderr, "Masked fog fill was never issued\n");
+        ++fails;
+    }
     delete top;
     if (fails) { std::printf("FAIL: %d scenes failed\n", fails); return 1; }
     std::printf("PASS: r3d_top (all %zu/%zu scenes passed)\n", scenes.size(), scenes.size());

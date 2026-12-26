@@ -142,6 +142,8 @@ module m3_de25_system #(
     wire [7:0]  fb_rd_stencil;
 
     wire        fb_clr_req, fb_clr_is_fb, fb_clr_ack;
+    wire [8:0]  fb_clr_width;
+    wire [31:0] fb_clr_rgba;
     wire        fb_frame_start, fb_frame_done, fb_scan_sof;
 
     wire        fb_wr_req, fb_wr_ack, fb_wr_rgba_we, fb_wr_mark, fb_wr_ds_we;
@@ -281,6 +283,8 @@ module m3_de25_system #(
         .fb_rd_stencil     (fb_rd_stencil),
         .fb_clr_req        (fb_clr_req),
         .fb_clr_is_fb      (fb_clr_is_fb),
+        .fb_clr_width      (fb_clr_width),
+        .fb_clr_rgba       (fb_clr_rgba),
         .fb_clr_ack        (fb_clr_ack),
         .fb_frame_start    (fb_frame_start),
         .fb_frame_done     (fb_frame_done),
@@ -443,6 +447,8 @@ module m3_de25_system #(
         .fb_wr_ack         (fb_wr_ack),
         .fb_clr_req        (fb_clr_req),
         .fb_clr_is_fb      (fb_clr_is_fb),
+        .fb_clr_width      (fb_clr_width),
+        .fb_clr_rgba       (fb_clr_rgba),
         .fb_clr_ack        (fb_clr_ack),
         .fb_frame_start    (fb_frame_start),
         .fb_frame_done     (fb_frame_done),

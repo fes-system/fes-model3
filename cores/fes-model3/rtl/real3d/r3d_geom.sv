@@ -259,7 +259,6 @@ module r3d_geom
     // -------------------------------------------------------------------------
     typedef enum logic [6:0] {
         ST_IDLE          = 7'd0,
-        ST_MEM_WAIT      = 7'd1,
         ST_FPU_WAIT      = 7'd2,
         ST_VP_START      = 7'd3,
         ST_VP_RD         = 7'd4,
@@ -296,10 +295,8 @@ module r3d_geom
         ST_POLY_VERT_RD  = 7'd38,
         ST_POLY_VERT_CVT = 7'd39,
         ST_POLY_EMIT_SET = 7'd40,
-        ST_TX_FACE_NORM  = 7'd41,
         ST_TX_VERT       = 7'd42,
         ST_TRI_SETUP     = 7'd43,
-        ST_CL_LOAD       = 7'd44,
         ST_TRI_CLIP      = 7'd45,
         ST_TRI_DIV       = 7'd46,
         ST_TRI_EMIT      = 7'd47,
@@ -311,7 +308,7 @@ module r3d_geom
         ST_TX_MATRIX     = 7'd53
     } state_t;
 
-    state_t state, mem_ret, fpu_ret, mm_ret;
+    state_t state, fpu_ret, mm_ret;
     assign busy = (state != ST_IDLE);
 
     // Scratch registers for sequencing
@@ -321,11 +318,42 @@ module r3d_geom
     logic [31:0] mm_product, mm_first, mm_sum;
     // One term per edge. Start each dot with its exact first product,
     // including signed zero, then round each of the three additions.
-    r3d_fp32_lane #(.MUL(1)) mm_mul (.clk, .a(mram_a_rdata), .b(mram_b_rdata), .q(mm_product));
-    always_ff @(posedge clk) mm_first <= mm_product;
-    r3d_fp32_lane mm_add (.clk, .a(mm_cycle[1:0] == 0 ? mm_first : mm_sum),
-                          .b(mm_product), .q(mm_sum));
     logic [31:0] acc, reg_a, reg_b, reg_c, reg_d;
+    // Use the matrix multiplier and adder for the four frustum
+    // distances. Pair each Z term with either -X or +Y.
+    wire frustum = state == ST_FRUST_CALC;
+    wire [31:0] plane_term = sub_step[0] ? reg_c :
+                             (sub_step[1] ? {~reg_a[31], reg_a[30:0]} : reg_b);
+    r3d_fp32_lane #(.MUL(1)) mm_mul (
+        .clk, .a(mram_a_rdata), .b(frustum ? plane_term : mram_b_rdata), .q(mm_product));
+    always_ff @(posedge clk) mm_first <= mm_product;
+    r3d_fp32_lane mm_add (.clk, .a(frustum || mm_cycle[1:0] == 0 ? mm_first : mm_sum),
+                          .b(mm_product), .q(mm_sum));
+    // Broadcast each right-hand operand to all four rows. Three
+    // extra read ports mirror the matrix and use the same registered
+    // addresses and product/add order as row zero. A write always
+    // targets the opposite page while these ports are reading.
+    logic [31:0] rows [1:3], pending_rows [1:3];
+    for (genvar r = 1; r < 4; r++) begin : gen_mm_row
+        logic [31:0] value, product, first;
+        r3d_sdpram #(.WIDTH(32), .DEPTH(64), .RAM_STYLE("M20K, no_rw_check")) mirror (
+            .clk, .we(mram_a_we), .waddr(mram_a_waddr), .wdata(mram_a_wdata),
+            .re(state == ST_MM_STEP && mram_a_re),
+            .raddr({mram_a_raddr[5:2], 2'(r)}), .rdata(value));
+        r3d_fp32_lane #(.MUL(1)) mul (.clk, .a(value), .b(mram_b_rdata), .q(product));
+        always_ff @(posedge clk) first <= product;
+        r3d_fp32_lane add (.clk, .a(mm_cycle[1:0] == 0 ? first : rows[r]),
+                           .b(product), .q(rows[r]));
+    end
+    always_ff @(posedge clk) begin
+        if (mm_cycle[1:0] == 3) begin
+            for (int r = 1; r < 4; r++) pending_rows[r] <= rows[r];
+        end else begin
+            pending_rows[1] <= pending_rows[2];
+            pending_rows[2] <= pending_rows[3];
+        end
+    end
+
     logic [31:0] vp_raw [0:1];
     logic [23:0] cur_vp_addr, cur_node_addr, cur_plist_addr;
     logic [11:0] cur_plist_idx;
@@ -360,7 +388,10 @@ module r3d_geom
     // Convert header and vertex words as the geometry port returns them.
     // The top 24 bits are exact binary fractions. The normal bytes use
     // (2*s+1)/255, except for unsigned fixed shade with specular enabled.
-    wire hdr_word = state == ST_POLY_HDR_RD && mem_ack;
+    logic reading_header, last_polygon;
+    logic [31:0] tx_tex_np;
+    wire hdr_word = reading_header && mem_ack;
+    wire header_last = hdr_word && step == 6'd6;
     wire tex_word = hdr_word && step == 6'd5;
     wire attr_word = state == ST_POLY_VERT_CVT && mem_ack;
     wire alpha_word = state == ST_POLY_VERT_RD && sub_step == 0 && sh_src == 0;
@@ -451,43 +482,42 @@ module r3d_geom
     logic [31:0] flat_sun_f, flat_spec_rz;
     logic [1:0]  tri_idx; // 0 = (0,1,2), 1 = (0,2,3)
 
-    // 5-plane Sutherland-Hodgman clipper + tv[0..3]
-    //   9'h000..9'h0FF: {1'b0, cl_bank, v[2:0], f[3:0]} (2 ping-pong x 8 verts x 9 fields)
-    //   9'h100..9'h13F: {1'b1, 2'b00,  vi[1:0], f[3:0]} (transformed polygon verts tv[0..3])
+    // Two eight-vertex clip banks at 0..15 and four transformed
+    // polygon vertices at 16..19. A vertex occupies nine field RAMs.
     typedef struct packed {
         logic [31:0] cx, cy, cw, vz, u, v, sh, fd, lb;
     } cvert_t;
     cvert_t cl_prv_v, cl_cur_v;
-    logic        cl_ram_we, cl_ram_re;
-    logic [8:0]  cl_ram_waddr, cl_ram_raddr;
-    logic [31:0] cl_ram_wdata, cl_ram_rdata;
+    logic        cl_ram_re;
+    logic [4:0]  cl_ram_raddr;
     logic        cl_bank;
     logic        cl_fast;
     logic [2:0]  cl_plane;
     logic [3:0]  cl_nin, cl_nout, cl_i, cl_f, cl_emitted;
     logic [31:0] cl_t;
 
-    // One bank per field. Clipping still edits individual components.
-    // Projection can read coordinates, then the remaining attributes of
-    // the same vertex without copying the whole vertex to registers.
+    // Keep the current vertex on the RAM outputs until the edge is
+    // finished. Forward inside vertices in one cycle. Intersections write
+    // one independently rounded attribute per cycle to the other bank.
     logic [31:0] cl_fields [0:8];
-    logic [3:0] cl_read_field;
+    assign cl_cur_v = {cl_fields[0], cl_fields[1], cl_fields[2], cl_fields[3], cl_fields[4],
+                       cl_fields[5], cl_fields[6], cl_fields[7], cl_fields[8]};
+    wire copying = state == ST_TRI_CLIP && sub_step == 6'd40;
+    wire lerping = state == ST_TRI_CLIP && sub_step == 6'd28;
+    logic [31:0] cl_lerp;
     logic [8:0] tx_we;
     logic [31:0] tx_data [0:8];
     logic [1:0] tx_index [0:8];
     for (genvar f = 0; f < 9; ++f) begin : gen_clip_ram
+        wire put = lerping && cl_f == 4'(f+3);
+        wire [31:0] value = f == 2 && cl_plane == 0 ? R3D_NEAR_PLANE : cl_lerp;
         r3d_sdpram #(.WIDTH(32), .DEPTH(32), .RAM_STYLE("M20K, no_rw_check")) u_bank (
-            .clk,
-            .we(tx_we[f] || (cl_ram_we && cl_ram_waddr[3:0] == 4'(f))),
-            .waddr(tx_we[f] ? {3'b100, tx_index[f]} : cl_ram_waddr[8:4]),
-            .wdata(tx_we[f] ? tx_data[f] : cl_ram_wdata),
-            .re(cl_ram_re), .raddr(cl_ram_raddr[8:4]), .rdata(cl_fields[f])
+            .clk, .we(tx_we[f] || copying || put),
+            .waddr(tx_we[f] ? {3'b100, tx_index[f]} : {1'b0, ~cl_bank, cl_nout[2:0]}),
+            .wdata(tx_we[f] ? tx_data[f] : (copying ? cl_fields[f] : value)),
+            .re(cl_ram_re), .raddr(cl_ram_raddr), .rdata(cl_fields[f])
         );
     end
-    always_ff @(posedge clk) begin
-        if (cl_ram_re) cl_read_field <= cl_ram_raddr[3:0];
-    end
-    assign cl_ram_rdata = cl_fields[cl_read_field];
 
     // Vertices arrive on consecutive clocks. Read W at 0..2, X and Y
     // at 7..9, and the unchanged attributes at 11..13. All operations
@@ -560,7 +590,9 @@ module r3d_geom
 
     // The same three dot products handle face normals, positions and
     // smooth normals. Translation only applies to the position result.
-    wire face = state == ST_TX_FACE_NORM;
+    // Use the vertex RAM read cycle to launch the face normal. It
+    // reaches dot_face before the first translated position is ready.
+    wire face = state == ST_TX_VERT && sub_step == 0;
     // Fetch a vertex on every even clock. Position and normal launch
     // on consecutive edges using the same dot products. The corresponding
     // output fields land in independent banks at fixed offsets.
@@ -596,7 +628,7 @@ module r3d_geom
     r3d_dot3 dot_face (.clk, .ax(translated[0]), .ay(translated[1]), .az(translated[2]),
                        .bx(poly_vfnorm[0]), .by(poly_vfnorm[1]), .bz(poly_vfnorm[2]), .q(face_dot));
     r3d_fp32_lane #(.MUL(1)) mul_lod (.clk, .a(face_dot), .b({~vp_cfg.cota[31], vp_cfg.cota[30:0]}), .q(lod));
-    r3d_fp32_lane #(.MUL(1)) mul_bias (.clk, .a(lod), .b(poly_tex_np), .q(lod_bias));
+    r3d_fp32_lane #(.MUL(1)) mul_bias (.clk, .a(lod), .b(tx_tex_np), .q(lod_bias));
 
     // Unsigned 16-bit texel coordinates and the power-of-two scale are
     // exact in FP32. Normalize once and adjust the exponent directly.
@@ -618,18 +650,18 @@ module r3d_geom
     assign tx_value[1] = clip_y;
     assign tx_value[2] = {~translated[2][31], translated[2][30:0]};
     assign tx_value[3] = translated[2];
-    assign tx_value[4] = poly_hdr[6][10] ? uv_scaled : F32_ZERO;
+    assign tx_value[4] = tri_out.textured ? uv_scaled : F32_ZERO;
     assign tx_value[5] = tx_value[4];
-    assign tx_value[6] = poly_hdr[1][3] ? sun : (poly_hdr[1][5] ? vertex[6] : flat_sun_f);
+    assign tx_value[6] = tri_out.smooth_shading ? sun : (tri_out.fixed_shading ? vertex[6] : flat_sun_f);
     assign tx_value[7] = face_dot;
-    assign tx_value[8] = poly_hdr[6][10] ? lod_bias : F32_ZERO;
+    assign tx_value[8] = tri_out.textured ? lod_bias : F32_ZERO;
 
     // Position at 1, translation at 5, clip coordinates at 7 and
     // face dot at 8. Normal at 2, smooth sun at 8. A fixed shade must
     // be sampled at 2 while this vertex is still on the RAM outputs.
     localparam int TX_TIME [0:8] = '{7, 7, 5, 5, 1, 2, 8, 8, 10};
     for (genvar f = 0; f < 9; ++f) begin : gen_tx_write
-        wire [5:0] delay = f == 6 && !poly_hdr[1][3] ? 6'd2 : 6'(TX_TIME[f]);
+        wire [5:0] delay = f == 6 && tri_out.fixed_shading ? 6'd2 : 6'(TX_TIME[f]);
         wire [5:0] offset = sub_step - delay;
         assign tx_we[f] = transforming && !offset[0] && offset[5:1] < {2'd0, poly_nverts};
         assign tx_index[f] = offset[2:1];
@@ -692,14 +724,9 @@ module r3d_geom
         mem_req    <= 1'b1;
         mem_region <= reg_i;
         mem_addr   <= addr_i;
-        // Polygon streams consume a word on the acknowledgement edge.
-        // Traversal requests still have a separate dispatch cycle.
-        if (ret_i == ST_POLY_HDR_RD || ret_i == ST_POLY_VERT_CVT) begin
-            state <= ret_i;
-        end else begin
-            mem_ret <= ret_i;
-            state <= ST_MEM_WAIT;
-        end
+        // A read state consumes the word on the acknowledgement edge
+        // and can issue its successor on the same edge.
+        state      <= ret_i;
     endtask
 
     // FP32 compare helpers (active right after ST_FPU_WAIT of FP32_CMP)
@@ -713,8 +740,18 @@ module r3d_geom
         else        tri_vmap = (k == 2'd0) ? 2'd0 : ((k == 2'd1) ? 2'd2 : 2'd3);
     endfunction
 
-    // Combinational read address for clipper/tv M20K + selected field lerp
-    logic [31:0] cl_a_val, cl_b_val;
+    // Lerp A + (B-A)*t with the same three rounding points as the FPU.
+    wire [31:0] cl_a_val = cvert_get(cl_prv_v, cl_f);
+    wire [31:0] cl_b_val = cvert_get(cl_cur_v, cl_f);
+    logic [31:0] cl_a_q, cl_a_qq, cl_diff, cl_prod;
+    always_ff @(posedge clk) begin
+        cl_a_q <= cl_a_val;
+        cl_a_qq <= cl_a_q;
+    end
+    r3d_fp32_lane lerp_diff (.clk, .a(cl_b_val), .b({~cl_a_val[31], cl_a_val[30:0]}), .q(cl_diff));
+    r3d_fp32_lane #(.MUL(1)) lerp_mul (.clk, .a(cl_diff), .b(cl_t), .q(cl_prod));
+    r3d_fp32_lane lerp_add (.clk, .a(cl_a_qq), .b(cl_prod), .q(cl_lerp));
+
     always_comb begin
         logic [3:0] p_idx;
         logic [5:0] rf;
@@ -724,25 +761,25 @@ module r3d_geom
         rf           = 6'd0;
         ev           = 4'd0;
         vi_rd        = 2'd0;
-        cl_a_val     = cvert_get(cl_prv_v, cl_f);
-        cl_b_val     = cvert_get(cl_cur_v, cl_f);
-
         cl_ram_re    = 1'b0;
-        cl_ram_raddr = 9'd0;
-        if (state == ST_CL_LOAD && sub_step <= 6'd8) begin
-            vi_rd        = tri_vmap(tri_idx[0], cl_i[1:0]);
-            cl_ram_re    = 1'b1;
-            cl_ram_raddr = {1'b1, 2'b00, vi_rd, sub_step[3:0]};
+        cl_ram_raddr = 5'd0;
+        if (state == ST_TX_VERT) begin
+            // W reaches the three first vertices at 5, 7 and 9.
+            // Read W in the last six clocks of the transform, leaving
+            // its reciprocal ready for X/Y at division step 7. Clipped
+            // triangles and the second half of a quad start at step 0.
+            rf = sub_step - {2'd0, poly_nverts, 1'b0} - 6'd3;
+            cl_ram_re = rf < 6'd3;
+            cl_ram_raddr = {3'b100, rf[1:0]};
         end else if (state == ST_TRI_CLIP) begin
-            if (sub_step <= 6'd8) begin
-                p_idx        = cl_nin - 4'd1;
-                cl_ram_re    = 1'b1;
-                cl_ram_raddr = {1'b0, cl_bank, p_idx[2:0], sub_step[3:0]};
-            end else if (sub_step >= 6'd10 && sub_step <= 6'd18) begin
-                rf           = sub_step - 6'd10;
-                cl_ram_re    = 1'b1;
-                cl_ram_raddr = {1'b0, cl_bank, cl_i[2:0], rf[3:0]};
-            end
+            // Start the chain with the closing edge. The first plane
+            // reads the transformed vertices directly. Subsequent planes
+            // consume the compacted list in the previous output bank.
+            cl_ram_re = sub_step <= 1 || (sub_step == 50 && cl_i + 4'd1 < cl_nin);
+            if (sub_step == 0) p_idx = cl_nin - 4'd1;
+            else if (sub_step == 50) p_idx = cl_i + 4'd1;
+            cl_ram_raddr = cl_plane == 0 ? {3'b100, tri_vmap(tri_idx[0], p_idx[1:0])} :
+                                           {1'b0, cl_bank, p_idx[2:0]};
         end else if (state == ST_TRI_DIV) begin
             case (sub_step)
                 6'd0, 6'd7, 6'd11: begin cl_ram_re = 1'b1; vi_rd = 2'd0; end
@@ -751,8 +788,8 @@ module r3d_geom
                 default: ;
             endcase
             ev = vi_rd == 2'd0 ? 4'd0 : cl_emitted + {2'd0, vi_rd};
-            cl_ram_raddr = cl_fast ? {1'b1, 2'b00, tri_vmap(tri_idx[0], vi_rd), 4'd0} :
-                                     {1'b0, cl_bank, ev[2:0], 4'd0};
+            cl_ram_raddr = cl_fast ? {1'b1, 2'b00, tri_vmap(tri_idx[0], vi_rd)} :
+                                     {1'b0, cl_bank, ev[2:0]};
         end
     end
 
@@ -770,6 +807,7 @@ module r3d_geom
             done              <= 1'b0;
             found_overlay     <= 1'b0;
             found_layered     <= 1'b0;
+            reading_header    <= 1'b0;
             mem_req           <= 1'b0;
             mem_region        <= 2'd0;
             mem_addr          <= 23'd0;
@@ -837,9 +875,6 @@ module r3d_geom
             cur_node_addr     <= 24'd0;
             cur_plist_addr    <= 24'd0;
             cur_plist_idx     <= 12'd0;
-            cl_ram_we         <= 1'b0;
-            cl_ram_waddr      <= 9'd0;
-            cl_ram_wdata      <= 32'd0;
             cl_bank           <= 1'b0;
             cl_fast           <= 1'b0;
             cl_plane          <= 3'd0;
@@ -849,7 +884,6 @@ module r3d_geom
             cl_f              <= 4'd0;
             cl_emitted        <= 4'd0;
             cl_prv_v          <= '0;
-            cl_cur_v          <= '0;
             tri_idx           <= 2'd0;
             mlod              <= 2'd0;
             tv_pos_w          <= 4'd0;
@@ -860,9 +894,30 @@ module r3d_geom
             vp_valid  <= 1'b0;
             mstk_we   <= 1'b0;
             tstk_we   <= 1'b0;
-            cl_ram_we <= 1'b0;
             mram_a_we <= 1'b0;
             mram_b_we <= 1'b0;
+            // The final orientation consumes the face normal at
+            // sub-step 0. While the vertices transform, clip and
+            // project, stream the next seven header words into the
+            // vacated registers. Wait for any tail in ST_POLY_HDR_RD.
+            if (!last_polygon &&
+                ((state == ST_TX_VERT && !poly_flip_pass && sub_step == 0) ||
+                 (state == ST_POLY_NEXT && !poly_match_pass))) begin
+                mem_req <= 1'b1;
+                mem_region <= model_is_vrom ? 2'd3 : 2'd2;
+                mem_addr <= model_addr[22:0] + poly_pos[22:0];
+                reading_header <= 1'b1;
+                step <= 0;
+            end else if (hdr_word) begin
+                poly_hdr[step[2:0]] <= mem_rdata;
+                if (header_last) begin
+                    reading_header <= 1'b0;
+                    mem_req <= 1'b0;
+                end else begin
+                    step <= step + 6'd1;
+                    mem_addr <= mem_addr + 23'd1;
+                end
+            end
             if (!EXT_FPU || state != ST_FPU_WAIT || fpu_gnt) fpu_start <= 1'b0;
 
             unique case (state)
@@ -878,13 +933,6 @@ module r3d_geom
                         color_table_addr  <= 24'h000400;
                         cur_vp_addr       <= R3D_VP_ROOT;
                         state             <= ST_VP_START;
-                    end
-                end
-
-                ST_MEM_WAIT: begin
-                    if (mem_ack) begin
-                        mem_req <= 1'b0;
-                        state   <= mem_ret;
                     end
                 end
 
@@ -921,7 +969,8 @@ module r3d_geom
                     end
                 end
 
-                ST_VP_RD: begin
+                ST_VP_RD: if (mem_ack) begin
+                    mem_req <= 1'b0;
                     // Read words 0x00..0x25 directly into viewport registers
                     case (step)
                         6'h00: begin
@@ -1010,7 +1059,8 @@ module r3d_geom
                     end
                 end
 
-                ST_VP_CHECK: begin
+                ST_VP_CHECK: if (mem_ack) begin
+                    mem_req <= 1'b0;
                     cur_vp_addr <= mem_rdata[23:0];
                     if (mem_rdata == 32'h0100_0000 || mem_rdata[23:0] == 24'd0)
                         state <= ST_DONE;
@@ -1175,7 +1225,8 @@ module r3d_geom
                     end
                 end
 
-                ST_MAT_RD: begin
+                ST_MAT_RD: if (step >= 6'd12 || mem_ack) begin
+                    mem_req <= 1'b0;
                     if (step < 6'd12) begin
                         if (!is_inv_mat) begin
                             mram_b_we    <= 1'b1;
@@ -1285,22 +1336,21 @@ module r3d_geom
                     endcase
                 end
 
-                // Scanning {column,row,k} issues 64 reads. The registered
-                // address, M20K read, multiply and add take four clocks.
-                // Write a result into the other matrix page every four
-                // clocks starting with cell (0,0) at clock 7.
+                // Issue one k per clock. Column zero is ready on
+                // clock 7. Serialize it into the alternate page while
+                // accumulating the next column, finishing on clock 22.
                 ST_MM_STEP: begin
                     mm_cycle <= mm_cycle + 7'd1;
-                    mram_a_re <= !mm_cycle[6];
-                    mram_b_re <= !mm_cycle[6];
-                    mram_a_raddr <= {1'b0, mat_bank, mm_cycle[1:0], mm_cycle[3:2]};
-                    mram_b_raddr <= {1'b0, mm_cycle[5:4], mm_cycle[1:0]};
-                    if (mm_cycle >= 7 && mm_cycle[1:0] == 3) begin
+                    mram_a_re <= mm_cycle < 16;
+                    mram_b_re <= mm_cycle < 16;
+                    mram_a_raddr <= {1'b0, mat_bank, mm_cycle[1:0], 2'd0};
+                    mram_b_raddr <= {1'b0, mm_cycle[3:0]};
+                    if (mm_cycle >= 7) begin
                         mram_a_we <= 1'b1;
-                        mram_a_waddr <= {1'b0, ~mat_bank, mm_cycle[5:2] - 4'd1};
-                        mram_a_wdata <= mm_sum;
+                        mram_a_waddr <= {1'b0, ~mat_bank, mm_cycle[3:0] - 4'd7};
+                        mram_a_wdata <= mm_cycle[1:0] == 3 ? mm_sum : pending_rows[1];
                     end
-                    if (mm_cycle == 7'd67) begin
+                    if (mm_cycle == 7'd22) begin
                         mat_bank <= ~mat_bank;
                         state <= mm_ret;
                     end
@@ -1381,7 +1431,8 @@ module r3d_geom
                     end
                 end
 
-                ST_NODE_ENTER: begin
+                ST_NODE_ENTER: if (step != 6'h3F || mem_ack) begin
+                    mem_req <= 1'b0;
                     if (step == 6'h3F) begin
                         // mem_rdata holds pointer list entry
                         step <= 6'd0;
@@ -1404,7 +1455,8 @@ module r3d_geom
                     end
                 end
 
-                ST_NODE_RD: begin
+                ST_NODE_RD: if (mem_ack) begin
+                    mem_req <= 1'b0;
                     node_w[step[2:0]] <= mem_rdata;
                     if (step == 6'd7) begin
                         state <= ST_NODE_DISPATCH;
@@ -1632,80 +1684,42 @@ module r3d_geom
                 end
 
                 ST_FRUST_CALC: begin
-                    // Prefetch cur_mat[12,13,14] into reg_a, reg_b, reg_c (reused by ST_LOD_CALC)
-                    case (sub_step)
-                        6'd0: begin
-                            mram_a_re    <= 1'b1;
-                            mram_a_raddr <= {1'b0, mat_bank, 4'd12};
-                            sub_step     <= 6'd1;
+                    // Fetch the translation then the eight plane coefficients.
+                    // RAM reads take two clocks. Products at 6..13 yield
+                    // distances at 8, 10, 12 and 14. The radius is a
+                    // positive ProFloat, so positive ordered FP32 bit
+                    // patterns can be compared directly.
+                    sub_step <= sub_step + 6'd1;
+                    mram_a_re <= sub_step <= 6'd10;
+                    mram_a_raddr <= sub_step < 3 ? {1'b0, mat_bank, 2'b11, sub_step[1:0]} :
+                                                   6'd45 + sub_step;
+                    if (sub_step == 2) reg_a <= mram_a_rdata;
+                    if (sub_step == 3) reg_b <= mram_a_rdata;
+                    if (sub_step == 4) begin
+                        reg_c      <= mram_a_rdata;
+                        cull_r     <= r3d_pf16_to_f32(node_w[7][15:0]);
+                        blend_r    <= r3d_pf16_to_f32(node_w[7][31:16]);
+                        no_lod_tbl <= node_w[1][18:12] == 7'h7F;
+                    end
+                    if (sub_step >= 8 && !sub_step[0] && !mm_sum[31] &&
+                        !r3d_float::fp32_is_nan(mm_sum) && mm_sum[30:0] > cull_r[30:0]) begin
+                        mram_a_re <= 1'b0;
+                        dbg_nodes_culled <= dbg_nodes_culled + 32'd1;
+                        state <= ST_TRAV_POP;
+                    end else if (sub_step == 14) begin
+                        if (no_lod_tbl) begin
+                            lod_scale <= F32_BIG;
+                            state     <= ST_LOD_EVAL;
+                        end else begin
+                            step <= 6'd0;
+                            call_mem(cull_region(vp_lod_base + {14'd0, node_w[1][18:12], 3'b000}),
+                                     cull_offset(vp_lod_base + {14'd0, node_w[1][18:12], 3'b000}), ST_LOD_RD);
                         end
-                        6'd1: begin
-                            mram_a_raddr <= {1'b0, mat_bank, 4'd13};
-                            sub_step     <= 6'd2;
-                        end
-                        6'd2: begin
-                            reg_a        <= mram_a_rdata;
-                            mram_a_raddr <= {1'b0, mat_bank, 4'd14};
-                            sub_step     <= 6'd3;
-                        end
-                        6'd3: begin
-                            reg_b     <= mram_a_rdata;
-                            mram_a_re <= 1'b0;
-                            sub_step  <= 6'd4;
-                        end
-                        6'd4: begin
-                            reg_c      <= mram_a_rdata;
-                            cull_r     <= r3d_pf16_to_f32(node_w[7][15:0]);
-                            blend_r    <= r3d_pf16_to_f32(node_w[7][31:16]);
-                            no_lod_tbl <= (node_w[1][18:12] == 7'h7F);
-                            // Plane 0: tz*bnlu - tx*bnlv > cull_r
-                            sub_step <= 6'd5; call_fpu_m(FP32_MUL, SRC_IMM, mram_a_rdata, SRC_MA, 32'd0, 6'd48, 5'd0, ST_FRUST_CALC);
-                        end
-                        6'd5: begin acc <= fpu_res; sub_step <= 6'd6; call_fpu_m(FP32_MUL, SRC_IMM, reg_a, SRC_MA, 32'd0, 6'd49, 5'd0, ST_FRUST_CALC); end
-                        6'd6: begin sub_step <= 6'd7; call_fpu(FP32_SUB, acc, fpu_res, ST_FRUST_CALC); end
-                        6'd7: begin sub_step <= 6'd8; call_fpu(FP32_CMP, fpu_res, cull_r, ST_FRUST_CALC); end
-                        6'd8: begin
-                            if (fcmp_gt) begin dbg_nodes_culled <= dbg_nodes_culled + 32'd1; state <= ST_TRAV_POP; end
-                            else begin sub_step <= 6'd9; call_fpu_m(FP32_MUL, SRC_IMM, reg_c, SRC_MA, 32'd0, 6'd50, 5'd0, ST_FRUST_CALC); end
-                        end
-                        // Plane 1: tz*bntu + ty*bntw > cull_r
-                        6'd9:  begin acc <= fpu_res; sub_step <= 6'd10; call_fpu_m(FP32_MUL, SRC_IMM, reg_b, SRC_MA, 32'd0, 6'd51, 5'd0, ST_FRUST_CALC); end
-                        6'd10: begin sub_step <= 6'd11; call_fpu(FP32_ADD, acc, fpu_res, ST_FRUST_CALC); end
-                        6'd11: begin sub_step <= 6'd12; call_fpu(FP32_CMP, fpu_res, cull_r, ST_FRUST_CALC); end
-                        6'd12: begin
-                            if (fcmp_gt) begin dbg_nodes_culled <= dbg_nodes_culled + 32'd1; state <= ST_TRAV_POP; end
-                            else begin sub_step <= 6'd13; call_fpu_m(FP32_MUL, SRC_IMM, reg_c, SRC_MA, 32'd0, 6'd52, 5'd0, ST_FRUST_CALC); end
-                        end
-                        // Plane 2: tz*bnru - tx*bnrv > cull_r
-                        6'd13: begin acc <= fpu_res; sub_step <= 6'd14; call_fpu_m(FP32_MUL, SRC_IMM, reg_a, SRC_MA, 32'd0, 6'd53, 5'd0, ST_FRUST_CALC); end
-                        6'd14: begin sub_step <= 6'd15; call_fpu(FP32_SUB, acc, fpu_res, ST_FRUST_CALC); end
-                        6'd15: begin sub_step <= 6'd16; call_fpu(FP32_CMP, fpu_res, cull_r, ST_FRUST_CALC); end
-                        6'd16: begin
-                            if (fcmp_gt) begin dbg_nodes_culled <= dbg_nodes_culled + 32'd1; state <= ST_TRAV_POP; end
-                            else begin sub_step <= 6'd17; call_fpu_m(FP32_MUL, SRC_IMM, reg_c, SRC_MA, 32'd0, 6'd54, 5'd0, ST_FRUST_CALC); end
-                        end
-                        // Plane 3: tz*bnbu + ty*bnbw > cull_r
-                        6'd17: begin acc <= fpu_res; sub_step <= 6'd18; call_fpu_m(FP32_MUL, SRC_IMM, reg_b, SRC_MA, 32'd0, 6'd55, 5'd0, ST_FRUST_CALC); end
-                        6'd18: begin sub_step <= 6'd19; call_fpu(FP32_ADD, acc, fpu_res, ST_FRUST_CALC); end
-                        6'd19: begin sub_step <= 6'd20; call_fpu(FP32_CMP, fpu_res, cull_r, ST_FRUST_CALC); end
-                        6'd20: begin
-                            if (fcmp_gt) begin
-                                dbg_nodes_culled <= dbg_nodes_culled + 32'd1;
-                                state <= ST_TRAV_POP;
-                            end else if (no_lod_tbl) begin
-                                lod_scale <= F32_BIG;
-                                state     <= ST_LOD_EVAL;
-                            end else begin
-                                step <= 6'd0;
-                                call_mem(cull_region(vp_lod_base + {14'd0, node_w[1][18:12], 3'b000}),
-                                         cull_offset(vp_lod_base + {14'd0, node_w[1][18:12], 3'b000}), ST_LOD_RD);
-                            end
-                        end
-                        default: state <= ST_TRAV_POP;
-                    endcase
+                    end
                 end
 
-                ST_LOD_RD: begin
+                ST_LOD_RD: if (mem_ack) begin
+                    mem_req <= 1'b0;
                     mram_a_we    <= 1'b1;
                     mram_a_waddr <= {3'b111, step[2:0]};
                     mram_a_wdata <= mem_rdata;
@@ -1763,7 +1777,8 @@ module r3d_geom
                     end
                 end
 
-                ST_LOD_TBL_RD: begin
+                ST_LOD_TBL_RD: if (mem_ack) begin
+                    mem_req <= 1'b0;
                     mram_a_we    <= 1'b1;
                     mram_a_waddr <= {4'b1011, step[1:0]};
                     mram_a_wdata <= mem_rdata;
@@ -1965,20 +1980,16 @@ module r3d_geom
 
                 ST_TX_MATRIX: begin
                     sub_step <= sub_step + 6'd1;
-                    if (sub_step == 6'd15)
-                        call_mem((model_addr >= 24'h10_0000) ? 2'd3 : 2'd2, model_addr[22:0], ST_POLY_HDR_RD);
-                end
-
-                ST_POLY_HDR_RD: if (mem_ack) begin
-                    poly_hdr[step[2:0]] <= mem_rdata;
-                    if (step == 6'd6) begin
-                        mem_req <= 1'b0;
-                        state <= ST_POLY_HDR_EVAL;
-                    end else begin
-                        step <= step + 6'd1;
-                        mem_addr <= mem_addr + 23'd1;
+                    if (sub_step == 6'd15) begin
+                        mem_req <= 1'b1;
+                        mem_region <= model_is_vrom ? 2'd3 : 2'd2;
+                        mem_addr <= model_addr[22:0];
+                        reading_header <= 1'b1;
+                        state <= ST_POLY_HDR_RD;
                     end
                 end
+
+                ST_POLY_HDR_RD: if (header_last) state <= ST_POLY_HDR_EVAL;
 
                 ST_POLY_HDR_EVAL: begin
                     logic [2:0] nv;
@@ -2030,7 +2041,8 @@ module r3d_geom
                     end
                 end
 
-                ST_POLY_CTBL_RD: begin
+                ST_POLY_CTBL_RD: if (mem_ack) begin
+                    mem_req <= 1'b0;
                     poly_r    <= mem_rdata[23:16];
                     poly_g    <= mem_rdata[15:8];
                     poly_b    <= mem_rdata[7:0];
@@ -2041,58 +2053,99 @@ module r3d_geom
                     state     <= ST_POLY_VERT_RD;
                 end
 
+                // Pack the selected shared vertices in source order. The
+                // new vertices are one contiguous stream of four-word
+                // packets, starting immediately after the header.
                 ST_POLY_VERT_RD: begin
-                    if (sub_step == 0) begin
-                        if (poly_hdr[0][3:0] == 0 || sh_src == 4) begin
-                            poly_vidx <= poly_nshared;
-                            step <= 0;
-                            sub_step <= 1;
-                        end else begin
-                            sh_src <= sh_src + 3'd1;
-                            if (shared_read) poly_vidx <= poly_vidx + 3'd1;
-                        end
+                    if (poly_vidx < poly_nshared && sh_src < 4) begin
+                        sh_src <= sh_src + 3'd1;
+                        if (shared_read) poly_vidx <= poly_vidx + 3'd1;
                     end else if (poly_vidx < poly_nverts) begin
                         logic [23:0] va;
-                        va = model_addr + poly_pos + 24'd7 + {19'd0, (poly_vidx - poly_nshared), 2'b00};
+                        va = model_addr + poly_pos + 24'd7;
                         call_mem(model_is_vrom ? 2'd3 : 2'd2, va[22:0], ST_POLY_VERT_CVT);
                     end else begin
-                        sub_step <= 0;
                         state <= ST_POLY_EMIT_SET;
                     end
                 end
 
                 ST_POLY_VERT_CVT: if (mem_ack) begin
+                    mem_addr <= mem_addr + 23'd1;
                     if (step == 3) begin
-                        mem_req <= 1'b0;
                         poly_vidx <= poly_vidx + 3'd1;
                         step <= 0;
-                        state <= ST_POLY_VERT_RD;
+                        if (poly_vidx + 3'd1 == poly_nverts) begin
+                            mem_req <= 1'b0;
+                            state <= ST_POLY_EMIT_SET;
+                        end
                     end else begin
                         step <= step + 6'd1;
-                        mem_addr <= mem_addr + 23'd1;
                     end
                 end
 
                 ST_POLY_EMIT_SET: begin
-                    poly_flip_pass <= poly_hdr[1][4];
-                    state <= poly_match_pass ? ST_TX_FACE_NORM : ST_POLY_NEXT;
-                end
+                    // Decode material before reusing the header registers.
+                    logic [23:0] npos;
+                    logic [2:0] twc, thc;
+                    logic [3:0] orig_f;
+                    logic       at, smu, smv;
+                    twc    = (poly_hdr[3][5:3] >= 3'd6) ? 3'd0 : poly_hdr[3][5:3];
+                    thc    = (poly_hdr[3][2:0] >= 3'd6) ? 3'd0 : poly_hdr[3][2:0];
+                    at     = poly_hdr[6][31];
+                    orig_f = {1'b0, poly_hdr[6][9:7]};
+                    if (poly_hdr[6][10] && at && orig_f >= 4'd1 && orig_f <= 4'd4)
+                        orig_f = orig_f + 4'd7;
+                    if (orig_f == 4'd7) at = 1'b0;
+                    smu = at ? 1'b0 : poly_hdr[3][7];
+                    smv = at ? 1'b0 : poly_hdr[3][6];
 
-                ST_TX_FACE_NORM: begin
-                    sub_step <= sub_step + 6'd1;
-                    if (sub_step == 6'd3)
-                        for (int i = 0; i < 3; ++i) poly_vfnorm[i] <= rotated[i];
-                    if (sub_step == 6'd6) flat_sun_f <= sun;
-                    if (sub_step == (poly_hdr[0][7] ? 6'd9 : 6'd6)) begin
-                        flat_spec_rz <= poly_hdr[0][7] && !spec_rz[31] ? spec_rz : F32_ZERO;
-                        poly_vidx    <= 3'd0;
-                        sub_step     <= 6'd0;
-                        state        <= ST_TX_VERT;
-                    end
+                    tri_out.textured       <= poly_hdr[6][10];
+                    tri_out.alpha_test     <= at;
+                    tri_out.trans_edge     <= poly_hdr[1][7];
+                    tri_out.texture_alpha  <= (poly_hdr[6][2:0] != 3'd0);
+                    tri_out.poly_alpha     <= !poly_hdr[6][23];
+                    tri_out.lighting       <= !poly_hdr[6][16];
+                    tri_out.smooth_shading <= poly_hdr[1][3];
+                    tri_out.fixed_shading  <= poly_hdr[1][5] && !poly_hdr[1][3];
+                    tri_out.high_priority  <= poly_hdr[6][4];
+                    tri_out.layered        <= poly_hdr[6][3];
+                    tri_out.trans_layer    <= poly_hdr[6][17];
+                    tri_out.translator_map <= poly_hdr[4][7];
+                    tri_out.no_los_return  <= poly_hdr[1][0];
+                    tri_out.specular       <= poly_hdr[0][7];
+                    tri_out.inverted       <= (poly_hdr[6][30:24] == 7'd2);
+                    tri_out.micro_tex      <= poly_hdr[2][4];
+                    tri_out.micro_id       <= poly_hdr[2][7:5];
+                    tri_out.micro_min_lod  <= poly_hdr[2][3:2];
+                    tri_out.tex_fmt        <= orig_f;
+                    tri_out.tex_x          <= {poly_hdr[4][4:0], poly_hdr[5][7], 5'b00000};
+                    tri_out.tex_y          <= {poly_hdr[5][4:0], 5'b00000};
+                    tri_out.tex_w_code     <= twc;
+                    tri_out.tex_h_code     <= thc;
+                    tri_out.tex_page       <= poly_hdr[4][6];
+                    tri_out.wrap_u         <= poly_hdr[2][1] ? 2'd2 : (smu ? 2'd0 : 2'd1);
+                    tri_out.wrap_v         <= poly_hdr[2][0] ? 2'd2 : (smv ? 2'd0 : 2'd1);
+                    tri_out.shininess      <= poly_hdr[6][6:5];
+                    tri_out.spec_val       <= poly_hdr[0][31:26];
+                    tri_out.fog_mod        <= poly_hdr[6][15:11];
+                    tri_out.col_r          <= poly_r;
+                    tri_out.col_g          <= poly_g;
+                    tri_out.col_b          <= poly_b;
+                    npos = poly_pos + 24'd7 + {19'd0, (poly_nverts - poly_nshared), 2'b00};
+                    poly_pos <= npos;
+                    last_polygon <= poly_hdr[1][2] || (npos + 24'd7 > model_max_words);
+                    tx_tex_np <= poly_tex_np;
+                    poly_flip_pass <= poly_hdr[1][4];
+                    state <= poly_match_pass ? ST_TX_VERT : ST_POLY_NEXT;
                 end
 
                 ST_TX_VERT: begin
                     sub_step <= sub_step + 6'd1;
+                    if (sub_step == 6'd3)
+                        for (int i = 0; i < 3; ++i) poly_vfnorm[i] <= rotated[i];
+                    if (sub_step == 6'd6) flat_sun_f <= sun;
+                    if (sub_step == 6'd9)
+                        flat_spec_rz <= tri_out.specular && !spec_rz[31] ? spec_rz : F32_ZERO;
                     if (tx_we[0]) begin
                         cvert_t v;
                         v = '0;
@@ -2139,7 +2192,7 @@ module r3d_geom
                         end else if (poly_flip_pass) begin
                             poly_flip_pass <= 1'b0;
                             sub_step       <= 6'd0;
-                            state          <= ST_TX_FACE_NORM;
+                            state          <= ST_TX_VERT;
                         end else begin
                             state <= ST_POLY_NEXT;
                         end
@@ -2148,7 +2201,7 @@ module r3d_geom
                         cl_fast        <= 1'b1;
                         cl_nin         <= 4'd3;
                         cl_i           <= 4'd0;
-                        sub_step       <= 6'd0;
+                        sub_step       <= tri_idx == 0 ? 6'd7 : 6'd0;
                         state          <= ST_TRI_DIV;
                     end else begin
                         cl_fast        <= 1'b0;
@@ -2159,29 +2212,7 @@ module r3d_geom
                         cl_nout        <= 4'd0;
                         cl_plane       <= 3'd0;
                         sub_step       <= 6'd0;
-                        state          <= ST_CL_LOAD;
-                    end
-                end
-
-                // Pipelined copy of triangle's 3 vertices from u_cl_ram[9'h1xx] -> clipper bank 0 (30 cycles)
-                ST_CL_LOAD: begin
-                    if (sub_step == 6'd0) begin
-                        sub_step <= 6'd1; // comb read field 0
-                    end else begin
-                        cl_ram_we    <= 1'b1;
-                        cl_ram_waddr <= {1'b0, 1'b0, cl_i[2:0], sub_step[3:0] - 4'd1};
-                        cl_ram_wdata <= cl_ram_rdata;
-                        if (sub_step == 6'd9) begin
-                            sub_step <= 6'd0;
-                            if (cl_i == 4'd2) begin
-                                cl_i  <= 4'd0;
-                                state <= ST_TRI_CLIP;
-                            end else begin
-                                cl_i <= cl_i + 4'd1;
-                            end
-                        end else begin
-                            sub_step <= sub_step + 6'd1;
-                        end
+                        state          <= ST_TRI_CLIP;
                     end
                 end
 
@@ -2193,35 +2224,10 @@ module r3d_geom
                 //   Plane 4: cy <=  cw   (d = cw - cy)
                 ST_TRI_CLIP: begin
                     if (sub_step == 6'd0) begin
-                        sub_step <= 6'd1; // comb read of cl_prv_v field 0
-                    end else if (sub_step >= 6'd1 && sub_step <= 6'd9) begin
-                        case (sub_step)
-                            6'd1: cl_prv_v.cx <= cl_ram_rdata;
-                            6'd2: cl_prv_v.cy <= cl_ram_rdata;
-                            6'd3: cl_prv_v.cw <= cl_ram_rdata;
-                            6'd4: cl_prv_v.vz <= cl_ram_rdata;
-                            6'd5: cl_prv_v.u  <= cl_ram_rdata;
-                            6'd6: cl_prv_v.v  <= cl_ram_rdata;
-                            6'd7: cl_prv_v.sh <= cl_ram_rdata;
-                            6'd8: cl_prv_v.fd <= cl_ram_rdata;
-                            default: cl_prv_v.lb <= cl_ram_rdata;
-                        endcase
-                        sub_step <= sub_step + 6'd1;
-                    end else if (sub_step == 6'd10) begin
-                        sub_step <= 6'd11; // comb read of cl_cur_v field 0
-                    end else if (sub_step >= 6'd11 && sub_step <= 6'd19) begin
-                        case (sub_step)
-                            6'd11: cl_cur_v.cx <= cl_ram_rdata;
-                            6'd12: cl_cur_v.cy <= cl_ram_rdata;
-                            6'd13: cl_cur_v.cw <= cl_ram_rdata;
-                            6'd14: cl_cur_v.vz <= cl_ram_rdata;
-                            6'd15: cl_cur_v.u  <= cl_ram_rdata;
-                            6'd16: cl_cur_v.v  <= cl_ram_rdata;
-                            6'd17: cl_cur_v.sh <= cl_ram_rdata;
-                            6'd18: cl_cur_v.fd <= cl_ram_rdata;
-                            default: cl_cur_v.lb <= cl_ram_rdata;
-                        endcase
-                        sub_step <= sub_step + 6'd1;
+                        sub_step <= 6'd1;
+                    end else if (sub_step == 6'd1) begin
+                        cl_prv_v <= cl_cur_v;
+                        sub_step <= 6'd20;
                     end else if (sub_step == 6'd20) begin
                         logic cur_in, prv_in;
                         cur_in = f32_in_plane(cl_cur_v, cl_plane);
@@ -2274,32 +2280,11 @@ module r3d_geom
                         cl_f     <= 4'd0;
                         sub_step <= 6'd28;
                     end else if (sub_step == 6'd28) begin
-                        if (cl_plane == 3'd0 && cl_f == 4'd2) begin
-                            cl_ram_we    <= 1'b1;
-                            cl_ram_waddr <= {1'b0, ~cl_bank, cl_nout[2:0], 4'd2};
-                            cl_ram_wdata <= R3D_NEAR_PLANE;
-                            cl_f         <= 4'd3;
-                        end else begin
-                            sub_step <= 6'd29;
-                            call_fpu(FP32_SUB, cl_b_val, cl_a_val, ST_TRI_CLIP);
-                        end
-                    end else if (sub_step == 6'd29) begin
-                        sub_step <= 6'd30;
-                        call_fpu(FP32_MUL, fpu_res, cl_t, ST_TRI_CLIP);
-                    end else if (sub_step == 6'd30) begin
-                        sub_step <= 6'd31;
-                        call_fpu(FP32_ADD, cl_a_val, fpu_res, ST_TRI_CLIP);
-                    end else if (sub_step == 6'd31) begin
-                        cl_ram_we    <= 1'b1;
-                        cl_ram_waddr <= {1'b0, ~cl_bank, cl_nout[2:0], cl_f};
-                        cl_ram_wdata <= fpu_res;
-                        if (cl_f == 4'd8) begin
+                        // Launch fields 0..8, retire them in cycles 3..11.
+                        if (cl_f == 4'd11) begin
                             cl_nout  <= cl_nout + 4'd1;
                             sub_step <= 6'd32;
-                        end else begin
-                            cl_f     <= cl_f + 4'd1;
-                            sub_step <= 6'd28;
-                        end
+                        end else cl_f <= cl_f + 4'd1;
                     end else if (sub_step == 6'd32) begin
                         if (f32_in_plane(cl_cur_v, cl_plane) && (cl_nout < 4'd8)) begin
                             cl_f     <= 4'd0;
@@ -2308,15 +2293,8 @@ module r3d_geom
                             sub_step <= 6'd50;
                         end
                     end else if (sub_step == 6'd40) begin
-                        cl_ram_we    <= 1'b1;
-                        cl_ram_waddr <= {1'b0, ~cl_bank, cl_nout[2:0], cl_f};
-                        cl_ram_wdata <= cvert_get(cl_cur_v, cl_f);
-                        if (cl_f == 4'd8) begin
-                            cl_nout  <= cl_nout + 4'd1;
-                            sub_step <= 6'd50;
-                        end else begin
-                            cl_f <= cl_f + 4'd1;
-                        end
+                        cl_nout  <= cl_nout + 4'd1;
+                        sub_step <= 6'd50;
                     end else if (sub_step == 6'd50) begin
                         cl_prv_v <= cl_cur_v;
                         if (cl_i + 4'd1 >= cl_nin) begin
@@ -2324,7 +2302,7 @@ module r3d_geom
                                 if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
                                     tri_idx <= 2'd1; state <= ST_TRI_SETUP;
                                 end else if (poly_flip_pass) begin
-                                    poly_flip_pass <= 1'b0; sub_step <= 6'd0; state <= ST_TX_FACE_NORM;
+                                    poly_flip_pass <= 1'b0; sub_step <= 6'd0; state <= ST_TX_VERT;
                                 end else begin
                                     state <= ST_POLY_NEXT;
                                 end
@@ -2344,7 +2322,7 @@ module r3d_geom
                             end
                         end else begin
                             cl_i     <= cl_i + 4'd1;
-                            sub_step <= 6'd10;
+                            sub_step <= 6'd20;
                         end
                     end
                 end
@@ -2356,7 +2334,7 @@ module r3d_geom
                         if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
                             tri_idx <= 2'd1; state <= ST_TRI_SETUP;
                         end else if (poly_flip_pass) begin
-                            poly_flip_pass <= 1'b0; sub_step <= 6'd0; state <= ST_TX_FACE_NORM;
+                            poly_flip_pass <= 1'b0; sub_step <= 6'd0; state <= ST_TX_VERT;
                         end else begin
                             state <= ST_POLY_NEXT;
                         end
@@ -2390,56 +2368,11 @@ module r3d_geom
                         end else if (poly_flip_pass) begin
                             poly_flip_pass <= 1'b0;
                             sub_step       <= 6'd0;
-                            state          <= ST_TX_FACE_NORM;
+                            state          <= ST_TX_VERT;
                         end else begin
                             state <= ST_POLY_NEXT;
                         end
                     end else if (!tri_valid) begin
-                        logic [2:0] twc, thc;
-                        logic [3:0] orig_f;
-                        logic       at, smu, smv;
-                        twc    = (poly_hdr[3][5:3] >= 3'd6) ? 3'd0 : poly_hdr[3][5:3];
-                        thc    = (poly_hdr[3][2:0] >= 3'd6) ? 3'd0 : poly_hdr[3][2:0];
-                        at     = poly_hdr[6][31];
-                        orig_f = {1'b0, poly_hdr[6][9:7]};
-                        if (poly_hdr[6][10] && at && orig_f >= 4'd1 && orig_f <= 4'd4)
-                            orig_f = orig_f + 4'd7;
-                        if (orig_f == 4'd7) at = 1'b0;
-                        smu = at ? 1'b0 : poly_hdr[3][7];
-                        smv = at ? 1'b0 : poly_hdr[3][6];
-
-                        tri_out.textured       <= poly_hdr[6][10];
-                        tri_out.alpha_test     <= at;
-                        tri_out.trans_edge     <= poly_hdr[1][7];
-                        tri_out.texture_alpha  <= (poly_hdr[6][2:0] != 3'd0);
-                        tri_out.poly_alpha     <= !poly_hdr[6][23];
-                        tri_out.lighting       <= !poly_hdr[6][16];
-                        tri_out.smooth_shading <= poly_hdr[1][3];
-                        tri_out.fixed_shading  <= poly_hdr[1][5] && !poly_hdr[1][3];
-                        tri_out.high_priority  <= poly_hdr[6][4];
-                        tri_out.layered        <= poly_hdr[6][3];
-                        tri_out.trans_layer    <= poly_hdr[6][17];
-                        tri_out.translator_map <= poly_hdr[4][7];
-                        tri_out.no_los_return  <= poly_hdr[1][0];
-                        tri_out.specular       <= poly_hdr[0][7];
-                        tri_out.inverted       <= (poly_hdr[6][30:24] == 7'd2);
-                        tri_out.micro_tex      <= poly_hdr[2][4];
-                        tri_out.micro_id       <= poly_hdr[2][7:5];
-                        tri_out.micro_min_lod  <= poly_hdr[2][3:2];
-                        tri_out.tex_fmt        <= orig_f;
-                        tri_out.tex_x          <= {poly_hdr[4][4:0], poly_hdr[5][7], 5'b00000};
-                        tri_out.tex_y          <= {poly_hdr[5][4:0], 5'b00000};
-                        tri_out.tex_w_code     <= twc;
-                        tri_out.tex_h_code     <= thc;
-                        tri_out.tex_page       <= poly_hdr[4][6];
-                        tri_out.wrap_u         <= poly_hdr[2][1] ? 2'd2 : (smu ? 2'd0 : 2'd1);
-                        tri_out.wrap_v         <= poly_hdr[2][0] ? 2'd2 : (smv ? 2'd0 : 2'd1);
-                        tri_out.shininess      <= poly_hdr[6][6:5];
-                        tri_out.spec_val       <= poly_hdr[0][31:26];
-                        tri_out.fog_mod        <= poly_hdr[6][15:11];
-                        tri_out.col_r          <= poly_r;
-                        tri_out.col_g          <= poly_g;
-                        tri_out.col_b          <= poly_b;
                         tri_out.col_a          <= poly_alpha_f;
                         tri_out.orig_col_a     <= poly_orig_a;
                         tri_out.flat_spec_rz   <= flat_spec_rz;
@@ -2458,7 +2391,7 @@ module r3d_geom
                         end else if (poly_flip_pass) begin
                             poly_flip_pass <= 1'b0;
                             sub_step       <= 6'd0;
-                            state          <= ST_TX_FACE_NORM;
+                            state          <= ST_TX_VERT;
                         end else begin
                             state <= ST_POLY_NEXT;
                         end
@@ -2466,22 +2399,9 @@ module r3d_geom
                 end
 
                 ST_POLY_NEXT: begin
-                    // Toggle vc_bank so current polygon vertices become prev_verts for next polygon
                     vc_bank <= ~vc_bank;
-                    if (poly_hdr[1][2]) begin
-                        state <= ST_TRAV_POP;
-                    end else begin
-                        logic [23:0] npos;
-                        npos = poly_pos + 24'd7 + {19'd0, (poly_nverts - poly_nshared), 2'b00};
-                        poly_pos <= npos;
-                        step     <= 6'd0;
-                        if (npos + 24'd7 > model_max_words) state <= ST_TRAV_POP;
-                        else begin
-                            logic [23:0] naddr;
-                            naddr = model_addr + npos;
-                            call_mem(model_is_vrom ? 2'd3 : 2'd2, naddr[22:0], ST_POLY_HDR_RD);
-                        end
-                    end
+                    if (last_polygon) state <= ST_TRAV_POP;
+                    else state <= !poly_match_pass || (reading_header && !header_last) ? ST_POLY_HDR_RD : ST_POLY_HDR_EVAL;
                 end
 
                 ST_DONE: begin

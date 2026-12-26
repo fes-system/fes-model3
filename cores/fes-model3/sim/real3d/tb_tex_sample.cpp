@@ -310,18 +310,39 @@ int main(int argc, char** argv) {
 
     // Cross both X and Y boundaries, hit a warm tile, replace the
     // same index with a high tag and read the original tile again.
-    for (int x : {64, 64, 192, 64, 2016}) {
+    for (int x : {64, 64, 608, 64, 2016}) {
         tests.push_back({ "tile_corner", 1, x, 992, 0, 0, 7, 0, 0, false, false, true, false,
                           false, 0, 0, 0.5f, 0.5f, 1.0f, 1.0f });
     }
     tests.push_back({ "tile_page_wrap", 1, 2016, 992, 0, 0, 7, 0, 0, false, false, true, false,
                       false, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f });
 
+    // Off-centre interpolation distinguishes even/odd row order,
+    // a duplicated neighbour, and the two edges of the cache tile.
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 32; ++x)
+            tex_ram[(y + 96) * SHEET_W + 512 + x] = uint16_t((x * 1117 + y * 235) ^ 0x45ff);
+    const auto quad_start = tests.size();
+    for (int y : {0, 1, 13, 14, 15, 16, 29, 30, 31})
+        for (int x : {0, 1, 14, 15, 16, 30, 31})
+            tests.push_back({ "tile_group", 0, 512, 96, 0, 0, 7, 0, 0, false, false, true, false,
+                              false, 0, 0, (x + 0.75f) / 32, (y + 1.25f) / 32, 1.0f, 1.0f });
+
     int fails = 0;
     std::printf("r3d_tex_cache + r3d_tex_sample verification (%zu cases)\n", tests.size());
     std::vector<uint64_t> expected;
     for (const auto& q : tests) {
+        auto before = top->dbg_hits + top->dbg_misses;
         if (!run_sample(top, tex_ram, q, rng)) fails++;
+        if (expected.size() >= quad_start) {
+            unsigned x = unsigned(q.u * 32 - 0.5f), y = unsigned(q.v * 32 - 0.5f);
+            unsigned groups = (x % 16 == 15) ? 4 : (y % 16 == 15) ? 2 : 1;
+            unsigned actual = top->dbg_hits + top->dbg_misses - before;
+            if (actual != groups) {
+                std::fprintf(stderr, "footprint (%u,%u) used %u groups, expected %u\n", x, y, actual, groups);
+                ++fails;
+            }
+        }
         expected.push_back(sample_result(top));
     }
     if (!check_stream(top, tex_ram, tests, expected, rng)) ++fails;

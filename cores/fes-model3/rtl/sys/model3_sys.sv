@@ -94,6 +94,8 @@ module model3_sys #(
     // Real3D bulk clear & frame sync ports
     output logic        fb_clr_req,
     output logic        fb_clr_is_fb,
+    output logic [8:0]  fb_clr_width,
+    output logic [31:0] fb_clr_rgba,
     input  logic        fb_clr_ack,
     output logic        fb_frame_start,
     output logic        fb_frame_done,
@@ -501,6 +503,8 @@ module model3_sys #(
         .fb_rd_stencil     (fb_rd_stencil),
         .fb_clr_req        (fb_clr_req),
         .fb_clr_is_fb      (fb_clr_is_fb),
+        .fb_clr_width      (fb_clr_width),
+        .fb_clr_rgba       (fb_clr_rgba),
         .fb_clr_ack        (fb_clr_ack),
         .fb_wr_req         (fb_wr_req),
         .fb_wr_addr        (fb_wr_addr),
@@ -801,9 +805,22 @@ module model3_sys #(
     logic [1:0] rm_owner; // 0=bus, 1=host_fifo, 2=geom, 3=txup
     logic [1:0] rm_rr;
 
+    // Forward an uncontested geometry request on its first clock. If
+    // memory stalls, latch the same grant and address until ack. Every
+    // contested request still goes through the round-robin arbiter.
+    logic [2:0] rm_region;
+    logic [22:0] rm_addr;
+    logic [3:0] rm_be;
+    wire geom_direct = !rst && !rm_busy && geom_mem_req && !host_fifo_req &&
+                       !r3d_bus_req && !txup_vrom_req;
+    assign r3d_mem_req = rm_busy || geom_direct;
+    assign r3d_mem_region = rm_busy ? rm_region : {1'b0, geom_mem_region};
+    assign r3d_mem_addr = rm_busy ? rm_addr : geom_mem_addr;
+    assign r3d_mem_be = rm_busy ? rm_be : 4'hf;
+
     assign r3d_bus_ack    = rm_busy && (rm_owner == 2'd0) && r3d_mem_ack;
     assign host_fifo_ack  = rm_busy && (rm_owner == 2'd1) && r3d_mem_ack;
-    assign geom_mem_ack   = rm_busy && (rm_owner == 2'd2) && r3d_mem_ack;
+    assign geom_mem_ack   = (geom_direct || (rm_busy && rm_owner == 2'd2)) && r3d_mem_ack;
     assign txup_vrom_ack  = rm_busy && (rm_owner == 2'd3) && r3d_mem_ack;
     assign r3d_bus_rdata  = r3d_mem_rdata;
     assign host_fifo_rdata= r3d_mem_rdata;
@@ -815,16 +832,14 @@ module model3_sys #(
             rm_busy        <= 1'b0;
             rm_owner       <= 2'd0;
             rm_rr          <= 2'd0;
-            r3d_mem_req    <= 1'b0;
             r3d_mem_we     <= 1'b0;
-            r3d_mem_region <= 3'd0;
-            r3d_mem_addr   <= 23'd0;
-            r3d_mem_be     <= 4'd0;
+            rm_region <= 3'd0;
+            rm_addr   <= 23'd0;
+            rm_be     <= 4'd0;
             r3d_mem_wdata  <= 32'd0;
         end else if (rm_busy) begin
             if (r3d_mem_ack) begin
                 rm_busy     <= 1'b0;
-                r3d_mem_req <= 1'b0;
                 r3d_mem_we  <= 1'b0;
             end
         end else begin
@@ -843,37 +858,36 @@ module model3_sys #(
                 end
             end
             if (found) begin
-                rm_busy     <= 1'b1;
+                rm_busy     <= !(geom_direct && r3d_mem_ack);
                 rm_owner    <= sel;
                 rm_rr       <= sel + 2'd1;
-                r3d_mem_req <= 1'b1;
                 case (sel)
                     2'd0: begin
                         r3d_mem_we     <= r3d_bus_we;
-                        r3d_mem_region <= {1'b0, r3d_bus_region};
-                        r3d_mem_addr   <= {3'd0, r3d_bus_addr};
-                        r3d_mem_be     <= r3d_bus_be;
+                        rm_region <= {1'b0, r3d_bus_region};
+                        rm_addr   <= {3'd0, r3d_bus_addr};
+                        rm_be     <= r3d_bus_be;
                         r3d_mem_wdata  <= r3d_bus_wdata;
                     end
                     2'd1: begin
                         r3d_mem_we     <= host_fifo_we;
-                        r3d_mem_region <= 3'd4; // tex_fifo
-                        r3d_mem_addr   <= {5'd0, host_fifo_addr};
-                        r3d_mem_be     <= 4'hF;
+                        rm_region <= 3'd4; // tex_fifo
+                        rm_addr   <= {5'd0, host_fifo_addr};
+                        rm_be     <= 4'hF;
                         r3d_mem_wdata  <= host_fifo_wdata;
                     end
                     2'd2: begin
                         r3d_mem_we     <= 1'b0;
-                        r3d_mem_region <= {1'b0, geom_mem_region};
-                        r3d_mem_addr   <= geom_mem_addr;
-                        r3d_mem_be     <= 4'hF;
+                        rm_region <= {1'b0, geom_mem_region};
+                        rm_addr   <= geom_mem_addr;
+                        rm_be     <= 4'hF;
                         r3d_mem_wdata  <= 32'd0;
                     end
                     default: begin
                         r3d_mem_we     <= 1'b0;
-                        r3d_mem_region <= txup_src_fifo ? 3'd4 : 3'd3;
-                        r3d_mem_addr   <= txup_vrom_addr_o[22:0];
-                        r3d_mem_be     <= 4'hF;
+                        rm_region <= txup_src_fifo ? 3'd4 : 3'd3;
+                        rm_addr   <= txup_vrom_addr_o[22:0];
+                        rm_be     <= 4'hF;
                         r3d_mem_wdata  <= 32'd0;
                     end
                 endcase
