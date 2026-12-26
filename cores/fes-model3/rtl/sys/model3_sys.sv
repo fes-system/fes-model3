@@ -178,6 +178,7 @@ module model3_sys #(
     // Timebase / RTC / Tilegen line tick dividers
     // -------------------------------------------------------------------------
     logic        tb_tick;
+    logic        ppc_power_halted;
     logic [26:0] rtc_div;
     logic        rtc_tick_1hz;
     logic        tg_line_tick;
@@ -223,6 +224,10 @@ module model3_sys #(
             // Pace scanlines by retired PPC instructions with a real-time floor
             // of CYCLES_PER_LINE clocks, and emit exactly RETIRE_PER_LINE/4
             // timebase/DEC ticks per scanline (RETIRE_PER_LINE must be % 4 == 0).
+            // While ppc_power_halted (DOZE/NAP/SLEEP with MSR[POW]) is asserted,
+            // advance virtual retirement at 1 step/clk up to RETIRE_PER_LINE per
+            // scanline so TB/DEC and VBL wakeups continue firing without altering
+            // normal non-halted retire pacing.
             logic [1:0]  tb_div;
             logic [15:0] line_div;
             logic [15:0] line_retire;
@@ -241,7 +246,7 @@ module model3_sys #(
                     logic        div_ready;
                     logic        ret_ready;
 
-                    ret_step  = dbg_retire && (line_retire < 16'(RETIRE_PER_LINE));
+                    ret_step  = (dbg_retire || ppc_power_halted) && (line_retire < 16'(RETIRE_PER_LINE));
                     next_div  = (line_div < 16'(CYCLES_PER_LINE)) ? (line_div + 16'd1) : line_div;
                     next_ret  = ret_step ? (line_retire + 16'd1) : line_retire;
                     div_ready = (next_div >= 16'(CYCLES_PER_LINE));
@@ -398,7 +403,8 @@ module model3_sys #(
         .mcp_n       (1'b1),
         .sreset_n    (1'b1),
         .tb_tick     (tb_tick),
-        .checkstop   (checkstop),
+        .checkstop    (checkstop),
+        .power_halted (ppc_power_halted),
         .i_req       (ppc_i_req),
         .i_addr      (ppc_i_addr),
         .i_ack       (ppc_i_ack),

@@ -45,12 +45,21 @@ struct Asm {
     void mftb(int rt) { emit((31u << 26) | (uint32_t(rt) << 21) | (12u << 16) | (8u << 11) | (371u << 1)); }
     void mfmsr(int rt) { emit((31u << 26) | (uint32_t(rt) << 21) | (83u << 1)); }
     void mtmsr(int rs) { emit((31u << 26) | (uint32_t(rs) << 21) | (146u << 1)); }
+    void mfspr(int rt, uint32_t spr) {
+        emit((31u << 26) | (uint32_t(rt) << 21) | ((spr & 0x1Fu) << 16) | (((spr >> 5) & 0x1Fu) << 11) | (339u << 1));
+    }
+    void mtspr(uint32_t spr, int rs) {
+        emit((31u << 26) | (uint32_t(rs) << 21) | ((spr & 0x1Fu) << 16) | (((spr >> 5) & 0x1Fu) << 11) | (467u << 1));
+    }
+    void cmpwi(int ra, int16_t si) { emit((11u << 26) | (uint32_t(ra) << 16) | uint16_t(si)); }
     void rfi() { emit((19u << 26) | (50u << 1)); }
     void sync() { emit((31u << 26) | (598u << 1)); }
+    void isync() { emit((19u << 26) | (150u << 1)); }
     void eieio() { emit((31u << 26) | (854u << 1)); }
     void nop() { ori(0, 0, 0); }
     void b(const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, false, 0, 0}); emit(0); }
     void beq(const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, true, 12, 2}); emit(0); }
+    void blt(const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, true, 12, 0}); emit(0); }
 
     void resolve() {
         for (const auto& f : fixups) {
@@ -128,8 +137,48 @@ int main(int argc, char** argv) {
     boot.ori(3, 3, 0x8000u); // EE=1
     boot.mtmsr(3);
     boot.label("spin");
+    boot.cmpwi(20, 4);
+    boot.blt("spin");
+
+    // 3. Phase 2: DOZE + MSR[POW]=1 -> DEC (0x0900) wakeup under retire pacing.
+    //    Mask and ack VBL first so only DEC can wake the CPU.
+    boot.li(3, 0x00);
+    boot.stb(3, 0x0014, 11);
+    boot.li(3, 0x02);
+    boot.stb(3, 0x0018, 11);
+    boot.li32(3, bswap32(0x00000002u));
+    boot.stw(3, 0x0010, 10);
+    boot.sync();
+    boot.li32(3, 0x00800000u); // HID0_DOZE
+    boot.mtspr(1008u, 3);
+    boot.isync();
+    boot.li(3, 30);            // DEC wraps after ~31 tb_ticks while power-halted
+    boot.mtspr(22u, 3);
+    boot.sync();
+    boot.li32(3, 0x00049040u); // MSR_POW | MSR_EE | MSR_ME | MSR_IP
+    boot.mtmsr(3);
+    boot.label("pow_dec_wake_pc");
+    boot.isync();
     boot.nop();
-    boot.b("spin");
+    boot.li32(12, 0x00001040u);
+    boot.li32(3, 0xD02E0900u);
+    boot.stw(3, 0x000C, 12);
+
+    // 4. Phase 3: DOZE + MSR[POW]=1 -> VBL (0x0500) wakeup under retire pacing.
+    //    DEC was set to 0x7FFF_FFFF in the 0x0900 handler; re-enable VBL only.
+    boot.li(3, 0x02);
+    boot.stb(3, 0x0014, 11);
+    boot.sync();
+    boot.li32(3, 0x00049040u); // MSR_POW | MSR_EE | MSR_ME | MSR_IP
+    boot.mtmsr(3);
+    boot.label("pow_vbl_wake_pc");
+    boot.isync();
+    boot.nop();
+    boot.li32(12, 0x00001040u);
+    boot.li32(3, 0xD02E0500u);
+    boot.stw(3, 0x0010, 12);
+    boot.label("done_spin");
+    boot.b("done_spin");
     boot.resolve();
 
     for (size_t i = 0; i < boot.words.size(); i++)
@@ -171,6 +220,23 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < irq.words.size(); i++)
         put_be32(fixed_crom, 0x700500u + uint32_t(i * 4), irq.words[i]);
 
+    // Decrementer vector at 0xFFF0_0900: record 0x0900, SRR0, TB, disarm DEC, rfi
+    Asm dec(0xFFF00900u);
+    dec.li32(12, 0x00001040u);
+    dec.li(3, 0x0900);
+    dec.stw(3, 0x0000, 12);    // 0x1040: vector
+    dec.mfspr(3, 26u);         // SRR0
+    dec.stw(3, 0x0004, 12);    // 0x1044: SRR0
+    dec.mftb(3);
+    dec.stw(3, 0x0008, 12);    // 0x1048: TB
+    dec.li32(3, 0x7FFFFFFFu);  // push DEC far away for Phase 3
+    dec.mtspr(22u, 3);
+    dec.rfi();
+    dec.resolve();
+
+    for (size_t i = 0; i < dec.words.size(); i++)
+        put_be32(fixed_crom, 0x700900u + uint32_t(i * 4), dec.words[i]);
+
     auto* top = new Vmodel3_sys;
     top->rst = 1;
     top->in_sys_b0 = 0xFF; top->in_sys_b1 = 0xFF;
@@ -191,9 +257,11 @@ int main(int argc, char** argv) {
     std::vector<uint64_t> vbl_ret;
     std::vector<uint64_t> vbl_cyc;
     uint32_t prev_irq_cnt = 0;
+    uint64_t cur_idle_gap = 0;
+    uint64_t max_idle_gap = 0;
 
     // Varying memory stall pattern to prove zero TB-per-frame drift under variable CPI!
-    const uint64_t max_cycles = 400000ull;
+    const uint64_t max_cycles = 500000ull;
     for (; cyc < max_cycles; cyc++) {
         top->sys_mem_ack = 0;
         if (top->sys_mem_req) {
@@ -236,14 +304,20 @@ int main(int argc, char** argv) {
         top->clk = 0; top->eval();
         top->clk = 1; top->eval();
 
-        if (top->dbg_retire) retired++;
+        if (top->dbg_retire) {
+            retired++;
+            cur_idle_gap = 0;
+        } else if (prev_irq_cnt >= 4) {
+            cur_idle_gap++;
+            if (cur_idle_gap > max_idle_gap) max_idle_gap = cur_idle_gap;
+        }
         uint32_t cur_cnt = get_be32(main_ram, 0x1014);
         if (cur_cnt > prev_irq_cnt) {
             vbl_ret.push_back(retired);
             vbl_cyc.push_back(cyc);
             prev_irq_cnt = cur_cnt;
         }
-        if (prev_irq_cnt >= 4 && get_be32(main_ram, 0x102C) != 0) break;
+        if (get_be32(main_ram, 0x1050) == 0xD02E0500u) break;
         if (top->checkstop) {
             std::fprintf(stderr, "CHECKSTOP at cyc=%llu pc=0x%08X\n",
                          (unsigned long long)cyc, top->dbg_pc);
@@ -286,6 +360,17 @@ int main(int argc, char** argv) {
         chk("vbl_ret_floor_2_3", (vbl_ret[2] - vbl_ret[1]) + 16 >= min_ret, uint32_t(vbl_ret[2] - vbl_ret[1]), uint32_t(min_ret));
         chk("vbl_ret_floor_3_4", (vbl_ret[3] - vbl_ret[2]) + 16 >= min_ret, uint32_t(vbl_ret[3] - vbl_ret[2]), uint32_t(min_ret));
     }
+
+    uint32_t dec_vec      = get_be32(main_ram, 0x1040);
+    uint32_t dec_srr0     = get_be32(main_ram, 0x1044);
+    uint32_t dec_sentinel = get_be32(main_ram, 0x104C);
+    uint32_t vbl_sentinel = get_be32(main_ram, 0x1050);
+    chk("pow_dec_vec",      dec_vec == 0x0900u, dec_vec, 0x0900u);
+    chk("pow_dec_srr0",     dec_srr0 == boot.labels["pow_dec_wake_pc"], dec_srr0, boot.labels["pow_dec_wake_pc"]);
+    chk("pow_dec_sentinel", dec_sentinel == 0xD02E0900u, dec_sentinel, 0xD02E0900u);
+    chk("pow_vbl_irq_seen", prev_irq_cnt >= 5, prev_irq_cnt, 5);
+    chk("pow_vbl_sentinel", vbl_sentinel == 0xD02E0500u, vbl_sentinel, 0xD02E0500u);
+    chk("pow_halted_gap",   max_idle_gap >= 50, uint32_t(max_idle_gap), 50);
 
     delete top;
     std::printf("%s: tb_retire_pace (%d failures, cyc=%llu, retired=%llu)\n",
