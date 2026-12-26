@@ -6,7 +6,7 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 
 ## Modules
 
-- `m3_bankb_axi.sv`: Unified 256-bit AXI4 bridge & arbiter targeting FPGA LPDDR4 Bank B (256 MiB window zero-extended to 30-bit EMIF address). Serves all 9 `model3_sys` memory ports with rotating round-robin arbitration, BE64↔LE64 swapping on `sys_mem`, guest ROM write protection, a 32-byte system read buffer, a 16 KiB geometry and upload read cache, a write-through depth/stencil cache holding 128 tiles, and the host loader. Scanout uses 128-pixel bursts and Tilegen uses a 32 KiB direct-mapped VRAM cache. Both can return hits while DDR serves another client. Posted VRAM writes invalidate their line. Reset and loader writes trigger a 1,024-cycle tag scrub before guest VRAM reads resume.
+- `m3_bankb_axi.sv`: Unified 256-bit AXI4 bridge & arbiter targeting FPGA LPDDR4 Bank B (256 MiB window zero-extended to 30-bit EMIF address). Serves all 9 `model3_sys` memory ports with rotating round-robin arbitration, BE64↔LE64 swapping on `sys_mem`, guest ROM write protection, a 32-byte system read buffer, a 16 KiB geometry and upload read cache, a write-through depth/stencil cache holding 64 tiles, and the host loader. Scanout uses 128-pixel bursts and Tilegen uses a 32 KiB direct-mapped VRAM cache. Both can return hits while DDR serves another client. Posted VRAM writes invalidate their line. Reset and loader writes trigger a 1,024-cycle tag scrub before guest VRAM reads resume.
 - `m3_fvc1_capture.sv`: Synchronous 100 MHz `FVC1` (`BGRX8888`) raw-frame DDR capture writer (`496×384`, 3×2 MiB slots at word offset `0x000A_0000` / byte `0x00A0_0000`, stride `200` 128-bit words = `3,200` B/row, 4 KiB burst boundary splitting, `TRAILER+3` stripe watermark every 16 lines, slot-0 `TRAILER+4` `"RAST"` beacon).
 - `m3_de25_loader.sv`: 32-bit Avalon-MM host loader, hardware zero-clear FSM (`CLR!` over Main RAM + GFX RAM while preserving ROMs and Backup RAM), board input/EEPROM registers, and live telemetry.
 - `m3_de25_system.sv`: Single-clock (100 MHz) top-level wrapper integrating `model3_sys`, `m3_bankb_axi`, `m3_fvc1_capture`, and `m3_de25_loader`.
@@ -20,7 +20,7 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 | `0x0100_0000` | 128 KiB | Backup RAM (`sys_mem` reg 3) | R/W (BE64↔LE64) |
 | `0x0140_0000` | 1 MiB | Tilegen VRAM (`tg_vram`) | R/W |
 | `0x0150_0000` | 128 KiB | Tilegen Palette (`tg_pal`) | R/W |
-| `0x0180_0000` | 2 MiB | Real3D depth/stencil, 8×8 tiles, 8 bytes per pixel | R/W |
+| `0x0180_0000` | 2 MiB | Real3D depth/stencil, 16×8 tiles, 4 bytes per pixel | R/W |
 | `0x01C0_0000` | 4 MiB | Real3D colour, three linear 1 MiB slots and one reserved | R/W |
 | `0x0200_0000` | 4 MiB | Real3D `cull_lo` (`r3d_mem` reg 0) | R/W |
 | `0x0240_0000` | 1 MiB | Real3D `cull_hi` (`r3d_mem` reg 1) | R/W |
@@ -30,7 +30,9 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 | `0x0400_0000` | 32 MiB | Real3D VROM (`r3d_mem` reg 3) | R/O |
 | `0x0800_0000` | 128 MiB | Banked CROM (`sys_mem` reg 2) | R/O |
 
-Depth/stencil and texture tiles both fit in one aligned 512-byte AXI burst. Tiles are stored left to right, then top to bottom, as are the pixels within each tile. There are 62 depth tiles per row and 128 texture tiles per row. The guest and renderer continue to issue linear writes. A raw Bank B dump sees the tiled order. The three colour slots have separate on-chip checkerboard marks, so a depth clear preserves already rendered translucent layers.
+Depth/stencil and texture tiles both fit in one aligned 512-byte AXI burst. Tiles are stored left to right, then top to bottom, as are the pixels within each tile. There are 31 depth tiles per row and 128 texture tiles per row. The guest and renderer continue to issue linear writes. A raw Bank B dump sees the tiled order. The three colour slots have separate on-chip checkerboard marks, so a depth clear preserves already rendered translucent layers.
+
+A depth word in a raw dump stores the line-of-sight bit (stencil bit 7) in bit 31 and the FP32 depth magnitude in bits 30 to 0. Depth testing rejects negative values other than minus zero. The multiplier flushes subnormals, so magnitude code 1 represents minus zero. The bridge restores the original depth and stencil on reads. The surface occupies the first 761,856 bytes of the reserved window. A full clear takes 1,488 bursts.
 
 A depth-only hit uses one synchronous RAM read even when the AXI read channel is busy. Separate tag lookup ports allow a previous pixel to update the cached depth while the next pixel is tested. The bridge serialises accesses to the updated word and read/write collisions on the same RAM beat. It waits for posted writes before refilling a tile.
 

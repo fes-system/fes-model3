@@ -260,7 +260,6 @@ module r3d_raster
         ST_PX_SPOT    = 5'd11,
         ST_PX_COMB1   = 5'd12,
         ST_PX_COMB2   = 5'd13,
-        ST_PX_COMB3   = 5'd14,
         ST_CLEAR_LOOP = 5'd17,
         ST_CLEAR_BULK = 5'd18,
         ST_FOG_CALC   = 5'd19,
@@ -505,7 +504,7 @@ module r3d_raster
                 mq0_a = flat_spec_q; mq0_b = spec_gain_q;
             end
             ST_PX_LIGHT: begin
-                mq0_a = fog_int_q; mq0_b = fog_sum_clamped;
+                mq3_a = fog_int_q; mq3_b = fog_sum_clamped;
                 mq1_a = $signed({7'd0, spec_sq_next}); mq1_b = spec_gain_q;
             end
             ST_PX_COMB1: begin
@@ -518,11 +517,8 @@ module r3d_raster
                 mq0_a = col_r_q; mq0_b = lr_eff;
                 mq1_a = col_g_q; mq1_b = lg_eff;
                 mq2_a = col_b_q; mq2_b = lb_eff;
-            end
-            ST_PX_COMB3: begin
-                mq0_a = fog_cr_q - col_r_q; mq0_b = fog_a_q;
-                mq1_a = fog_cg_q - col_g_q; mq1_b = fog_a_q;
-                mq2_a = fog_cb_q - col_b_q; mq2_b = fog_a_q;
+                // The alpha product was registered in COMB1.
+                mq3_a = fog_int_q; mq3_b = fog_sum_clamped;
             end
             default: ;
         endcase
@@ -719,9 +715,27 @@ module r3d_raster
     wire skip_pixel = translucent && output_parity != tri_r.trans_layer;
     wire write_slot = !fb_wr_req || fb_wr_ack;
     wire output_ready = !output_valid || skip_pixel || write_slot;
-    wire finish_colour = state == ST_PX_COMB3 ||
-                         (state == ST_PX_COMB2 && (!tri_fog_en || col_a_q < 20'sd128));
+    wire finish_colour = state == ST_PX_COMB2;
+    // Keep fog with the output slot. Source and fog channels are
+    // clamped to 0..4096. The maximum factor is 31 * 256. Preserve
+    // signed Q12 round-to-nearest (+2048 before arithmetic shift),
+    // including densities above 1 and negative colour differences.
+    logic [12:0] output_fog;
+    function automatic logic [7:0] fog_channel(input logic [12:0] base, fog);
+        logic signed [13:0] diff;
+        logic signed [27:0] product;
+        logic signed [19:0] blended;
+        diff = $signed({1'b0, fog}) - $signed({1'b0, base});
+        product = diff * $signed({1'b0, output_fog}) + 28'sd2048;
+        blended = $signed({7'b0, base}) + 20'(product >>> 12);
+        fog_channel = q12_to_u8(blended);
+    endfunction
     wire take_sample = (state == ST_TRI_PX || finish_colour) && sample_pending;
+    wire special_light = tri_r.lighting && (tri_r.specular || tri_spot_en);
+    // mul_fog samples vz at take_sample. Capture the result once,
+    // even if the previous output holds COMB1 for several cycles.
+    logic sampled;
+    always_ff @(posedge clk) sampled <= !rst && take_sample;
     wire next_sample = (!sample_pending || take_sample) && shaded != received;
     wire enqueue = head_valid && pass_z && (sent + 4'd1) != shaded;
     wire dispatch = enqueue && (!tri_r.textured || !ts_busy);
@@ -918,8 +932,10 @@ module r3d_raster
                         fb_wr_req     <= 1'b1;
                         fb_wr_addr    <= output_addr;
                         fb_wr_rgba_we <= 1'b1;
-                        fb_wr_rgba    <= {q12_to_u8(col_r_q), q12_to_u8(col_g_q),
-                                          q12_to_u8(col_b_q), translucent ? q12_to_u8(col_a_q) : 8'd255};
+                        fb_wr_rgba    <= {fog_channel(col_r_q[12:0], fog_cr_q[12:0]),
+                                          fog_channel(col_g_q[12:0], fog_cg_q[12:0]),
+                                          fog_channel(col_b_q[12:0], fog_cb_q[12:0]),
+                                          translucent ? q12_to_u8(col_a_q) : 8'd255};
                         fb_wr_mark    <= translucent;
                         fb_wr_ds_we   <= 1'b1;
                         fb_wr_depth   <= output_depth;
@@ -927,7 +943,7 @@ module r3d_raster
                     end
                 end
                 if (finish_colour) begin
-                    output_valid  <= state == ST_PX_COMB3 || col_a_q >= 20'sd128;
+                    output_valid  <= col_a_q >= 20'sd128;
                     output_addr   <= fb_idx(px_x, px_y);
                     output_parity <= px_x[0] ^ px_y[0];
                     output_depth  <= px_depth;
@@ -1311,7 +1327,6 @@ module r3d_raster
 
                 ST_PX_SHADE: begin
                     step <= 6'd2;
-                    conv_f_r <= density;
                     spec_cnt <= 0;
                     if (tri_r.lighting && tri_r.specular && tri_r.smooth_shading) begin
                         spec_sq_q <= sh_raw_q[19] ? 13'd0 : sh_raw_q[12:0];
@@ -1326,7 +1341,7 @@ module r3d_raster
                 end
 
                 ST_PX_LIGHT: begin
-                    if (tri_fog_en) fog_a_q <= mq0_res;
+                    if (tri_fog_en) fog_a_q <= mq3_res;
                     if (spec_cnt > 1) begin
                         spec_sq_q <= spec_sq_next;
                         spec_cnt <= spec_cnt - 3'd1;
@@ -1418,6 +1433,10 @@ module r3d_raster
                 end
 
                 ST_PX_COMB2: begin
+                    // Specular and spotlight paths have already latched
+                    // fog before the shared converter is reused.
+                    output_fog <= !tri_fog_en ? 13'd0 :
+                                  special_light ? fog_a_q[12:0] : mq3_res[12:0];
                     if (col_a_q < 20'sd128) begin // alpha < 1/32 (on registered col_a_q)
                         state <= ST_TRI_PX;
                     end else begin
@@ -1436,16 +1455,10 @@ module r3d_raster
                             col_g_q <= clamp01_q12(col_g_q);
                             col_b_q <= clamp01_q12(col_b_q);
                         end
-                        state <= tri_fog_en ? ST_PX_COMB3 : ST_TRI_PX;
+                        state <= ST_TRI_PX;
                     end
                 end
 
-                ST_PX_COMB3: begin
-                    col_r_q <= col_r_q + mq0_res;
-                    col_g_q <= col_g_q + mq1_res;
-                    col_b_q <= col_b_q + mq2_res;
-                    state   <= ST_TRI_PX;
-                end
 
                 // =============================================================
                 // Fog rect pass (ambient / scroll fog background fill)
@@ -1520,6 +1533,7 @@ module r3d_raster
                 default: state <= ST_IDLE;
             endcase
 
+            if (sampled) conv_f_r <= density;
             if (take_sample) begin
                 if (!tri_r.textured || !discard) begin
                     px_x <= sample_meta.x;
@@ -1531,7 +1545,7 @@ module r3d_raster
                     sp_lobe_q <= 0;
                     fog_a_q <= 0;
                     spec_q <= 0;
-                    if (tri_fog_en || (tri_r.lighting && (tri_r.specular || tri_spot_en)))
+                    if (special_light)
                         state <= ST_PX_SHADE;
                     else state <= ST_PX_COMB1;
                 end

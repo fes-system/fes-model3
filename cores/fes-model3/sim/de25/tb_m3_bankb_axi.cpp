@@ -3,7 +3,7 @@
 //   1. Duplicate bulk-clear guard: holding fb_clr_req high across the
 //      fb_clr_ack edge (matching r3d_raster.ST_CLEAR_BULK) executes exactly
 //      1,488 color FB bursts, and a back-to-back depth clear executes exactly
-//      2,976 depth/stencil bursts with zero duplicate bursts.
+//      1,488 depth/stencil bursts with zero duplicate bursts.
 //   2. On-chip Tilegen Palette snoop coherence:
 //      - Single-word loader write to 0x0150_0000..0x0151_FFFF pulses exactly
 //        one tg_pal_snoop_we with exact addr/be/wdata.
@@ -222,7 +222,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 40000 && (i < 64 || !top->axi_idle); i++) tick();
     chk("fb_clr_no_duplicate", fb_ack_seen && fb_clr_bursts == 1488u && ds_clr_bursts == 0u, fb_clr_bursts);
 
-    // Immediately issue depth/stencil clear and verify it runs all 2,976 bursts (not falsely acked)
+    // Immediately issue depth/stencil clear and verify it runs all 1,488 bursts (not falsely acked)
     top->fb_clr_req = 1;
     top->fb_clr_is_fb = 0;
     bool ds_ack_seen = false;
@@ -236,7 +236,7 @@ int main(int argc, char** argv) {
         }
     }
     for (int i = 0; i < 80000 && (i < 64 || !top->axi_idle); i++) tick();
-    chk("ds_clr_exact_2976", ds_ack_seen && ds_clr_bursts == 2976u && fb_clr_bursts == 1488u, ds_clr_bursts);
+    chk("ds_clr_exact_1488", ds_ack_seen && ds_clr_bursts == 1488u && fb_clr_bursts == 1488u, ds_clr_bursts);
     // Keep an unrelated producer backlogged during a colour clear.
     // Count AW and W independently, including W before AW. Check every
     // partial row, the single-beat boundaries and the AXI response drain.
@@ -350,10 +350,8 @@ int main(int argc, char** argv) {
             for (int beat = 0; beat < 16; ++beat) {
                 for (int lane = 0; lane < 8; ++lane) top->axi_rdata[lane] = 0;
                 if (beat == 1) {
-                    top->axi_rdata[2] = 0x1234;
-                    top->axi_rdata[3] = 0x80;
-                    top->axi_rdata[6] = 0x5678;
-                    top->axi_rdata[7] = 0x42;
+                    top->axi_rdata[5] = 0xBF123400u;  // depth 0x3F123400 with LOS
+                    top->axi_rdata[7] = 1;            // encoded minus zero
                 }
                 top->axi_rvalid = 1;
                 top->axi_rlast = beat == 15;
@@ -380,27 +378,27 @@ int main(int argc, char** argv) {
         tick();
         top->fb_wr_req = 0;
     };
-    read_cold(15, 0, 0);
-    write_cold(15, 0x5678, 0x42);
-    write_cold(13, 0x1234, 0x80);
-    read_cold(13, 0x1234, 0x80);
-    read_cold(14, 0, 0);
-    read_cold(15, 0x5678, 0x42);
-    read_cold(8, 0, 0);
-    read_cold(16 * 496 + 37 * 8 + 7, 0, 0); // evict tile 1 using tile 161
+    read_cold(31, 0, 0);
+    write_cold(31, 0x80000000u, 0);
+    write_cold(29, 0x3F123400u, 0x80);
+    read_cold(29, 0x3F123400u, 0x80);
+    read_cold(30, 0, 0);
+    read_cold(31, 0x80000000u, 0);
+    read_cold(24, 0, 0);
+    read_cold(16 * 496 + 19 * 16 + 15, 0, 0); // evict tile 1 using tile 81
     zero_ok &= zero_bursts == 0;
-    read_cold(15, 0x5678, 0x42);
-    read_cold(13, 0x1234, 0x80);
-    read_cold(14, 0, 0);
+    read_cold(31, 0x80000000u, 0);
+    read_cold(29, 0x3F123400u, 0x80);
+    read_cold(30, 0, 0);
     read_cold(190463, 0, 0);
     chk("clear_then_partial_beat_and_evict", zero_ok && zero_bursts == 1 && !top->axi_fault, zero_bursts);
 
     // Tile one is already dirty. Touch both ends of the depth
     // surface, then check the exact burst addresses and a repeat
     // clear. Leave the final posted pixel in flight at clear issue.
-    write_cold(0, 0x11, 0x55);
-    write_cold(190463, 0x22, 0x22);
-    const unsigned dirty_tiles[] = {0, 1, 2975};
+    write_cold(0, 0x3F800000u, 0x80);
+    write_cold(190463, 0x7F800000u, 0);
+    const unsigned dirty_tiles[] = {0, 1, 1487};
     for (unsigned pass = 0; pass < 2; ++pass) {
         unsigned bursts = 0;
         top->fb_clr_req = 1;
@@ -420,7 +418,7 @@ int main(int argc, char** argv) {
         top->fb_clr_req = 0;
         tick();
         read_cold(0, 0, 0);
-        read_cold(15, 0, 0);
+        read_cold(31, 0, 0);
         read_cold(190463, 0, 0);
         chk(pass ? "skip_clean_depth" : "clear_dirty_only",
             zero_ok && zero_bursts == 1 && !top->axi_fault, bursts);
@@ -433,48 +431,53 @@ int main(int argc, char** argv) {
     top->guest_rst = 0;
     tick();
 
-    // Two passes over a 64x8 tile at the native 496-pixel pitch. Model
+    // Vary the LOS bit between adjacent pixels, independently of depth.
+    auto los = [](unsigned pixel) { return (pixel & 1) << 7; };
+    // Two passes over a 128x8 strip at the native 496-pixel pitch. Model
     // fixed read latency and gaps between beats, checking every returned lane.
     unsigned bursts = 0, cycles = 0;
     bool correct = true;
     bool update_during_fill = false, refill_backpressure = false;
     auto read_depth = [&](unsigned pixel, unsigned expected = 0, int write_pixel = -1) {
-        const bool same_tile = write_pixel >= 0 && unsigned(write_pixel) / 8 == pixel / 8;
-        if (!expected) expected = pixel ^ 0xabcdef00u;
+        const bool same_tile = write_pixel >= 0 && unsigned(write_pixel) / 16 == pixel / 16;
+        if (!expected) expected = pixel ^ 0x2bcdef00u;
         top->fb_rd_addr = pixel;
         top->fb_rd_req = 1;
         bool replied = false;
         for (int n = 0; n < 100 && !replied; ++n) {
             bool ar = top->axi_arvalid;
             unsigned addr = top->axi_araddr;
+            unsigned beats = 1u + top->axi_arlen;
             tick();
             ++cycles;
             replied = top->fb_rd_ack;
             if (!ar) continue;
             ++bursts;
-            unsigned tile = (pixel / 496 / 8) * 62 + (pixel % 496 / 8);
-            correct &= addr == 0x01800000u + tile * 512 && top->axi_arlen == 15;
+            unsigned tile = (pixel / 496 / 8) * 31 + (pixel % 496 / 16);
+            // The held B response for tile 1 prevents prefetching
+            // tile 13 during the tile 12 read (same write group).
+            correct &= addr == 0x01800000u + tile * 512 && beats == ((tile & 1) || tile == 12 ? 16u : 32u);
             for (int delay = 0; delay < 20; ++delay) { tick(); ++cycles; }
-            for (unsigned beat = 0; beat < 16; ++beat) {
+            for (unsigned beat = 0; beat < beats; ++beat) {
                 tick();
                 ++cycles;
-                for (unsigned lane = 0; lane < 4; ++lane) {
-                    unsigned p = (tile / 62 * 8 + beat / 2) * 496
-                               + tile % 62 * 8 + (beat % 2) * 4 + lane;
-                    top->axi_rdata[2 * lane] = p ^ 0xabcdef00u;
-                    top->axi_rdata[2 * lane + 1] = p & 511;
+                for (unsigned lane = 0; lane < 8; ++lane) {
+                    unsigned t = tile + beat / 16;
+                    unsigned p = (t / 31 * 8 + beat % 16 / 2) * 496
+                               + (t % 31) * 16 + (beat % 2) * 8 + lane;
+                    top->axi_rdata[lane] = (p ^ 0x2bcdef00u) | (los(p) << 24);
                 }
                 // A previous fragment finishes shading during this refill.
                 // Writes to the same tile wait, other sets can interleave.
                 if (write_pixel >= 0 && beat == 2) {
                     top->fb_wr_addr = write_pixel;
                     top->fb_wr_depth = 0x13572468;
-                    top->fb_wr_stencil = write_pixel & 255;
+                    top->fb_wr_stencil = los(write_pixel);
                     top->fb_wr_ds_we = top->fb_wr_rgba_we = top->fb_wr_req = 1;
                 }
                 if (same_tile) correct &= !top->fb_wr_ack;
                 top->axi_rvalid = 1;
-                top->axi_rlast = beat == 15;
+                top->axi_rlast = beat + 1 == beats;
                 for (int n = 0; n < 8 && !top->axi_rready; ++n) {
                     refill_backpressure = true;
                     tick();
@@ -483,7 +486,7 @@ int main(int argc, char** argv) {
                 correct &= top->axi_rready;
                 tick();
                 ++cycles;
-                const unsigned requested = ((pixel / 496) % 8) * 2 + (pixel % 8) / 4;
+                const unsigned requested = ((pixel / 496) % 8) * 2 + (pixel % 16) / 8;
                 correct &= bool(top->fb_rd_ack) == (beat == requested);
                 if (top->fb_rd_ack) {
                     replied = true;
@@ -501,26 +504,26 @@ int main(int argc, char** argv) {
             }
         }
         correct &= replied && top->fb_rd_depth == expected
-                && top->fb_rd_stencil == (pixel & 255);
+                && top->fb_rd_stencil == los(pixel);
         top->fb_rd_req = 0;
         tick();
     };
     for (unsigned pass = 0; pass < 2; ++pass)
         for (unsigned y = 0; y < 8; ++y)
-            for (unsigned x = 0; x < 64; ++x)
+            for (unsigned x = 0; x < 128; ++x)
                 read_depth(y * 496 + x);
-    std::printf("depth tile: 1024 reads, %u bursts, %u request cycles\n", bursts, cycles);
-    chk("depth_tile", correct && bursts == 8 && !top->axi_fault, bursts);
+    std::printf("depth tile: 2048 reads, %u bursts, %u request cycles\n", bursts, cycles);
+    chk("depth_tile", correct && bursts == 4 && !top->axi_fault, bursts);
 
     // Replace a tile, then update a single lane through
     // both the depth-only and combined color/depth write paths.
-    read_depth(16 * 496 + 37 * 8 + 7); // tile 161 hashes to the same set as tile 1
-    read_depth(15);
-    chk("depth_tag_replacement", correct && bursts == 10, bursts);
+    read_depth(16 * 496 + 19 * 16 + 15); // tile 81 hashes to the same set as tile 1
+    read_depth(31);
+    chk("depth_tag_replacement", correct && bursts == 6, bursts);
     for (unsigned dual = 0; dual <= 1; ++dual) {
-        top->fb_wr_addr = 15;
+        top->fb_wr_addr = 31;
         top->fb_wr_depth = 0x12345678u + dual;
-        top->fb_wr_stencil = 15;
+        top->fb_wr_stencil = los(31);
         top->fb_wr_ds_we = 1;
         top->fb_wr_rgba_we = dual;
         top->fb_wr_req = 1;
@@ -528,43 +531,42 @@ int main(int argc, char** argv) {
         correct &= top->fb_wr_ack;
         top->fb_wr_req = 0;
         tick();
-        read_depth(15, 0x12345678u + dual);
-        read_depth(14);
+        read_depth(31, 0x12345678u + dual);
+        read_depth(30);
         read_depth(0);
         chk(dual ? "dual_write_hit" : "depth_write_hit",
-            correct && bursts == 10 && !top->axi_fault, bursts);
+            correct && bursts == 6 && !top->axi_fault, bursts);
     }
 
-    read_depth(96, 0, 97);
+    read_depth(192, 0, 193);
     for (int n = 0; n < 100 && !top->fb_wr_ack; ++n) tick();
     correct &= top->fb_wr_ack;
     top->fb_wr_req = 0;
     tick();
-    read_depth(97, 0x13572468);
-    read_depth(96);
-    chk("dual_write_during_depth_refill", correct && bursts == 11 && !top->axi_fault, bursts);
+    read_depth(193, 0x13572468);
+    read_depth(192);
+    chk("dual_write_during_depth_refill", correct && bursts == 7 && !top->axi_fault, bursts);
 
     // Use a resident line in another set and verify both sides of
     // the interleaved writes, including the stalled refill beat.
-    read_depth(104, 0, 15);
-    read_depth(15, 0x13572468);
-    for (unsigned i = 0; i < 16; ++i) read_depth(104 + i / 2 * 496 + i % 2 * 4);
+    read_depth(272, 0, 31);
+    read_depth(31, 0x13572468);
+    for (unsigned i = 0; i < 16; ++i) read_depth(272 + i / 2 * 496 + i % 2 * 8);
     chk("dual_write_other_set", correct && update_during_fill && refill_backpressure &&
-        bursts == 12 && !top->axi_fault, bursts);
+        bursts == 8 && !top->axi_fault, bursts);
 
     // Stream one more tile. Return the critical word, then hit a
     // different lane of the completed beat while AXI is paused.
     // The following read must wait for its own beat and there must be
     // no duplicate completion at the end of the burst.
     top->fb_rd_req = 1;
-    top->fb_rd_addr = 120;
+    top->fb_rd_addr = 240;
     for (int n = 0; n < 100 && !top->axi_arvalid; ++n) tick();
     bool prefix_ok = top->axi_arvalid && top->axi_araddr == 0x01801e00 && top->axi_arlen == 15;
     tick();
     for (unsigned beat = 0; beat < 16; ++beat) {
-        for (unsigned lane = 0; lane < 4; ++lane) {
-            top->axi_rdata[2 * lane] = 0x10000 + 4 * beat + lane;
-            top->axi_rdata[2 * lane + 1] = 4 * beat + lane;
+        for (unsigned lane = 0; lane < 8; ++lane) {
+            top->axi_rdata[lane] = (0x10000 + 8 * beat + lane) | (los(lane) << 24);
         }
         top->axi_rvalid = 1;
         top->axi_rlast = beat == 15;
@@ -574,17 +576,17 @@ int main(int argc, char** argv) {
         if (beat == 0) {
             prefix_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10000;
             tick();
-            top->fb_rd_addr = 123;
+            top->fb_rd_addr = 243;
             tick();
-            prefix_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10003 && top->fb_rd_stencil == 3;
+            prefix_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10003 && top->fb_rd_stencil == los(3);
             tick();
-            top->fb_rd_addr = 126;
+            top->fb_rd_addr = 254;
             tick();
             prefix_ok &= !top->fb_rd_ack;
         } else if (beat == 1) {
             prefix_ok &= !top->fb_rd_ack;
             tick();
-            prefix_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10006 && top->fb_rd_stencil == 6;
+            prefix_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x1000E && top->fb_rd_stencil == los(14);
             tick();
             top->fb_rd_req = 0;
         } else {
@@ -597,28 +599,28 @@ int main(int argc, char** argv) {
     // After an ordinary hit, accept one depth sample per clock
     // through the end of the word. Sample ack before each rising edge.
     top->fb_rd_req = 1;
-    top->fb_rd_addr = 120;
+    top->fb_rd_addr = 240;
     tick();
     bool lanes_ok = true;
-    for (unsigned lane = 0; lane < 4; ++lane) {
-        top->fb_rd_addr = 120 + lane;
+    for (unsigned lane = 0; lane < 8; ++lane) {
+        top->fb_rd_addr = 240 + lane;
         top->eval();
         lanes_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10000 + lane &&
-                    top->fb_rd_stencil == lane;
+                    top->fb_rd_stencil == los(lane);
         tick();
     }
-    top->fb_rd_addr = 124;
+    top->fb_rd_addr = 248;
     top->eval();
     lanes_ok &= !top->fb_rd_ack;
     tick();
-    lanes_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10004;
+    lanes_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10008;
     tick();
     // A write to the following lane must prevent stale forwarding.
-    top->fb_wr_addr = top->fb_rd_addr = 125;
+    top->fb_wr_addr = top->fb_rd_addr = 249;
     top->fb_wr_req = top->fb_wr_ds_we = 1;
     top->fb_wr_rgba_we = 0;
-    top->fb_wr_depth = 0xBEEF;
-    top->fb_wr_stencil = 0xA5;
+    top->fb_wr_depth = 0x3F80BEEFu;
+    top->fb_wr_stencil = 0x80;
     top->eval();
     lanes_ok &= !top->fb_rd_ack;
     for (int n = 0; n < 20 && !top->fb_wr_ack; ++n) tick();
@@ -626,8 +628,8 @@ int main(int argc, char** argv) {
     tick();
     top->fb_wr_req = 0;
     for (int n = 0; n < 20 && !top->fb_rd_ack; ++n) tick();
-    lanes_ok &= top->fb_rd_ack && top->fb_rd_depth == 0xBEEF &&
-                top->fb_rd_stencil == 0xA5 && !top->axi_arvalid;
+    lanes_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x3F80BEEFu &&
+                top->fb_rd_stencil == 0x80 && !top->axi_arvalid;
     tick();
     top->fb_rd_req = 0;
     tick();
@@ -642,7 +644,7 @@ int main(int argc, char** argv) {
     bool overlap_ok = top->axi_arvalid && top->axi_araddr == 0x01400840 && !top->axi_arlen;
     tick();
     top->fb_rd_req = 1;
-    top->fb_rd_addr = 97;
+    top->fb_rd_addr = 193;
     tick();
     overlap_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x13572468 && !top->tg_vram_ack;
     const uint32_t cached_depth = top->fb_rd_depth;
@@ -655,16 +657,16 @@ int main(int argc, char** argv) {
     bool held = true;
     for (int n = 0; n < 16; ++n) {
         tick();
-        held &= !top->fb_rd_ack && top->fb_rd_depth == 0x13572468 && top->fb_rd_stencil == 97;
+        held &= !top->fb_rd_ack && top->fb_rd_depth == 0x13572468 && top->fb_rd_stencil == los(193);
     }
     chk("depth_hit_preserved_for_los", held, top->fb_rd_depth);
     for (unsigned dual : {0u, 1u}) {
         top->fb_wr_req = top->fb_rd_req = 1;
-        top->fb_wr_addr = top->fb_rd_addr = 97;
+        top->fb_wr_addr = top->fb_rd_addr = 193;
         top->fb_wr_rgba_we = dual;
         top->fb_wr_ds_we = 1;
         top->fb_wr_depth = 0x10203040u + dual;
-        top->fb_wr_stencil = 0x51u + dual;
+        top->fb_wr_stencil = los(dual);
         for (int n = 0; n < 20 && !top->fb_wr_ack; ++n) {
             tick();
             overlap_ok &= !top->fb_rd_ack;
@@ -675,7 +677,7 @@ int main(int argc, char** argv) {
         for (int n = 0; n < 20 && !top->fb_rd_ack; ++n) tick();
         updated_depth = top->fb_rd_depth;
         overlap_ok &= top->fb_rd_ack && updated_depth == 0x10203040u + dual &&
-                      top->fb_rd_stencil == 0x51u + dual && !top->axi_arvalid;
+                      top->fb_rd_stencil == los(dual) && !top->axi_arvalid;
         tick();
         top->fb_rd_req = 0;
     }
@@ -775,7 +777,7 @@ int main(int argc, char** argv) {
     top->sys_mem_req = 1;
     top->sys_mem_addr = 0x100;
     for (int i = 0; i < 80 && !top->axi_arvalid; ++i) tick();
-    bool ppc_ok = top->axi_arvalid && top->axi_araddr == 0x800 && top->axi_arlen == 7;
+    bool ppc_ok = top->axi_arvalid && top->axi_araddr == 0x800 && top->axi_arlen == 15;
     tick();
     top->axi_rvalid = 1; top->axi_rlast = 0;
     for (unsigned j = 0; j < 8; ++j) top->axi_rdata[j] = 0x03020100u + j * 0x04040404u;
@@ -788,9 +790,9 @@ int main(int argc, char** argv) {
     tick();
     // Remaining R beats fill the read-ahead buffer without
     // changing the critical line still in use by the PPC.
-    for (unsigned n = 1; n < 8; ++n) {
+    for (unsigned n = 1; n < 16; ++n) {
         top->axi_rvalid = 1;
-        top->axi_rlast = n == 7;
+        top->axi_rlast = n == 15;
         for (unsigned j = 0; j < 8; ++j) top->axi_rdata[j] = n * 256 + j;
         ppc_ok &= top->axi_rready;
         tick();
@@ -815,7 +817,7 @@ int main(int argc, char** argv) {
         tick();
     }
     chk("ppc_refill_during_ar_stall", ppc_ok && top->axi_arvalid, top->sys_mem_rdata);
-    for (unsigned n = 1; n < 8; ++n) {
+    for (unsigned n = 1; n < 16; ++n) {
         // The same M20K read port serves scanout first.
         top->sys_mem_req = top->fb_scan_req = 1;
         top->fb_scan_addr = n;
@@ -930,8 +932,8 @@ int main(int argc, char** argv) {
         top->axi_rvalid = 0;
         tick();
     };
-    prefetch(0x904, 7, false);
-    prefetch(0x104, 7, false);
+    prefetch(0x904, 15, false);
+    prefetch(0x104, 15, false);
     prefetch(0x10A, 1, true);
     b_delay = 2;
     chk("ppc_prefetch_respects_partial_store", pf_ok && !top->axi_fault, b_q.size());
@@ -1028,6 +1030,124 @@ int main(int argc, char** argv) {
             ok && !top->axi_fault, accepted);
     }
 
+    // Queue texture behind geometry and vice versa. Check the
+    // precise AR handover with and without a stall past RLAST.
+    // A guest reset while queued cancels publication of both replies.
+    for (unsigned mode = 0; mode < 6; ++mode) {
+        const bool first_geo = !(mode & 1), stall = mode / 2 == 1, cancel = mode / 2 == 2;
+        const unsigned geo = 0x02010000 + mode * 512, tex = 0x03080000 + mode * 512;
+        top->r3d_mem_addr = (geo - 0x02000000) / 4 + 29;
+        top->tc_mem_addr = (tex - 0x03000000) / 512;
+        top->r3d_mem_req = first_geo;
+        top->tc_mem_req = !first_geo;
+        top->axi_arready = 1;
+        for (int i = 0; i < 80 && !top->axi_arvalid; ++i) tick();
+        bool ok = top->axi_arvalid && top->axi_araddr == (first_geo ? geo : tex) &&
+                  top->axi_arlen == 15;
+        tick();
+        top->r3d_mem_req = top->tc_mem_req = 1;
+        top->axi_arready = !stall;
+        tick();
+        unsigned accepted = 0;
+        auto transfer = [&](bool is_geo, bool first) {
+            for (unsigned row = 0; row < 16; ++row) {
+                if (top->axi_arvalid) {
+                    ok &= first && top->axi_arlen == 15 &&
+                          top->axi_araddr == (first_geo ? tex : geo);
+                    accepted += top->axi_arready;
+                } else ok &= accepted == 1;
+                if (cancel && first && row == 3) {
+                    top->r3d_mem_req = top->tc_mem_req = 0;
+                    top->guest_rst = 1;
+                    tick();
+                    top->guest_rst = 0;
+                }
+                top->axi_rvalid = 1;
+                top->axi_rlast = row == 15;
+                for (unsigned i = 0; i < 8; ++i)
+                    top->axi_rdata[i] = (is_geo ? geo : tex) + row * 8 + i;
+                ok &= top->axi_rready;
+                tick();
+                top->axi_rvalid = 0;
+                ok &= !top->r3d_mem_ack;
+                if (!is_geo && (!cancel || (first && row < 3))) {
+                    ok &= top->tc_mem_ack && top->tc_mem_row == row &&
+                          top->tc_mem_rdata[7] == tex + row * 8 + 7;
+                } else ok &= !top->tc_mem_ack;
+            }
+            if (!is_geo) top->tc_mem_req = 0;
+            tick();
+            if (is_geo && !cancel) {
+                ok &= top->r3d_mem_ack && top->r3d_mem_rdata == geo + 29;
+                top->r3d_mem_req = 0;
+            } else ok &= !top->r3d_mem_ack;
+        };
+        transfer(first_geo, true);
+        if (stall) {
+            ok &= top->axi_arvalid && top->axi_araddr == (first_geo ? tex : geo) &&
+                  top->axi_arlen == 15 && !top->axi_rready && !top->axi_idle;
+            top->axi_arready = 1;
+            tick();
+            ++accepted;
+        }
+        transfer(!first_geo, false);
+        tick();
+        ok &= accepted == 1 && !top->axi_arvalid && !top->tc_mem_ack && !top->r3d_mem_ack;
+        chk(first_geo ? "texture_behind_geometry" : "geometry_behind_texture",
+            ok && !top->axi_fault, mode);
+    }
+
+    // A one-beat read keeps its lane and data when a CPU line
+    // or texture burst takes AR before the first R response. Also
+    // hold the second address across RLAST under AR backpressure.
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        const bool cpu = !(mode & 1), stall = mode >= 2;
+        const unsigned snd = 0x07012000 + mode * 32;
+        const unsigned next = cpu ? 0x5200 + mode * 32 : 0x03060000 + mode * 512;
+        top->snd_mem_req = 1;
+        top->snd_mem_region = 3;
+        top->snd_mem_addr = (snd - 0x07000000) / 2 + 15;
+        for (int i = 0; i < 80 && !top->axi_arvalid; ++i) tick();
+        bool ok = top->axi_arvalid && top->axi_araddr == snd && !top->axi_arlen;
+        tick();
+        top->sys_mem_addr = next / 8 + 3;
+        top->tc_mem_addr = (next & 0x7fffff) / 512;
+        top->sys_mem_req = cpu;
+        top->tc_mem_req = !cpu;
+        top->axi_arready = !stall;
+        for (int i = 0; i < 16 && !top->axi_arvalid; ++i) tick();
+        ok &= top->axi_arvalid && top->axi_araddr == next &&
+              top->axi_arlen == (cpu ? 0 : 15) && top->axi_rready;
+        tick();
+        top->axi_rvalid = top->axi_rlast = 1;
+        top->axi_rdata[7] = 0xcafe1234;
+        tick();
+        ok &= top->snd_mem_ack && top->snd_mem_rdata == 0xcafe &&
+              !top->sys_mem_ack && !top->tc_mem_ack && !top->axi_idle;
+        top->snd_mem_req = top->axi_rvalid = 0;
+        tick();
+        if (stall) {
+            ok &= top->axi_arvalid && top->axi_araddr == next &&
+                  top->axi_arlen == (cpu ? 0 : 15) && !top->axi_rready;
+            top->axi_arready = 1;
+            tick();
+        }
+        for (unsigned row = 0; row < (cpu ? 1u : 16u); ++row) {
+            ok &= !top->axi_arvalid && top->axi_rready;
+            top->axi_rvalid = 1;
+            top->axi_rlast = cpu || row == 15;
+            top->axi_rdata[6] = 0x1b1a1918;
+            top->axi_rdata[7] = 0x1f1e1d1c + row;
+            tick();
+            ok &= !top->snd_mem_ack && top->sys_mem_ack == cpu && top->tc_mem_ack == !cpu;
+            if (cpu) ok &= top->sys_mem_rdata == 0x18191a1b1c1d1e1full;
+            else ok &= top->tc_mem_row == row && top->tc_mem_rdata[7] == 0x1f1e1d1c + row;
+        }
+        top->sys_mem_req = top->tc_mem_req = top->axi_rvalid = 0;
+        tick();
+        chk(cpu ? "cpu_behind_single" : "texture_behind_single", ok && !top->axi_fault, mode);
+    }
+
     // Two posted stores to different words of the same line. A second
     // group can read while both B responses are pending. A read of
     // another word in the stored line must wait for both responses.
@@ -1119,7 +1239,7 @@ int main(int argc, char** argv) {
         top->fb_scan_req = 0;
         tick();
     };
-    // Two depth beats share one colour beat. Keep W and AW stalled
+    // One depth beat covers the same eight lanes as one colour beat. Keep W and AW stalled
     // while rendering, then drain them on opposite cycles. Rewriting
     // pixel two must replace its entire value. Holes stay masked.
     begin();
@@ -1129,8 +1249,8 @@ int main(int argc, char** argv) {
     for (unsigned i : {1u, 2u, 2u, 0u, 4u, 5u, 7u}) {
         stamps[i] = ++stamp;
         top->fb_wr_rgba = 0x55AA0000u | stamp;
-        top->fb_wr_depth = 0xDE000000u | stamp;
-        top->fb_wr_stencil = 0x80u | stamp;
+        top->fb_wr_depth = 0x5E000000u | stamp;
+        top->fb_wr_stencil = 0x80;
         put(i, true);
     }
     for (int n = 0; n < 20; ++n) tick();
@@ -1143,16 +1263,15 @@ int main(int argc, char** argv) {
             uint32_t addr = top->axi_awaddr;
             packed_ok &= top->axi_awlen == 0 &&
                          (na == 0 ? (addr & 0x03CFFFFFu) == 0x01C00000u
-                                  : addr == 0x01800000u + (na - 1) * 32u);
+                                  : addr == 0x01800000u);
             ++na;
         }
         if (top->axi_wvalid && top->axi_wready) {
             uint32_t mask = 0;
             for (unsigned i = 0; i < 8; ++i) {
-                unsigned px = nw == 0 ? i : (nw - 1) * 4 + (i / 2);
-                if (px >= 8 || stamps[px] == 0) continue;
-                uint32_t base = nw == 0 ? 0x55AA0000u : (i & 1) ? 0x80u : 0xDE000000u;
-                packed_ok &= top->axi_wdata[i] == (base | stamps[px]);
+                if (stamps[i] == 0) continue;
+                uint32_t base = nw == 0 ? 0x55AA0000u : 0xDE000000u;
+                packed_ok &= top->axi_wdata[i] == (base | stamps[i]);
                 mask |= 0xFu << (4 * i);
             }
             packed_ok &= top->axi_wlast && top->axi_wstrb == mask;
@@ -1161,7 +1280,7 @@ int main(int argc, char** argv) {
         tick();
     }
     top->axi_awready = top->axi_wready = 1;
-    chk("combined_pixel_beats", packed_ok && top->axi_idle && na == 3 && nw == 3 &&
+    chk("combined_pixel_beats", packed_ok && top->axi_idle && na == 2 && nw == 2 &&
                                  !top->axi_fault, (na << 16) | nw);
 
     begin();

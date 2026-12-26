@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 static constexpr int SHEET_W = 2048;
@@ -186,8 +187,8 @@ static bool run_sample(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex
 
     int wait = 0;
     unsigned row = 0;
-    // The first request can overlap the 128-entry reset walk.
-    const int limit = (top->dbg_hits || top->dbg_misses) ? 500 : 128 + 500;
+    // The first request can overlap the 64-set reset walk.
+    const int limit = (top->dbg_hits || top->dbg_misses) ? 500 : 64 + 500;
     for (int cyc = 0; cyc < limit; cyc++) {
         memory(top, tex_ram, wait, row, rng);
         top->clk = 0; top->eval();
@@ -346,6 +347,25 @@ int main(int argc, char** argv) {
         expected.push_back(sample_result(top));
     }
     if (!check_stream(top, tex_ram, tests, expected, rng)) ++fails;
+    // Three different tags in one set. Alternate ways, evict the
+    // older tile, then require a fresh fill for it. Repeat after flush.
+    for (int pass = 0; pass < 2; ++pass) {
+        top->flush = 1;
+        top->clk = 0; top->eval();
+        top->clk = 1; top->eval();
+        top->flush = 0;
+        for (auto [y, miss] : {std::pair{0, 1}, {128, 1}, {0, 0}, {128, 0},
+                               {256, 1}, {128, 0}, {0, 1}, {128, 0}}) {
+            SampleReq q{"same_set", 0, 640, y, 0, 0, 7, 0, 0, false, false, true, false,
+                        false, 0, 0, 0.125f, 0.25f, 1.0f, 1.0f};
+            unsigned h = top->dbg_hits, m = top->dbg_misses;
+            if (!run_sample(top, tex_ram, q, rng)) ++fails;
+            if (top->dbg_misses != m + miss || top->dbg_hits != h + 1 - miss) {
+                std::fprintf(stderr, "same_set y=%d expected hit=%d miss=%d\n", y, 1 - miss, miss);
+                ++fails;
+            }
+        }
+    }
     std::printf("Cache telemetry: hits=%u misses=%u\n", top->dbg_hits, top->dbg_misses);
     delete top;
     if (fails) { std::printf("FAIL: %d cases failed\n", fails); return 1; }
