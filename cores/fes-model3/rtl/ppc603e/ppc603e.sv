@@ -647,6 +647,12 @@ module ppc603e
         .stat_miss (dbg_ic_miss)
     );
 
+    // VIPT data and tag lookup can run on the address-generation
+    // edge. Only an aligned load can complete on the translation edge.
+    wire probe_load = lsu_start && !id_ex_dec.is_ext &&
+                      (id_ex_dec.lsu_op == LSU_LOAD || id_ex_dec.lsu_op == LSU_FLOAD) &&
+                      !(|(lsu_ea[2:0] & ((3'd1 << id_ex_dec.mem_size) - 3'd1)));
+
     ppc603e_dcache #(
         .COHERENT_WT (COHERENT_WT)
     ) u_dcache (
@@ -660,6 +666,8 @@ module ppc603e
         .ci_mask       (CI_MASK),
         .snoop_inv_en  (snoop_inv_en),
         .snoop_inv_set (snoop_inv_set),
+        .probe         (probe_load),
+        .probe_index   (lsu_ea[11:3]),
         .cpu_req   (dc_cpu_req),
         .cpu_we    (dc_cpu_we),
         .cpu_cmo   (dc_cpu_cmo),

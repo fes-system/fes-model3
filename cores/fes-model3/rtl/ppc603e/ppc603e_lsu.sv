@@ -277,11 +277,9 @@ module ppc603e_lsu
     assign dcbz_ci  = ci_en && ((cur_pa & ci_mask) == (ci_base & ci_mask));
     assign dcbz_bad = !dce || dlock || d_wimg_r[3] || d_wimg_r[2] || dcbz_ci;
 
-    // A permitted, cacheable BAT translation can start the tag RAMs
-    // on the translation edge. These requests always have at least one
-    // tag cycle. Uncached or cache-inhibited requests can acknowledge
-    // immediately and must wait for ST_REQ. Keep reservation checks
-    // and translation faults in the normal sequence.
+    // Only permitted cacheable BAT translations can use a prior
+    // virtual probe. All other accesses wait for a translated ST_REQ.
+    // A probe never covers a split or reservation operation.
     wire bat_ok = (dbat_pp == 2'b10) || (dbat_pp[0] && !cur_is_store);
     wire bat_ci = ci_en && ((dbat_pa & ci_mask) == (ci_base & ci_mask));
     wire bat_lookup = state == ST_XLATE && xlate_ret == ST_REQ &&
@@ -410,8 +408,24 @@ module ppc603e_lsu
     assign first_fit = 4'd8 - {1'b0, cur_ea[2:0]};
     // On the last beat of a regular load/store only the registered
     // writeback remains. Permission checks are already complete.
-    assign last_ack = state == ST_REQ && d_ack &&
+    assign last_ack = (state == ST_REQ || bat_lookup) && d_ack &&
                       (split_second || nbytes_single[3:0] <= first_fit);
+
+    task automatic finish_word();
+        if (cur_op == LSU_FLOAD) begin
+            fp_rf_we    <= 1'b1;
+            fp_rf_waddr <= cur_reg;
+            fp_rf_wdata <= (cur_size == 2'd3) ? ld_word : ld_fp_single;
+        end else if (cur_op == LSU_LOAD || cur_op == LSU_LWARX) begin
+            rf_we    <= 1'b1;
+            rf_waddr <= cur_reg;
+            rf_wdata <= ld_int_fmt;
+        end else begin
+            stwcx_ok <= (cur_op == LSU_STWCX);
+        end
+        done  <= 1'b1;
+        state <= ST_IDLE;
+    endtask
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -624,7 +638,9 @@ module ppc603e_lsu
                         end else begin
                             cur_pa   <= dbat_pa;
                             d_wimg_r <= dbat_wimg;
-                            if (cur_op == LSU_LWARX && !rexlating) begin
+                            if (bat_lookup && d_ack) begin
+                                finish_word();
+                            end else if (cur_op == LSU_LWARX && !rexlating) begin
                                 res_valid <= 1'b1;
                                 res_addr  <= dbat_pa[31:2];
                                 state     <= xlate_ret;
@@ -711,19 +727,7 @@ module ppc603e_lsu
                         if (!split_second) begin
                             if (nbytes_single <= {28'd0, first_fit}) begin
                                 // Fits in one 64-bit beat.
-                                if (cur_op == LSU_FLOAD) begin
-                                    fp_rf_we    <= 1'b1;
-                                    fp_rf_waddr <= cur_reg;
-                                    fp_rf_wdata <= (cur_size == 2'd3) ? ld_word : ld_fp_single;
-                                end else if (cur_op == LSU_LOAD || cur_op == LSU_LWARX) begin
-                                    rf_we    <= 1'b1;
-                                    rf_waddr <= cur_reg;
-                                    rf_wdata <= ld_int_fmt;
-                                end else begin
-                                    stwcx_ok <= (cur_op == LSU_STWCX);
-                                end
-                                done  <= 1'b1;
-                                state <= ST_IDLE;
+                                finish_word();
                             end else begin
                                 // Crosses 8-byte boundary: save left-aligned first beat.
                                 logic [31:0] next_ea;
