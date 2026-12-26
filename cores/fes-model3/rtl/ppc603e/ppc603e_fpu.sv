@@ -91,6 +91,7 @@ module ppc603e_fpu
     logic        fin_fr, fin_fi, fin_upd_frfi, fin_upd_fprf;
     logic        fin_wr_fpr, fin_wr_crf, fin_is_cmp, fin_vz_trap;
     logic [3:0]  fin_crf_val;
+    logic fin_move, fin_control;
 
     // Sub-unit interfaces
     // The multiplier is a fixed three-stage pipeline. Capture
@@ -101,12 +102,16 @@ module ppc603e_fpu
         if (state != ST_MUL_WAIT) mul_wait <= 2'd2;
         else mul_wait <= mul_wait - 2'd1;
     end
-    logic [105:0] mul_prod;
+    logic [105:0] full_product;
+    logic [53:0] upper;
+    wire short_product = (ma[25:0] == 0) && (mc[25:0] == 0);
+    wire [105:0] mul_prod = short_product ? {upper, 52'd0} : full_product;
     ppc603e_fp_mul u_mul (
         .clk     (clk),
-        .a       (state == ST_IDLE ? {|fra[62:52], fra[51:0]} : ma),
-        .b       (state == ST_IDLE ? {|frc[62:52], frc[51:0]} : mc),
-        .product (mul_prod)
+        .a       (!busy ? {|fra[62:52], fra[51:0]} : ma),
+        .b       (!busy ? {|frc[62:52], frc[51:0]} : mc),
+        .upper   (upper),
+        .product (full_product)
     );
 
     logic        div_start, div_busy, div_done;
@@ -131,7 +136,7 @@ module ppc603e_fpu
         .est_frac (rsq_frac)
     );
 
-    assign busy = (state != ST_IDLE);
+    assign busy = (state != ST_IDLE && state != ST_FINISH);
 
     // Helpers
     function automatic logic [63:0] pick_qnan(
@@ -287,19 +292,37 @@ module ppc603e_fpu
         end
     end
 
+    // The result and exception inputs are already registered. Use
+    // them at the commit edge and accept a new operation on that
+    // same edge. Moves leave FPSCR unchanged. Status instructions
+    // supply the complete new FPSCR, including the MCRFS clears.
+    always_comb begin
+        done      = state == ST_FINISH;
+        wr_fpr    = done && fin_wr_fpr;
+        fpr_res   = fin_res;
+        wr_crf    = done && fin_wr_crf;
+        crf_out   = fin_crf_val;
+        wr_fpscr  = done && !fin_move;
+        fpscr_out = fin_control ? fin_flags :
+            apply_fpscr(cur_fpscr, fin_flags, fin_fr, fin_fi, fin_res, fin_upd_fprf, fin_upd_frfi);
+        if (fin_is_cmp) begin
+            if (fin_vz_trap) begin
+                fpscr_out[FPSCR_FR] = 1'b0;
+                fpscr_out[FPSCR_FI] = 1'b0;
+            end else begin
+                fpscr_out[16:12] = {1'b0, fin_crf_val};
+            end
+        end
+        fp_trap = wr_fpscr && cur_op != FP_MCRFS && (|cur_fe) && fpscr_out[FPSCR_FEX];
+    end
+
     // Main sequential FSM
     always_ff @(posedge clk) begin
         if (rst) begin
             state        <= ST_IDLE;
             sh_ret       <= ST_ADD;
-            done         <= 1'b0;
-            wr_fpr       <= 1'b0;
-            fpr_res      <= 64'd0;
-            wr_fpscr     <= 1'b0;
-            fpscr_out    <= 32'd0;
-            wr_crf       <= 1'b0;
-            crf_out      <= 4'd0;
-            fp_trap      <= 1'b0;
+            fin_move     <= 1'b0;
+            fin_control  <= 1'b0;
             div_start    <= 1'b0;
             cur_op       <= FP_NONE;
             cur_fpscr    <= 32'd0;
@@ -320,15 +343,11 @@ module ppc603e_fpu
             fin_vz_trap  <= 1'b0;
             fin_crf_val  <= 4'd0;
         end else begin
-            done      <= 1'b0;
-            wr_fpr    <= 1'b0;
-            wr_fpscr  <= 1'b0;
-            wr_crf    <= 1'b0;
-            fp_trap   <= 1'b0;
             div_start <= 1'b0;
 
             unique case (state)
-                ST_IDLE: begin
+                ST_IDLE, ST_FINISH: begin
+                    state <= ST_IDLE;
                     if (start) begin
                         logic        s_a, s_b, s_c;
                         logic [10:0] e_a, e_b, e_c;
@@ -401,6 +420,9 @@ module ppc603e_fpu
                         cur_is_fres <= is_fres;
                         cur_is_frsp <= is_frsp;
 
+                        fin_move    <= 1'b0;
+                        fin_control <= 1'b0;
+                        fin_wr_fpr  <= 1'b0;
                         fin_fr      <= 1'b0;
                         fin_fi      <= 1'b0;
                         fin_wr_crf  <= 1'b0;
@@ -409,12 +431,19 @@ module ppc603e_fpu
                         fin_crf_val <= 4'd0;
 
                         unique case (op)
-                            FP_MR:   begin wr_fpr <= 1'b1; fpr_res <= frb; done <= 1'b1; end
-                            FP_NEG:  begin wr_fpr <= 1'b1; fpr_res <= {~frb[63], frb[62:0]}; done <= 1'b1; end
-                            FP_ABS:  begin wr_fpr <= 1'b1; fpr_res <= {1'b0, frb[62:0]}; done <= 1'b1; end
-                            FP_NABS: begin wr_fpr <= 1'b1; fpr_res <= {1'b1, frb[62:0]}; done <= 1'b1; end
-                            FP_SEL:  begin wr_fpr <= 1'b1; fpr_res <= (!an && (!s_a || az)) ? frc : frb; done <= 1'b1; end
-                            FP_MFFS: begin wr_fpr <= 1'b1; fpr_res <= {32'd0, fpscr_in}; done <= 1'b1; end
+                            FP_MR, FP_NEG, FP_ABS, FP_NABS, FP_SEL, FP_MFFS: begin
+                                fin_move   <= 1'b1;
+                                fin_wr_fpr <= 1'b1;
+                                case (op)
+                                    FP_NEG:  fin_res <= {~frb[63], frb[62:0]};
+                                    FP_ABS:  fin_res <= {1'b0, frb[62:0]};
+                                    FP_NABS: fin_res <= {1'b1, frb[62:0]};
+                                    FP_SEL:  fin_res <= (!an && (!s_a || az)) ? frc : frb;
+                                    FP_MFFS: fin_res <= {32'd0, fpscr_in};
+                                    default: fin_res <= frb;
+                                endcase
+                                state <= ST_FINISH;
+                            end
                             FP_MTFSF: begin
                                 nf = fpscr_in;
                                 for (int k = 0; k < 8; k = k + 1) begin
@@ -422,29 +451,26 @@ module ppc603e_fpu
                                         nf[31 - 4*k -: 4] = frb[31 - 4*k -: 4];
                                 end
                                 nf = fpscr_recompute(nf);
-                                wr_fpscr  <= 1'b1;
-                                fpscr_out <= nf;
-                                fp_trap   <= (|fe_mode) && nf[FPSCR_FEX];
-                                done      <= 1'b1;
+                                fin_control <= 1'b1;
+                                fin_flags   <= nf;
+                                state       <= ST_FINISH;
                             end
                             FP_MTFSFI: begin
                                 nf = fpscr_in;
                                 nf[31 - 4*int'(crb_d[4:2]) -: 4] = imm4;
                                 nf = fpscr_recompute(nf);
-                                wr_fpscr  <= 1'b1;
-                                fpscr_out <= nf;
-                                fp_trap   <= (|fe_mode) && nf[FPSCR_FEX];
-                                done      <= 1'b1;
+                                fin_control <= 1'b1;
+                                fin_flags   <= nf;
+                                state       <= ST_FINISH;
                             end
                             FP_MTFSB0: begin
                                 nf = fpscr_in;
                                 if (crb_d != 5'd1 && crb_d != 5'd2 && crb_d != 5'd20)
                                     nf[31 - int'(crb_d)] = 1'b0;
                                 nf = fpscr_recompute(nf);
-                                wr_fpscr  <= 1'b1;
-                                fpscr_out <= nf;
-                                fp_trap   <= (|fe_mode) && nf[FPSCR_FEX];
-                                done      <= 1'b1;
+                                fin_control <= 1'b1;
+                                fin_flags   <= nf;
+                                state       <= ST_FINISH;
                             end
                             FP_MTFSB1: begin
                                 nf = fpscr_in;
@@ -456,10 +482,9 @@ module ppc603e_fpu
                                         nf[FPSCR_FX] = 1'b1;
                                 end
                                 nf = fpscr_recompute(nf);
-                                wr_fpscr  <= 1'b1;
-                                fpscr_out <= nf;
-                                fp_trap   <= (|fe_mode) && nf[FPSCR_FEX];
-                                done      <= 1'b1;
+                                fin_control <= 1'b1;
+                                fin_flags   <= nf;
+                                state       <= ST_FINISH;
                             end
                             FP_MCRFS: begin
                                 logic [3:0] nib;
@@ -475,11 +500,11 @@ module ppc603e_fpu
                                     default: ;
                                 endcase
                                 nf = fpscr_recompute(nf);
-                                wr_crf    <= 1'b1;
-                                crf_out   <= nib;
-                                wr_fpscr  <= 1'b1;
-                                fpscr_out <= nf;
-                                done      <= 1'b1;
+                                fin_wr_crf  <= 1'b1;
+                                fin_crf_val <= nib;
+                                fin_control <= 1'b1;
+                                fin_flags   <= nf;
+                                state       <= ST_FINISH;
                             end
                             FP_CMPU, FP_CMPO: begin
                                 logic [3:0] cc;
@@ -668,7 +693,16 @@ module ppc603e_fpu
                                         if ((is_mul || is_fma) && e_a != 0 && e_c != 0 &&
                                             (!is_fma || e_b != 0 || bz))
                                             state <= ST_MUL_WAIT;
-                                        else
+                                        else if ((is_add || op == FP_SUB || op == FP_SUBS) &&
+                                                 (e_a != 0 || az) && (e_b != 0 || bz)) begin
+                                            sign_a <= s_a;
+                                            exp_a  <= {3'd0, e_a} - 14'sd1023;
+                                            acc_a  <= {2'd0, |e_a, f_a, 57'd0};
+                                            sign_b <= s_b ^ is_sub;
+                                            exp_b  <= {3'd0, e_b} - 14'sd1023;
+                                            acc_b  <= {2'd0, |e_b, f_b, 57'd0};
+                                            state  <= ST_ALIGN;
+                                        end else
                                             state <= ST_PRENORM;
                                     end
                                 end
@@ -771,7 +805,7 @@ module ppc603e_fpu
                 end
 
                 ST_MUL_WAIT: begin
-                    if (mul_wait == 0) begin
+                    if (short_product || mul_wait == 0) begin
                         logic ps;
                         logic signed [13:0] pe;
                         logic [109:0] pm;
@@ -788,7 +822,17 @@ module ppc603e_fpu
                             exp_a      <= pe;
                             acc_a      <= {2'b00, pm};
                             acc_sticky <= 1'b0;
-                            state      <= ST_NORM;
+                            // Both significands were normalized before
+                            // multiplication. Only underflow needs more
+                            // shifting before rounding.
+                            if (pe >= norm_emin) begin
+                                rnd_is_zero     <= 1'b0;
+                                rnd_tiny_before <= 1'b0;
+                                rnd_g <= cur_single ? pm[85] : pm[56];
+                                rnd_r <= cur_single ? pm[84] : pm[55];
+                                rnd_s <= cur_single ? |pm[83:0] : |pm[54:0];
+                                state <= ST_ROUND;
+                            end else state <= ST_NORM;
                         end else begin
                             sign_a <= ps ^ cur_neg_all;
                             exp_a  <= (a_zero || c_zero) ? -14'sd4096 : pe;
@@ -1057,28 +1101,6 @@ module ppc603e_fpu
                     fin_wr_crf   <= 1'b0;
                     fin_is_cmp   <= 1'b0;
                     state        <= ST_FINISH;
-                end
-
-                ST_FINISH: begin
-                    logic [31:0] nf;
-                    nf = apply_fpscr(cur_fpscr, fin_flags, fin_fr, fin_fi, fin_res, fin_upd_fprf, fin_upd_frfi);
-                    if (fin_is_cmp) begin
-                        if (fin_vz_trap) begin
-                            nf[FPSCR_FR] = 1'b0;
-                            nf[FPSCR_FI] = 1'b0;
-                        end else begin
-                            nf[16:12] = {1'b0, fin_crf_val};
-                        end
-                    end
-                    wr_fpr    <= fin_wr_fpr;
-                    fpr_res   <= fin_res;
-                    wr_crf    <= fin_wr_crf;
-                    crf_out   <= fin_crf_val;
-                    wr_fpscr  <= 1'b1;
-                    fpscr_out <= nf;
-                    fp_trap   <= (|cur_fe) && nf[FPSCR_FEX];
-                    done      <= 1'b1;
-                    state     <= ST_IDLE;
                 end
 
                 default: state <= ST_IDLE;

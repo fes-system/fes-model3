@@ -5,12 +5,17 @@ module ppc603e_fp_mul (
     input  logic         clk,
     input  logic [52:0]  a,
     input  logic [52:0]  b,
+    output logic [53:0]  upper,
     output logic [105:0] product
 );
     logic [51:0] ll;
     logic [52:0] hl, lh;
     logic [53:0] hh, mid;
     logic [105:0] outer;
+
+    // When both low halves are zero the complete product is already
+    // available after the first register (e.g. two values from lfs).
+    assign upper = hh;
 
     always_ff @(posedge clk) begin
         ll <= a[25:0] * b[25:0];

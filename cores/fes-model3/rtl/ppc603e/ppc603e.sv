@@ -963,12 +963,6 @@ module ppc603e
     assign dbg_lsu_stall = ex_stall && is_lsu;
     assign dbg_fpu_stall = (ex_stall && is_fpu) || (!id_ex_valid && if_id_valid && fp_wait);
 
-    // A same-address read/write to any port of the synchronous FPR
-    // RAM is undefined. Interlock just that issue. An independent
-    // operation can enter EX directly and sees the new FPSCR.
-    wire fp_conflict = id_dec.rd_fpr && fpr_we &&
-                       (id_dec.ra == fpr_waddr || id_dec.rb == fpr_waddr || id_frc == fpr_waddr);
-
     // A non-dependent FPU instruction can wait in EX. Do not fetch
     // stale operands from a pending destination. The LSU shares the
     // FPR write port, so FP loads wait in ID too.
@@ -979,7 +973,7 @@ module ppc603e
 
     // An ordinary load writes one edge after its final acknowledge.
     // Hold a dependent ID read for the register file bypass. An FPR
-    // consumer must also observe the same-edge interlock above.
+    // consumer can use forwarding on that edge too.
     wire load_use = is_lsu && lsu_started && !lsu_done &&
         ((id_ex_dec.lsu_op == LSU_LOAD &&
           (id_dec.ra == id_ex_dec.rd || id_dec.rb == id_ex_dec.rd || id_dec.rs == id_ex_dec.rd)) ||
@@ -994,7 +988,7 @@ module ppc603e
                       (ex_mem.valid && (ex_mem.wr_msr || ex_mem.wr_spr)) ||
                       (mem_wb.valid && (mem_wb.wr_msr || mem_wb.wr_spr)) ||
                       (if_id_valid && id_dec.is_serial && (id_ex_valid || ex_mem.valid || mem_wb.valid)) ||
-                      (if_id_valid && (fp_conflict || fp_wait || load_use)) ||
+                      (if_id_valid && (fp_wait || load_use)) ||
                       (id_ex_valid && id_ex_dec.is_serial);
 
     // Branch / rfi / exception redirects.
