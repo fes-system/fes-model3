@@ -5,9 +5,9 @@
 //   - Four parallel 27-bit partial products (ppc603e_fp_mul, 3 cycles)
 //   - Single radix-2 restoring divider (ppc603e_fp_div, shared by fdiv/fdivs/fres)
 //   - Multi-cycle {16, 4, 1} shifter operating only on acc_a (shared by
-//     ST_ALIGN, ST_NORM, ST_DENORM, ST_CTIW, and single-subnormal repack)
+//     alignment, ST_NORM, ST_DENORM, ST_CTIW, and single-subnormal repack)
 //   - Two 112-bit accumulators (acc_a, acc_b) reused across all pipeline stages
-//   - Single 113-bit adder/subtractor in ST_ADD (operands ordered hi >= lo in ST_ALIGN)
+//   - Single 113-bit adder/subtractor in ST_ADD (operands ordered hi >= lo during operand selection)
 //   - Single apply_fpscr / fp_classify_fprf call in ST_FINISH
 // Exact 112-bit fused multiply-add, full denormal handling, all 4 IEEE rounding
 // modes, VE/OE/UE/ZE/XE enabled trap semantics, and MPCFPE32B FPSCR/FPRF rules.
@@ -47,7 +47,6 @@ module ppc603e_fpu
         ST_PRENORM     = 4'd1,
         ST_MUL_WAIT    = 4'd2,
         ST_DIV_WAIT    = 4'd3,
-        ST_ALIGN       = 4'd4,
         ST_SHIFT_R     = 4'd5,
         ST_ADD         = 4'd6,
         ST_NORM        = 4'd7,
@@ -292,6 +291,35 @@ module ppc603e_fpu
             end
         end
     end
+
+    // Place the larger magnitude in acc_b on the same edge that
+    // accepts the terms. A product has at least four trailing zeros
+    // and an addend has 57, so the first three shifts are lossless.
+    // Normalize zero operands separately to avoid a spurious shift.
+    task automatic align_terms(
+        input logic sx, sy,
+        input logic signed [13:0] ex, ey,
+        input logic [109:0] mx, my,
+        input logic xzero, yzero
+    );
+        logic swap;
+        logic [13:0] distance;
+        logic [109:0] smaller;
+        begin
+            swap = !xzero && (yzero || ex > ey || (ex == ey && mx >= my));
+            distance = (xzero || yzero) ? 14'd0 : (swap ? ex - ey : ey - ex);
+            smaller = swap ? my : mx;
+            sign_b     <= swap ? sx : sy;
+            exp_b      <= swap ? ex : ey;
+            acc_b      <= {2'd0, swap ? mx : my};
+            acc_a      <= {2'd0, smaller >> distance[1:0]};
+            acc_sticky <= 1'b0;
+            al_sub     <= sx != sy;
+            sh_rem     <= {distance[13:2], 2'b00};
+            sh_ret     <= ST_ADD;
+            state      <= distance < 14'd4 ? ST_ADD : ST_SHIFT_R;
+        end
+    endtask
 
     // The result and exception inputs are already registered. Use
     // them at the commit edge and accept a new operation on that
@@ -698,13 +726,9 @@ module ppc603e_fpu
                                             state <= ST_MUL_WAIT;
                                         else if ((is_add || op == FP_SUB || op == FP_SUBS) &&
                                                  (e_a != 0 || az) && (e_b != 0 || bz)) begin
-                                            sign_a <= s_a;
-                                            exp_a  <= {3'd0, e_a} - 14'sd1023;
-                                            acc_a  <= {2'd0, |e_a, f_a, 57'd0};
-                                            sign_b <= s_b ^ is_sub;
-                                            exp_b  <= {3'd0, e_b} - 14'sd1023;
-                                            acc_b  <= {2'd0, |e_b, f_b, 57'd0};
-                                            state  <= ST_ALIGN;
+                                            align_terms(s_a, s_b ^ is_sub,
+                                                {3'd0, e_a} - 14'sd1023, {3'd0, e_b} - 14'sd1023,
+                                                {|e_a, f_a, 57'd0}, {|e_b, f_b, 57'd0}, az, bz);
                                         end else
                                             state <= ST_PRENORM;
                                     end
@@ -795,13 +819,9 @@ module ppc603e_fpu
                             end else if (cur_is_mul || cur_is_fma) begin
                                 state     <= ST_MUL_WAIT;
                             end else begin
-                                sign_a <= sa;
-                                exp_a  <= ea;
-                                acc_a  <= a_zero ? 112'd0 : {2'b00, ma, 57'd0};
-                                sign_b <= sb ^ cur_is_sub;
-                                exp_b  <= eb;
-                                acc_b  <= b_zero ? 112'd0 : {2'b00, mb, 57'd0};
-                                state  <= ST_ALIGN;
+                                align_terms(sa, sb ^ cur_is_sub, ea, eb,
+                                    a_zero ? 110'd0 : {ma, 57'd0},
+                                    b_zero ? 110'd0 : {mb, 57'd0}, a_zero, b_zero);
                             end
                         end
                     endcase
@@ -839,20 +859,9 @@ module ppc603e_fpu
                                 state <= ST_ROUND;
                             end else state <= ST_NORM;
                         end else begin
-                            sign_a <= ps ^ cur_neg_all;
-                            exp_a  <= (a_zero || c_zero) ? -14'sd4096 : pe;
-                            acc_a  <= (a_zero || c_zero) ? 112'd0 : {2'b00, pm};
-                            sign_b <= sb ^ cur_is_sub ^ cur_neg_all;
-                            exp_b  <= b_zero ? -14'sd4096 : eb;
-                            acc_b  <= b_zero ? 112'd0 : {2'b00, mb, 57'd0};
-                            // If both terms add with the same exponent,
-                            // their order cannot affect the magnitude.
-                            if (!a_zero && !c_zero && pe == eb &&
-                                ps == (sb ^ cur_is_sub)) begin
-                                acc_sticky <= 1'b0;
-                                al_sub     <= 1'b0;
-                                state      <= ST_ADD;
-                            end else state <= ST_ALIGN;
+                            align_terms(ps ^ cur_neg_all, sb ^ cur_is_sub ^ cur_neg_all,
+                                pe, eb, (a_zero || c_zero) ? 110'd0 : pm,
+                                b_zero ? 110'd0 : {mb, 57'd0}, a_zero || c_zero, b_zero);
                         end
                     end
                 end
@@ -875,42 +884,6 @@ module ppc603e_fpu
                         acc_a      <= {2'b00, dm};
                         acc_sticky <= div_rem_nz;
                         state      <= ST_NORM;
-                    end
-                end
-
-                ST_ALIGN: begin
-                    // Order so acc_b >= acc_a (hi in acc_b, lo in acc_a to shift right).
-                    acc_sticky <= 1'b0;
-                    al_sub     <= (sign_a != sign_b);
-                    sh_ret     <= ST_ADD;
-                    if (acc_a == 112'd0) begin
-                        sh_rem <= 14'd0;
-                        state  <= ST_ADD;
-                    end else if (acc_b == 112'd0) begin
-                        acc_b  <= acc_a;
-                        exp_b  <= exp_a;
-                        sign_b <= sign_a;
-                        acc_a  <= 112'd0;
-                        sh_rem <= 14'd0;
-                        state  <= ST_ADD;
-                    end else if ((exp_a > exp_b) || ((exp_a == exp_b) && (acc_a >= acc_b))) begin
-                        logic [13:0] diff;
-                        diff   = exp_a - exp_b;
-                        acc_b  <= acc_a;
-                        exp_b  <= exp_a;
-                        sign_b <= sign_a;
-                        // The fused product has at least four trailing
-                        // zero bits and the addend has 57. Fold up to
-                        // three shifts into ordering without losing bits.
-                        acc_a  <= acc_b >> diff[1:0];
-                        sh_rem <= {diff[13:2], 2'b00};
-                        state  <= (diff < 14'd4) ? ST_ADD : ST_SHIFT_R;
-                    end else begin
-                        logic [13:0] diff;
-                        diff   = exp_b - exp_a;
-                        acc_a  <= acc_a >> diff[1:0];
-                        sh_rem <= {diff[13:2], 2'b00};
-                        state  <= (diff < 14'd4) ? ST_ADD : ST_SHIFT_R;
                     end
                 end
 
@@ -941,7 +914,7 @@ module ppc603e_fpu
                 end
 
                 ST_ADD: begin
-                    // Single 113-bit carry chain. Since ST_ALIGN guarantees hi >= lo:
+                    // Single 113-bit carry chain. Since align_terms guarantees hi >= lo:
                     //   add (al_sub=0):             hi + lo
                     //   sub, acc_sticky=0 (exact):  hi + ~lo + 1 = hi - lo
                     //   sub, acc_sticky=1 (borrow): hi + ~lo + 0 = hi - lo - 1

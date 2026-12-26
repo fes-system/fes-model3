@@ -17,7 +17,7 @@
 //   0x0100_0000 (128 KiB): Backup RAM (sys_mem reg 3, BE64 <-> LE64 swapped)
 //   0x0140_0000 (  1 MiB): Tilegen VRAM (tg_vram, LE32)
 //   0x0150_0000 (128 KiB): Tilegen Palette (tg_pal, LE32)
-//   0x0180_0000 (  2 MiB): Real3D Depth/Stencil (8x8 tiles, 8 B/px)
+//   0x0180_0000 (  2 MiB): Real3D Depth/Stencil (16x8 tiles, 4 B/px)
 //   0x01C0_0000 (  4 MiB): Real3D Color FB (3x1 MiB, 4 B/px, 1 MiB reserved)
 //   0x0200_0000 (  4 MiB): Real3D cull_lo (r3d_mem reg 0, LE32)
 //   0x0240_0000 (  1 MiB): Real3D cull_hi (r3d_mem reg 1, LE32)
