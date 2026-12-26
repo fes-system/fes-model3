@@ -3,7 +3,7 @@
 //
 //   - Pipelined triangle setup converts the seven perspective-correct
 //     attributes to 40-bit signed block floating-point planes (Q4.36).
-//   - A 16-entry queue joins independent depth reads with pipelined
+//   - A 128-entry queue joins independent depth reads with pipelined
 //     perspective correction. Texture and combiner work can overlap.
 //   - Fixed-point Q5.12 combiner/lighting/fog/specular runs in 0 u_fpu cycles
 //     (optional spotlight falls back to shared u_fpu only when active).
@@ -565,27 +565,19 @@ module r3d_raster
     wire signed [19:0] lg_eff = comb2_clamp_neg ? clamp01_q12(amb_int_q + (vp.spot_col[1] ? sp_lobe_q : 20'sd0)) : lg_q;
     wire signed [19:0] lb_eff = comb2_clamp_neg ? clamp01_q12(amb_int_q + (vp.spot_col[0] ? sp_lobe_q : 20'sd0)) : lb_q;
 
-    // Disabled attributes contribute zero to each plane.
-    function automatic logic attr_needed(
-        input logic [2:0] idx,
-        input logic       textured,
-        input logic       lighting,
-        input logic       need_vz,
-        input logic       need_fd
-    );
-        case (idx)
-            3'd0:    attr_needed = 1'b1;
-            3'd1,
-            3'd2,
-            3'd3:    attr_needed = textured;
-            3'd4:    attr_needed = lighting;
-            3'd5:    attr_needed = need_vz;
-            3'd6:    attr_needed = need_fd;
-            default: attr_needed = 1'b0;
-        endcase
+    // Plane zero (1/w) is mandatory. The walker never uses the
+    // other planes without their enable, so skip their setup entirely.
+    // Code 7 ends the sequence. The triangle and its enables are stable
+    // from starting setup through the FIFO handshake.
+    function automatic logic [2:0] next_plane(input logic [2:0] idx);
+        if (idx < 3 && tri_in.textured)      next_plane = idx + 3'd1;
+        else if (idx < 4 && tri_in.lighting) next_plane = 3'd4;
+        else if (idx < 5 && prep_need_vz) next_plane = 3'd5;
+        else if (idx < 6 && prep_need_fd) next_plane = 3'd6;
+        else                              next_plane = 3'd7;
     endfunction
 
-    // Screen-space gradients. Winding is final at step 3. The four
+    // Screen-space gradients. Winding is final at step 62. The four
     // differences, two products, subtraction and reciprocal therefore
     // finish while the integer edge setup converts the first sample.
     function automatic logic [31:0] negate(input logic [31:0] a);
@@ -631,10 +623,9 @@ module r3d_raster
     endfunction
     logic [2:0] ps_src;
     logic [31:0] a0, a1, a2, d1, d2, base_q [0:2], plane [0:2], result [0:2];
-    wire use_attr = attr_needed(ps_src, tri_in.textured, tri_in.lighting, prep_need_vz, prep_need_fd);
-    r3d_fp32_lane #(.MUL(1)) attr0 (.clk, .a(use_attr ? attr(tri_in.v0, ps_src) : F32_ZERO), .b(tri_in.v0.inv_w), .q(a0));
-    r3d_fp32_lane #(.MUL(1)) attr1 (.clk, .a(use_attr ? attr(tri_in.v1, ps_src) : F32_ZERO), .b(tri_in.v1.inv_w), .q(a1));
-    r3d_fp32_lane #(.MUL(1)) attr2 (.clk, .a(use_attr ? attr(tri_in.v2, ps_src) : F32_ZERO), .b(tri_in.v2.inv_w), .q(a2));
+    r3d_fp32_lane #(.MUL(1)) attr0 (.clk, .a(attr(tri_in.v0, ps_src)), .b(tri_in.v0.inv_w), .q(a0));
+    r3d_fp32_lane #(.MUL(1)) attr1 (.clk, .a(attr(tri_in.v1, ps_src)), .b(tri_in.v1.inv_w), .q(a1));
+    r3d_fp32_lane #(.MUL(1)) attr2 (.clk, .a(attr(tri_in.v2, ps_src)), .b(tri_in.v2.inv_w), .q(a2));
     r3d_fp32_lane delta1 (.clk, .a(prep_flip ? a2 : a1), .b(negate(a0)), .q(d1));
     r3d_fp32_lane delta2 (.clk, .a(prep_flip ? a1 : a2), .b(negate(a0)), .q(d2));
     for (genvar f = 0; f < 3; ++f) begin : gen_coefficient
@@ -671,14 +662,17 @@ module r3d_raster
     } shade_t;
     logic drawing, walking;
     logic phase;
-    logic [3:0] reserved, calculated, returned, consumed;
+    // Use the unused depth in the existing M20Ks to absorb
+    // short texture bursts while the depth walker keeps issuing.
+    localparam int FRAG_BITS = 7;
+    logic [FRAG_BITS-1:0] reserved, calculated, returned, consumed;
     logic [2:0] covered;
     for (genvar edge_i = 0; edge_i < 3; ++edge_i) begin : gen_inside
         assign covered[edge_i] = e_cur[edge_i] > 0 || (e_cur[edge_i] == 0 && tl[edge_i]);
     end
     wire face_ok = !blk_cur[0][39] && |blk_cur[0] &&
                    (!tri_need_fd || blk_cur[6][39] || !(|blk_cur[6]));
-    wire has_room = (reserved + 4'd1) != consumed;
+    wire has_room = (reserved + 1'b1) != consumed;
     wire issue = walking && !phase && &covered && face_ok &&
                  has_room && (!fb_rd_req || fb_rd_ack);
     wire advance = walking && (phase || (!phase && (!(&covered) || !face_ok)));
@@ -800,10 +794,10 @@ module r3d_raster
     wire pop = head_valid && (!pass_z || dispatch);
     wire fetch = (!head_valid || pop) && consumed != calculated && consumed != returned;
     wire z_ack = drawing && fb_rd_req && fb_rd_ack;
-    r3d_sdpram #(.WIDTH($bits(fragment_t)), .DEPTH(16), .RAM_STYLE("M20K, no_rw_check")) u_fragments (
+    r3d_sdpram #(.WIDTH($bits(fragment_t)), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_fragments (
         .clk, .we(result_valid), .waddr(calculated), .wdata(evaluated),
         .re(fetch), .raddr(consumed), .rdata(head));
-    r3d_sdpram #(.WIDTH(32), .DEPTH(16), .RAM_STYLE("M20K, no_rw_check")) u_depths (
+    r3d_sdpram #(.WIDTH(32), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_depths (
         .clk, .we(z_ack), .waddr(returned), .wdata(fb_rd_depth),
         .re(fetch), .raddr(consumed), .rdata(old_depth));
 
@@ -817,12 +811,12 @@ module r3d_raster
             head_valid <= 1'b0;
         end else begin
             if (issue) begin
-                reserved <= reserved + 4'd1;
+                reserved <= reserved + 1'b1;
                 phase <= 1;
             end else phase <= 1'b0;
-            if (result_valid) calculated <= calculated + 4'd1;
-            if (z_ack) returned <= returned + 4'd1;
-            if (fetch) consumed <= consumed + 4'd1;
+            if (result_valid) calculated <= calculated + 1'b1;
+            if (z_ack) returned <= returned + 1'b1;
+            if (fetch) consumed <= consumed + 1'b1;
             head_valid <= fetch || (head_valid && !pop);
         end
     end
@@ -1131,18 +1125,18 @@ module r3d_raster
                 // fill the DSP pipeline, followed by three conversions
                 // per plane on the shared FP32 to block converter.
                 6'd31, 6'd32, 6'd33, 6'd34, 6'd35: begin
-                    if (prep_step == 6'd33) ps_src <= 3'd1;
+                    if (prep_step == 6'd33) ps_src <= next_plane(ps_src);
                     prep_step <= prep_step + 6'd1;
                 end
                 6'd36, 6'd39: begin
                     if (prep_step == 6'd39) begin
                         blk_dy[ps_idx] <= prep_blk_in_res;
-                        ps_idx <= ps_idx + 3'd1;
+                        ps_idx <= next_plane(ps_idx);
                     end
-                    if (prep_step == 6'd39 && ps_idx == 3'd6) begin
+                    if (prep_step == 6'd39 && next_plane(ps_idx) == 3'd7) begin
                         prep_step <= PREP_READY;
                     end else begin
-                        if (ps_src < 3'd6) ps_src <= ps_src + 3'd1;
+                        ps_src <= next_plane(ps_src);
                         prep_conv_eref_r <= plane_exp;
                         prep_conv_f_r <= result[0];
                         prep_step <= 6'd37;
