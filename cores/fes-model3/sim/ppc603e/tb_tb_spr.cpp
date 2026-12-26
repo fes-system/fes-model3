@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Directed unit test for PowerPC 603e Time Base SPR write aliases (268/269):
+//   - Supervisor (MSR[PR]=0): mtspr 268/269 write TBL/TBU (used by bassdx),
+//     and standard mtspr 284/285 continue to write TBL/TBU.
+//   - User (MSR[PR]=1): mtspr 268/269 raise Program Privilege (0x0700,
+//     SRR1_PROG_PRIV) without modifying TBL/TBU.
+//   - mfspr 268 still raises Program Illegal (0x0700, SRR1_PROG_ILL).
+
+#include "Vppc603e.h"
+#include "verilated.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+struct Asm {
+    std::vector<uint32_t> words;
+    uint32_t base_pc;
+    explicit Asm(uint32_t base) : base_pc(base) {}
+    uint32_t pc() const { return base_pc + uint32_t(words.size() * 4); }
+    void emit(uint32_t insn) { words.push_back(insn); }
+    void addi(int rt, int ra, int16_t si) { emit((14u << 26) | (uint32_t(rt) << 21) | (uint32_t(ra) << 16) | uint16_t(si)); }
+    void addis(int rt, int ra, int16_t si) { emit((15u << 26) | (uint32_t(rt) << 21) | (uint32_t(ra) << 16) | uint16_t(si)); }
+    void ori(int ra, int rs, uint16_t ui) { emit((24u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | ui); }
+    void li(int rt, int16_t v) { addi(rt, 0, v); }
+    void lis(int rt, uint16_t hi) { addis(rt, 0, int16_t(hi)); }
+    void li32(int rt, uint32_t v) { lis(rt, uint16_t(v >> 16)); if (v & 0xFFFFu) ori(rt, rt, uint16_t(v & 0xFFFFu)); }
+    void stw(int rs, int16_t d, int ra) { emit((36u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | uint16_t(d)); }
+    void stwx(int rs, int ra, int rb) { emit((31u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | (uint32_t(rb) << 11) | (151u << 1)); }
+    void slwi(int ra, int rs, uint32_t n) { emit((21u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | (n << 11) | ((31u - n) << 1)); }
+    void mfspr(int rt, uint32_t spr) {
+        emit((31u << 26) | (uint32_t(rt) << 21) | ((spr & 0x1Fu) << 16) | (((spr >> 5) & 0x1Fu) << 11) | (339u << 1));
+    }
+    void mtspr(uint32_t spr, int rs) {
+        emit((31u << 26) | (uint32_t(rs) << 21) | ((spr & 0x1Fu) << 16) | (((spr >> 5) & 0x1Fu) << 11) | (467u << 1));
+    }
+    void mftb(int rt, uint32_t spr = 268u) {
+        emit((31u << 26) | (uint32_t(rt) << 21) | ((spr & 0x1Fu) << 16) | (((spr >> 5) & 0x1Fu) << 11) | (371u << 1));
+    }
+    void rfi() { emit((19u << 26) | (50u << 1)); }
+    void sc() { emit((17u << 26) | 2u); }
+    void b_self() { emit(18u << 26); }
+};
+
+static inline void put_be32(std::vector<uint8_t>& b, uint32_t off, uint32_t v) {
+    b[off + 0] = uint8_t(v >> 24);
+    b[off + 1] = uint8_t(v >> 16);
+    b[off + 2] = uint8_t(v >> 8);
+    b[off + 3] = uint8_t(v);
+}
+static inline uint32_t get_be32(const std::vector<uint8_t>& b, uint32_t off) {
+    return (uint32_t(b[off + 0]) << 24) | (uint32_t(b[off + 1]) << 16) |
+           (uint32_t(b[off + 2]) << 8)  | uint32_t(b[off + 3]);
+}
+static inline uint64_t get_be64(const std::vector<uint8_t>& b, uint32_t off) {
+    return (uint64_t(get_be32(b, off)) << 32) | get_be32(b, off + 4);
+}
+
+int main(int argc, char** argv) {
+    Verilated::commandArgs(argc, argv);
+    std::vector<uint8_t> rom(65536, 0);
+    std::vector<uint8_t> ram(65536, 0);
+
+    // Boot code at 0xFFF0_0100
+    Asm boot(0xFFF00100u);
+    boot.li(10, 0); // RAM base = 0x0000_0000
+    boot.li(20, 0); // 0x0700 exception count
+
+    // Supervisor alias writes (268/269) and standard writes (284/285)
+    boot.li32(3, 0x12345670u); boot.mtspr(268u, 3); boot.mftb(4, 268u); boot.stw(4, 0x00, 10);
+    boot.li32(3, 0x89ABCDEFu); boot.mtspr(269u, 3); boot.mftb(5, 269u); boot.stw(5, 0x04, 10);
+    boot.li32(3, 0xCAFEBAB0u); boot.mtspr(284u, 3); boot.mftb(6, 268u); boot.stw(6, 0x08, 10);
+    boot.li32(3, 0xFEEDFACEu); boot.mtspr(285u, 3); boot.mftb(7, 269u); boot.stw(7, 0x0C, 10);
+
+    // Seed sentinel TB before entering user mode
+    boot.li32(3, 0x11112222u); boot.mtspr(284u, 3);
+    boot.li32(3, 0x33334444u); boot.mtspr(285u, 3);
+
+    // Drop to user mode (MSR = IP|PR = 0x4040) at 0xFFF0_0300
+    boot.li32(3, 0xFFF00300u); boot.mtspr(26u, 3); // SRR0
+    boot.li32(3, 0x00004040u); boot.mtspr(27u, 3); // SRR1
+    boot.rfi();
+    for (size_t i = 0; i < boot.words.size(); i++)
+        put_be32(rom, 0x0100u + uint32_t(i * 4), boot.words[i]);
+
+    // User mode probes at 0xFFF0_0300
+    Asm user(0xFFF00300u);
+    user.li32(3, 0xBAD00001u);
+    user.mtspr(268u, 3);   // expect SRR1_PROG_PRIV (0x0004_0000)
+    user.li32(3, 0xBAD00002u);
+    user.mtspr(269u, 3);   // expect SRR1_PROG_PRIV (0x0004_0000)
+    user.mfspr(8, 268u);   // expect SRR1_PROG_ILL  (0x0008_0000)
+    user.sc();             // hand back to supervisor at 0xFFF0_0C00
+    user.b_self();
+    for (size_t i = 0; i < user.words.size(); i++)
+        put_be32(rom, 0x0300u + uint32_t(i * 4), user.words[i]);
+
+    // Program exception vector at 0xFFF0_0700: log SRR1, bump SRR0 by 4, rfi
+    Asm prog(0xFFF00700u);
+    prog.mfspr(9, 27u);    // SRR1
+    prog.slwi(11, 20, 2);  // offset = r20 * 4
+    prog.addi(12, 11, 0x20);
+    prog.stwx(9, 10, 12);  // RAM[0x20 + r20*4] = SRR1
+    prog.addi(20, 20, 1);
+    prog.mfspr(9, 26u);    // SRR0
+    prog.addi(9, 9, 4);
+    prog.mtspr(26u, 9);
+    prog.rfi();
+    for (size_t i = 0; i < prog.words.size(); i++)
+        put_be32(rom, 0x0700u + uint32_t(i * 4), prog.words[i]);
+
+    // System call vector at 0xFFF0_0C00: read back TB, record count + sentinel
+    Asm sysv(0xFFF00C00u);
+    sysv.mftb(4, 268u); sysv.stw(4, 0x10, 10);
+    sysv.mftb(5, 269u); sysv.stw(5, 0x14, 10);
+    sysv.stw(20, 0x18, 10);
+    sysv.li32(3, 0xD04E1234u); sysv.stw(3, 0x1C, 10);
+    sysv.b_self();
+    for (size_t i = 0; i < sysv.words.size(); i++)
+        put_be32(rom, 0x0C00u + uint32_t(i * 4), sysv.words[i]);
+
+    auto* dut = new Vppc603e;
+    dut->rst = 1;
+    dut->int_n = 1; dut->smi_n = 1; dut->mcp_n = 1; dut->sreset_n = 1;
+    dut->tb_tick = 0; // keep TB static so readbacks match written values exactly
+    dut->i_ack = 0; dut->i_rdata = 0;
+    dut->d_ack = 0; dut->d_rdata = 0;
+    dut->snoop_inv_en = 0; dut->snoop_inv_set = 0;
+
+    for (int i = 0; i < 8; i++) { dut->clk = 0; dut->eval(); dut->clk = 1; dut->eval(); }
+    dut->rst = 0;
+
+    int cyc = 0;
+    for (; cyc < 5000; cyc++) {
+        dut->i_ack = 0;
+        if (dut->i_req) {
+            uint32_t a = uint32_t(dut->i_addr) << 2;
+            if ((a & 0xFFFF0000u) == 0xFFF00000u) dut->i_rdata = get_be32(rom, a & 0xFFFFu);
+            else dut->i_rdata = 0;
+            dut->i_ack = 1;
+        }
+        dut->d_ack = 0;
+        if (dut->d_req) {
+            uint32_t a = uint32_t(dut->d_addr) << 3;
+            if (dut->d_we && (a < ram.size())) {
+                uint8_t be = uint8_t(dut->d_be);
+                uint64_t w = uint64_t(dut->d_wdata);
+                for (int b = 0; b < 8; b++) {
+                    if ((be >> (7 - b)) & 1) ram[(a + b) & 0xFFFFu] = uint8_t(w >> (56 - b * 8));
+                }
+            } else if (!dut->d_we && (a < ram.size())) {
+                dut->d_rdata = get_be64(ram, a & 0xFFFFu);
+            }
+            dut->d_ack = 1;
+        }
+        dut->clk = 0; dut->eval();
+        dut->clk = 1; dut->eval();
+        if (dut->checkstop) {
+            std::fprintf(stderr, "CHECKSTOP at cyc=%d pc=0x%08X\n", cyc, dut->dbg_pc);
+            delete dut;
+            return 1;
+        }
+        if (get_be32(ram, 0x1C) == 0xD04E1234u) break;
+    }
+
+    int fails = 0;
+    auto chk = [&](const char* name, uint32_t got, uint32_t exp) {
+        bool ok = (got == exp);
+        std::printf("  %-26s %s (got=0x%08X, exp=0x%08X)\n", name, ok ? "PASS" : "FAIL", got, exp);
+        if (!ok) fails++;
+    };
+    auto chk_mask = [&](const char* name, uint32_t got, uint32_t mask) {
+        bool ok = ((got & mask) != 0);
+        std::printf("  %-26s %s (got=0x%08X, mask=0x%08X)\n", name, ok ? "PASS" : "FAIL", got, mask);
+        if (!ok) fails++;
+    };
+
+    chk("done_sentinel",        get_be32(ram, 0x1C), 0xD04E1234u);
+    chk("sup_mtspr_268_tbl",    get_be32(ram, 0x00), 0x12345670u);
+    chk("sup_mtspr_269_tbu",    get_be32(ram, 0x04), 0x89ABCDEFu);
+    chk("sup_mtspr_284_tbl",    get_be32(ram, 0x08), 0xCAFEBAB0u);
+    chk("sup_mtspr_285_tbu",    get_be32(ram, 0x0C), 0xFEEDFACEu);
+    chk("exc_count",            get_be32(ram, 0x18), 3u);
+    chk_mask("usr_mtspr_268_priv", get_be32(ram, 0x20), 0x00040000u);
+    chk_mask("usr_mtspr_269_priv", get_be32(ram, 0x24), 0x00040000u);
+    chk_mask("usr_mfspr_268_ill",  get_be32(ram, 0x28), 0x00080000u);
+    chk("tbl_unmodified",       get_be32(ram, 0x10), 0x11112222u);
+    chk("tbu_unmodified",       get_be32(ram, 0x14), 0x33334444u);
+
+    delete dut;
+    std::printf("%s: tb_tb_spr (%d failures, cyc=%d)\n", fails ? "FAIL" : "PASS", fails, cyc);
+    return fails ? 1 : 0;
+}
