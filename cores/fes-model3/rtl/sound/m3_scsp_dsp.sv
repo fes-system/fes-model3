@@ -179,7 +179,7 @@ module m3_scsp_dsp
     logic [15:0] mpro_wd, mpro_rq0, mpro_rq1, mpro_rq2, mpro_rq3;
     logic [23:0] temp_wd, temp_rq, mems_wd, mems_rq;
     logic [19:0] mixs_wd, mixs_rq;
-    logic [15:0] efreg_wd, efreg_rq;
+    logic [15:0] efreg_wd, efreg_rq, efreg_mix_rq;
 
     m3_scsp_sdpram #(.ADDR_W(7), .DATA_W(16)) u_coef  (.clk(clk), .we(coef_we),     .waddr(coef_waddr),  .wdata(coef_wd),  .raddr(coef_raddr),  .rdata(coef_rq));
     m3_scsp_sdpram #(.ADDR_W(6), .DATA_W(16)) u_madrs (.clk(clk), .we(madrs_we),    .waddr(madrs_waddr), .wdata(madrs_wd), .raddr(madrs_raddr), .rdata(madrs_rq));
@@ -191,12 +191,13 @@ module m3_scsp_dsp
     m3_scsp_sdpram #(.ADDR_W(6), .DATA_W(24)) u_mems  (.clk(clk), .we(mems_we),     .waddr(mems_waddr),  .wdata(mems_wd),  .raddr(mems_raddr),  .rdata(mems_rq));
     m3_scsp_sdpram #(.ADDR_W(5), .DATA_W(20)) u_mixs  (.clk(clk), .we(mixs_ram_we), .waddr(mixs_waddr),  .wdata(mixs_wd),  .raddr(mixs_raddr),  .rdata(mixs_rq));
     m3_scsp_sdpram #(.ADDR_W(5), .DATA_W(16)) u_efreg (.clk(clk), .we(efreg_we),    .waddr(efreg_waddr), .wdata(efreg_wd), .raddr(efreg_raddr), .rdata(efreg_rq));
+    m3_scsp_sdpram #(.ADDR_W(5), .DATA_W(16)) u_efreg_mix (.clk(clk), .we(efreg_we), .waddr(efreg_waddr), .wdata(efreg_wd), .raddr({ef_chip, ef_sel}), .rdata(efreg_mix_rq));
 
     // Outputs
     assign dsp_busy  = (state != ST_IDLE) && (state != ST_CPU_RMW) && (state != ST_MIXS_ACC);
     assign reg_ready = cpu_ready_q;
     assign reg_rdata = cpu_rdata_q;
-    assign ef_val    = efreg_rq;
+    assign ef_val    = efreg_mix_rq;
 
     // Helpers
     function automatic logic [15:0] merge16(input logic [15:0] old_v, input logic [15:0] new_v, input logic [1:0] be);
@@ -291,7 +292,7 @@ module m3_scsp_dsp
         mems_raddr  = {cur_chip, fetch_mpro_c[42:38]};
         mixs_raddr  = {cur_chip, fetch_mpro_c[41:38]};
         mpro_raddr  = {cur_chip, step_idx[6:0]};
-        efreg_raddr = {ef_chip, ef_sel};
+        efreg_raddr = {reg_chip, reg_addr[4:1]};
 
         if (state == ST_IDLE) begin
             if (mixs_acc_pend) begin
@@ -305,7 +306,6 @@ module m3_scsp_dsp
                 temp_raddr  = {reg_chip, reg_addr[8:2]};
                 mems_raddr  = {reg_chip, reg_addr[6:2]};
                 mixs_raddr  = {reg_chip, reg_addr[5:2]};
-                efreg_raddr = {reg_chip, reg_addr[4:1]};
             end
         end else if (state == ST_SCAN) begin
             mpro_raddr = {scan_chip, scan_step[6:0]};

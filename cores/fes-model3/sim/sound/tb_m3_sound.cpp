@@ -454,6 +454,33 @@ void test_mvol_sat_and_bf0_race(Harness& h) {
                 h.cap_l.back(), h.cap_r.back(), (unsigned long long)h.audio_samples);
 }
 
+void test_efreg_cpu_isolation(Harness& h) {
+    h.mem.clear();
+    M68kAsm a;
+    a.move_sr(0x2700);
+    a.move_w_imm_abs(0x000F, 0x100400); // MVOL=15
+    a.move_w_imm_abs(0x0000, 0x100EC0); // EFREG[0] = 0
+    a.move_w_imm_abs(0x4000, 0x100EC2); // EFREG[1] = +0x4000
+    a.move_w_imm_abs(0x00E0, 0x100036); // slot 1: DISDL=0, EFSDL=7, EFPAN=0
+    // Tight loop continuously reading COEF[0] (0x100700) to collide with ST_EF_RD
+    a.move_w_abs_d0(0x100700);
+    a.emit(0x60F8); // bra.s -8 -> back to move.w 0x100700.l, d0
+    a.load_into(h.mem);
+
+    h.reset();
+    h.wait_samples(24);
+    check(h.cap_l.size() >= 24 && h.cap_r.size() >= 24, "captured >= 24 samples");
+    int16_t ref_l = h.cap_l.back();
+    int16_t ref_r = h.cap_r.back();
+    check(ref_l > 500 && ref_r > 500, "EFREG[1] wet output non-zero");
+    for (size_t i = 4; i < h.cap_l.size(); i++) {
+        check(h.cap_l[i] == ref_l, "EFREG[1] L corrupted by concurrent COEF[0] read");
+        check(h.cap_r[i] == ref_r, "EFREG[1] R corrupted by concurrent COEF[0] read");
+    }
+    std::printf("PASS: test_efreg_cpu_isolation (ref=%d/%d samples=%llu)\n",
+                ref_l, ref_r, (unsigned long long)h.audio_samples);
+}
+
 void test_vf3_rom(Harness& h, const std::string& dir) {
     auto load_le16 = [](const std::string& path, std::vector<uint16_t>& dst) -> long {
         FILE* f = std::fopen(path.c_str(), "rb");
@@ -526,6 +553,7 @@ int main(int argc, char** argv) {
     test_voices_loops_fm_stereo(h);
     test_dma_and_dsp(h);
     test_mvol_sat_and_bf0_race(h);
+    test_efreg_cpu_isolation(h);
     if (!vf3_dir.empty()) {
         test_vf3_rom(h, vf3_dir);
     }

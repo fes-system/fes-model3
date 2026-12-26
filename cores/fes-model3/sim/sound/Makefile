@@ -2,7 +2,7 @@
 VERILATOR ?= verilator
 BUILD     ?= build
 FES_ROOT  ?= ../../../../../fes-system-main
-FES_REF   ?= 31a01702eab8559e5a3fdf4742f85ee1ccc2969a
+FES_REF   ?= b34aa73e79bfabdc3e18f10a900860e1ce4596f8
 
 SOUND_DIR := ../../rtl/sound
 M68K_DIR  := $(BUILD)/m68000
