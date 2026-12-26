@@ -161,6 +161,7 @@ module model3_sys #(
     output logic        dbg_ic_miss,
     output logic        dbg_dc_hit,
     output logic        dbg_dc_miss,
+    output logic [31:0] gauge [0:5],
     output logic        dbg_lsu_stall,
     output logic        dbg_fpu_stall,
     output logic        dbg_ibus,
@@ -621,11 +622,62 @@ module model3_sys #(
     // -------------------------------------------------------------------------
     // Real3D Host coordinator
     // -------------------------------------------------------------------------
+
+    wire [5:0] dbg_sync;
+    wire [8:0] live_y = tg_in_active ? tg_active_y : 9'h1ff;
+    logic [8:0] pp_y, start_y, end_y, draw_y;
+    logic [3:0] cmd_y;
+    logic [7:0] blocked, pp_count, pp_accept, vbusy;
+    logic [31:0] fb_clocks, zs_clocks, tc_clocks;
+    logic [3:0] at_pp;
+    logic prev_pp;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            pp_y <= '0;
+            start_y <= '0;
+            end_y <= '0;
+            cmd_y <= '0;
+            draw_y <= '0;
+            pp_count <= '0;
+            blocked <= '0;
+            vbusy <= '0;
+            pp_accept <= '0;
+            at_pp <= '0;
+            prev_pp <= 1'b0;
+            fb_clocks <= '0;
+            zs_clocks <= '0;
+            tc_clocks <= '0;
+        end else begin
+            prev_pp <= dbg_sync[5];
+            if (dbg_sync[5] != prev_pp) pp_accept <= pp_accept + 8'd1;
+            if (tg_ping_pong_flip) begin
+                pp_y <= live_y;
+                pp_count <= pp_count + 8'd1;
+                at_pp <= {dbg_sync[1:0],txup_busy,r3d_frame_busy};
+                if (r3d_frame_busy) blocked <= blocked + 8'd1;
+            end
+            if (tg_vbl_pulse && r3d_frame_busy) vbusy <= vbusy + 8'd1;
+            if (r3d_frame_start) start_y <= live_y;
+            if (r3d_frame_done) end_y <= live_y;
+            if (r3d_cmd_flush) cmd_y <= live_y[8:5];
+            if (tg_draw_frame_pulse) draw_y <= live_y;
+            if (fb_clr_req && fb_clr_is_fb) fb_clocks <= fb_clocks + 32'd1;
+            if (fb_clr_req && !fb_clr_is_fb) zs_clocks <= zs_clocks + 32'd1;
+            if (tc_mem_req) tc_clocks <= tc_clocks + 32'd1;
+        end
+        gauge[0] <= {2'b10,dbg_sync,r3d_frame_busy,txup_busy,at_pp,pp_y,live_y};
+        gauge[1] <= {cmd_y,draw_y,end_y,start_y,1'b0};
+        gauge[2] <= {pp_count,pp_accept,blocked,vbusy};
+        gauge[3] <= fb_clocks;
+        gauge[4] <= zs_clocks;
+        gauge[5] <= tc_clocks;
+    end
     m3_r3d_host u_r3d_host (
         .clk                 (clk),
         .rst                 (rst),
         .stat_addr           (r3d_stat_addr),
         .stat_rdata          (r3d_stat_rdata),
+        .dbg_sync,
         .cmd_flush_pulse     (r3d_cmd_flush),
         .tex_port_we         (r3d_tex_port_we),
         .tex_port_wdata      (r3d_tex_port_wdata),

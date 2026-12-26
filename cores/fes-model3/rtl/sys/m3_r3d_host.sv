@@ -14,6 +14,7 @@ module m3_r3d_host (
     // Register reads (0x8400_0000..0x8400_003F, LE32)
     input  logic [3:0]  stat_addr,
     output logic [31:0] stat_rdata,
+    output logic [5:0] dbg_sync,
 
     // Command port flush pulse (0x8800_0000 write)
     input  logic        cmd_flush_pulse,
@@ -73,6 +74,7 @@ module m3_r3d_host (
     logic        tg_draw_frame_seen;
     logic        flush_pend;
     logic        render_pend;
+    assign dbg_sync = {ping_pong, pp_flipped, cmd_flush_seen, tg_draw_frame_seen, flush_pend, render_pend};
     logic [22:0] tot_clks;
     logic        tot_div;
 

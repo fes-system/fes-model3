@@ -100,6 +100,7 @@ module m3_de25_loader #(
     input  logic        dbg_ic_miss,
     input  logic        dbg_dc_hit,
     input  logic        dbg_dc_miss,
+    input  logic [31:0] gauge [0:5],
     input  logic        dbg_ibus,
     input  logic        dbg_dbus,
     input  logic        dbg_lsu_stall,
@@ -471,6 +472,12 @@ module m3_de25_loader #(
                         8'hA0: host_readdata <= in_adc[63:32];
                         8'hE0: host_readdata <= lsu_wait_count;
                         8'hE4: host_readdata <= fpu_wait_count;
+                        8'hE8: host_readdata <= gauge[0];
+                        8'hEC: host_readdata <= gauge[1];
+                        8'hF0: host_readdata <= gauge[2];
+                        8'hF4: host_readdata <= gauge[3];
+                        8'hF8: host_readdata <= gauge[4];
+                        8'hFC: host_readdata <= gauge[5];
                         default: host_readdata <= 32'h0000_0000;
                     endcase
                 end else if (mem_blocked_wr) begin
