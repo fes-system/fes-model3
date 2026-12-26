@@ -127,8 +127,18 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   share a set, the cache holds the valid and dirty bits and forwards
   the new PLRU bits. A post can also overlap a probe to a different
   word in the same set. A probe cannot read a word being written.
+  On a coherent load miss the D-cache returns the requested 64-bit beat
+  at its acknowledgement. The rest of the line drains before the next
+  access. A snoop or invalidation during the fill prevents installation.
+  Write-back mode still completes at the end of the line.
   The `icache` and `dcache` targets in `sim/ppc603e` check latency,
   aliases, line boundaries, invalidation and store ordering.
+- **Register readback.** BATs, SPRGs, HID1, SDR1, EAR, RPA and IABR
+  retain the full value written by `mtspr` in a shared readback array.
+  The segment registers have a copy per read port. Writes forward for a
+  cycle while the memory updates. Valid bits hide stale entries after
+  reset. The `tb-spr` target checks reset and readback for all 25 SPRs
+  and all 16 segment registers in addition to the time base aliases.
 - **Exceptions.** Full MPC603EUM Table 4-1 set: system reset (`0x0100`),
   machine check (`0x0200`, or `checkstop` when `MSR[ME]=0`), DSI (`0x0300`),
   ISI (`0x0400`), external interrupt (`0x0500`), alignment (`0x0600`), program

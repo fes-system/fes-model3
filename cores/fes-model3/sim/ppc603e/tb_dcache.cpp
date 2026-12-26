@@ -47,21 +47,45 @@ int main() {
         tick();
         d.probe = 0;
     };
-    auto fill = [&](uint32_t addr, uint64_t value) {
-        int n = 0;
+    auto fill = [&](uint32_t addr, uint64_t value, bool follow = false, bool snoop = false) {
+        const unsigned beat = (addr >> 3) & 3;
+        const unsigned base = (addr >> 3) & ~3u;
         request(addr);
-        for (int i = 0; i < 16 && !d.cpu_ack; ++i) {
-            d.mem_ack = d.mem_req;
-            if (d.mem_req) {
-                check(!d.mem_we && d.mem_fill && d.mem_addr == (addr >> 3) + n, "bad fill");
-                d.mem_rdata = value + n++;
-            }
+        for (int i = 0; i < 16 && !d.mem_req; ++i) {
+            check(!d.cpu_ack, "early ack without fill data");
             tick();
         }
-        check(n == 4 && d.cpu_ack && d.cpu_rdata == value, "bad load");
-        d.mem_ack = 0;
-        tick();
-        d.cpu_req = 0;
+        for (unsigned n = 0; n < 4; ++n) {
+            d.mem_ack = 0;
+            d.eval();
+            for (int gap = 0; gap < 3; ++gap) {
+                check(d.mem_req && !d.mem_we && d.mem_fill && d.mem_addr == base + n,
+                      "bad fill address");
+                check(!d.cpu_ack, "early ack during fill stall");
+                tick();
+            }
+            d.snoop_inv_set = (addr >> 5) & 127;
+            d.snoop_inv_en = snoop && n == 2;
+            d.mem_ack = 1;
+            d.mem_rdata = value + n;
+            d.eval();
+            check(bool(d.cpu_ack) == (n == beat), "wrong critical beat ack");
+            if (n == beat) check(d.cpu_rdata == value + beat, "bad critical word");
+            tick();
+            d.mem_ack = d.snoop_inv_en = 0;
+            if (n == beat) {
+                d.cpu_req = 0;
+                if (follow) request(addr ^ 8);
+            }
+        }
+        d.eval();
+        check(!d.mem_req && !d.cpu_ack, "repeated critical word");
+        if (follow) {
+            tick();
+            check(d.cpu_ack && d.cpu_rdata == value + (beat ^ 1), "lost following load");
+            tick();
+            d.cpu_req = 0;
+        }
     };
     auto held = [&](uint32_t addr) {
         d.eval();
@@ -75,6 +99,12 @@ int main() {
         d.cpu_req = 0;
         held(addr);
     };
+    for (unsigned beat = 0; beat < 4; ++beat)
+        fill(0x1400 + 40 * beat, data + 4 * beat, true);
+    // A snoop received after the early response must defeat insertion.
+    fill(0x1560, word, false, true);
+    fill(0x1560, data, true);
+
     fill(a, data);
     fill(b, data + 4);
 
@@ -250,5 +280,31 @@ int main() {
     d.mem_ack = d.cpu_req = d.cpu_wimg = 0;
     tick();
     check(!d.store_pending && !d.mem_req, "repeated store");
+    // A coherent dcbz still writes all four zero beats. A flush
+    // invalidates the clean line without writing the data again.
+    request(b);
+    d.cpu_cmo = 4;
+    unsigned zeros = 0;
+    for (int i = 0; i < 16 && !d.cpu_ack; ++i) {
+        if (d.mem_req) {
+            check(d.mem_we && !d.mem_fill && d.mem_addr == (b >> 3) + zeros &&
+                  d.mem_wdata == 0 && d.mem_be == 0xff, "bad dcbz beat");
+            ++zeros;
+        }
+        d.mem_ack = d.mem_req;
+        tick();
+    }
+    check(zeros == 4 && d.cpu_ack, "dcbz did not drain");
+    d.mem_ack = 0;
+    tick();
+    d.cpu_cmo = 1;
+    for (int i = 0; i < 8 && !d.cpu_ack; ++i) {
+        check(!d.mem_req, "writeback after write-through dcbz");
+        tick();
+    }
+    check(d.cpu_ack, "flush stalled");
+    tick();
+    d.cpu_cmo = 0;
+    fill(b, word);
     std::puts("PASS: posted stores, concurrent loads, snoop and bypass");
 }
