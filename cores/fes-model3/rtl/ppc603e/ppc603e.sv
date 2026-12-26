@@ -361,15 +361,32 @@ module ppc603e
         if (rst || !ex_stall || fpu_start || lsu_start) fp_hold_write <= 1'b0;
         else if (fp_pending && fpu_wr_fpr && (is_fpu || is_lsu)) fp_hold_write <= 1'b1;
     end
+    // A load presents its registered value in the first EX cycle
+    // of a dependent operation. Keep it selected while another FPU
+    // result or a pipeline drain holds the consumer. The LSU holds
+    // its data and target until the next successful load, and the
+    // scoreboard excludes a pending FPU write to the same register.
+    logic load_hold_write;
+    wire load_bypass = lsu_fp_rf_we || load_hold_write;
+    always_ff @(posedge clk) begin
+        if (rst || !ex_stall || fpu_start || lsu_start) load_hold_write <= 1'b0;
+        else if (lsu_fp_rf_we && (is_fpu || is_lsu)) load_hold_write <= 1'b1;
+    end
+    function automatic logic [63:0] fp_operand(
+        input logic [4:0] reg_num, input logic [63:0] value);
+        if (load_bypass && lsu_fp_rf_waddr == reg_num) fp_operand = lsu_fp_rf_wdata;
+        else if (fp_bypass && fp_dest == reg_num)       fp_operand = fpu_fpr_res;
+        else                                           fp_operand = value;
+    endfunction
     ppc603e_fpu u_fpu (
         .clk       (clk),
         .rst       (rst),
         .start     (fpu_start),
         .hold_result (lsu_fp_rf_we),
         .op        (id_ex_dec.fp_op),
-        .fra       (fp_bypass && fp_dest == id_ex_dec.ra ? fpu_fpr_res : fpr_ra_data),
-        .frb       (fp_bypass && fp_dest == id_ex_dec.rb ? fpu_fpr_res : fpr_rb_data),
-        .frc       (fp_bypass && fp_dest == id_ex_dec.frc ? fpu_fpr_res : fpr_rc_data),
+        .fra       (fp_operand(id_ex_dec.ra, fpr_ra_data)),
+        .frb       (fp_operand(id_ex_dec.rb, fpr_rb_data)),
+        .frc       (fp_operand(id_ex_dec.frc, fpr_rc_data)),
         .fpscr_in  (fpu_finish && fpu_wr_fpscr ? fpu_fpscr_out : fpscr),
         .fm        (id_ex_dec.crm),
         .imm4      (id_ex_dec.rb[4:1]),
@@ -600,7 +617,7 @@ module ppc603e
         .nb_field    (id_ex_dec.sh),
         .xer_cnt     (xer_fwd[6:0]),
         .store_val    (ex_rs_fwd),
-        .fp_store_val (fp_bypass && fp_dest == id_ex_dec.rs ? fpu_fpr_res : fpr_rc_data),
+        .fp_store_val (fp_operand(id_ex_dec.rs, fpr_rc_data)),
         .rf_raddr     (lsu_rf_raddr),
         .rf_rdata     (rf_rs_data),
         .rf_we        (lsu_rf_we),
@@ -1017,12 +1034,6 @@ module ppc603e
     wire fp_wait = (fp_issue || (fp_pending && !fpu_done)) &&
                    (id_dec.is_serial || (id_dec.unit == UNIT_LSU && id_dec.wr_fpr && id_dec.rd == fp_out));
 
-    // Floating point consumers still wait for the registered FPR
-    // write bypass. GPR loads forward directly to EX above.
-    wire load_use = is_lsu && lsu_started && !lsu_done &&
-        id_ex_dec.lsu_op == LSU_FLOAD && id_dec.rd_fpr &&
-        (id_dec.ra == id_ex_dec.rd || id_dec.rb == id_ex_dec.rd || id_frc == id_ex_dec.rd);
-
     // Serialising instructions wait in ID until EX, MEM, WB are all empty.
     // Also hold ID while an MSR/SPR write is still propagating through MEM/WB so
     // decode observes the updated MSR and DEC/SPR state immediately.
@@ -1031,7 +1042,7 @@ module ppc603e
                       (ex_mem.valid && (ex_mem.wr_msr || ex_mem.wr_spr)) ||
                       (mem_wb.valid && (mem_wb.wr_msr || mem_wb.wr_spr)) ||
                       (if_id_valid && id_dec.is_serial && (id_ex_valid || ex_mem.valid || mem_wb.valid || store_pending)) ||
-                      (if_id_valid && (fp_wait || load_use)) ||
+                      (if_id_valid && fp_wait) ||
                       (id_ex_valid && id_ex_dec.is_serial);
 
     // Branch / rfi / exception redirects.
