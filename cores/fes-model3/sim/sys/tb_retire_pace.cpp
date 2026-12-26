@@ -3,8 +3,8 @@
 // CYCLES_PER_LINE=32) and Tilegen register decode boundary (!a[7] at 0xF118_00xx):
 //   1. Exact RETIRE_PER_LINE/4 (4) TB ticks per scanline (424 * 4 = 1696 TB ticks
 //      between consecutive VBL IRQs) with zero drift under varying memory stalls.
-//   2. Scanlines never fire faster than CYCLES_PER_LINE clocks, and VBL never
-//      fires before 424 * RETIRE_PER_LINE instructions retire.
+//   2. Each VBL interval has at least 424 * CYCLES_PER_LINE clocks and
+//      424 * RETIRE_PER_LINE instructions while the CPU is running.
 //   3. Writing 0xF118_0088 does not alias pp_line at 0xF118_0008, and reading
 //      0xF118_0088 does not return the register value stored at 0xF118_0008.
 
