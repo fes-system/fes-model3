@@ -717,6 +717,11 @@ module r3d_raster
     wire signed [19:0] mq3_res = mul_q12(mq3_a, mq3_b);
     wire signed [19:0] mq4_res = mul_q12(mq4_a, mq4_b);
 
+    // Widen fog sum to signed 21-bit before clamping so positive fog_start + saturating density never wraps
+    wire signed [20:0] fog_sum_w = {fog_start_q[19], fog_start_q} + {q12_conv_res[19], q12_conv_res};
+    wire signed [19:0] fog_sum_clamped =
+        fog_sum_w[20] ? 20'sd0 : (fog_sum_w > 21'sd4096) ? 20'sd4096 : fog_sum_w[19:0];
+
     always_comb begin
         mq0_a = 20'sd0; mq0_b = 20'sd0;
         mq1_a = 20'sd0; mq1_b = 20'sd0;
@@ -727,7 +732,7 @@ module r3d_raster
                 mq0_a = flat_spec_q; mq0_b = spec_gain_q;
             end
             ST_PX_TEX_WT: begin
-                mq0_a = fog_int_q; mq0_b = clamp01_q12(fog_start_q + q12_conv_res);
+                mq0_a = fog_int_q; mq0_b = fog_sum_clamped;
                 mq1_a = $signed({7'd0, spec_sq_next}); mq1_b = spec_gain_q;
             end
             ST_PX_COMB1: begin

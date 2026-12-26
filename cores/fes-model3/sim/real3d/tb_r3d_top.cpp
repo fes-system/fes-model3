@@ -284,6 +284,96 @@ int main(int argc, char** argv) {
         }
     }
 
+    // P2 regression (PR #11 Codex): positive fog_start + saturating fog_density * (-view_z)
+    // must clamp to full fog (1.0), not wrap signed 20-bit Q7.12 to negative (0.0).
+    {
+        auto f2b = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; };
+        ref.reset_memory();
+        scenes[6].build(ref); // fog_layers: red quads at z=-3/-10, fog rgb=(0,0.5,1.0)
+        ref.cull_hi[0x23] = f2b(20.0f); // (-view_z)*20 = 200.0 -> saturates q12_conv_res to +524287
+        ref.cull_hi[0x25] = (ref.cull_hi[0x25] & 0xFFFF0000u) | 255u; // fog_start = +1.0 (+4096)
+
+        ref.render_frame(scenes[6].sun_clamp, false);
+        fb.reset();
+        top->sun_clamp = scenes[6].sun_clamp ? 1 : 0;
+        top->frame_start = 1;
+        top->clk = 0; top->eval();
+        top->clk = 1; top->eval();
+        top->frame_start = 0;
+
+        uint64_t cycles = 0;
+        bool done = false;
+        while (cycles < 40000000ull) {
+            top->geom_mem_ack = 0;
+            if (top->geom_mem_req) {
+                uint32_t a = top->geom_mem_addr, reg = top->geom_mem_region, w = 0;
+                if (reg == 0 && a < ref.cull_lo.size()) w = ref.cull_lo[a];
+                else if (reg == 1 && a < ref.cull_hi.size()) w = ref.cull_hi[a];
+                else if (reg == 2 && a < ref.poly_ram.size()) w = ref.poly_ram[a];
+                else if (reg == 3 && a < ref.vrom.size()) w = ref.vrom[a];
+                top->geom_mem_rdata = w;
+                top->geom_mem_ack = 1;
+            }
+            top->tc_mem_ack = 0;
+            if (top->tc_mem_req) {
+                uint32_t base = top->tc_mem_addr * 8u;
+                for (int i = 0; i < 4; i++) {
+                    uint32_t lo = (base + i * 2 < ref.tex_ram.size()) ? ref.tex_ram[base + i * 2] : 0u;
+                    uint32_t hi = (base + i * 2 + 1 < ref.tex_ram.size()) ? ref.tex_ram[base + i * 2 + 1] : 0u;
+                    top->tc_mem_rdata[i] = lo | (hi << 16);
+                }
+                top->tc_mem_ack = 1;
+            }
+            top->fb_rd_ack = 0;
+            if (top->fb_rd_req) {
+                uint32_t a = top->fb_rd_addr;
+                if (a < uint32_t(W * H)) {
+                    top->fb_rd_rgba = fb.rgba[a]; top->fb_rd_mark = fb.mark[a];
+                    top->fb_rd_depth = fb.depth[a]; top->fb_rd_stencil = fb.stencil[a];
+                }
+                top->fb_rd_ack = 1;
+            }
+            top->fb_wr_ack = 0;
+            if (top->fb_wr_req) {
+                uint32_t a = top->fb_wr_addr;
+                if (a < uint32_t(W * H)) {
+                    if (top->fb_wr_rgba_we) { fb.rgba[a] = top->fb_wr_rgba; fb.mark[a] = top->fb_wr_mark ? 1u : 0u; }
+                    if (top->fb_wr_ds_we) { fb.depth[a] = top->fb_wr_depth; fb.stencil[a] = uint8_t(top->fb_wr_stencil); }
+                    if (top->fb_wr_res_we) { fb.res_rgba[a] = top->fb_wr_res_rgba; }
+                }
+                top->fb_wr_ack = 1;
+            }
+            top->clk = 0; top->eval();
+            top->clk = 1; top->eval();
+            cycles++;
+            if (top->frame_done) { done = true; break; }
+        }
+        if (!done) {
+            std::fprintf(stderr, "  fog_sat        TIMEOUT after %llu cycles\n", (unsigned long long)cycles);
+            fails++;
+        } else {
+            int max_diff = 0, bad_px = 0;
+            for (int i = 0; i < W * H; i++) {
+                uint32_t gp = fb.res_rgba[i], ep = ref.resolved_rgba[i];
+                int dm = std::max({
+                    std::abs(int((gp >> 24) & 0xFF) - int((ep >> 24) & 0xFF)),
+                    std::abs(int((gp >> 16) & 0xFF) - int((ep >> 16) & 0xFF)),
+                    std::abs(int((gp >> 8)  & 0xFF) - int((ep >> 8)  & 0xFF)),
+                    std::abs(int((gp)       & 0xFF) - int((ep)       & 0xFF))
+                });
+                if (dm > max_diff) max_diff = dm;
+                if (dm > 3) bad_px++;
+            }
+            uint32_t fp = fb.res_rgba[192 * W + 350]; // R=fp[31:24], G=fp[23:16], B=fp[15:8]
+            bool full_fog = (((fp >> 24) & 0xFFu) <= 5u) && (((fp >> 8) & 0xFFu) > 240u);
+            bool ok = (bad_px == 0) && full_fog;
+            if (!ok) fails++;
+            std::printf("  %-14s %s  bad_px=%d  max_d=%d  far=%08x(%s)  cyc=%llu\n",
+                        "fog_sat", ok ? "PASS" : "FAIL", bad_px, max_diff, fp,
+                        full_fog ? "FOG" : "BAD", (unsigned long long)cycles);
+        }
+    }
+
     delete top;
     if (fails) { std::printf("FAIL: %d scenes failed\n", fails); return 1; }
     std::printf("PASS: r3d_top (all %zu/%zu scenes passed)\n", scenes.size(), scenes.size());
