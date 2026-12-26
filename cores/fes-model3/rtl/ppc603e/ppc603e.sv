@@ -73,7 +73,9 @@ module ppc603e
     assign dbg_lr    = lr;
     logic [31:0] hid0, iabr, ear, rpa, sdr1, dcmp, icmp;
     logic [3:0][31:0]  ibat_u, ibat_l, dbat_u, dbat_l;
-    logic [15:0][31:0] sr_all;
+    logic [31:0] d_cur_sr;
+    logic [3:0] d_sr_idx;
+    logic [15:0] sr_direct;
     logic        dec_pending;
     logic        icfi_pulse, dcfi_pulse;
     logic [31:0] spr_rdata, tb_rdata, sr_rdata;
@@ -241,7 +243,6 @@ module ppc603e
     logic [31:0] i_cur_sr;
     logic        i_cur_t, i_cur_n, i_cur_key;
     logic [23:0] i_cur_vsid;
-    assign i_cur_sr   = sr_all[fetch_pc[31:28]];
     assign i_cur_t    = i_cur_sr[31];
     assign i_cur_n    = i_cur_sr[28];
     assign i_cur_key  = msr[MSR_PR] ? i_cur_sr[29] : i_cur_sr[30];
@@ -603,7 +604,9 @@ module ppc603e
         .sdr1        (sdr1),
         .dbat_u      (dbat_u),
         .dbat_l      (dbat_l),
-        .sr_all      (sr_all),
+        .sr_addr     (d_sr_idx),
+        .cur_sr      (d_cur_sr),
+        .sr_direct   (sr_direct),
         .dtlb_raddr  (dtlb_raddr),
         .dtlb_w0     (dtlb_w0),
         .dtlb_w1     (dtlb_w1),
@@ -866,7 +869,6 @@ module ppc603e
     assign exc_is_dtlb     = (ex_exc == EXC_DTLB_L) || (ex_exc == EXC_DTLB_S);
     assign exc_set_tlb_spr = ex_take_exc && (exc_is_itlb || exc_is_dtlb);
     assign exc_tlb_ea      = exc_is_itlb ? id_ex_pc : lsu_tlb_miss_ea;
-    assign exc_tlb_vsid    = sr_all[exc_tlb_ea[31:28]][23:0];
     assign exc_tlb_cmp     = mmu_cmp(exc_tlb_vsid, exc_tlb_ea);
     assign exc_tlb_h1      = mmu_hash(sdr1, exc_tlb_vsid, exc_tlb_ea, 1'b0);
     assign exc_tlb_h2      = mmu_hash(sdr1, exc_tlb_vsid, exc_tlb_ea, 1'b1);
@@ -935,7 +937,13 @@ module ppc603e
         .ibat_l_o          (ibat_l),
         .dbat_u_o          (dbat_u),
         .dbat_l_o          (dbat_l),
-        .sr_o              (sr_all),
+        .sr_instr_addr     (fetch_pc[31:28]),
+        .sr_instr          (i_cur_sr),
+        .sr_data_addr      (d_sr_idx),
+        .sr_data           (d_cur_sr),
+        .sr_fault_addr     (exc_tlb_ea[31:28]),
+        .sr_fault_vsid     (exc_tlb_vsid),
+        .sr_direct         (sr_direct),
         .dec_pending_o     (dec_pending),
         .icfi_pulse_o      (icfi_pulse),
         .dcfi_pulse_o      (dcfi_pulse),

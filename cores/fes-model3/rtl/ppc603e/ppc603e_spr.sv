@@ -38,7 +38,13 @@ module ppc603e_spr
     output logic [3:0][31:0] ibat_l_o,
     output logic [3:0][31:0] dbat_u_o,
     output logic [3:0][31:0] dbat_l_o,
-    output logic [15:0][31:0] sr_o,
+    input  logic [3:0]  sr_instr_addr,
+    output logic [31:0] sr_instr,
+    input  logic [3:0]  sr_data_addr,
+    output logic [31:0] sr_data,
+    input  logic [3:0]  sr_fault_addr,
+    output logic [23:0] sr_fault_vsid,
+    output logic [15:0] sr_direct,
     output logic        dec_pending_o,
     output logic        icfi_pulse_o,
     output logic        dcfi_pulse_o,
@@ -94,7 +100,19 @@ module ppc603e_spr
     logic [31:0] dbat_u [0:3], dbat_l [0:3];
     logic [31:0] hid0, hid1;
     logic [31:0] dmiss, dcmp, hash1, hash2, imiss, icmp, rpa, iabr, ear;
-    logic [31:0] sr [0:15];
+    // Distribute the segment registers as four small memories instead
+    // of routing all 512 bits to every translator. Only the T bits are
+    // needed for checking a second segment during a spanning access.
+    // Mask stale memory contents on reset, including a warm reset.
+    (* ramstyle = "MLAB" *) logic [31:0] sr [0:15];
+    logic [15:0] sr_valid;
+    always_ff @(posedge clk) begin
+        if (!rst && sr_we) sr[sr_waddr] <= sr_wdata;
+    end
+    assign sr_rdata = sr_valid[sr_raddr] ? sr[sr_raddr] : 32'd0;
+    assign sr_instr = sr_valid[sr_instr_addr] ? sr[sr_instr_addr] : 32'd0;
+    assign sr_data  = sr_valid[sr_data_addr] ? sr[sr_data_addr] : 32'd0;
+    assign sr_fault_vsid = sr_valid[sr_fault_addr] ? sr[sr_fault_addr][23:0] : 24'd0;
 
     assign msr_o         = msr;
     assign cr_o          = cr;
@@ -119,8 +137,6 @@ module ppc603e_spr
             dbat_u_o[i] = dbat_u[i];
             dbat_l_o[i] = dbat_l[i];
         end
-        for (int i = 0; i < 16; i++)
-            sr_o[i] = sr[i];
     end
     // MPC603EUM: decrementer exception is requested on 0->1 transition of DEC[0] (MSB).
     assign dec_pending_o = dec_pend;
@@ -128,7 +144,6 @@ module ppc603e_spr
     assign dcfi_pulse_o  = spr_we && (spr_waddr == SPR_HID0) && spr_wdata[HID0_DCFI];
 
     assign tb_rdata = (r_addr == SPR_TBU_R) ? tbu : tbl;
-    assign sr_rdata = sr[sr_raddr];
 
     always_comb begin
         r_data = 32'd0;
@@ -212,8 +227,8 @@ module ppc603e_spr
                 dbat_u[i] <= 32'd0;
                 dbat_l[i] <= 32'd0;
             end
-            for (int i = 0; i < 16; i++)
-                sr[i] <= 32'd0;
+            sr_valid  <= '0;
+            sr_direct <= '0;
         end else begin
             // Timebase & decrementer advance on tb_tick (writes below take priority).
             if (dec_ack) dec_pend <= 1'b0;
@@ -236,7 +251,10 @@ module ppc603e_spr
             if (lr_we)  lr  <= lr_wdata;
             if (ctr_we) ctr <= ctr_wdata;
             if (msr_we) msr <= (msr_wdata & MSR_WRITE_MASK);
-            if (sr_we)  sr[sr_waddr] <= sr_wdata;
+            if (sr_we) begin
+                sr_valid[sr_waddr]  <= 1'b1;
+                sr_direct[sr_waddr] <= sr_wdata[31];
+            end
 
             if (spr_we) begin
                 unique case (spr_waddr)

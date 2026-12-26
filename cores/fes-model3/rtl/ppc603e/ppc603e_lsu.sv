@@ -37,7 +37,9 @@ module ppc603e_lsu
     input  logic [31:0] sdr1,
     input  logic [3:0][31:0]  dbat_u,
     input  logic [3:0][31:0]  dbat_l,
-    input  logic [15:0][31:0] sr_all,
+    output logic [3:0]  sr_addr,
+    input  logic [31:0] cur_sr,
+    input  logic [15:0] sr_direct,
 
     // DTLB interface (external ppc603e_tlb instance)
     output logic [4:0]  dtlb_raddr,
@@ -190,10 +192,9 @@ module ppc603e_lsu
         .pp    (dbat_pp)
     );
 
-    logic [31:0] cur_sr;
     logic        cur_sr_t, cur_key;
     logic [23:0] cur_vsid;
-    assign cur_sr   = sr_all[cur_ea[31:28]];
+    assign sr_addr  = cur_ea[31:28];
     assign cur_sr_t = cur_sr[31];
     assign cur_key  = pr_mode ? cur_sr[29] : cur_sr[30];
     assign cur_vsid = cur_sr[23:0];
@@ -657,7 +658,7 @@ module ppc603e_lsu
                             end
                         end
                     end else if (!rexlating && (cur_ea[31:28] != last_ea[31:28]) &&
-                                 (cur_sr_t != sr_all[last_ea[31:28]][31])) begin
+                                 (cur_sr_t != sr_direct[last_ea[31:28]])) begin
                         // Segment boundary crossing with T-bit change (MPC603EUM p180).
                         align_exc   <= 1'b1;
                         align_dar   <= cur_ea;
