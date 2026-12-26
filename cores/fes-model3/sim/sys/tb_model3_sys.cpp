@@ -868,6 +868,9 @@ int main(int argc, char** argv) {
     bool r3d_seen = false;
     uint64_t cyc = 0;
 
+    bool tg_held = false, tg_we = false;
+    uint32_t tg_addr = 0, tg_data = 0, tg_mask = 0;
+    unsigned tg_wr_wait = 0, tg_rd_wait = 0;
     unsigned delay = 0, stores = 0, fills = 0, code_reads = 0;
     uint64_t held_data = 0;
     uint32_t held_addr = 0, held_be = 0;
@@ -994,7 +997,23 @@ int main(int argc, char** argv) {
 
         // Serve Tilegen VRAM & Palette
         top->tg_vram_ack = 0;
-        if (top->tg_vram_req) {
+        if (tg_held && (!top->tg_vram_req || top->tg_vram_we != tg_we ||
+                        top->tg_vram_addr != tg_addr || top->tg_vram_be != tg_mask ||
+                        (tg_we && top->tg_vram_wdata != tg_data))) {
+            std::fprintf(stderr, "FAIL: Tilegen grant changed before acknowledgement\n");
+            return 1;
+        }
+        // Exercise both the immediate grant and the locked owner while
+        // the synthetic CPU populates VRAM during active Tilegen reads.
+        tg_held = !vf3_mode && top->tg_vram_req && (cyc % 11 < 6);
+        if (tg_held) {
+            tg_addr = top->tg_vram_addr;
+            tg_we = top->tg_vram_we;
+            tg_mask = top->tg_vram_be;
+            tg_data = top->tg_vram_wdata;
+            if (tg_we) ++tg_wr_wait;
+            else ++tg_rd_wait;
+        } else if (top->tg_vram_req) {
             uint32_t idx = top->tg_vram_addr & uint32_t(m.tg_vram.size() - 1);
             if (top->tg_vram_we) m.tg_vram[idx] = SysMem::apply_be32(m.tg_vram[idx], top->tg_vram_wdata, uint8_t(top->tg_vram_be));
             else top->tg_vram_rdata = m.tg_vram[idx];
@@ -1163,6 +1182,7 @@ int main(int argc, char** argv) {
     chk("comp_2d_bg_below_3d", bg_ok, p_bg);
     chk("comp_3d_upright_top_bg", top_ok, p_top);
     chk("comp_3d_upright_bot_red", bot_ok, p_bot);
+    chk("tg_stalled_grants", tg_wr_wait > 0 && tg_rd_wait > 0, tg_wr_wait + tg_rd_wait);
     chk("scan_after_render", scanning_render, m.frames_captured);
     chk("vid_frame_384x496_complete",
         m.frames_captured >= 1 && last_frame_px == uint32_t(SCREEN_W * SCREEN_H) &&

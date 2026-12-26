@@ -17,10 +17,14 @@ module model3_sys #(
     parameter logic [31:0] CI_BASE             = 32'h0000_0000,
     parameter logic [31:0] CI_MASK             = 32'h0000_0000,
     parameter bit          FAST_CLEAR          = 1'b0,
+    parameter bit          EXTERNAL_SCANOUT    = 1'b0,
     parameter bit          ONCHIP_TG_PAL       = 1'b0
 ) (
     input  logic        clk,
     input  logic        rst,
+
+    // One pulse per requested output frame in the machine clock domain.
+    input  logic        scanout_tick,
 
     // Board / player active-low inputs & outputs
     input  logic [7:0]  in_sys_b0,
@@ -864,40 +868,31 @@ module model3_sys #(
         end
     end
 
-    // Tilegen VRAM arbiter (0=tilegen read, 1=bus R/W)
+    // Both clients hold each request through acknowledgement. Grant
+    // directly on the first cycle, lock the winner while stalled, and
+    // allow a new grant immediately after either client completes.
     logic tv_busy, tv_owner, tv_rr;
-    assign tg_vram_rd_ack    = tv_busy && !tv_owner && tg_vram_ack;
-    assign tg_vram_bus_ack   = tv_busy &&  tv_owner && tg_vram_ack;
+    wire tv_bus = tv_busy ? tv_owner :
+                  tg_vram_bus_req && (!tg_vram_rd_req || tv_rr);
+    assign tg_vram_req       = !rst && (tv_bus ? tg_vram_bus_req : tg_vram_rd_req);
+    assign tg_vram_we        = tv_bus && tg_vram_bus_we;
+    assign tg_vram_addr      = tv_bus ? tg_vram_bus_addr : tg_vram_rd_addr;
+    assign tg_vram_be        = tv_bus ? tg_vram_bus_be : 4'hF;
+    assign tg_vram_wdata     = tg_vram_bus_wdata;
+    assign tg_vram_rd_ack    = tg_vram_req && !tv_bus && tg_vram_ack;
+    assign tg_vram_bus_ack   = tg_vram_req &&  tv_bus && tg_vram_ack;
     assign tg_vram_rd_rdata  = tg_vram_rdata;
     assign tg_vram_bus_rdata = tg_vram_rdata;
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            tv_busy       <= 1'b0;
-            tv_owner      <= 1'b0;
-            tv_rr         <= 1'b0;
-            tg_vram_req   <= 1'b0;
-            tg_vram_we    <= 1'b0;
-            tg_vram_addr  <= 18'd0;
-            tg_vram_be    <= 4'd0;
-            tg_vram_wdata <= 32'd0;
-        end else if (tv_busy) begin
-            if (tg_vram_ack) begin
-                tv_busy     <= 1'b0;
-                tg_vram_req <= 1'b0;
-                tg_vram_we  <= 1'b0;
-            end
-        end else if (tg_vram_rd_req || tg_vram_bus_req) begin
-            logic pick_bus;
-            pick_bus = tg_vram_bus_req && (!tg_vram_rd_req || tv_rr);
-            tv_busy  <= 1'b1;
-            tv_owner <= pick_bus;
-            tv_rr    <= ~pick_bus;
-            tg_vram_req   <= 1'b1;
-            tg_vram_we    <= pick_bus ? tg_vram_bus_we    : 1'b0;
-            tg_vram_addr  <= pick_bus ? tg_vram_bus_addr  : tg_vram_rd_addr;
-            tg_vram_be    <= pick_bus ? tg_vram_bus_be    : 4'hF;
-            tg_vram_wdata <= pick_bus ? tg_vram_bus_wdata : 32'd0;
+            tv_busy  <= 1'b0;
+            tv_owner <= 1'b0;
+            tv_rr    <= 1'b0;
+        end else if (tg_vram_req) begin
+            tv_busy  <= !tg_vram_ack;
+            tv_owner <= tv_bus;
+            tv_rr    <= !tv_bus;
         end
     end
 
@@ -1014,7 +1009,11 @@ module model3_sys #(
     assign raw_y = prime_row ? 9'd0 : scan_y + 9'd1;
     assign raw_valid = vid_state == VID_SCAN_ROW &&
                        (fb_scan_ack || scan_x == 9'd496 || raw_y == 9'd384);
-    wire frame_trig = tg_in_active && !tg_in_active_prev;
+    // The guest raster owns IRQ and draw timing. An external display
+    // can scan the latest completed buffer independently. Coalesce a
+    // late request while a previous scan drains, never restart mid-row.
+    wire frame_trig = EXTERNAL_SCANOUT ? scanout_tick :
+                      (tg_in_active && !tg_in_active_prev);
 
     assign vid_de         = comp_re_d2;
     assign vid_x          = comp_x_d2;
@@ -1053,7 +1052,7 @@ module model3_sys #(
 
             tg_in_active_prev <= tg_in_active;
 
-            // Latch start-of-active-frame trigger from Tilegen's 424-line raster timer
+            // Save a scan request until the compositor can accept it.
             if (frame_trig) vid_frame_pend <= 1'b1;
             if (tg_line_done) row_ready <= 1'b1;
 
