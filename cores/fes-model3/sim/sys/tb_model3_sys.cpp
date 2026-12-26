@@ -518,6 +518,13 @@ static uint32_t build_synthetic_boot(SysMem& m) {
     p.stb(7, 1, 27);
     p.lwz(8, 0, 27);
     p.stw(8, 24, 27);
+    // Cross both a beat and a line at byte 61. The second beat
+    // must wait for the first post, and the reload must see both.
+    p.li32(8, 0xD39B7EACu);
+    p.stw(8, 61, 27);
+    p.lwz(9, 61, 27);
+    p.stw(9, 72, 27);
+    p.sync();
     p.mtmsr(5);
 
     p.li32(27, 0x00020000u);
@@ -785,7 +792,7 @@ int main(int argc, char** argv) {
         // Serve fast 64-bit BE sys_mem
         top->sys_mem_ack = 0;
         bool slow_write = !vf3_mode && top->sys_mem_req && top->sys_mem_we &&
-                          top->sys_mem_region == 0 && (top->sys_mem_addr >> 2) == (ISSUE_DATA >> 5);
+                          top->sys_mem_region == 0 && (top->sys_mem_addr >> 4) == (ISSUE_DATA >> 7);
         if (delay && (!slow_write || top->sys_mem_addr != held_addr ||
                       top->sys_mem_wdata != held_data || top->sys_mem_be != held_be)) {
             std::fprintf(stderr, "FAIL: RAM write changed before memory acknowledgement\n");
@@ -1014,7 +1021,9 @@ int main(int argc, char** argv) {
     auto result = [&](int off) { return SysMem::get_be32(m.main_ram, ISSUE_DATA + off); };
     chk("i_refill_one_system_read", code_reads == 1, code_reads);
     chk("d_refill_one_system_read", fills == 1, fills);
-    chk("post_store_count", stores == 8 && delay == 0, stores);
+    chk("post_store_count", stores == 11 && delay == 0, stores);
+    chk("split_store_bytes", result(61) == 0xD39B7EACu, result(61));
+    chk("split_load_after_store", result(72) == 0xD39B7EACu, result(72));
     chk("pending_fp_dsi_srr0", result(12) == fault_pc, result(12));
     chk("pending_fp_dsi_dar", result(8) == BLOCKED_DATA, result(8));
     chk("pending_fp_dependency", result(16) == 0x40C00000, result(16));

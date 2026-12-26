@@ -258,8 +258,8 @@ module ppc603e_lsu
     assign rot_amt = st_req_we
                    ? (split_second ? 3'(4'd8 - sent_bytes) : cur_ea[2:0])
                    : (split_second ? sent_bytes[2:0]       : 3'(4'd8 - {1'b0, cur_ea[2:0]}));
-    assign rot_out = (rot_amt == 3'd0) ? rot_in :
-                     ((rot_in >> {rot_amt, 3'b000}) | (rot_in << {3'(4'd8 - {1'b0, rot_amt}), 3'b000}));
+    wire [127:0] repeated_word = {rot_in, rot_in};
+    assign rot_out = repeated_word[{1'b0, rot_amt, 3'b000} +: 64];
 
     always_comb begin
         for (int i = 0; i < 8; i++)
@@ -280,10 +280,12 @@ module ppc603e_lsu
     // Only permitted cacheable BAT translations can use a prior
     // virtual probe. All other accesses wait for a translated ST_REQ.
     // A probe never covers a split or reservation operation.
+    wire [3:0] first_fit = 4'd8 - {1'b0, cur_ea[2:0]};
     wire bat_ok = (dbat_pp == 2'b10) || (dbat_pp[0] && !cur_is_store);
     wire bat_ci = ci_en && ((dbat_pa & ci_mask) == (ci_base & ci_mask));
     wire bat_lookup = state == ST_XLATE && xlate_ret == ST_REQ &&
                       dbat_hit && bat_ok && !cur_is_larx_sc &&
+                      !split_second && nbytes_single[3:0] <= first_fit &&
                       dce && !dbat_wimg[2] && !bat_ci;
     assign d_wimg = bat_lookup ? dbat_wimg : d_wimg_r;
 
@@ -403,9 +405,6 @@ module ppc603e_lsu
 
     assign busy = (state != ST_IDLE);
 
-    // Count bytes that fit in the first beat.
-    logic [3:0] first_fit;
-    assign first_fit = 4'd8 - {1'b0, cur_ea[2:0]};
     // On the last beat of a regular load/store only the registered
     // writeback remains. Permission checks are already complete.
     assign last_ack = (state == ST_REQ || bat_lookup) && d_ack &&

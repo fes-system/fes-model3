@@ -656,6 +656,13 @@ module ppc603e
                       (id_ex_dec.lsu_op == LSU_LOAD || id_ex_dec.lsu_op == LSU_FLOAD) &&
                       !(|(lsu_ea[2:0] & ((3'd1 << id_ex_dec.mem_size) - 3'd1)));
 
+    // On the coherent Model 3 bus only main RAM accepts posted
+    // writes. Leave MMIO, reservations and microsequences synchronous.
+    logic store_pending;
+    wire post_ok = COHERENT_WT && !id_ex_dec.is_ext && dc_cpu_paddr[31:23] == 9'd0 &&
+                   (id_ex_dec.lsu_op == LSU_STORE || id_ex_dec.lsu_op == LSU_FSTORE ||
+                    id_ex_dec.lsu_op == LSU_STFIWX);
+
     ppc603e_dcache #(
         .COHERENT_WT (COHERENT_WT)
     ) u_dcache (
@@ -669,6 +676,8 @@ module ppc603e
         .ci_mask       (CI_MASK),
         .snoop_inv_en  (snoop_inv_en),
         .snoop_inv_set (snoop_inv_set),
+        .post_ok,
+        .store_pending,
         .probe         (probe_load),
         .probe_index   (lsu_ea[11:3]),
         .cpu_req   (dc_cpu_req),
@@ -747,7 +756,7 @@ module ppc603e
     // Exception & interrupt detection (strictly at clean boundary)
     // -------------------------------------------------------------------------
     logic pipe_drained;
-    assign pipe_drained = !ex_mem.valid && !mem_wb.valid && !fp_pending;
+    assign pipe_drained = !ex_mem.valid && !mem_wb.valid && !fp_pending && !store_pending;
 
     logic mcp_irq_pend;
     assign mcp_irq_pend = mcp_pend && hid0[HID0_EMCP] && msr[MSR_ME];
@@ -999,7 +1008,7 @@ module ppc603e
     assign id_stall = ex_stall ||
                       (ex_mem.valid && (ex_mem.wr_msr || ex_mem.wr_spr)) ||
                       (mem_wb.valid && (mem_wb.wr_msr || mem_wb.wr_spr)) ||
-                      (if_id_valid && id_dec.is_serial && (id_ex_valid || ex_mem.valid || mem_wb.valid)) ||
+                      (if_id_valid && id_dec.is_serial && (id_ex_valid || ex_mem.valid || mem_wb.valid || store_pending)) ||
                       (if_id_valid && (fp_wait || load_use)) ||
                       (id_ex_valid && id_ex_dec.is_serial);
 

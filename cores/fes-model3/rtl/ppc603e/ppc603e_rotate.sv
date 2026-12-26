@@ -16,68 +16,36 @@ module ppc603e_rotate
     output logic        wr_ca
 );
 
-    // 32-bit rotate left by sh[4:0].
-    logic [4:0]  rot_sh;
-    logic [31:0] rotated;
+    // One barrel for rotates and both directions of shifts. For a
+    // right shift the bits discarded at the bottom rotate into the
+    // masked-off top, so the carry test needs no second shifter.
+    wire arithmetic = op == ROT_SRAW || op == ROT_SRAWI;
+    wire right = arithmetic || op == ROT_SRW;
+    wire shift = right || op == ROT_SLW;
+    wire variable_count = op == ROT_RLWNM || op == ROT_SLW || op == ROT_SRAW || op == ROT_SRW;
+    wire [4:0] amount = variable_count ? rb[4:0] : sh_imm;
+    wire [4:0] index = right ? amount : -amount;
+    wire [63:0] doubled = {rs, rs};
+    wire [31:0] rotated = doubled[{1'b0, index} +: 32];
 
-    always_comb begin
-        if (op == ROT_RLWNM)
-            rot_sh = rb[4:0];
-        else
-            rot_sh = sh_imm;
-        rotated = (rot_sh == 5'd0) ? rs : ((rs << rot_sh) | (rs >> (6'd32 - {1'b0, rot_sh})));
-    end
-
-    // PowerPC mask(MB, ME): PPC bit i is Verilog bit (31 - i).
+    // PowerPC bit zero is the MSB. A wrapped mask is the union
+    // of the two ends of the word. Shifts never wrap their masks.
+    wire [4:0] first = shift ? (right ? amount : 5'd0) : mb;
+    wire [4:0] last = shift ? (right ? 5'd31 : ~amount) : me;
+    wire empty = shift && variable_count && rb[5];
     logic [31:0] mask;
     always_comb begin
-        for (int ppc_bit = 0; ppc_bit < 32; ppc_bit++) begin
-            if (mb <= me)
-                mask[31 - ppc_bit] = (ppc_bit >= int'(mb)) && (ppc_bit <= int'(me));
-            else
-                mask[31 - ppc_bit] = (ppc_bit >= int'(mb)) || (ppc_bit <= int'(me));
+        for (int n = 0; n < 32; ++n) begin
+            logic left_ok, right_ok;
+            left_ok = n >= int'(first);
+            right_ok = n <= int'(last);
+            mask[31-n] = !empty &&
+                (first <= last ? left_ok && right_ok : left_ok || right_ok);
         end
     end
 
-    // Variable shifts (6-bit count: rb[5] == 1 means shift >= 32).
-    logic [5:0]  sraw_sh;
-    logic [31:0] sraw_val;
-    logic        sraw_ca;
-    logic [31:0] low_mask;
-
-    always_comb begin
-        low_mask = 32'd0;
-        sraw_sh = (op == ROT_SRAWI) ? {1'b0, sh_imm} : rb[5:0];
-        if (sraw_sh[5]) begin
-            sraw_val = {32{rs[31]}};
-            sraw_ca  = rs[31];
-        end else if (sraw_sh[4:0] == 5'd0) begin
-            sraw_val = rs;
-            sraw_ca  = 1'b0;
-        end else begin
-            sraw_val = $unsigned($signed(rs) >>> sraw_sh[4:0]);
-            low_mask = (32'd1 << sraw_sh[4:0]) - 32'd1;
-            sraw_ca  = rs[31] && (|(rs & low_mask));
-        end
-    end
-
-    always_comb begin
-        result = 32'd0;
-        ca_out = 1'b0;
-        wr_ca  = 1'b0;
-
-        unique case (op)
-            ROT_RLWINM, ROT_RLWNM: result = rotated & mask;
-            ROT_RLWIMI:            result = (rotated & mask) | (ra & ~mask);
-            ROT_SLW:               result = rb[5] ? 32'd0 : (rs << rb[4:0]);
-            ROT_SRW:               result = rb[5] ? 32'd0 : (rs >> rb[4:0]);
-            ROT_SRAW, ROT_SRAWI: begin
-                result = sraw_val;
-                ca_out = sraw_ca;
-                wr_ca  = 1'b1;
-            end
-            default: result = 32'd0;
-        endcase
-    end
-
+    wire [31:0] fill = op == ROT_RLWIMI ? ra : {32{arithmetic && rs[31]}};
+    assign result = (rotated & mask) | (fill & ~mask);
+    assign ca_out = arithmetic && rs[31] && |(rotated & ~mask);
+    assign wr_ca = arithmetic;
 endmodule

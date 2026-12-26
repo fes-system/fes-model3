@@ -887,14 +887,18 @@ module ppc603e_fpu
                         acc_b  <= acc_a;
                         exp_b  <= exp_a;
                         sign_b <= sign_a;
-                        acc_a  <= acc_b;
-                        sh_rem <= diff;
-                        state  <= (diff == 14'd0) ? ST_ADD : ST_SHIFT_R;
+                        // The fused product has at least four trailing
+                        // zero bits and the addend has 57. Fold alignment
+                        // by one bit into operand selection without loss.
+                        acc_a  <= diff[0] ? {1'b0, acc_b[111:1]} : acc_b;
+                        sh_rem <= {diff[13:1], 1'b0};
+                        state  <= (diff < 14'd2) ? ST_ADD : ST_SHIFT_R;
                     end else begin
                         logic [13:0] diff;
                         diff   = exp_b - exp_a;
-                        sh_rem <= diff;
-                        state  <= (diff == 14'd0) ? ST_ADD : ST_SHIFT_R;
+                        if (diff[0]) acc_a <= {1'b0, acc_a[111:1]};
+                        sh_rem <= {diff[13:1], 1'b0};
+                        state  <= (diff < 14'd2) ? ST_ADD : ST_SHIFT_R;
                     end
                 end
 
@@ -941,8 +945,26 @@ module ppc603e_fpu
                         sign_a <= sign_b;
                         acc_a  <= add_sum[111:0];
                     end
+                    // Most sums need no leading-zero scan. Move a
+                    // carry past bit 109 into the exponent here and
+                    // keep the exact guard, round and sticky bits.
                     exp_a <= exp_b;
                     state <= ST_NORM;
+                    if ((|add_sum[110:109]) && exp_b >= norm_emin) begin
+                        logic [110:0] normalized;
+                        normalized = add_sum[110] ? add_sum[111:1] : add_sum[110:0];
+                        if (add_sum[110]) begin
+                            exp_a <= exp_b + 14'sd1;
+                            acc_a <= {1'b0, normalized};
+                        end
+                        rnd_is_zero     <= 1'b0;
+                        rnd_tiny_before <= 1'b0;
+                        rnd_g <= cur_single ? normalized[85] : normalized[56];
+                        rnd_r <= cur_single ? normalized[84] : normalized[55];
+                        rnd_s <= acc_sticky || add_sum[0] ||
+                                 (cur_single ? |normalized[83:0] : |normalized[54:0]);
+                        state <= ST_ROUND;
+                    end
                 end
 
                 ST_NORM: begin

@@ -26,6 +26,8 @@ module ppc603e_dcache #(
     input  logic [6:0]  snoop_inv_set,
 
     // LSU interface (held stable while cpu_req=1)
+    input  logic        post_ok,
+    output logic        store_pending,
     input  logic        probe,
     input  logic [11:3] probe_index,
     input  logic        cpu_req,
@@ -226,6 +228,10 @@ module ppc603e_dcache #(
     end
 
     // Combinational RAM / external bus control
+    // ST_TAG already holds address, bytes and data until accepted.
+    // Once posted it owns the port exclusively. The next CPU request
+    // must not see the older transaction's downstream acknowledgement.
+    wire post = COHERENT_WT && post_ok && cpu_we && cpu_cmo == CMO_NONE;
     wire probe_hit = probed && !cpu_we && (cpu_cmo == CMO_NONE) &&
                      cpu_vaddr[11:3] == {req_set, req_beat} && any_hit;
 
@@ -270,6 +276,7 @@ module ppc603e_dcache #(
                     meta_we = 1'b1;
                     meta_wdata = {valid_q, dirty_q, next_plru(plru_q, hit_way)};
                 end else if (!flash_inv && !bypass_now && cpu_req) begin
+                    cpu_ack    = post;
                     ram_re     = 1'b1;
                     meta_re    = 1'b1;
                     tag_raddr  = cpu_vaddr[11:5];
@@ -293,14 +300,11 @@ module ppc603e_dcache #(
                     mem_we   = 1'b1;
                     mem_addr = {req_ptag, req_set, req_beat};
                     mem_be   = req_be;
-                    cpu_ack  = mem_ack;
+                    cpu_ack  = mem_ack && !store_pending;
                 end
                 if (!op_aborted && !flash_inv) begin
                     if (req_cmo == CMO_NONE && any_hit) begin
-                        // Loads and resident write-back stores complete
-                        // with the tag check. A write-through store still
-                        // waits for the downstream memory acknowledgement.
-                        cpu_ack    = !req_we || !req_w_bit || mem_ack;
+                        cpu_ack    = !store_pending && (!req_we || !req_w_bit || mem_ack);
                         meta_we    = 1'b1;
                         meta_wdata = {valid_q, (req_we && !req_w_bit) ? d_set_hit : dirty_q, next_plru(plru_q, hit_way)};
                         if (req_we) begin
@@ -380,7 +384,7 @@ module ppc603e_dcache #(
             end
 
             ST_BYPASS: begin
-                cpu_ack  = mem_ack;
+                cpu_ack  = mem_ack && !store_pending;
                 mem_req  = 1'b1;
                 mem_we   = req_we;
                 mem_addr = {req_ptag, req_set, req_beat};
@@ -410,6 +414,7 @@ module ppc603e_dcache #(
         if (rst) begin
             state      <= ST_IDLE;
             probed     <= 1'b0;
+            store_pending <= 1'b0;
             wb_after   <= ST_RESP;
             req_we     <= 1'b0;
             req_w_bit  <= 1'b0;
@@ -434,6 +439,7 @@ module ppc603e_dcache #(
             stat_miss  <= 1'b0;
         end else begin
             probed    <= take_probe;
+            if (store_pending && mem_ack) store_pending <= 1'b0;
             stat_hit  <= 1'b0;
             stat_miss <= 1'b0;
 
@@ -466,6 +472,7 @@ module ppc603e_dcache #(
                     end else if (!flash_inv && !bypass_now && cpu_req && probe_hit) begin
                         stat_hit <= 1'b1;
                     end else if (!flash_inv && !bypass_now && cpu_req) begin
+                        store_pending <= post;
                         req_we    <= cpu_we;
                         req_w_bit <= cpu_wimg[3] || COHERENT_WT;
                         req_cmo   <= cpu_cmo;
