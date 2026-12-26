@@ -502,6 +502,45 @@ int main(int argc, char** argv) {
     tick();
     chk("depth_forward_during_fill", prefix_ok && !top->axi_fault, top->fb_rd_depth);
 
+    // After an ordinary hit, accept one depth sample per clock
+    // through the end of the word. Sample ack before each rising edge.
+    top->fb_rd_req = 1;
+    top->fb_rd_addr = 120;
+    tick();
+    bool lanes_ok = true;
+    for (unsigned lane = 0; lane < 4; ++lane) {
+        top->fb_rd_addr = 120 + lane;
+        top->eval();
+        lanes_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10000 + lane &&
+                    top->fb_rd_stencil == lane;
+        tick();
+    }
+    top->fb_rd_addr = 124;
+    top->eval();
+    lanes_ok &= !top->fb_rd_ack;
+    tick();
+    lanes_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10004;
+    tick();
+    // A write to the following lane must prevent stale forwarding.
+    top->fb_wr_addr = top->fb_rd_addr = 125;
+    top->fb_wr_req = top->fb_wr_ds_we = 1;
+    top->fb_wr_rgba_we = 0;
+    top->fb_wr_depth = 0xBEEF;
+    top->fb_wr_stencil = 0xA5;
+    top->eval();
+    lanes_ok &= !top->fb_rd_ack;
+    for (int n = 0; n < 20 && !top->fb_wr_ack; ++n) tick();
+    lanes_ok &= top->fb_wr_ack && !top->fb_rd_ack;
+    tick();
+    top->fb_wr_req = 0;
+    for (int n = 0; n < 20 && !top->fb_rd_ack; ++n) tick();
+    lanes_ok &= top->fb_rd_ack && top->fb_rd_depth == 0xBEEF &&
+                top->fb_rd_stencil == 0xA5 && !top->axi_arvalid;
+    tick();
+    top->fb_rd_req = 0;
+    tick();
+    chk("consecutive_depth_lanes", lanes_ok && !top->axi_fault, top->fb_rd_depth);
+
     // A cached Z read must still complete in one RAM access if another
     // master is waiting on AXI. A simultaneous update of that same word
     // has to win, even with color and depth posted on separate cycles.

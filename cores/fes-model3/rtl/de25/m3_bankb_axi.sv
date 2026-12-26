@@ -667,7 +667,25 @@ module m3_bankb_axi (
     logic [7:0] held_stencil;
     wire [63:0] fbds_data = !fbds_prefix_q && !fbds_tag_q[{1'b0, ds_read[5:2]}] ? 64'd0 :
                             ext_ds64({fbds_q3, fbds_q2, fbds_q1, fbds_q0}, fb_rd_addr[1:0]);
-    wire fast_depth = fbds_checked && fbds_hit && !fb_rd_need_rgba && !guest_rst && memory_ready;
+    // A hit leaves the whole four-pixel word on the registered
+    // outputs. Consecutive depth-only requests can use another lane
+    // directly until a write, refill, clear or ownership change.
+    logic sequential;
+    logic [17:0] following;
+    wire modifying_beat = (fb_ds_pend && fb_ds_pend_addr[17:2] == ds_read[17:2]) ||
+                          (fb_wr_req && fb_wr_ds_we && ds_write[17:2] == ds_read[17:2]) ||
+                          (ds_upd_active && ds_upd_set == depth_beat(ds_read));
+    wire reuse_blocked = rst || guest_rst || !memory_ready || req_ldr ||
+                         ldr_wr_inflight || ldr_rd_inflight || fb_clr_req || clr_pending ||
+                         depth_locked || modifying_beat || axi_fault;
+    wire next_lane = sequential && fb_rd_req && !reuse_blocked &&
+                     !slow_ack && fb_rd_addr == following;
+    wire fast_depth = ((fbds_checked && fbds_hit) || next_lane) &&
+                      !fb_rd_need_rgba && !guest_rst && memory_ready;
+    always_ff @(posedge clk) begin
+        sequential <= fast_depth && !fbds_prefix_q && !reuse_blocked && !(&fb_rd_addr[1:0]);
+        following <= {fb_rd_addr[17:2], fb_rd_addr[1:0] + 2'd1};
+    end
     assign fb_rd_ack = fast_depth || slow_ack;
     assign fb_rd_depth = fast_depth ? fbds_data[31:0] : held_depth;
     assign fb_rd_stencil = fast_depth ? fbds_data[39:32] : held_stencil;

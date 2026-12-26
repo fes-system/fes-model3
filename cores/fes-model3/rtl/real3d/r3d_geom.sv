@@ -334,17 +334,6 @@ module r3d_geom
     // addresses and product/add order as row zero. A write always
     // targets the opposite page while these ports are reading.
     logic [31:0] rows [1:3], pending_rows [1:3];
-    for (genvar r = 1; r < 4; r++) begin : gen_mm_row
-        logic [31:0] value, product, first;
-        r3d_sdpram #(.WIDTH(32), .DEPTH(64), .RAM_STYLE("M20K, no_rw_check")) mirror (
-            .clk, .we(mram_a_we), .waddr(mram_a_waddr), .wdata(mram_a_wdata),
-            .re(state == ST_MM_STEP && mram_a_re),
-            .raddr({mram_a_raddr[5:2], 2'(r)}), .rdata(value));
-        r3d_fp32_lane #(.MUL(1)) mul (.clk, .a(value), .b(mram_b_rdata), .q(product));
-        always_ff @(posedge clk) first <= product;
-        r3d_fp32_lane add (.clk, .a(mm_cycle[1:0] == 0 ? first : rows[r]),
-                           .b(product), .q(rows[r]));
-    end
     always_ff @(posedge clk) begin
         if (mm_cycle[1:0] == 3) begin
             for (int r = 1; r < 4; r++) pending_rows[r] <= rows[r];
@@ -523,20 +512,41 @@ module r3d_geom
     // at 7..9, and the unchanged attributes at 11..13. All operations
     // round separately, in the same order as the scalar transform.
     logic [31:0] inv, inv_q [0:3];
-    logic [31:0] ndc_x, ndc_y, unit_x, unit_y, scaled_x, scaled_y;
+    logic [31:0] unit_y, scaled_y;
     r3d_svert_t projected;
     r3d_rcp_pipe divide (.clk, .a(cl_fields[2]), .q(inv));
     always_ff @(posedge clk) begin
         inv_q[0] <= inv;
         for (int i = 1; i < 4; ++i) inv_q[i] <= inv_q[i-1];
     end
-    r3d_fp32_lane #(.MUL(1)) div_x (.clk, .a(cl_fields[0]), .b(inv), .q(ndc_x));
-    r3d_fp32_lane #(.MUL(1)) div_y (.clk, .a(cl_fields[1]), .b(inv), .q(ndc_y));
-    r3d_fp32_lane bias_x (.clk, .a(f32_exp_sub(ndc_x, 5'd1)), .b(F32_HALF), .q(unit_x));
-    r3d_fp32_lane bias_y (.clk, .a(f32_exp_sub(ndc_y, 5'd1)), .b(F32_HALF), .q(unit_y));
-    r3d_fp32_lane #(.MUL(1)) scale_x (.clk, .a(unit_x), .b(vp_wf), .q(scaled_x));
+    // Matrix composition and screen projection are disjoint states.
+    // Reuse three product/sum pairs for the two perspective divides
+    // and X viewport scale. Keep both roundings at each step.
+    wire projecting = state == ST_TRI_DIV;
+    wire [31:0] div_a[1:3], div_b[1:3];
+    assign div_a[1] = cl_fields[0];
+    assign div_a[2] = cl_fields[1];
+    assign div_a[3] = rows[1];
+    assign div_b[1] = inv;
+    assign div_b[2] = inv;
+    assign div_b[3] = vp_wf;
+    for (genvar r = 1; r < 4; r++) begin : gen_mm_row
+        logic [31:0] value, product, first;
+        r3d_sdpram #(.WIDTH(32), .DEPTH(64), .RAM_STYLE("M20K, no_rw_check")) mirror (
+            .clk, .we(mram_a_we), .waddr(mram_a_waddr), .wdata(mram_a_wdata),
+            .re(state == ST_MM_STEP && mram_a_re),
+            .raddr({mram_a_raddr[5:2], 2'(r)}), .rdata(value));
+        r3d_fp32_lane #(.MUL(1)) mul (.clk, .a(projecting ? div_a[r] : value),
+                                     .b(projecting ? div_b[r] : mram_b_rdata), .q(product));
+        always_ff @(posedge clk) first <= product;
+        wire [31:0] biased = r == 3 ? product : f32_exp_sub(product, 5'd1);
+        wire [31:0] offset = r == 3 ? vp_xf : F32_HALF;
+        r3d_fp32_lane add (.clk, .a(projecting ? biased : mm_cycle[1:0] == 0 ? first : rows[r]),
+                           .b(projecting ? offset : product), .q(rows[r]));
+    end
+    assign unit_y = rows[2];
+    assign projected.sx = rows[3];
     r3d_fp32_lane #(.MUL(1)) scale_y (.clk, .a(unit_y), .b(vp_hf), .q(scaled_y));
-    r3d_fp32_lane shift_x (.clk, .a(scaled_x), .b(vp_xf), .q(projected.sx));
     r3d_fp32_lane shift_y (.clk, .a(scaled_y), .b(vp_yf), .q(projected.sy));
     assign projected.inv_w    = inv_q[3];
     assign projected.view_z   = cl_fields[3];
