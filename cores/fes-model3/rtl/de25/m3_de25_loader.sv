@@ -97,6 +97,7 @@ module m3_de25_loader #(
     input  logic        dbg_ic_miss,
     input  logic        dbg_dc_hit,
     input  logic        dbg_dc_miss,
+    input  logic [31:0] dbg_d_port,
     input  logic        dbg_ibus,
     input  logic        dbg_dbus,
     input  logic        dbg_lsu_stall,
@@ -327,6 +328,35 @@ module m3_de25_loader #(
         end
     end
 
+    // Temporary, bounded bus analyzer. Capture a window of data port
+    // addresses only, no guest data. Reading E8 starts a new window.
+    (* ramstyle = "M20K, no_rw_check" *) logic [39:0] events [0:2047];
+    logic [11:0] captured;
+    logic [10:0] consumer;
+    logic [7:0] service;
+    logic [39:0] observed;
+    logic dbus_q;
+    wire reading = host_read && !host_waitrequest && is_reg;
+    logic [31:0] start_ret;
+    always_ff @(posedge clk) begin
+        dbus_q <= dbg_dbus;
+        if (clear_perf || dbg_d_port[31] || !dbus_q) service <= 8'd0;
+        else if (!(&service)) service <= service + 8'd1;
+        if (clear_perf || (reading && roff == 8'hE8)) begin
+            captured <= 12'd0;
+            consumer <= 11'd0;
+            start_ret <= retire_cnt;
+        end else if (!captured[11]) begin
+            if (dbg_d_port[31]) begin
+                events[captured[10:0]] <= {service, dbg_d_port};
+                captured <= captured + 1'b1;
+            end
+        end else begin
+            observed <= events[consumer];
+            if (reading && roff == 8'hF0) consumer <= consumer + 11'd1;
+        end
+    end
+
     // A scan picks the latest completed slot, including a completion
     // on that clock. Repeated scans count once, superseded frames count
     // only in rendered. Neither counter implies an FVC1 or HDMI delivery.
@@ -453,6 +483,11 @@ module m3_de25_loader #(
                         8'h98: host_readdata <= render_busy_count;
                         8'hE0: host_readdata <= lsu_wait_count;
                         8'hE4: host_readdata <= fpu_wait_count;
+                        8'hE8: host_readdata <= 32'h74726365;
+                        8'hEC: host_readdata <= {20'd0, captured};
+                        8'hF0: host_readdata <= observed[31:0];
+                        8'hF4: host_readdata <= {24'd0, observed[39:32]};
+                        8'hF8: host_readdata <= start_ret;
                         default: host_readdata <= 32'h0000_0000;
                     endcase
                 end else if (mem_blocked_wr) begin

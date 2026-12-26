@@ -158,6 +158,7 @@ module model3_sys #(
     output logic        dbg_dc_miss,
     output logic        dbg_lsu_stall,
     output logic        dbg_fpu_stall,
+    output logic [31:0] dbg_d_port,
     output logic        dbg_ibus,
     output logic        dbg_dbus,
     output logic        dbg_render_busy,
@@ -395,6 +396,9 @@ module model3_sys #(
     logic        r3d_frame_start, r3d_frame_busy, r3d_frame_done;
     logic [31:0] los_val [0:3];
 
+    // Capture the physical address and service time, without data.
+    always_ff @(posedge clk)
+        dbg_d_port <= {ppc_d_req && ppc_d_ack, ppc_d_we, ppc_d_fill, ppc_d_addr};
     assign dbg_ibus = ppc_i_req;
     assign dbg_dbus = ppc_d_req;
     assign dbg_render_busy = r3d_frame_busy;
