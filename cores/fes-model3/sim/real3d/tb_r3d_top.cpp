@@ -165,6 +165,7 @@ int main(int argc, char** argv) {
         // depth multiply and reciprocal. Leave normal cycle measurements intact.
         const bool stall_depth = std::getenv("R3D_STALL_DEPTH") != nullptr;
         unsigned depth_wait = 0, write_wait = 0;
+        uint32_t held_read = 0;
         uint32_t held_addr = 0, held_colour = 0, held_depth = 0;
         unsigned held_mark = 0, held_stencil = 0;
         uint64_t cycles = 0;
@@ -188,8 +189,17 @@ int main(int argc, char** argv) {
             // Serve framebuffer read port
             serve_clear();
             top->fb_rd_ack = 0;
-            if (top->fb_rd_req && stall_depth && !top->fb_rd_need_rgba &&
-                depth_wait < (top->fb_rd_addr & 15u)) {
+            if (depth_wait && (!top->fb_rd_req || top->fb_rd_need_rgba ||
+                               top->fb_rd_addr != held_read)) {
+                std::fprintf(stderr, "depth read changed during a stall in %s\n", sc.name.c_str());
+                return 1;
+            }
+            // Occasionally withhold a reply for longer than the entire
+            // fragment queue. Include single-cycle, adjacent and wrapping
+            // requests in the same scene.
+            unsigned delay = (top->fb_rd_addr & 1023u) == 0 ? 153u : top->fb_rd_addr & 15u;
+            if (top->fb_rd_req && stall_depth && !top->fb_rd_need_rgba && depth_wait < delay) {
+                held_read = top->fb_rd_addr;
                 ++depth_wait;
             } else if (top->fb_rd_req) {
                 depth_wait = 0;
@@ -278,6 +288,7 @@ int main(int argc, char** argv) {
             }
         }
         bool ok = (bad_pct <= 0.5) && los_ok;
+        if (sc.name == "sample_grid" && bad_px != 0) ok = false;
         if (!stall_depth && sc.name == "perf_bench" && cycles > 1738400) {
             std::fprintf(stderr, "synthetic scene exceeded one 4100 x 424 clock frame\n");
             ok = false;

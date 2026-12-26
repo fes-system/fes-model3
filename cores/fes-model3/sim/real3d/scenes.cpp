@@ -393,6 +393,51 @@ bool check_vertex_strip(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// Subpixel strips. A pair meets exactly on a sample column
+// and another pair on a sample row. The strips crossing x=112 and
+// y=112 fall strictly between centres, even across a pixel boundary.
+void build_sample_grid(RefRenderer& r) {
+    uint32_t addr = 0x100;
+    auto strip = [&](float l, float b, float right, float t, bool last = false) {
+        PolyCfg p;
+        p.is_quad = true;
+        p.last = last;
+        // A 256-square viewport at z=-8 gives 16 pixels per unit.
+        auto pos = [](float x) { return (x - 128.f) / 16.f; };
+        p.v[0] = {pos(l), pos(b), -8};
+        p.v[1] = {pos(right), pos(b), -8};
+        p.v[2] = {pos(right), pos(t), -8};
+        p.v[3] = {pos(l), pos(t), -8};
+        addr = write_poly(r, addr, p);
+    };
+    strip(96.25f, 64, 96.5f, 128);
+    strip(96.5f, 64, 96.75f, 128);
+    strip(111.75f, 64, 112.25f, 128);
+    strip(144, 96.25f, 208, 96.5f);
+    strip(144, 96.5f, 208, 96.75f);
+    strip(144, 111.75f, 208, 112.25f, true);
+    write_cull_node(r, 0x100, 0x01000100u);
+    VpCfg vp;
+    vp.w = vp.h = 256;
+    vp.y = SCREEN_H - vp.h;
+    vp.b = -1;
+    vp.t = 1;
+    setup_basic_vp(r, vp, 0x100);
+}
+
+bool check_sample_grid(const RefRenderer& r, std::string& msg) {
+    for (int y = 0; y < SCREEN_H; ++y) {
+        for (int x = 0; x < SCREEN_W; ++x) {
+            bool painted = (x == 96 && y >= 64 && y < 128) || (y == 96 && x >= 144 && x < 208);
+            if ((pr(r.get_resolved_pixel(x, SCREEN_H - 1 - y)) > 127) != painted) {
+                msg = "sample grid mismatch at " + std::to_string(x) + "," + std::to_string(y);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // --- Scene 1: flat_tri ---
 void build_flat_tri(RefRenderer& r) {
     PolyCfg p;
@@ -860,6 +905,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "vertex_strip",  false, false, build_vertex_strip,  check_vertex_strip },
         { "frustum_clip",  false, false, build_frustum_clip,  check_frustum_clip },
         { "viewport_queue", false, false, build_viewport_queue, check_viewport_queue },
+        { "sample_grid", false, false, build_sample_grid, check_sample_grid },
     };
 }
 

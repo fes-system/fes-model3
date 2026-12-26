@@ -120,7 +120,9 @@ module ppc603e
     // IF/ID
     logic        if_id_valid;
     logic        if_buf_pred, if_id_pred, id_ex_pred;
-    logic [7:0]  branch_hint;
+    logic [8:0]  branch_hint;
+    logic [1:0]  confidence, if_buf_dir, if_id_dir, id_ex_dir, train_dir;
+    logic        train;
     logic [31:0] if_id_pc;
     logic [31:0] if_id_inst;
     logic        if_id_fault;
@@ -686,7 +688,9 @@ module ppc603e
         .discard   (ex_br_redir),
         .cpu_ack   (ic_cpu_ack),
         .cpu_rdata (ic_cpu_rdata),
-        .branch_hint,
+        .branch_hint, .confidence, .train,
+        .train_pc  (id_ex_pc[13:2]),
+        .train_value(train_dir),
         .icbi_req  (icbi_req),
         .icbi_vidx (icbi_vidx),
         .icbi_ptag (icbi_ptag),
@@ -1108,6 +1112,14 @@ module ppc603e
     // Branch / rfi / exception redirects.
     logic [31:0] ex_redir_pc;
 
+    // Train only resolved conditional branches. Carry the original
+    // prediction state with the instruction through stalls and buffering.
+    assign train = id_ex_valid && !ex_take_exc && !ex_stall && id_ex_dec.unit == UNIT_BR &&
+                   id_ex_dec.br_op == BR_BC && !id_ex_dec.aa;
+    assign train_dir = br_taken != id_ex_inst[15] ?
+                       (&id_ex_dir ? 2'd3 : id_ex_dir + 2'd1) :
+                       (|id_ex_dir ? id_ex_dir - 2'd1 : 2'd0);
+
     assign ex_br_redir   = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_BR) && (br_taken != id_ex_pred);
     assign ex_rfi_redir  = is_rfi && !ex_take_exc && !ex_stall && pipe_drained;
     assign tlbie_fire = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_SYS) && (id_ex_dec.sys_op == SYS_TLBIE);
@@ -1528,6 +1540,7 @@ module ppc603e
                     id_ex_valid      <= 1'b1;
                     id_ex_pc         <= if_id_pc;
                     id_ex_pred       <= if_id_pred;
+                    id_ex_dir        <= if_id_dir;
                     id_ex_inst       <= if_id_fault ? 32'd0 : if_id_inst;
                     id_ex_fault      <= if_id_fault;
                     id_ex_fault_exc  <= if_id_fault_exc;
@@ -1610,6 +1623,7 @@ module ppc603e
                     if_id_valid  <= 1'b1;
                     if_id_pc     <= if_buf_pc;
                     if_id_pred   <= if_buf_pred;
+                    if_id_dir    <= if_buf_dir;
                     if_id_inst   <= if_buf_inst;
                     if_id_fault  <= 1'b0;
                     if_buf_valid <= 1'b0;
@@ -1655,15 +1669,16 @@ module ppc603e
                                 if_id_valid <= 1'b1;
                                 if_id_pc    <= {i_req_vaddr, 2'b00};
                                 if_id_inst  <= ic_cpu_rdata;
+                                if_id_dir   <= confidence;
                                 if_id_fault <= 1'b0;
                                 // Issue the predicted target with the same
                                 // physical page and attributes as the hit.
-                                if (can_issue_next && branch_hint[7]) begin
+                                if (can_issue_next && branch_hint[8]) begin
                                     if_id_pred  <= 1'b1;
                                     i_active    <= 1'b1;
-                                    i_req_addr  <= {i_req_addr[31:9], branch_hint[6:0]};
-                                    i_req_vaddr <= {i_req_vaddr[31:9], branch_hint[6:0]};
-                                    fetch_pc    <= {i_req_vaddr[31:9], branch_hint[6:0] + 7'd1};
+                                    i_req_addr  <= {i_req_addr[31:10], branch_hint[7:0]};
+                                    i_req_vaddr <= {i_req_vaddr[31:10], branch_hint[7:0]};
+                                    fetch_pc    <= {i_req_vaddr[31:10], branch_hint[7:0] + 8'd1};
                                 end else if (can_issue_next) begin
                                     i_active    <= 1'b1;
                                     i_req_addr  <= msr[MSR_IR] ? {imtlb_ppage, fetch_pc[11:2]} : fetch_pc;
@@ -1677,11 +1692,12 @@ module ppc603e
                                 if_buf_valid <= 1'b1;
                                 if_buf_pc    <= {i_req_vaddr, 2'b00};
                                 if_buf_inst  <= ic_cpu_rdata;
-                                if_buf_pred  <= branch_hint[7];
+                                if_buf_pred  <= branch_hint[8];
+                                if_buf_dir   <= confidence;
                                 // Keep the hint with a buffered branch and
                                 // fetch the target when the stall lifts.
-                                if (branch_hint[7])
-                                    fetch_pc <= {i_req_vaddr[31:9], branch_hint[6:0]};
+                                if (branch_hint[8])
+                                    fetch_pc <= {i_req_vaddr[31:10], branch_hint[7:0]};
                                 i_active     <= 1'b0;
                             end
                         end

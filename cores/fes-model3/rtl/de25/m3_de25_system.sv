@@ -134,6 +134,7 @@ module m3_de25_system #(
 
     wire        tc_mem_req, tc_mem_ack;
     wire [13:0] tc_mem_addr;
+    wire [14:0] tc_mem_next;
     wire [3:0]   tc_mem_row;
     wire [255:0] tc_mem_rdata;
 
@@ -279,6 +280,7 @@ module m3_de25_system #(
         .tex_ack           (tex_ack),
         .tc_mem_req        (tc_mem_req),
         .tc_mem_addr       (tc_mem_addr),
+        .tc_mem_next       (tc_mem_next),
         .tc_mem_ack        (tc_mem_ack),
         .tc_mem_row        (tc_mem_row),
         .tc_mem_rdata      (tc_mem_rdata),
@@ -436,6 +438,7 @@ module m3_de25_system #(
         .tex_ack        (tex_ack),
         .tc_mem_req     (tc_mem_req),
         .tc_mem_addr    (tc_mem_addr),
+        .tc_mem_next    (tc_mem_next),
         .tc_mem_ack     (tc_mem_ack),
         .tc_mem_row     (tc_mem_row),
         .tc_mem_rdata   (tc_mem_rdata),
