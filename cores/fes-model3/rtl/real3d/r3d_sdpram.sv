@@ -3,7 +3,8 @@
 
 module r3d_sdpram #(
     parameter int WIDTH = 32,
-    parameter int DEPTH = 256
+    parameter int DEPTH = 256,
+    parameter string RAM_STYLE = "M20K"
 ) (
     input  logic                       clk,
     input  logic                       we,
@@ -14,7 +15,7 @@ module r3d_sdpram #(
     output logic [WIDTH-1:0]           rdata
 );
 
-    (* ramstyle = "M20K" *) logic [WIDTH-1:0] mem [0:DEPTH-1];
+    (* ramstyle = RAM_STYLE *) logic [WIDTH-1:0] mem [0:DEPTH-1];
 
     always_ff @(posedge clk) begin
         if (we)

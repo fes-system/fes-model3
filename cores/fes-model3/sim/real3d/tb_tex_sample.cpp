@@ -164,7 +164,9 @@ static bool run_sample(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex
     top->req_valid = 0;
 
     int wait = 0;
-    for (int cyc = 0; cyc < 500; cyc++) {
+    // The first request can overlap the 2048-set reset walk.
+    const int limit = (top->dbg_hits || top->dbg_misses) ? 500 : 2048 + 500;
+    for (int cyc = 0; cyc < limit; cyc++) {
         top->mem_ack = 0;
         if (top->mem_req) {
             if (wait == 0) {

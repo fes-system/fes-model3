@@ -432,7 +432,6 @@ module r3d_raster
         ST_TRI_PX     = 5'd5,
         ST_PX_ZPRE    = 5'd6,
         ST_PX_ZCHK    = 5'd7,
-        ST_PX_RCPWT   = 5'd8,
         ST_PX_MULW    = 5'd9,
         ST_PX_TEX_WT  = 5'd10,
         ST_PX_SPOT    = 5'd11,
@@ -527,7 +526,6 @@ module r3d_raster
     logic [31:0] px_iw_f, px_w_f, px_depth;
     logic [31:0] px_uiw_f, px_viw_f, px_lbiw_f, px_shiw_f, px_vziw_f;
     logic [31:0] px_u_f, px_v_f, px_lb_f, px_sh_f, px_vz_f;
-    logic [1:0]  rcp_cyc;
     logic        tex_done, spot_done, fog_done, fog_launched, spec_done;
     logic [2:0]  mulw_cyc;
     logic [2:0]  spec_cnt;
@@ -576,22 +574,8 @@ module r3d_raster
                 blk_conv_exp = blk_exp[1];
             end
             ST_PX_ZCHK: begin
-                if (z_conv_cyc == 2'd0) begin
-                    blk_conv_val = blk_cur[2];
-                    blk_conv_exp = blk_exp[2];
-                end else begin
-                    blk_conv_val = blk_cur[3];
-                    blk_conv_exp = blk_exp[3];
-                end
-            end
-            ST_PX_RCPWT: begin
-                if (rcp_cyc == 2'd0) begin
-                    blk_conv_val = blk_cur[4];
-                    blk_conv_exp = blk_exp[4];
-                end else begin
-                    blk_conv_val = blk_cur[5];
-                    blk_conv_exp = blk_exp[5];
-                end
+                blk_conv_val = blk_cur[3'd2 + {1'b0, z_conv_cyc}];
+                blk_conv_exp = blk_exp[3'd2 + {1'b0, z_conv_cyc}];
             end
             default: ;
         endcase
@@ -874,7 +858,7 @@ module r3d_raster
             z_rd_done <= 1'b0; z_mul_done <= 1'b0; rcp_got <= 1'b0; z_conv_cyc <= 2'd0;
             fog_conv_pend <= 1'b0; conv_f_r <= 32'd0; conv_eref_r <= 10'd151;
             tex_done <= 1'b0; spot_done <= 1'b0; fog_done <= 1'b0; fog_launched <= 1'b0; spec_done <= 1'b0;
-            rcp_cyc <= 2'd0; mulw_cyc <= 3'd0; spec_cnt <= 3'd0; spec_sq_q <= 13'd0;
+            mulw_cyc <= 3'd0; spec_cnt <= 3'd0; spec_sq_q <= 13'd0;
             los_pri_r <= 2'd0;
             frame_has_trans <= 1'b0;
             tri_need_fd <= 1'b0; tri_fog_en <= 1'b0; tri_spot_en <= 1'b0; tri_need_vz <= 1'b0; tri_orig_a_lt1 <= 1'b0;
@@ -1417,7 +1401,9 @@ module r3d_raster
                     in2 = (e_cur[2] > 40'sd0) || ((e_cur[2] == 40'sd0) && tl[2]);
                     if (in0 && in1 && in2) begin
                         dbg_px_tested <= dbg_px_tested + 32'd1;
-                        if (blk_cur[0][39] || (blk_cur[0] == 40'sd0)) begin
+                        // Face sign is already available before the depth read.
+                        if (blk_cur[0][39] || (blk_cur[0] == 40'sd0) ||
+                            (tri_need_fd && !blk_cur[6][39] && (blk_cur[6] != 40'sd0))) begin
                             do_advance = 1'b1;
                         end else begin
                             // Convert inv_w to FP32 and launch fb_rd(need_rgba=0) simultaneously
@@ -1437,6 +1423,11 @@ module r3d_raster
                 // Launch depth multiply overlapped with fb_rd_ack and shared blk_to_f32(u/w)
                 ST_PX_ZPRE: begin
                     px_uiw_f   <= blk_conv_res;
+                    // The reciprocal and depth multiply both consume inv_w.
+                    // Start together and retain both results across Bank B stalls.
+                    rcp_start  <= 1'b1;
+                    rcp_in     <= px_iw_f;
+                    rcp_got    <= 1'b0;
                     z_conv_cyc <= 2'd0;
                     m0_v <= 1'b1;
                     m0_a <= px_iw_f;
@@ -1452,12 +1443,16 @@ module r3d_raster
                     logic rd_ok, mul_ok;
                     rd_ok  = z_rd_done;
                     mul_ok = z_mul_done;
-                    if (z_conv_cyc == 2'd0) begin
-                        px_viw_f   <= blk_conv_res;
-                        z_conv_cyc <= 2'd1;
-                    end else if (z_conv_cyc == 2'd1) begin
-                        px_lbiw_f  <= blk_conv_res;
-                        z_conv_cyc <= 2'd2;
+                    case (z_conv_cyc)
+                        2'd0: px_viw_f  <= blk_conv_res;
+                        2'd1: px_lbiw_f <= blk_conv_res;
+                        2'd2: px_shiw_f <= blk_conv_res;
+                        2'd3: px_vziw_f <= blk_conv_res;
+                    endcase
+                    if (z_conv_cyc != 2'd3) z_conv_cyc <= z_conv_cyc + 2'd1;
+                    if (rcp_done) begin
+                        px_w_f  <= rcp_res;
+                        rcp_got <= 1'b1;
                     end
                     if (fb_rd_ack) begin
                         fb_rd_req <= 1'b0;
@@ -1469,48 +1464,18 @@ module r3d_raster
                         z_mul_done <= 1'b1;
                         mul_ok      = 1'b1;
                     end
-                    if (rd_ok && mul_ok && (z_conv_cyc == 2'd2)) begin
+                    if (rd_ok && mul_ok && (rcp_got || rcp_done) && (z_conv_cyc == 2'd3)) begin
                         logic [31:0] d_cur, d_norm;
-                        logic        bf_rej;
                         d_cur  = m0_ov ? m0_res : px_depth;
                         d_norm = (d_cur[30:0] == 31'd0) ? 32'd0 : d_cur;
-                        bf_rej = tri_need_fd && !blk_cur[6][39] && (blk_cur[6] != 40'sd0);
-                        if (d_norm[31] || (d_norm < fb_rd_depth) || bf_rej) begin
+                        if (d_norm[31] || (d_norm < fb_rd_depth)) begin
                             do_advance = 1'b1;
                         end else begin
                             dbg_px_passed_z <= dbg_px_passed_z + 32'd1;
-                            // Launch 3-cycle fast RCP AND convert remaining attributes during its latency
-                            rcp_start <= 1'b1;
-                            rcp_in    <= px_iw_f;
-                            rcp_cyc   <= 2'd0;
-                            rcp_got   <= 1'b0;
-                            state     <= ST_PX_RCPWT;
+                            mulw_cyc <= 3'd0;
+                            state    <= ST_PX_MULW;
                         end
                     end
-                end
-
-                // Convert remaining Block-FP attributes in parallel with 3-cycle r3d_fast_rcp
-                ST_PX_RCPWT: begin
-                    if (rcp_done) begin
-                        px_w_f  <= rcp_res;
-                        rcp_got <= 1'b1;
-                    end
-                    case (rcp_cyc)
-                        2'd0: begin
-                            px_shiw_f <= blk_conv_res;
-                            rcp_cyc   <= 2'd1;
-                        end
-                        2'd1: begin
-                            px_vziw_f <= blk_conv_res;
-                            rcp_cyc   <= 2'd2;
-                        end
-                        default: begin
-                            if (rcp_got || rcp_done) begin
-                                mulw_cyc <= 3'd0;
-                                state    <= ST_PX_MULW;
-                            end
-                        end
-                    endcase
                 end
 
                 // Perspective-correct multiplies on 3 parallel DSP pipes

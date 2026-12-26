@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // 2-way set-associative M20K texture cache for the Model 3 Step 1.0 Real3D renderer.
-// Geometry: 256 sets x 2 ways x 8 texels x 16 bits = 64 KiB (9 M20K blocks on Agilex 5).
-// 256 sets indexed by {y[3:0], x[6:3]} for 2D spatial locality:
-//   tag = {page, y[9:4], x[10:7]} (11 bits)
-//   set = {y[3:0], x[6:3]}        (8 bits)
-//   off = x[2:0]                  (3 bits)
+// 2048 sets x 2 ways x 8 texels x 16 bits = 64 KiB.
+// Each page maps 256 x 64 texel rectangles onto the same sets.
+// RAM reads (IDLE) and writes (lookup, refill, flush) are mutually exclusive.
 
 module r3d_tex_cache (
     input  logic         clk,
@@ -41,13 +39,13 @@ module r3d_tex_cache (
 
     state_t state;
 
-    // 256 sets x 2 ways of 128-bit cache lines + {lru, val1, val0, tag1, tag0} in M20K
+    // 2048 sets x 2 ways of 128-bit cache lines + {lru, val1, val0, tag1, tag0} in M20K
     logic         way0_we, way1_we, tag_we, ram_re;
-    logic [7:0]   ram_waddr, ram_raddr;
+    logic [10:0]   ram_waddr, ram_raddr;
     logic [127:0] ram_wdata, way0_rdata, way1_rdata;
-    logic [24:0]  tag_wdata, tag_rdata;
+    logic [18:0]  tag_wdata, tag_rdata;
 
-    r3d_sdpram #(.WIDTH(128), .DEPTH(256)) u_way0 (
+    r3d_sdpram #(.WIDTH(128), .DEPTH(2048), .RAM_STYLE("M20K, no_rw_check")) u_way0 (
         .clk   (clk),
         .we    (way0_we),
         .waddr (ram_waddr),
@@ -57,7 +55,7 @@ module r3d_tex_cache (
         .rdata (way0_rdata)
     );
 
-    r3d_sdpram #(.WIDTH(128), .DEPTH(256)) u_way1 (
+    r3d_sdpram #(.WIDTH(128), .DEPTH(2048), .RAM_STYLE("M20K, no_rw_check")) u_way1 (
         .clk   (clk),
         .we    (way1_we),
         .waddr (ram_waddr),
@@ -67,7 +65,7 @@ module r3d_tex_cache (
         .rdata (way1_rdata)
     );
 
-    r3d_sdpram #(.WIDTH(25), .DEPTH(256)) u_tags (
+    r3d_sdpram #(.WIDTH(19), .DEPTH(2048), .RAM_STYLE("M20K, no_rw_check")) u_tags (
         .clk   (clk),
         .we    (tag_we),
         .waddr (ram_waddr),
@@ -78,23 +76,23 @@ module r3d_tex_cache (
     );
 
     // Saved metadata for tag write-back on refill & flush walk state
-    logic [10:0]  other_tag;
+    logic [7:0]  other_tag;
     logic         other_val;
-    logic [7:0]   flush_idx;
+    logic [10:0]   flush_idx;
     logic         pend_req;
 
     logic        cur_page;
     logic [10:0] cur_x;
     logic [9:0]  cur_y;
-    logic [7:0]  cur_set;
-    logic [10:0] cur_tag;
+    logic [10:0]  cur_set;
+    logic [7:0] cur_tag;
     logic [2:0]  cur_off;
     logic        repl_way;
 
-    wire [7:0]  req_set = {req_y[3:0], req_x[6:3]};
-    wire [10:0] req_tag = {req_page, req_y[9:4], req_x[10:7]};
-    wire        hit0          = tag_rdata[22] && (tag_rdata[10:0]  == cur_tag);
-    wire        hit1          = tag_rdata[23] && (tag_rdata[21:11] == cur_tag);
+    wire [10:0]  req_set = {req_y[5:0], req_x[7:3]};
+    wire [7:0] req_tag = {req_page, req_y[9:6], req_x[10:8]};
+    wire        hit0          = tag_rdata[16] && (tag_rdata[7:0]  == cur_tag);
+    wire        hit1          = tag_rdata[17] && (tag_rdata[15:8] == cur_tag);
     wire        flush_we      = !rst && !flush && (state == ST_FLUSH);
     wire        hit_lru_we    = !rst && !flush && (state == ST_LOOKUP) && (hit0 || hit1);
     wire        refill_commit = !rst && !flush && (state == ST_REFILL) && mem_ack;
@@ -106,8 +104,8 @@ module r3d_tex_cache (
     assign tag_we    = flush_we || hit_lru_we || refill_commit;
     assign ram_waddr = flush_we ? flush_idx : cur_set;
     assign ram_wdata = mem_rdata;
-    assign tag_wdata = flush_we   ? 25'd0 :
-                       hit_lru_we ? {hit0 ? 1'b1 : 1'b0, tag_rdata[23:0]} :
+    assign tag_wdata = flush_we   ? 19'd0 :
+                       hit_lru_we ? {hit0 ? 1'b1 : 1'b0, tag_rdata[17:0]} :
                        repl_way   ? {1'b0, 1'b1, other_val, cur_tag, other_tag} :
                                     {1'b1, other_val, 1'b1, other_tag, cur_tag};
     assign busy      = (state != ST_IDLE);
@@ -115,9 +113,9 @@ module r3d_tex_cache (
     always_ff @(posedge clk) begin
         if (rst) begin
             state       <= ST_FLUSH;
-            flush_idx   <= 8'd0;
+            flush_idx   <= '0;
             pend_req    <= 1'b0;
-            other_tag   <= 11'd0;
+            other_tag   <= '0;
             other_val   <= 1'b0;
             resp_valid  <= 1'b0;
             resp_texel  <= 16'd0;
@@ -127,8 +125,8 @@ module r3d_tex_cache (
             cur_page    <= 1'b0;
             cur_x       <= 11'd0;
             cur_y       <= 10'd0;
-            cur_set     <= 8'd0;
-            cur_tag     <= 11'd0;
+            cur_set     <= '0;
+            cur_tag     <= '0;
             cur_off     <= 3'd0;
             repl_way    <= 1'b0;
             dbg_hits    <= 32'd0;
@@ -138,7 +136,7 @@ module r3d_tex_cache (
 
             if (flush) begin
                 state      <= ST_FLUSH;
-                flush_idx  <= 8'd0;
+                flush_idx  <= '0;
                 pend_req   <= 1'b0;
                 mem_req    <= 1'b0;
                 dbg_hits   <= 32'd0;
@@ -155,10 +153,10 @@ module r3d_tex_cache (
                             cur_tag  <= req_tag;
                             cur_off  <= req_x[2:0];
                         end
-                        if (flush_idx == 8'd255) begin
+                        if (flush_idx == 11'd2047) begin
                             if (pend_req || req_valid) begin
                                 repl_way   <= 1'b0;
-                                other_tag  <= 11'd0;
+                                other_tag  <= '0;
                                 other_val  <= 1'b0;
                                 mem_req    <= 1'b1;
                                 mem_addr   <= pend_req ? {cur_page, cur_y, cur_x[10:3]} :
@@ -170,7 +168,7 @@ module r3d_tex_cache (
                                 state <= ST_IDLE;
                             end
                         end else begin
-                            flush_idx <= flush_idx + 8'd1;
+                            flush_idx <= flush_idx + 11'd1;
                         end
                     end
 
@@ -200,12 +198,12 @@ module r3d_tex_cache (
                         end else begin
                             // Miss: pick invalid way if available, else LRU way
                             logic w;
-                            if (!tag_rdata[22])      w = 1'b0;
-                            else if (!tag_rdata[23]) w = 1'b1;
-                            else                     w = tag_rdata[24];
+                            if (!tag_rdata[16])      w = 1'b0;
+                            else if (!tag_rdata[17]) w = 1'b1;
+                            else                     w = tag_rdata[18];
                             repl_way   <= w;
-                            other_tag  <= w ? tag_rdata[10:0]  : tag_rdata[21:11];
-                            other_val  <= w ? tag_rdata[22]    : tag_rdata[23];
+                            other_tag  <= w ? tag_rdata[7:0]  : tag_rdata[15:8];
+                            other_val  <= w ? tag_rdata[16]    : tag_rdata[17];
                             mem_req    <= 1'b1;
                             mem_addr   <= {cur_page, cur_y, cur_x[10:3]};
                             dbg_misses <= dbg_misses + 32'd1;

@@ -66,6 +66,10 @@ int main(int argc, char** argv) {
         top->clk = 1; top->eval();
         top->frame_start = 0;
 
+        // Exercise both early acknowledgements and reads that outlast the
+        // depth multiply and reciprocal. Leave normal cycle measurements intact.
+        const bool stall_depth = std::getenv("R3D_STALL_DEPTH") != nullptr;
+        unsigned depth_wait = 0;
         uint64_t cycles = 0;
         bool done = false;
         const uint64_t max_cyc = (sc.name == "perf_bench" || sc.name == "frustum_clip") ? 100000000ull : 40000000ull;
@@ -96,7 +100,11 @@ int main(int argc, char** argv) {
             }
             // Serve framebuffer read port
             top->fb_rd_ack = 0;
-            if (top->fb_rd_req) {
+            if (top->fb_rd_req && stall_depth && !top->fb_rd_need_rgba &&
+                depth_wait < (top->fb_rd_addr & 15u)) {
+                ++depth_wait;
+            } else if (top->fb_rd_req) {
+                depth_wait = 0;
                 uint32_t a = top->fb_rd_addr;
                 if (a < uint32_t(W * H)) {
                     top->fb_rd_rgba = fb.rgba[a];
