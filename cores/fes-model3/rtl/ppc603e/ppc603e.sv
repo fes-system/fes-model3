@@ -960,8 +960,11 @@ module ppc603e
     assign md_start  = is_md  && !md_started  && !ex_block_exec;
     assign lsu_start = is_lsu && !lsu_started && (pipe_drained || simple_mem) &&
                        !async_irq_any && !ex_block_exec;
+    // A trapping operation may finish on the very next edge. Its
+    // exception is a pulse, so launch only at a precise boundary,
+    // including the last posted store.
     assign fpu_start = is_fpu && !fpu_started && (!fp_pending || fpu_done) &&
-                       (!ex_mem.valid || !fp_may_trap) &&
+                       (!fp_may_trap || pipe_drained) &&
                        !async_irq_any && !ex_block_exec;
 
     wire fp_issue = fpu_start && !fp_may_trap && !msr[MSR_SE] &&
