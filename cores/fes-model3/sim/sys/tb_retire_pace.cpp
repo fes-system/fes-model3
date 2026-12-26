@@ -286,6 +286,12 @@ int main(int argc, char** argv) {
                     uint64_t r = 0;
                     for (int b = 0; b < 8; b++) r = (r << 8) | (*buf)[(off + b) & mask];
                     top->sys_mem_rdata = r;
+                    for (unsigned j = 0; j < 8; ++j) {
+                        uint32_t word = 0;
+                        for (unsigned b = 0; b < 4; ++b)
+                            word = (word << 8) | (*buf)[((off & ~31u) + 4*j + b) & mask];
+                        top->sys_mem_line[7-j] = word;
+                    }
                 }
                 top->sys_mem_ack = 1;
             }

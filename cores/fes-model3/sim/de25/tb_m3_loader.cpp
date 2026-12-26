@@ -49,6 +49,7 @@ struct LoaderTB {
         top.checkstop = 0;
         top.beacon_valid = top.beacon_frame = 0;
         top.dbg_ic_hit = top.dbg_ic_miss = top.dbg_dc_hit = top.dbg_dc_miss = 0;
+        top.dbg_lsu_stall = top.dbg_fpu_stall = 0;
         top.dbg_ibus = top.dbg_dbus = top.dbg_render_busy = 0;
         top.dbg_draw = top.dbg_vblank = 0;
         top.dbg_retire = 0;
@@ -204,11 +205,17 @@ int main(int argc, char** argv) {
         tb.top.dbg_ibus = i < 5;
         tb.top.dbg_dbus = i < 6;
         tb.top.dbg_render_busy = i < 7;
+        tb.top.dbg_lsu_stall = i < 3;
+        tb.top.dbg_fpu_stall = i == 5;
         tb.tick();
         tb.top.beacon_valid = 0;
         tb.top.beacon_frame = 1;
     }
     tb.top.dbg_render_busy = 0;
+    auto lsu = tb.read_reg(kRegBase + 0xE0);
+    auto fpu = tb.read_reg(kRegBase + 0xE4);
+    tb.check("lsu_stall", lsu == 3, lsu, 3);
+    tb.check("fpu_stall", fpu == 1, fpu, 1);
     uint32_t raster = tb.read_reg(kRegBase + 0x78);
     tb.check("beacon_hold", raster == 0x3ffffe, raster, 0x3ffffe);
     uint32_t events = tb.read_reg(kRegBase + 0x7C);
