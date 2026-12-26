@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Scope any Verilator waivers strictly to the pinned external m68000 files.
+`verilator_config
+lint_off -rule WIDTHEXPAND  -file "*m68000*.sv"
+lint_off -rule WIDTHTRUNC   -file "*m68000*.sv"
+lint_off -rule UNUSEDSIGNAL -file "*m68000*.sv"
+lint_off -rule UNUSEDPARAM  -file "*m68000*.sv"
+lint_off -rule CASEINCOMPLETE -file "*m68000*.sv"
+lint_off -rule LATCH        -file "*m68000*.sv"
+lint_off -rule SYNCASYNCNET -file "*m68000*.sv"

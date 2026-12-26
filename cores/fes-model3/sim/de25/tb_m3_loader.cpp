@@ -57,6 +57,15 @@ struct LoaderTB {
         top.dbg_ppc_int_n = 1;
         top.dbg_r3d_busy = 0;
         top.dbg_scsi_busy = 0;
+        top.dbg_snd_boot_valid = 0;
+        top.dbg_snd_pc = 0;
+        top.dbg_snd_midi_rx_cnt = 0;
+        top.dbg_snd_irq_cnt = 0;
+        top.dbg_snd_active_slots = 0;
+        top.dbg_snd_peak_l = 0;
+        top.dbg_snd_peak_r = 0;
+        top.dbg_snd_audio_l = 0;
+        top.dbg_snd_audio_r = 0;
         top.ldr_started = 0;
         top.ldr_ack = 0;
         top.ldr_rdata = 0;
@@ -202,7 +211,7 @@ int main(int argc, char** argv) {
     }
     uint32_t st_done = tb.read_reg(kRegClrStatus);
     tb.check("clr_status_done", st_done == 0x4D334302u, st_done, 0x4D334302u);
-    tb.check("clr_beats_exact_16", tb.clear_beats == 16u, tb.clear_beats, 16u);
+    tb.check("clr_beats_exact_24", tb.clear_beats == 24u, tb.clear_beats, 24u);
 
     // Verify guest_hold clears running, blocks RUN!, keeps loader accessible, and does not auto-resume
     tb.write_reg(kRegCmd, kCmdRun);

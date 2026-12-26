@@ -61,6 +61,8 @@ int main(int argc, char** argv) {
     top->fb_scan_req = 0; top->fb_scan_addr = 0;
     top->tg_vram_req = 0; top->tg_vram_we = 0; top->tg_vram_addr = 0; top->tg_vram_be = 0; top->tg_vram_wdata = 0;
     top->tg_pal_req = 0; top->tg_pal_we = 0; top->tg_pal_addr = 0; top->tg_pal_be = 0; top->tg_pal_wdata = 0;
+    top->snd_mem_req = 0; top->snd_mem_we = 0; top->snd_mem_region = 0; top->snd_mem_addr = 0;
+    top->snd_mem_be = 0; top->snd_mem_wdata = 0;
     top->ldr_req = 0; top->ldr_we = 0; top->ldr_clear_beat = 0; top->ldr_addr = 0;
     top->ldr_be = 0; top->ldr_wdata = 0;
     top->axi_awready = 1; top->axi_wready = 1; top->axi_bvalid = 0; top->axi_bresp = 0;

@@ -232,7 +232,7 @@ cleanup() {
   set +e
   if [[ "$MUTATED" = 1 ]]; then
     log "CLEANUP: stopping Model 3, removing /tmp/m3_*, stopping FogCast session"
-    kssh_cmd "if [ -x /tmp/m3_kit_loader ]; then /tmp/m3_kit_loader stop >/dev/null 2>&1 || true; fi; rm -f /tmp/m3_kit_loader /tmp/m3_fixed_crom.bin /tmp/m3_vrom.bin /tmp/m3_banked_crom.bin" >/dev/null 2>&1 || true
+    kssh_cmd "if [ -x /tmp/m3_kit_loader ]; then /tmp/m3_kit_loader stop >/dev/null 2>&1 || true; fi; rm -f /tmp/m3_kit_loader /tmp/m3_fixed_crom.bin /tmp/m3_vrom.bin /tmp/m3_banked_crom.bin /tmp/m3_sound_prg.bin /tmp/m3_sound_samples.bin" >/dev/null 2>&1 || true
     if [[ -n "$HOSTPID" ]]; then
       curl --noproxy '*' -sS --max-time 30 -H 'Content-Type: application/json' -d '{"target":"de25"}' "http://$API/api/v1/session/stop" > "$RUN_DIR/out/stop-final.json" 2>&1 || true
     fi
@@ -482,6 +482,14 @@ if [[ -n "$VF3_DIR" && -f "$VF3_DIR/fixed_crom.bin" && -f "$VF3_DIR/vrom.bin" &&
 
   log "Streaming banked_crom.bin -> 0x08000000 and 0x0C000000"
   kssh_cmd -i 'cat > /tmp/m3_banked_crom.bin && /tmp/m3_kit_loader load 0x08000000 /tmp/m3_banked_crom.bin && /tmp/m3_kit_loader load 0x0C000000 /tmp/m3_banked_crom.bin; rc=$?; rm -f /tmp/m3_banked_crom.bin; exit $rc' < "$VF3_DIR/banked_crom.bin" | tee -a "$RUN_DIR/out/testB-load.txt"
+
+  if [[ -f "$VF3_DIR/sound_prg.bin" && -f "$VF3_DIR/sound_samples.bin" ]]; then
+    log "Streaming sound_prg.bin -> 0x06200000"
+    kssh_cmd -i 'cat > /tmp/m3_sound_prg.bin && /tmp/m3_kit_loader load 0x06200000 /tmp/m3_sound_prg.bin; rc=$?; rm -f /tmp/m3_sound_prg.bin; exit $rc' < "$VF3_DIR/sound_prg.bin" | tee -a "$RUN_DIR/out/testB-load.txt"
+
+    log "Streaming sound_samples.bin -> 0x07000000 and 0x07800000"
+    kssh_cmd -i 'cat > /tmp/m3_sound_samples.bin && /tmp/m3_kit_loader load 0x07000000 /tmp/m3_sound_samples.bin && /tmp/m3_kit_loader load 0x07800000 /tmp/m3_sound_samples.bin; rc=$?; rm -f /tmp/m3_sound_samples.bin; exit $rc' < "$VF3_DIR/sound_samples.bin" | tee -a "$RUN_DIR/out/testB-load.txt"
+  fi
 
   kssh_cmd '/tmp/m3_kit_loader run' | tee "$RUN_DIR/out/testB-run.txt"
 

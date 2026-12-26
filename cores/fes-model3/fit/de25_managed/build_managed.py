@@ -66,6 +66,14 @@ PERIPH_SRCS = (
     "m3_sys_regs.sv", "m3_periph_top.sv",
 )
 SYS_SRCS = ("m3_r3d_host.sv", "m3_bus.sv", "model3_sys.sv")
+M68K_SRCS = (
+    "m68000_pkg.sv", "m68000_ucode.sv", "m68000_decode.sv",
+    "m68000_alu.sv", "m68000_muldiv.sv", "m68000_bus.sv", "m68000.sv",
+)
+SOUND_SRCS = (
+    "m3_scsp_pkg.sv", "m3_scsp_timers.sv", "m3_scsp_dsp.sv",
+    "m3_scsp_voice.sv", "m3_sound_board.sv",
+)
 DE25_CORE_SRCS = (
     "m3_bankb_axi.sv", "m3_fvc1_capture.sv",
     "m3_de25_loader.sv", "m3_hps_loader_bridge.sv", "m3_de25_system.sv",
@@ -397,7 +405,9 @@ def build_sidecar_sv(emif_ports: dict[str, tuple[str, str]], lpddr_map: dict[str
         "        .axi_fault          (m3_axi_fault),",
         "        .cap_frame_count    (m3_cap_frame_count),",
         "        .cap_dropped_any    (m3_cap_dropped_any),",
-        "        .checkstop          (m3_checkstop)",
+        "        .checkstop          (m3_checkstop),",
+        "        .audio_left         (m3_audio_left),",
+        "        .audio_right        (m3_audio_right)",
         "    );",
         "",
     ])
@@ -575,15 +585,21 @@ def main():
         (local / "machine_pll.ip").write_bytes(git_read(fes_root, fes_rev, BOARD + "pcxt/machine_pll.ip"))
         (local / "fes_de25_min_scanout_hw.tcl").unlink(missing_ok=True)
 
-        # 3. Stage Model 3 RTL + Bank B EMIF calibration into project/model3/
+        # 3. Stage Model 3 RTL + pinned shared m68000 + Bank B EMIF calibration into project/model3/
         m3_proj = project / "model3"
         m3_proj.mkdir(parents=True, exist_ok=True)
+        m3_m68k_dir = m3_proj / "m68000"
+        m3_m68k_dir.mkdir(parents=True, exist_ok=True)
         m3_sv_files = []
+        for n in M68K_SRCS:
+            (m3_m68k_dir / n).write_bytes(git_read(fes_root, fes_rev, COMMON + "rtl/m68000/" + n))
+            m3_sv_files.append(f"model3/m68000/{n}")
         for subdir, names in (
             ("ppc603e", PPC_SRCS),
             ("real3d", R3D_SRCS),
             ("periph", PERIPH_SRCS),
             ("sys", SYS_SRCS),
+            ("sound", SOUND_SRCS),
             ("de25", DE25_CORE_SRCS),
         ):
             for n in names:
@@ -591,6 +607,7 @@ def main():
                 m3_sv_files.append(f"model3/{n}")
         shutil.copyfile(RTL_DIR / "real3d/r3d_fp32_luts.svh", m3_proj / "r3d_fp32_luts.svh")
         shutil.copyfile(RTL_DIR / "real3d/r3d_fast_rcp_lut.svh", m3_proj / "r3d_fast_rcp_lut.svh")
+        shutil.copyfile(RTL_DIR / "sound/m3_scsp_att_lut.svh", m3_proj / "m3_scsp_att_lut.svh")
         shutil.copyfile(HERE / "model3-managed.sdc", local / "model3-clocks.sdc")
 
         with ZipFile(archive) as zf:
@@ -719,6 +736,7 @@ def main():
         )
 
         pre_soc = """wire [15:0]  standard_audio_sample;
+wire signed [15:0] m3_audio_left, m3_audio_right;
 wire         standard_exec_reset;
 wire         machine_clk, machine_audio_clk, machine_pll_locked;
 wire         m3_cap_rst, m3_cap_write, m3_cap_waitrequest;
@@ -745,7 +763,7 @@ fes_de25_machine_audio fes_audio_inst (
     .source_clk(machine_clk), .audio_clk(machine_audio_clk),
     .locked(machine_pll_locked), .hold(standard_exec_reset),
     .fault(scanout_clock_fault),
-    .left_sample(standard_audio_sample), .right_sample(standard_audio_sample),
+    .left_sample(m3_audio_left), .right_sample(m3_audio_right),
     .HDMI_MCLK(HDMI_MCLK), .HDMI_SCLK(HDMI_SCLK),
     .HDMI_LRCLK(HDMI_LRCLK), .HDMI_I2S(HDMI_I2S)
 );
@@ -802,6 +820,9 @@ qsys_top soc_inst (
         for sv in m3_sv_files:
             extra_qsf += f"set_global_assignment -name SYSTEMVERILOG_FILE {sv}\n"
         extra_qsf += "set_global_assignment -name SEARCH_PATH model3\n"
+        extra_qsf += "set_global_assignment -name SEARCH_PATH model3/m68000\n"
+        extra_qsf += 'set_instance_assignment -name AUTO_CLOCK_ENABLE_RECOGNITION OFF -to "u_model3|u_sound|u_m68k"\n'
+        extra_qsf += 'set_instance_assignment -name ALLOW_SYNCH_CTRL_USAGE OFF -to "u_model3|u_sound|u_m68k"\n'
         extra_qsf += f'set_global_assignment -name OPTIMIZATION_MODE "{OPTIMIZATION_MODE}"\n'
         extra_qsf += "set_global_assignment -name VERILOG_MACRO QUARTUS=1\n"
         extra_qsf += "set_global_assignment -name SDC_FILE fes_mailbox/model3-clocks.sdc\n"

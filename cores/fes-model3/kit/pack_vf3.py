@@ -3,9 +3,11 @@
 """Pack a local Virtua Fighter 3 (vf3.zip) MAME ROM set into Model 3 Bank B segment files.
 
 Emits raw little-endian Bank B images (zero hardcoded paths; never commit output ROMs):
-  - fixed_crom.bin   -> Bank B 0x0080_0000 (8 MiB)
-  - vrom.bin         -> Bank B 0x0400_0000 (32 MiB)
-  - banked_crom.bin  -> Bank B 0x0800_0000 (64 MiB; second 64 MiB mirrors it)
+  - fixed_crom.bin    -> Bank B 0x0080_0000 (8 MiB)
+  - vrom.bin          -> Bank B 0x0400_0000 (32 MiB)
+  - banked_crom.bin   -> Bank B 0x0800_0000 (64 MiB; second 64 MiB mirrors it)
+  - sound_prg.bin     -> Bank B 0x0620_0000 (512 KiB)
+  - sound_samples.bin -> Bank B 0x0700_0000 (8 MiB; mirrored at 0x0780_0000)
 """
 from __future__ import annotations
 
@@ -58,13 +60,20 @@ def main() -> int:
                 vrom[o + 0] = d[i + 0]
                 vrom[o + 1] = d[i + 1]
 
+        sound_prg = zf.read("epr-19231.21")
+        sound_samples = zf.read("mpr-19209.22") + zf.read("mpr-19210.24")
+
     (out / "fixed_crom.bin").write_bytes(fixed_crom)
     (out / "vrom.bin").write_bytes(vrom)
     (out / "banked_crom.bin").write_bytes(banked_crom)
+    (out / "sound_prg.bin").write_bytes(sound_prg)
+    (out / "sound_samples.bin").write_bytes(sound_samples)
     print(f"Packed VF3 Bank B images into {out}")
-    print(f"  fixed_crom.bin  : {len(fixed_crom)} bytes (reset @ 0x700100 = {fixed_crom[0x700100:0x700104].hex()})")
-    print(f"  vrom.bin        : {len(vrom)} bytes")
-    print(f"  banked_crom.bin : {len(banked_crom)} bytes")
+    print(f"  fixed_crom.bin    : {len(fixed_crom)} bytes (reset @ 0x700100 = {fixed_crom[0x700100:0x700104].hex()})")
+    print(f"  vrom.bin          : {len(vrom)} bytes")
+    print(f"  banked_crom.bin   : {len(banked_crom)} bytes")
+    print(f"  sound_prg.bin     : {len(sound_prg)} bytes")
+    print(f"  sound_samples.bin : {len(sound_samples)} bytes")
     return 0
 
 
