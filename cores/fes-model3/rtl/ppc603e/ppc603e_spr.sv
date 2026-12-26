@@ -94,11 +94,10 @@ module ppc603e_spr
     logic [31:0] msr, cr, xer, lr, ctr;
     logic [31:0] dsisr, dar, dec_reg, sdr1, srr0, srr1;
     logic        dec_pend;
-    logic [31:0] sprg [0:3];
     logic [31:0] tbl, tbu;
     logic [31:0] ibat_u [0:3], ibat_l [0:3];
     logic [31:0] dbat_u [0:3], dbat_l [0:3];
-    logic [31:0] hid0, hid1;
+    logic [31:0] hid0;
     logic [31:0] dmiss, dcmp, hash1, hash2, imiss, icmp, rpa, iabr, ear;
     // Distribute the segment registers as four small memories instead
     // of routing all 512 bits to every translator. Only the T bits are
@@ -145,6 +144,36 @@ module ppc603e_spr
 
     assign tb_rdata = (r_addr == SPR_TBU_R) ? tbu : tbl;
 
+    // Registers written only by mtspr share one readback port. Keep
+    // the direct BAT and control outputs for parallel translation and
+    // let synthesis omit bits only mfspr observes. SPRGs and HID1
+    // need no other storage. Reset validity, including on warm reset.
+    function automatic logic [5:0] readback_slot(input logic [9:0] n);
+        if (n[9:4] == SPR_IBAT0U[9:4])
+            readback_slot = {2'b10, n[3:0]};
+        else case (n)
+            SPR_SPRG0, SPR_SPRG1, SPR_SPRG2, SPR_SPRG3:
+                       readback_slot = {4'b1100, n[1:0]};
+            SPR_SDR1:  readback_slot = 6'd52;
+            SPR_EAR:   readback_slot = 6'd53;
+            SPR_RPA:   readback_slot = 6'd54;
+            SPR_IABR:  readback_slot = 6'd55;
+            SPR_HID1:  readback_slot = 6'd56;
+            default:   readback_slot = 6'd0;
+        endcase
+    endfunction
+    (* ramstyle = "MLAB" *) logic [31:0] readback [0:31];
+    logic [31:0] written;
+    wire [5:0] wslot = readback_slot(spr_waddr);
+    wire [5:0] rslot = readback_slot(r_addr);
+    always_ff @(posedge clk) begin
+        if (rst) written <= '0;
+        else if (spr_we && wslot[5]) begin
+            written[wslot[4:0]] <= 1'b1;
+            readback[wslot[4:0]] <= spr_wdata;
+        end
+    end
+
     always_comb begin
         r_data = 32'd0;
         unique case (r_addr)
@@ -154,42 +183,17 @@ module ppc603e_spr
             SPR_DSISR:  r_data = dsisr;
             SPR_DAR:    r_data = dar;
             SPR_DEC:    r_data = dec_reg;
-            SPR_SDR1:   r_data = sdr1;
             SPR_SRR0:   r_data = srr0;
             SPR_SRR1:   r_data = srr1;
-            SPR_SPRG0:  r_data = sprg[0];
-            SPR_SPRG1:  r_data = sprg[1];
-            SPR_SPRG2:  r_data = sprg[2];
-            SPR_SPRG3:  r_data = sprg[3];
             SPR_PVR:    r_data = PVR_VAL;
-            SPR_IBAT0U: r_data = ibat_u[0];
-            SPR_IBAT0L: r_data = ibat_l[0];
-            SPR_IBAT1U: r_data = ibat_u[1];
-            SPR_IBAT1L: r_data = ibat_l[1];
-            SPR_IBAT2U: r_data = ibat_u[2];
-            SPR_IBAT2L: r_data = ibat_l[2];
-            SPR_IBAT3U: r_data = ibat_u[3];
-            SPR_IBAT3L: r_data = ibat_l[3];
-            SPR_DBAT0U: r_data = dbat_u[0];
-            SPR_DBAT0L: r_data = dbat_l[0];
-            SPR_DBAT1U: r_data = dbat_u[1];
-            SPR_DBAT1L: r_data = dbat_l[1];
-            SPR_DBAT2U: r_data = dbat_u[2];
-            SPR_DBAT2L: r_data = dbat_l[2];
-            SPR_DBAT3U: r_data = dbat_u[3];
-            SPR_DBAT3L: r_data = dbat_l[3];
-            SPR_EAR:    r_data = ear;
             SPR_DMISS:  r_data = dmiss;
             SPR_DCMP:   r_data = dcmp;
             SPR_HASH1:  r_data = hash1;
             SPR_HASH2:  r_data = hash2;
             SPR_IMISS:  r_data = imiss;
             SPR_ICMP:   r_data = icmp;
-            SPR_RPA:    r_data = rpa;
             SPR_HID0:   r_data = hid0;
-            SPR_HID1:   r_data = hid1;
-            SPR_IABR:   r_data = iabr;
-            default:    r_data = 32'd0;
+            default:    r_data = rslot[5] && written[rslot[4:0]] ? readback[rslot[4:0]] : 32'd0;
         endcase
     end
 
@@ -210,7 +214,6 @@ module ppc603e_spr
             tbl     <= 32'd0;
             tbu     <= 32'd0;
             hid0    <= 32'd0;
-            hid1    <= 32'd0;
             dmiss   <= 32'd0;
             dcmp    <= 32'd0;
             hash1   <= 32'd0;
@@ -221,7 +224,6 @@ module ppc603e_spr
             iabr    <= 32'd0;
             ear     <= 32'd0;
             for (int i = 0; i < 4; i++) begin
-                sprg[i]   <= 32'd0;
                 ibat_u[i] <= 32'd0;
                 ibat_l[i] <= 32'd0;
                 dbat_u[i] <= 32'd0;
@@ -267,10 +269,6 @@ module ppc603e_spr
                     SPR_SDR1:   sdr1      <= spr_wdata;
                     SPR_SRR0:   srr0      <= spr_wdata;
                     SPR_SRR1:   srr1      <= spr_wdata;
-                    SPR_SPRG0:  sprg[0]   <= spr_wdata;
-                    SPR_SPRG1:  sprg[1]   <= spr_wdata;
-                    SPR_SPRG2:  sprg[2]   <= spr_wdata;
-                    SPR_SPRG3:  sprg[3]   <= spr_wdata;
                     SPR_TBL_W, SPR_TBL_R: tbl <= spr_wdata;
                     SPR_TBU_W, SPR_TBU_R: tbu <= spr_wdata;
                     SPR_IBAT0U: ibat_u[0] <= spr_wdata;
@@ -292,7 +290,6 @@ module ppc603e_spr
                     SPR_EAR:    ear       <= spr_wdata;
                     SPR_RPA:    rpa       <= spr_wdata;
                     SPR_HID0:   hid0      <= spr_wdata;
-                    SPR_HID1:   hid1      <= spr_wdata;
                     SPR_IABR:   iabr      <= spr_wdata;
                     // DMISS/DCMP/HASH1/HASH2/IMISS/ICMP: mtspr accepted as no-op
                     // (MPC603EUM p224 says read-only; p84 says R/W).
