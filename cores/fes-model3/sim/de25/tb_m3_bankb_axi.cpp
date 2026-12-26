@@ -232,6 +232,74 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 80000 && (i < 64 || !top->axi_idle); i++) tick();
     chk("ds_clr_exact_2976", ds_ack_seen && ds_clr_bursts == 2976u && fb_clr_bursts == 1488u, ds_clr_bursts);
 
+    // Two passes over a 64x8 tile at the native 496-pixel pitch. Model
+    // fixed read latency and gaps between beats, checking every returned lane.
+    unsigned bursts = 0, cycles = 0;
+    bool correct = true;
+    auto read_depth = [&](unsigned pixel, unsigned expected = 0) {
+        if (!expected) expected = pixel ^ 0xabcdef00u;
+        top->fb_rd_addr = pixel;
+        top->fb_rd_req = 1;
+        for (int n = 0; n < 100 && !top->fb_rd_ack; ++n) {
+            bool ar = top->axi_arvalid;
+            unsigned addr = top->axi_araddr;
+            tick();
+            ++cycles;
+            if (!ar) continue;
+            ++bursts;
+            correct &= addr == 0x01800000u + (pixel & ~15u) * 8 && top->axi_arlen == 3;
+            for (int delay = 0; delay < 20; ++delay) { tick(); ++cycles; }
+            for (unsigned beat = 0; beat < 4; ++beat) {
+                tick();
+                ++cycles;
+                for (unsigned lane = 0; lane < 4; ++lane) {
+                    unsigned p = (addr - 0x01800000u) / 8 + beat * 4 + lane;
+                    top->axi_rdata[2 * lane] = p ^ 0xabcdef00u;
+                    top->axi_rdata[2 * lane + 1] = p & 511;
+                }
+                top->axi_rvalid = 1;
+                top->axi_rlast = beat == 3;
+                correct &= top->axi_rready;
+                tick();
+                ++cycles;
+                top->axi_rvalid = 0;
+            }
+        }
+        correct &= top->fb_rd_ack && top->fb_rd_depth == expected
+                && top->fb_rd_stencil == (pixel & 255) && top->fb_rd_mark == ((pixel >> 8) & 1);
+        top->fb_rd_req = 0;
+        tick();
+    };
+    for (unsigned pass = 0; pass < 2; ++pass)
+        for (unsigned y = 0; y < 8; ++y)
+            for (unsigned x = 0; x < 64; ++x)
+                read_depth(y * 496 + x);
+    std::printf("depth tile: 1024 reads, %u bursts, %u request cycles\n", bursts, cycles);
+    chk("depth_tile", correct && bursts == 32 && !top->axi_fault, bursts);
+
+    // Replace a line, then update a single lane in its last beat through
+    // both the depth-only and combined color/depth write paths.
+    read_depth(4096 + 15);
+    read_depth(15);
+    chk("depth_tag_replacement", correct && bursts == 34, bursts);
+    for (unsigned dual = 0; dual <= 1; ++dual) {
+        top->fb_wr_addr = 15;
+        top->fb_wr_depth = 0x12345678u + dual;
+        top->fb_wr_stencil = 15;
+        top->fb_wr_ds_we = 1;
+        top->fb_wr_rgba_we = dual;
+        top->fb_wr_req = 1;
+        for (int n = 0; n < 100 && !top->fb_wr_ack; ++n) tick();
+        correct &= top->fb_wr_ack;
+        top->fb_wr_req = 0;
+        tick();
+        read_depth(15, 0x12345678u + dual);
+        read_depth(14);
+        read_depth(0);
+        chk(dual ? "dual_write_hit" : "depth_write_hit",
+            correct && bursts == 34 && !top->axi_fault, bursts);
+    }
+
     std::printf("%s: m3_bankb_axi (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     delete top;
     return fails ? 1 : 0;

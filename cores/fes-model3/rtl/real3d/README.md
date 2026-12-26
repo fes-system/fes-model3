@@ -18,7 +18,7 @@ references; no source code or ROM data is copied or included.
 | `r3d_fp32.sv` | Area-folded, 2-stage pipelined IEEE-754 FP32 multi-op ALU (shared ADD/SUB, single 24×24 MUL, Newton-Raphson `RCP`/`RSQRT`, LUT `LOG2`, `ITOF`/`FTOI`/`PF16`/`CMP`). |
 | `r3d_tex_upload.sv` | VROM-to-`tex_ram` texture uploader and de-swizzler (8 MiB `tex_ram` byte-enabled writes). |
 | `r3d_geom.sv` | Viewport traversal, frustum culling, LOD selection, matrix/traversal stacks, T&L, flat/smooth lighting, and near-plane Sutherland-Hodgman clipper. |
-| `r3d_tex_cache.sv` | 16 KiB 2-way set-associative M20K texture cache (64 sets × 2 ways × 8 × 16-bit texels, M20K tag pair RAM, LRU replacement). |
+| `r3d_tex_cache.sv` | 64 KiB 2-way set-associative M20K texture cache (2048 sets × 2 ways × 8 × 16-bit texels, M20K tag pair RAM, LRU replacement). |
 | `r3d_tex_sample.sv` | All 12 Step 1.0 texture formats, repeat/clamp/mirror wrapping, bilinear/trilinear/micro-texturing, pixel dilation, contour alpha discard, inverted RGB, and `transEdge`. |
 | `r3d_raster.sv` | Immediate-mode Q12.8 top-left edge rasteriser, reverse-Z test, perspective-correct interpolation, spotlight/specular/lighting, per-pixel fog, ambient fog rect, LOS capture, and pipelined 4-neighbour scanout resolve. |
 | `r3d_top.sv` | Top-level Real3D core integrating uploader, geometry, texture cache, sampler, rasteriser, and a single shared `r3d_fp32` ALU (arbitrated between `u_geom` and `u_rast`). |
