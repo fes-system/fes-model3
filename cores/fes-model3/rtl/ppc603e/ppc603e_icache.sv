@@ -143,6 +143,15 @@ module ppc603e_icache (
     logic bypass_now;
     assign bypass_now = (state == ST_IDLE) && !icbi_req && (!ice || cpu_i_eff);
 
+    // A hit also reads the following word of this line. Remember its
+    // resolved way and exact address until a lookup, invalidate or bypass
+    // reuses the RAM ports. No speculative access leaves the cache.
+    logic next_valid;
+    logic [1:0] next_way;
+    wire match_next = next_valid && cpu_paddr[31:12] == req_ptag &&
+                      cpu_vaddr[11:2] == {req_set, req_word};
+    wire [2:0] seq_word = req_word + 3'd1;
+
     // Hit detection (valid in ST_TAG and ST_ICBI_TAG)
     logic [3:0] hit_vec;
     logic       any_hit;
@@ -194,11 +203,15 @@ module ppc603e_icache (
                 tag_raddr  = icbi_vidx;
                 meta_raddr = icbi_vidx;
             end else if (!flash_inv && !bypass_now && cpu_req) begin
-                ram_re     = 1'b1;
-                meta_re    = 1'b1;
-                tag_raddr  = cpu_vaddr[11:5];
-                data_raddr = cpu_vaddr[11:2];
-                meta_raddr = cpu_vaddr[11:5];
+                if (match_next) begin
+                    cpu_ack    = 1'b1;
+                    cpu_rdata  = data_q[next_way];
+                    ram_re     = !(&req_word);
+                    data_raddr = {req_set, seq_word};
+                end else begin
+                    ram_re     = 1'b1;
+                    meta_re    = 1'b1;
+                end
             end
             if (bypass_now) begin
                 mem_req   = cpu_req;
@@ -208,6 +221,10 @@ module ppc603e_icache (
             end
         end else if (state == ST_TAG) begin
             if (any_hit && !op_aborted && !flash_inv) begin
+                cpu_ack    = 1'b1;
+                cpu_rdata  = data_q[hit_way];
+                ram_re     = !(&req_word);
+                data_raddr = {req_set, seq_word};
                 meta_we    = 1'b1;
                 meta_wdata = {valid_q, next_plru(plru_q, hit_way)};
             end
@@ -239,6 +256,8 @@ module ppc603e_icache (
     always_ff @(posedge clk) begin
         if (rst) begin
             state      <= ST_IDLE;
+            next_valid <= 1'b0;
+            next_way   <= 2'd0;
             req_set    <= 7'd0;
             req_word   <= 3'd0;
             req_ptag   <= 20'd0;
@@ -253,6 +272,9 @@ module ppc603e_icache (
         end else begin
             stat_hit  <= 1'b0;
             stat_miss <= 1'b0;
+
+            if (flash_inv || inv_active || icbi_req || !ice || cpu_i_eff)
+                next_valid <= 1'b0;
 
             if (flash_inv) begin
                 inv_active <= 1'b1;
@@ -274,18 +296,29 @@ module ppc603e_icache (
                         req_ptag <= icbi_ptag;
                         state    <= ST_ICBI_TAG;
                     end else if (!flash_inv && !bypass_now && cpu_req) begin
-                        req_set  <= cpu_vaddr[11:5];
-                        req_word <= cpu_vaddr[4:2];
-                        req_ptag <= cpu_paddr[31:12];
-                        state    <= ST_TAG;
+                        if (match_next) begin
+                            // No intervening access to the set: touching the
+                            // same way again leaves the tree PLRU unchanged.
+                            stat_hit   <= 1'b1;
+                            next_valid <= !(&req_word);
+                            req_word   <= seq_word;
+                        end else begin
+                            next_valid <= 1'b0;
+                            req_set    <= cpu_vaddr[11:5];
+                            req_word   <= cpu_vaddr[4:2];
+                            req_ptag   <= cpu_paddr[31:12];
+                            state      <= ST_TAG;
+                        end
                     end
                 end
 
                 ST_TAG: begin
                     if (any_hit && !op_aborted && !flash_inv) begin
-                        stat_hit  <= 1'b1;
-                        resp_data <= data_q[hit_way];
-                        state     <= ST_RESP;
+                        stat_hit   <= 1'b1;
+                        next_valid <= !(&req_word) && !icbi_req;
+                        next_way   <= hit_way;
+                        req_word   <= seq_word;
+                        state      <= ST_IDLE;
                     end else begin
                         stat_miss <= 1'b1;
                         if (ilock || op_aborted || flash_inv) begin

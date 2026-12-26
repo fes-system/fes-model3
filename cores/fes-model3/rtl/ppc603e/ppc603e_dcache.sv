@@ -275,6 +275,10 @@ module ppc603e_dcache #(
             ST_TAG: begin
                 if (!op_aborted && !flash_inv) begin
                     if (req_cmo == CMO_NONE && any_hit) begin
+                        // Loads and resident write-back stores complete
+                        // with the tag check. A write-through store still
+                        // waits for the downstream memory acknowledgement.
+                        cpu_ack    = !req_we || !req_w_bit;
                         meta_we    = 1'b1;
                         meta_wdata = {valid_q, (req_we && !req_w_bit) ? d_set_hit : dirty_q, next_plru(plru_q, hit_way)};
                         if (req_we) begin
@@ -373,7 +377,8 @@ module ppc603e_dcache #(
                        (state == ST_BYPASS) ? req_wdata :
                        (state == ST_DCBZ_FILL) ? 64'd0 :
                        cpu_wdata;
-    assign cpu_rdata = (state == ST_IDLE && bypass_now) ? mem_rdata : resp_data;
+    assign cpu_rdata = (state == ST_IDLE && bypass_now) ? mem_rdata :
+                       (state == ST_TAG) ? data_q[hit_way] : resp_data;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -500,12 +505,7 @@ module ppc603e_dcache #(
                             default: begin // CMO_NONE
                                 if (any_hit) begin
                                     stat_hit <= 1'b1;
-                                    if (req_we) begin
-                                        state <= req_w_bit ? ST_BYPASS : ST_RESP;
-                                    end else begin
-                                        resp_data <= data_q[hit_way];
-                                        state     <= ST_RESP;
-                                    end
+                                    state <= req_we && req_w_bit ? ST_BYPASS : ST_IDLE;
                                 end else begin
                                     stat_miss <= 1'b1;
                                     if (dlock || (req_we && req_w_bit)) begin
