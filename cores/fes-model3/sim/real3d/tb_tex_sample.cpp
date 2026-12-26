@@ -92,6 +92,40 @@ struct SampleReq {
     float u, v, inv_w, lod_base;
 };
 
+static void present(Vtex_sample_tb_top* top, const SampleReq& q) {
+    top->tex_page = q.page;
+    top->tex_x = q.tx; top->tex_y = q.ty;
+    top->tex_w_code = q.twc; top->tex_h_code = q.thc;
+    top->tex_fmt = q.fmt;
+    top->wrap_u = q.wu; top->wrap_v = q.wv;
+    top->alpha_test = q.alpha_test ? 1 : 0;
+    top->trans_edge = q.trans_edge ? 1 : 0;
+    top->texture_alpha = q.tex_alpha ? 1 : 0;
+    top->inverted = q.inverted ? 1 : 0;
+    top->micro_tex = q.micro ? 1 : 0;
+    top->micro_id = q.mid; top->micro_min_lod = q.mml;
+    top->u_f32 = f2b(q.u); top->v_f32 = f2b(q.v);
+    top->inv_w_f32 = f2b(q.inv_w); top->lod_base_f32 = f2b(q.lod_base);
+}
+
+static void memory(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex_ram,
+                   int& wait, unsigned& row, std::mt19937& rng) {
+    top->mem_ack = 0;
+    if (top->mem_req) {
+        if (wait == 0) {
+            const unsigned tile = top->mem_addr;
+            const unsigned base = ((tile / 128) * 16 + row) * SHEET_W + (tile % 128) * 16;
+            top->mem_row = row;
+            for (int i = 0; i < 8; ++i)
+                top->mem_rdata[i] = uint32_t(tex_ram[base + 2*i]) |
+                                    (uint32_t(tex_ram[base + 2*i+1]) << 16);
+            row = (row + 1) % 16;
+            top->mem_ack = 1;
+            wait = int(rng() % 3);
+        } else wait--;
+    }
+}
+
 static bool run_sample(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex_ram,
                        const SampleReq& q, std::mt19937& rng) {
     // Reference sample
@@ -144,20 +178,7 @@ static bool run_sample(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex
     }
     if (!q.tex_alpha && !q.alpha_test) ec.a = 1.0f;
 
-    // Drive DUT with random stalls between 256-bit tile rows
-    top->tex_page = q.page;
-    top->tex_x = q.tx; top->tex_y = q.ty;
-    top->tex_w_code = q.twc; top->tex_h_code = q.thc;
-    top->tex_fmt = q.fmt;
-    top->wrap_u = q.wu; top->wrap_v = q.wv;
-    top->alpha_test = q.alpha_test ? 1 : 0;
-    top->trans_edge = q.trans_edge ? 1 : 0;
-    top->texture_alpha = q.tex_alpha ? 1 : 0;
-    top->inverted = q.inverted ? 1 : 0;
-    top->micro_tex = q.micro ? 1 : 0;
-    top->micro_id = q.mid; top->micro_min_lod = q.mml;
-    top->u_f32 = f2b(q.u); top->v_f32 = f2b(q.v);
-    top->inv_w_f32 = f2b(q.inv_w); top->lod_base_f32 = f2b(q.lod_base);
+    present(top, q);
     top->req_valid = 1;
     top->clk = 0; top->eval();
     top->clk = 1; top->eval();
@@ -168,20 +189,7 @@ static bool run_sample(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex
     // The first request can overlap the 128-entry reset walk.
     const int limit = (top->dbg_hits || top->dbg_misses) ? 500 : 128 + 500;
     for (int cyc = 0; cyc < limit; cyc++) {
-        top->mem_ack = 0;
-        if (top->mem_req) {
-            if (wait == 0) {
-                const unsigned tile = top->mem_addr;
-                const unsigned base = ((tile / 128) * 16 + row) * SHEET_W + (tile % 128) * 16;
-                top->mem_row = row;
-                for (int i = 0; i < 8; ++i)
-                    top->mem_rdata[i] = uint32_t(tex_ram[base + 2*i]) |
-                                        (uint32_t(tex_ram[base + 2*i+1]) << 16);
-                row = (row + 1) % 16;
-                top->mem_ack = 1;
-                wait = int(rng() % 3);
-            } else wait--;
-        }
+        memory(top, tex_ram, wait, row, rng);
         top->clk = 0; top->eval();
         top->clk = 1; top->eval();
         if (top->resp_valid) {
@@ -206,6 +214,43 @@ static bool run_sample(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex
         }
     }
     std::fprintf(stderr, "TIMEOUT: %s\n", q.name);
+    return false;
+}
+
+// Each serial sample is independently checked against the software
+// reference. Replay them in a continuous stream, alternating formats,
+// mip counts and alpha rules while the cache stalls between refill rows.
+static uint64_t sample_result(Vtex_sample_tb_top* top) {
+    return (uint64_t(top->out_discard) << 32) | (uint64_t(top->out_r) << 24) |
+           (uint64_t(top->out_g) << 16) | (uint64_t(top->out_b) << 8) | top->out_a;
+}
+
+static bool check_stream(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex_ram,
+                         const std::vector<SampleReq>& tests,
+                         const std::vector<uint64_t>& expected, std::mt19937& rng) {
+    int wait = 0;
+    unsigned row = 0;
+    size_t tx = 0, rx = 0, pending = 0;
+    const size_t count = tests.size() * 8;
+    for (size_t cycle = 0; cycle < 500 * count; ++cycle) {
+        top->req_valid = tx != count;
+        if (tx < count) present(top, tests[tx % tests.size()]);
+        memory(top, tex_ram, wait, row, rng);
+        top->clk = 0; top->eval();
+        if (top->req_valid && !top->busy) ++tx;
+        top->clk = 1; top->eval();
+        pending = std::max(pending, tx - rx);
+        if (!top->resp_valid) continue;
+        if (rx == tx || sample_result(top) != expected[rx % tests.size()]) {
+            std::fprintf(stderr, "stream mismatch at response %zu of %zu inputs\n", rx, tx);
+            return false;
+        }
+        if (++rx == count) {
+            std::printf("  stream: %zu ordered results, %zu outstanding at peak\n", count, pending);
+            return pending >= 3;
+        }
+    }
+    std::fprintf(stderr, "stream timeout after %zu inputs and %zu responses\n", tx, rx);
     return false;
 }
 
@@ -274,9 +319,12 @@ int main(int argc, char** argv) {
 
     int fails = 0;
     std::printf("r3d_tex_cache + r3d_tex_sample verification (%zu cases)\n", tests.size());
+    std::vector<uint64_t> expected;
     for (const auto& q : tests) {
         if (!run_sample(top, tex_ram, q, rng)) fails++;
+        expected.push_back(sample_result(top));
     }
+    if (!check_stream(top, tex_ram, tests, expected, rng)) ++fails;
     std::printf("Cache telemetry: hits=%u misses=%u\n", top->dbg_hits, top->dbg_misses);
     delete top;
     if (fails) { std::printf("FAIL: %d cases failed\n", fails); return 1; }

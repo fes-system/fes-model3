@@ -235,7 +235,7 @@ int main(int argc, char** argv) {
     // fixed read latency and gaps between beats, checking every returned lane.
     unsigned bursts = 0, cycles = 0;
     bool correct = true;
-    auto read_depth = [&](unsigned pixel, unsigned expected = 0) {
+    auto read_depth = [&](unsigned pixel, unsigned expected = 0, bool overlap = false) {
         if (!expected) expected = pixel ^ 0xabcdef00u;
         top->fb_rd_addr = pixel;
         top->fb_rd_req = 1;
@@ -258,6 +258,15 @@ int main(int argc, char** argv) {
                     top->axi_rdata[2 * lane] = p ^ 0xabcdef00u;
                     top->axi_rdata[2 * lane + 1] = p & 511;
                 }
+                if (overlap && beat == 2) {
+                    // A previous fragment finishes shading while a younger
+                    // one misses in the same 8x8 depth tile.
+                    top->fb_wr_addr = pixel + 1;
+                    top->fb_wr_depth = 0x13572468;
+                    top->fb_wr_stencil = (pixel + 1) & 255;
+                    top->fb_wr_ds_we = top->fb_wr_rgba_we = top->fb_wr_req = 1;
+                }
+                if (overlap) correct &= !top->fb_wr_ack;
                 top->axi_rvalid = 1;
                 top->axi_rlast = beat == 15;
                 correct &= top->axi_rready;
@@ -300,6 +309,15 @@ int main(int argc, char** argv) {
         chk(dual ? "dual_write_hit" : "depth_write_hit",
             correct && bursts == 10 && !top->axi_fault, bursts);
     }
+
+    read_depth(96, 0, true);
+    for (int n = 0; n < 100 && !top->fb_wr_ack; ++n) tick();
+    correct &= top->fb_wr_ack;
+    top->fb_wr_req = 0;
+    tick();
+    read_depth(97, 0x13572468);
+    read_depth(96);
+    chk("dual_write_during_depth_refill", correct && bursts == 11 && !top->axi_fault, bursts);
 
     // Check both ends of all rows, including the final lane and the
     // non-power-of-two pitch. This also covers every 4 KiB boundary.

@@ -363,6 +363,7 @@ module r3d_top
         .cmd_done         (r_done),
         .los_val          (los_val),
         .ts_req_valid     (ts_req_valid),
+        .ts_busy          (ts_busy),
         .ts_tex_page      (ts_tex_page),
         .ts_tex_x         (ts_tex_x),
         .ts_tex_y         (ts_tex_y),

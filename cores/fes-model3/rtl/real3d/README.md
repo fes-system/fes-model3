@@ -35,6 +35,10 @@ At model entry the geometry engine loads the active affine matrix from the matri
 
 The rasteriser computes the signed area and its reciprocal alongside integer edge setup. It computes a 40-bit plane for each perspective attribute every three clocks after the pipeline fills. When an edge is negative and decreasing and cannot wrap by the end of the row, the rasteriser advances to the next row.
 
+A triangle visits each covered pixel once. The rasteriser issues a depth read alongside perspective correction and joins both results in issue order. Only passing fragments reach the texture sampler. A second queue holds the fragment position and lighting data until the matching filtered colour is available. The walker reserves space before issue and all outstanding writes drain at the triangle boundary, so overlapping triangles still see each other’s depth changes. A framebuffer write that arrives during a depth refill waits for its last beat.
+
+The sampler accepts a request on `req_valid && !busy`. It can accept later samples while earlier ones are in the cache or filter. Each response has one `resp_valid` pulse, in order. The cache keeps one lookup in flight during a miss. The sampler delays its tap number, format and blend weights through the corresponding lookup and result registers. Dilation order and separate rounding of the horizontal, vertical and level blends are preserved.
+
 Frame completion publishes raw colour plus one checkerboard mark per pixel. The scanner can read the previous frame while rendering proceeds. A depth-only clear preserves colour and marks across viewport priorities. On DE25 the scan slot stays fixed until the next scan starts.
 
 `r3d_resolve` takes marked RGBA in display order, left to right and top to bottom. Start with row zero and feed a dummy sample at the end of each row (x = 496), then a dummy row (y = 384) including its dummy sample. Stalls are allowed between any samples. Row zero primes two M20K line buffers. From row one onward each row produces the resolved row above it. The dummy samples supply no colour. The controller waits for the last output pixel before releasing the corresponding Tilegen row.
@@ -55,8 +59,8 @@ Targets:
 - `test-fp32`: 100k vectors per op (`ADD`/`SUB`/`MUL`/`ITOF` `max_ulp=0`), and back-to-back reciprocal results checked against the scalar unit.
 - `test-tex-upload`: 9 bit-exact upload cases across the full 8 MiB `tex_ram`.
 - `test-geom`: 12 synthetic scenes vs golden reference (`ClippedTriRef`), including a strip with shared vertices and changing shading modes.
-- `test-tex-sample`: 22 cases covering all 12 formats, wrapping, mip/micro, invert, contour, and dilation.
-- `test-top`: end-to-end `r3d_top` across all 12 scenes (`bad_px <= 0.5%`, `los=OK`).
+- `test-tex-sample`: 29 individual cases and 232 ordered stream samples covering all 12 formats, wrapping, mip/micro, invert, contour, and dilation.
+- `test-top`: end-to-end `r3d_top` across all 12 scenes (`bad_px <= 0.5%`, `los=OK`). The synthetic `perf_bench` must fit in 1,738,400 clocks with immediate memory responses. Set `R3D_STALL_DEPTH=1` for independent depth-read and framebuffer-write delays.
 
 Out-of-context Agilex 5 fit results live in
 [`cores/fes-model3/fit/real3d/RESULTS.md`](../../fit/real3d/RESULTS.md).

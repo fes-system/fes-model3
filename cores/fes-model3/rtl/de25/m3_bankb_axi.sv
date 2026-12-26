@@ -492,7 +492,11 @@ module m3_bankb_axi (
     wire req_tc     = tc_mem_req  && !tc_mem_ack;
     wire req_tex    = tex_req     && !tex_ack;
     wire req_fb_rd  = fb_rd_req   && !fb_rd_ack;
-    wire req_fb_wr  = fb_wr_req   && !fb_wr_ack && !fb_ds_pend && !ds_upd_active;
+    // A previous fragment can complete while the next depth read is
+    // pending. Never write into a tile being filled from older DDR data.
+    wire depth_locked = (rd_state == RD_FBDS_TAG) || (rd_state == RD_FBDS_FILL) ||
+                        ((rd_state == RD_AR) && rd_client == RCL_FB_RD);
+    wire req_fb_wr  = fb_wr_req && !fb_wr_ack && !fb_ds_pend && !ds_upd_active && !depth_locked;
     wire req_fb_scn = fb_scan_req && !fb_scan_ack;
     wire req_tgv_rd = tg_vram_req && !tg_vram_we && !tg_vram_ack;
     wire req_tgv_wr = tg_vram_req &&  tg_vram_we && !tg_vram_ack;
@@ -579,7 +583,7 @@ module m3_bankb_axi (
     wire sys_rd_elig  = req_sys_rd && (sys_ro || sys_rd_hit || (wr_cls_cnt[CLS_SYS] == 6'd0));
     wire r3d_rd_elig  = req_r3d_rd && !r3d_rd_hit && (r3d_ro || (wr_cls_cnt[CLS_R3D] == 6'd0));
     wire tc_rd_elig   = req_tc     && (wr_cls_cnt[CLS_TEX] == 6'd0);
-    wire fb_rd_elig   = req_fb_rd  && !ds_upd_active && !fb_ds_pend;
+    wire fb_rd_elig   = req_fb_rd && !ds_upd_active && !fb_ds_pend && !req_fb_wr;
     wire fbs_rd_elig  = req_fb_scn && !fbs_rd_hit && !fbs_hit_pending && (slot_wr_cnt[scan_slot] == 6'd0);
     wire tgv_rd_elig  = req_tgv_rd && tgv_checked && !tgv_rd_hit && (wr_cls_cnt[CLS_TGV] == 6'd0);
     wire tgp_rd_elig  = req_tgp_rd && (wr_cls_cnt[CLS_TGP] == 6'd0);
@@ -626,13 +630,6 @@ module m3_bankb_axi (
         end
     end
 
-    // Safe read-engine ownership check for fb_ds cache port
-    wire rd_using_fbds = (rd_state == RD_FBDS_TAG) ||
-                         (rd_state == RD_FBDS_FILL) ||
-                         ((rd_state == RD_AR) && (rd_client == RCL_FB_RD)) ||
-                         ((rd_state == RD_IDLE) && memory_ready && !guest_rst &&
-                          !req_ldr && !ldr_rd_inflight && !ldr_wr_inflight &&
-                          rd_found && (rd_pick == 3'd3));
     wire can_push_wr   = memory_ready && !guest_rst && !req_ldr && !ldr_wr_inflight &&
                          !ldr_rd_inflight && !fb_clr_req && !clr_pending &&
                          (wr_state != WR_CLR_DRAIN) && (wr_state != WR_CLR_BURST) && (wr_state != WR_CLR_WAIT);
@@ -787,7 +784,7 @@ module m3_bankb_axi (
             !ldr_rd_inflight && !ldr_wr_inflight && rd_found && (rd_pick == 3'd3)) begin
             fbds_rd_en  = 1'b1;
             fbds_rd_set = depth_beat(ds_read);
-        end else if (!rd_using_fbds && !ds_upd_active &&
+        end else if (!ds_upd_active &&
                      ((fb_ds_pend && wf_cnt < 5'd16) ||
                       (can_push_wr && wr_found && (wr_pick == 3'd3) && fb_wr_ds_we &&
                        !fb_wr_rgba_we))) begin
@@ -1102,15 +1099,11 @@ module m3_bankb_axi (
                         // Second half of dual FB_COL + FB_DS write
                         fb_ds_pend <= 1'b0;
                         fb_wr_ack  <= 1'b1;
-                        if (!rd_using_fbds) begin
-                            ds_upd_active <= 1'b1;
-                            ds_upd_set    <= depth_beat(fb_ds_pend_addr);
-                            ds_upd_tag    <= fb_ds_pend_addr[17:13];
-                            ds_upd_lane   <= fb_ds_pend_addr[1:0];
-                            ds_upd_data   <= fb_ds_pend_data;
-                        end else begin
-                            fbds_valid[depth_index(fb_ds_pend_addr)] <= 1'b0;
-                        end
+                        ds_upd_active <= 1'b1;
+                        ds_upd_set    <= depth_beat(fb_ds_pend_addr);
+                        ds_upd_tag    <= fb_ds_pend_addr[17:13];
+                        ds_upd_lane   <= fb_ds_pend_addr[1:0];
+                        ds_upd_data   <= fb_ds_pend_data;
                     end else begin
                         wr_rr_ptr <= (wr_pick == 3'd6) ? 3'd0 : (wr_pick + 3'd1);
                         unique case (wr_pick)
@@ -1134,15 +1127,11 @@ module m3_bankb_axi (
                                 end else begin
                                     fb_wr_ack <= 1'b1;
                                     if (fb_wr_ds_we) begin
-                                        if (!rd_using_fbds) begin
-                                            ds_upd_active <= 1'b1;
-                                            ds_upd_set    <= depth_beat(ds_write);
-                                            ds_upd_tag    <= ds_write[17:13];
-                                            ds_upd_lane   <= fb_wr_addr[1:0];
-                                            ds_upd_data   <= {24'd0, fb_wr_stencil, fb_wr_depth};
-                                        end else begin
-                                            fbds_valid[depth_index(ds_write)] <= 1'b0;
-                                        end
+                                        ds_upd_active <= 1'b1;
+                                        ds_upd_set    <= depth_beat(ds_write);
+                                        ds_upd_tag    <= ds_write[17:13];
+                                        ds_upd_lane   <= fb_wr_addr[1:0];
+                                        ds_upd_data   <= {24'd0, fb_wr_stencil, fb_wr_depth};
                                     end
                                 end
                             end

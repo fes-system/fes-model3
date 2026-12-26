@@ -3,8 +3,8 @@
 //
 //   - Pipelined triangle setup converts the seven perspective-correct
 //     attributes to 40-bit signed block floating-point planes (Q4.36).
-//   - Dedicated 3-cycle r3d_fast_rcp (2 DSPs, 2 M20Ks) + 3x r3d_fp32_mul_pipe
-//     (3 DSPs) execute perspective correction & depth overlapped with fb_rd.
+//   - A 16-entry queue joins independent depth reads with pipelined
+//     perspective correction. Texture and combiner work can overlap.
 //   - Fixed-point Q5.12 combiner/lighting/fog/specular runs in 0 u_fpu cycles
 //     (optional spotlight falls back to shared u_fpu only when active).
 
@@ -56,6 +56,7 @@ module r3d_raster
 
     // Texture sampler client port (to r3d_tex_sample)
     output logic        ts_req_valid,
+    input  logic        ts_busy,
     output logic        ts_tex_page,
     output logic [10:0] ts_tex_x,
     output logic [9:0]  ts_tex_y,
@@ -160,35 +161,6 @@ module r3d_raster
             assign fpu_cmp  = ext_fpu_cmp;
         end
     endgenerate
-
-    // -------------------------------------------------------------------------
-    // Dedicated per-pixel reciprocal and multiply engines
-    // -------------------------------------------------------------------------
-    logic        rcp_start, rcp_done;
-    logic [31:0] rcp_in, rcp_res;
-    r3d_fast_rcp u_rcp (
-        .clk   (clk),
-        .rst   (rst),
-        .start (rcp_start),
-        .a     (rcp_in),
-        .done  (rcp_done),
-        .res   (rcp_res)
-    );
-
-    logic        m0_v, m1_v, m2_v, m0_ov, m1_ov, m2_ov;
-    logic [31:0] m0_a, m0_b, m0_res;
-    logic [31:0] m1_a, m1_b, m1_res;
-    logic [31:0] m2_a, m2_b, m2_res;
-
-    r3d_fp32_mul_pipe u_mul0 (
-        .clk(clk), .rst(rst), .in_valid(m0_v), .a(m0_a), .b(m0_b), .out_valid(m0_ov), .res(m0_res)
-    );
-    r3d_fp32_mul_pipe u_mul1 (
-        .clk(clk), .rst(rst), .in_valid(m1_v), .a(m1_a), .b(m1_b), .out_valid(m1_ov), .res(m1_res)
-    );
-    r3d_fp32_mul_pipe u_mul2 (
-        .clk(clk), .rst(rst), .in_valid(m2_v), .a(m2_a), .b(m2_b), .out_valid(m2_ov), .res(m2_res)
-    );
 
     // -------------------------------------------------------------------------
     // Fixed-point & Block-FP conversion helpers
@@ -347,16 +319,13 @@ module r3d_raster
         ST_FB_WR_WAIT = 5'd3,
         ST_TRI_SETUP  = 5'd4,
         ST_TRI_PX     = 5'd5,
-        ST_PX_ZPRE    = 5'd6,
-        ST_PX_ZCHK    = 5'd7,
-        ST_PX_MULW    = 5'd9,
-        ST_PX_TEX_WT  = 5'd10,
+        ST_PX_SHADE   = 5'd9,
+        ST_PX_LIGHT   = 5'd10,
         ST_PX_SPOT    = 5'd11,
         ST_PX_COMB1   = 5'd12,
         ST_PX_COMB2   = 5'd13,
         ST_PX_COMB3   = 5'd14,
         ST_PX_OUT     = 5'd15,
-        ST_PX_ADV     = 5'd16,
         ST_CLEAR_LOOP = 5'd17,
         ST_CLEAR_BULK = 5'd18,
         ST_FOG_CALC   = 5'd19,
@@ -424,15 +393,8 @@ module r3d_raster
     logic        clr_is_fb;
 
     // Per-pixel working registers
-    logic        z_rd_done, z_mul_done, rcp_got, fog_conv_pend;
-    logic [1:0]  z_conv_cyc;
-    logic [31:0] conv_f_r;
-    logic [9:0]  conv_eref_r;
-    logic [31:0] px_iw_f, px_w_f, px_depth;
-    logic [31:0] px_uiw_f, px_viw_f, px_lbiw_f, px_shiw_f, px_vziw_f;
-    logic [31:0] px_u_f, px_v_f, px_lb_f, px_sh_f, px_vz_f;
-    logic        tex_done, spot_done, fog_done, fog_launched, spec_done;
-    logic [2:0]  mulw_cyc;
+    logic [31:0] conv_f_r, px_depth, px_vz_f, tex_colour;
+    logic [9:0]  conv_eref_r, px_x, px_y;
     logic [2:0]  spec_cnt;
     logic [12:0] spec_sq_q;
     logic signed [19:0] sp_lobe_q, fog_a_q, spec_q, sh_raw_q;
@@ -452,30 +414,6 @@ module r3d_raster
     // -------------------------------------------------------------------------
     // Shared combinational conversion & Q7.12 multiply engines (ALM/DSP trim)
     // -------------------------------------------------------------------------
-    // 1x shared blk_to_f32 (was 4x)
-    logic signed [39:0] blk_conv_val;
-    logic [9:0]         blk_conv_exp;
-    always_comb begin
-        blk_conv_val = 40'sd0;
-        blk_conv_exp = 10'd0;
-        case (state)
-            ST_TRI_PX: begin
-                blk_conv_val = blk_cur[0];
-                blk_conv_exp = blk_exp[0];
-            end
-            ST_PX_ZPRE: begin
-                blk_conv_val = blk_cur[1];
-                blk_conv_exp = blk_exp[1];
-            end
-            ST_PX_ZCHK: begin
-                blk_conv_val = blk_cur[3'd2 + {1'b0, z_conv_cyc}];
-                blk_conv_exp = blk_exp[3'd2 + {1'b0, z_conv_cyc}];
-            end
-            default: ;
-        endcase
-    end
-    wire [31:0] blk_conv_res = blk_to_f32(blk_conv_val, blk_conv_exp);
-
     // Unified 1x shared f32_to_blk driven strictly by registered (conv_f_r, conv_eref_r)
     // e_ref=155 puts 2^0 at bit 8 (Q8); e_ref=151 puts 2^0 at bit 12 (Q12)
     wire signed [39:0] blk_in_res = f32_to_blk(conv_f_r, conv_eref_r);
@@ -553,10 +491,10 @@ module r3d_raster
                 u8q_in2 = fog_amb_b;
             end
             ST_PX_COMB1: begin
-                u8q_in0 = ts_out_r;
-                u8q_in1 = ts_out_g;
-                u8q_in2 = ts_out_b;
-                u8q_in3 = ts_out_a;
+                u8q_in0 = tex_colour[31:24];
+                u8q_in1 = tex_colour[23:16];
+                u8q_in2 = tex_colour[15:8];
+                u8q_in3 = tex_colour[7:0];
             end
             default: ;
         endcase
@@ -589,10 +527,10 @@ module r3d_raster
         mq2_a = 20'sd0; mq2_b = 20'sd0;
         mq3_a = 20'sd0; mq3_b = 20'sd0;
         case (state)
-            ST_PX_MULW: begin
+            ST_PX_SHADE: begin
                 mq0_a = flat_spec_q; mq0_b = spec_gain_q;
             end
-            ST_PX_TEX_WT: begin
+            ST_PX_LIGHT: begin
                 mq0_a = fog_int_q; mq0_b = fog_sum_clamped;
                 mq1_a = $signed({7'd0, spec_sq_next}); mq1_b = spec_gain_q;
             end
@@ -717,6 +655,175 @@ module r3d_raster
     wire [9:0] plane_exp = (e0 > e1) ? ((e0 > e2) ? e0 : e2) : ((e1 > e2) ? e1 : e2);
 
     // Single shared pixel-advance adder bank (was duplicated 7x via advance_pixel task)
+    // Within a triangle the walker visits every pixel at most once.
+    // Reserve a slot at depth issue, then join the variable-latency
+    // response and the fixed-latency perspective results in order.
+    // The entire pipe drains before accepting a new triangle or command.
+    typedef struct packed {
+        logic [9:0] x, y;
+        logic [31:0] depth, iw, u, v, lod, shade, vz;
+    } fragment_t;
+    typedef struct packed {
+        logic [9:0] x, y;
+        logic [31:0] depth, shade, vz;
+    } shade_t;
+    logic drawing, walking;
+    logic [1:0] phase;
+    logic [3:0] reserved, calculated, returned, consumed;
+    logic [2:0] covered;
+    for (genvar edge_i = 0; edge_i < 3; ++edge_i) begin : gen_inside
+        assign covered[edge_i] = e_cur[edge_i] > 0 || (e_cur[edge_i] == 0 && tl[edge_i]);
+    end
+    wire face_ok = !blk_cur[0][39] && |blk_cur[0] &&
+                   (!tri_need_fd || blk_cur[6][39] || !(|blk_cur[6]));
+    wire has_room = (reserved + 4'd1) != consumed;
+    wire issue = walking && phase == 0 && &covered && face_ok &&
+                 has_room && (!fb_rd_req || fb_rd_ack);
+    wire advance = walking && (phase == 2 || (phase == 0 && (!(&covered) || !face_ok)));
+
+    // Two conversions per clock, three clocks per covered pixel. Both
+    // the depth multiply and the reciprocal start on the first pair.
+    logic [31:0] even_f, odd_f;
+    logic [31:0] iw, u_iw, v_iw, lb_iw, sh_iw, vz_iw;
+    logic [9:0] x_q, y_q;
+    logic [31:0] depth, depth_q, reciprocal;
+    logic reciprocal_valid, result_valid, depth_valid;
+    always_comb begin
+        logic signed [39:0] ev, od;
+        logic [9:0] ee, oe;
+        case (phase)
+            2'd1: begin ev = blk_cur[2]; od = blk_cur[3]; ee = blk_exp[2]; oe = blk_exp[3]; end
+            2'd2: begin ev = blk_cur[4]; od = blk_cur[5]; ee = blk_exp[4]; oe = blk_exp[5]; end
+            default: begin ev = blk_cur[0]; od = blk_cur[1]; ee = blk_exp[0]; oe = blk_exp[1]; end
+        endcase
+        even_f = blk_to_f32(ev, ee);
+        odd_f = blk_to_f32(od, oe);
+    end
+    r3d_fast_rcp u_rcp (.clk, .rst, .start(issue), .a(even_f), .done(reciprocal_valid), .res(reciprocal));
+    r3d_fp32_mul_pipe mul_z (.clk, .rst, .in_valid(issue), .a(even_f), .b(dz_scale_f),
+                             .out_valid(depth_valid), .res(depth));
+    fragment_t evaluated, head;
+    r3d_fp32_lane #(.MUL(1)) mul_u (.clk, .a(u_iw), .b(reciprocal), .q(evaluated.u));
+    r3d_fp32_lane #(.MUL(1)) mul_v (.clk, .a(v_iw), .b(reciprocal), .q(evaluated.v));
+    r3d_fp32_lane #(.MUL(1)) mul_lb (.clk, .a(lb_iw), .b(reciprocal), .q(evaluated.lod));
+    r3d_fp32_lane #(.MUL(1)) mul_sh (.clk, .a(sh_iw), .b(reciprocal), .q(evaluated.shade));
+    r3d_fp32_lane #(.MUL(1)) mul_vz (.clk, .a(vz_iw), .b(reciprocal), .q(evaluated.vz));
+
+    always_ff @(posedge clk) begin
+        if (issue) begin
+            iw <= even_f;
+            u_iw <= odd_f;
+            x_q <= cur_x;
+            y_q <= cur_y;
+        end
+        if (phase == 1) begin
+            v_iw <= even_f;
+            lb_iw <= odd_f;
+        end
+        if (depth_valid) depth_q <= depth;
+        if (phase == 2) begin
+            sh_iw <= even_f;
+            vz_iw <= odd_f;
+        end
+        evaluated.x <= x_q;
+        evaluated.y <= y_q;
+        evaluated.iw <= iw;
+        evaluated.depth <= depth_q;
+        result_valid <= !rst && reciprocal_valid;
+    end
+
+    logic [31:0] old_depth;
+    logic head_valid;
+    shade_t sample_meta;
+    wire [31:0] norm_depth = (head.depth[30:0] == 0) ? 32'd0 : head.depth;
+    wire pass_z = !norm_depth[31] && (norm_depth >= old_depth);
+    // Keep a metadata slot for each accepted sample until its ordered
+    // response has been consumed. The sampler needs no response stalls.
+    logic [3:0] sent, received, shaded;
+    logic sample_pending, discard;
+    logic [31:0] colour;
+    wire take_sample = state == ST_TRI_PX && sample_pending;
+    wire next_sample = (!sample_pending || take_sample) && shaded != received;
+    wire enqueue = head_valid && pass_z && (sent + 4'd1) != shaded;
+    wire dispatch = enqueue && (!tri_r.textured || !ts_busy);
+    wire response = tri_r.textured ? ts_resp_valid : dispatch;
+
+    r3d_sdpram #(.WIDTH($bits(shade_t)), .DEPTH(16), .RAM_STYLE("M20K, no_rw_check")) u_shade (
+        .clk, .we(dispatch), .waddr(sent), .wdata({head.x, head.y, head.depth, head.shade, head.vz}),
+        .re(next_sample), .raddr(shaded), .rdata(sample_meta));
+    r3d_sdpram #(.WIDTH(33), .DEPTH(16), .RAM_STYLE("M20K, no_rw_check")) u_colours (
+        .clk, .we(response), .waddr(received), .wdata({ts_out_discard, ts_out_r, ts_out_g, ts_out_b, ts_out_a}),
+        .re(next_sample), .raddr(shaded), .rdata({discard, colour}));
+
+    always_ff @(posedge clk) begin
+        if (rst || !drawing) begin
+            sent <= 0;
+            received <= 0;
+            shaded <= 0;
+            sample_pending <= 1'b0;
+        end else begin
+            if (dispatch) sent <= sent + 4'd1;
+            if (response) received <= received + 4'd1;
+            if (next_sample) shaded <= shaded + 4'd1;
+            sample_pending <= next_sample || (sample_pending && !take_sample);
+        end
+    end
+
+    wire pop = head_valid && (!pass_z || dispatch);
+    wire fetch = (!head_valid || pop) && consumed != calculated && consumed != returned;
+    wire z_ack = drawing && fb_rd_req && fb_rd_ack;
+    r3d_sdpram #(.WIDTH($bits(fragment_t)), .DEPTH(16), .RAM_STYLE("M20K, no_rw_check")) u_fragments (
+        .clk, .we(result_valid), .waddr(calculated), .wdata(evaluated),
+        .re(fetch), .raddr(consumed), .rdata(head));
+    r3d_sdpram #(.WIDTH(32), .DEPTH(16), .RAM_STYLE("M20K, no_rw_check")) u_depths (
+        .clk, .we(z_ack), .waddr(returned), .wdata(fb_rd_depth),
+        .re(fetch), .raddr(consumed), .rdata(old_depth));
+
+    always_ff @(posedge clk) begin
+        if (rst || !drawing) begin
+            phase <= 0;
+            reserved <= 0;
+            calculated <= 0;
+            returned <= 0;
+            consumed <= 0;
+            head_valid <= 1'b0;
+        end else begin
+            if (issue) begin
+                reserved <= reserved + 4'd1;
+                phase <= 1;
+            end else if (phase != 0) phase <= (phase == 1) ? 2 : 0;
+            if (result_valid) calculated <= calculated + 4'd1;
+            if (z_ack) returned <= returned + 4'd1;
+            if (fetch) consumed <= consumed + 4'd1;
+            head_valid <= fetch || (head_valid && !pop);
+        end
+    end
+
+    // The RAM head stays stable until the sampler accepts the request.
+    assign ts_req_valid     = enqueue && tri_r.textured;
+    assign ts_tex_page      = tri_r.tex_page;
+    assign ts_tex_x         = tri_r.tex_x;
+    assign ts_tex_y         = tri_r.tex_y;
+    assign ts_tex_w_code    = tri_r.tex_w_code;
+    assign ts_tex_h_code    = tri_r.tex_h_code;
+    assign ts_tex_fmt       = tri_r.tex_fmt;
+    assign ts_wrap_u        = tri_r.wrap_u;
+    assign ts_wrap_v        = tri_r.wrap_v;
+    assign ts_alpha_test    = tri_r.alpha_test;
+    assign ts_trans_edge    = tri_r.trans_edge;
+    assign ts_texture_alpha = tri_r.texture_alpha;
+    assign ts_inverted      = tri_r.inverted;
+    assign ts_micro_tex     = tri_r.micro_tex;
+    assign ts_micro_id      = tri_r.micro_id;
+    assign ts_micro_min_lod = tri_r.micro_min_lod;
+    assign ts_u_f32         = head.u;
+    assign ts_v_f32         = head.v;
+    assign ts_inv_w_f32     = head.iw;
+    assign ts_lod_base_f32  = head.lod;
+
+    logic [31:0] density;
+    r3d_fp32_lane #(.MUL(1)) mul_fog (.clk, .a(negate(sample_meta.vz)), .b(vp.fog_density), .q(density));
+
     // A negative decreasing edge stays outside for the rest of the
     // row. Bound both operands to leave room for every remaining step
     // even for malformed coordinates. At most 495 * 2^29 < 2^38.
@@ -747,14 +854,9 @@ module r3d_raster
             fpu_ret         <= ST_IDLE;
             rd_ret          <= ST_IDLE;
             wr_ret          <= ST_IDLE;
-            rcp_start       <= 1'b0;
-            rcp_in          <= 32'd0;
-            m0_v <= 1'b0; m1_v <= 1'b0; m2_v <= 1'b0;
-            m0_a <= 32'd0; m0_b <= 32'd0;
-            m1_a <= 32'd0; m1_b <= 32'd0;
-            m2_a <= 32'd0; m2_b <= 32'd0;
+            drawing <= 1'b0;
+            walking <= 1'b0;
             cmd_done        <= 1'b0;
-            ts_req_valid    <= 1'b0;
             fb_rd_req       <= 1'b0;
             fb_rd_need_rgba <= 1'b0;
             fb_rd_addr      <= 18'd0;
@@ -790,27 +892,31 @@ module r3d_raster
             min_x <= 10'd0; max_x <= 10'd0; min_y <= 10'd0; max_y <= 10'd0;
             cur_x <= 10'd0; cur_y <= 10'd0;
             clr_addr <= 18'd0; clr_end <= 18'd0; clr_is_fb <= 1'b0;
-            z_rd_done <= 1'b0; z_mul_done <= 1'b0; rcp_got <= 1'b0; z_conv_cyc <= 2'd0;
-            fog_conv_pend <= 1'b0; conv_f_r <= 32'd0; conv_eref_r <= 10'd151;
-            tex_done <= 1'b0; spot_done <= 1'b0; fog_done <= 1'b0; fog_launched <= 1'b0; spec_done <= 1'b0;
-            mulw_cyc <= 3'd0; spec_cnt <= 3'd0; spec_sq_q <= 13'd0;
+            conv_f_r <= 32'd0; conv_eref_r <= 10'd151;
+            spec_cnt <= 3'd0; spec_sq_q <= 13'd0;
             los_pri_r <= 2'd0;
             tri_need_fd <= 1'b0; tri_fog_en <= 1'b0; tri_spot_en <= 1'b0; tri_need_vz <= 1'b0; tri_orig_a_lt1 <= 1'b0;
-            px_iw_f <= 32'd0; px_w_f <= 32'd0; px_depth <= 32'd0;
-            px_uiw_f <= 32'd0; px_viw_f <= 32'd0; px_lbiw_f <= 32'd0; px_shiw_f <= 32'd0; px_vziw_f <= 32'd0;
-            px_u_f <= 32'd0; px_v_f <= 32'd0; px_lb_f <= 32'd0; px_sh_f <= 32'd0; px_vz_f <= 32'd0;
             sp_lobe_q <= 20'sd0; fog_a_q <= 20'sd0; spec_q <= 20'sd0; sh_raw_q <= 20'sd0;
             col_r_q <= 20'sd0; col_g_q <= 20'sd0; col_b_q <= 20'sd0; col_a_q <= 20'sd0;
             lr_q <= 20'sd0; lg_q <= 20'sd0; lb_q <= 20'sd0;
         end else begin
-            logic do_advance;
-            do_advance   = 1'b0;
-            cmd_done     <= 1'b0;
-            ts_req_valid <= 1'b0;
-            rcp_start    <= 1'b0;
-            m0_v         <= 1'b0;
-            m1_v         <= 1'b0;
-            m2_v         <= 1'b0;
+            cmd_done <= 1'b0;
+            if (drawing) begin
+                if (walking && phase == 0 && &covered && (!face_ok || issue))
+                    dbg_px_tested <= dbg_px_tested + 32'd1;
+                if (dispatch) dbg_px_passed_z <= dbg_px_passed_z + 32'd1;
+                if (z_ack) fb_rd_req <= 1'b0;
+                if (issue) begin
+                    fb_rd_req <= 1'b1;
+                    fb_rd_addr <= fb_idx_w;
+                    fb_rd_need_rgba <= 1'b0;
+                end
+                if (fb_wr_ack) begin
+                    fb_wr_req <= 1'b0;
+                    fb_wr_rgba_we <= 1'b0;
+                    fb_wr_ds_we <= 1'b0;
+                end
+            end
             if (!EXT_FPU || state != ST_FPU_WAIT || fpu_gnt) fpu_start <= 1'b0;
             if (vp_load) vp <= vp_in;
 
@@ -1107,6 +1213,8 @@ module r3d_raster
                                 ps_idx <= ps_idx + 3'd1;
                             end
                             if (step == 6'd39 && ps_idx == 3'd6) begin
+                                walking <= 1'b1;
+                                drawing <= 1'b1;
                                 state <= ST_TRI_PX;
                             end else begin
                                 if (ps_src < 3'd6) ps_src <= ps_src + 3'd1;
@@ -1156,251 +1264,69 @@ module r3d_raster
                 end
 
                 // =============================================================
-                // Fast 1-cycle/px edge + Block-FP scan loop
-                // =============================================================
                 ST_TRI_PX: begin
-                    logic in0, in1, in2;
-                    in0 = (e_cur[0] > 40'sd0) || ((e_cur[0] == 40'sd0) && tl[0]);
-                    in1 = (e_cur[1] > 40'sd0) || ((e_cur[1] == 40'sd0) && tl[1]);
-                    in2 = (e_cur[2] > 40'sd0) || ((e_cur[2] == 40'sd0) && tl[2]);
-                    if (in0 && in1 && in2) begin
-                        dbg_px_tested <= dbg_px_tested + 32'd1;
-                        // Face sign is already available before the depth read.
-                        if (blk_cur[0][39] || (blk_cur[0] == 40'sd0) ||
-                            (tri_need_fd && !blk_cur[6][39] && (blk_cur[6] != 40'sd0))) begin
-                            do_advance = 1'b1;
-                        end else begin
-                            // Convert inv_w to FP32 and launch fb_rd(need_rgba=0) simultaneously
-                            px_iw_f         <= blk_conv_res;
-                            fb_rd_req       <= 1'b1;
-                            fb_rd_addr      <= fb_idx_w;
-                            fb_rd_need_rgba <= 1'b0;
-                            z_rd_done       <= 1'b0;
-                            z_mul_done      <= 1'b0;
-                            state           <= ST_PX_ZPRE;
+                    if (take_sample) begin
+                        if (!tri_r.textured || !discard) begin
+                            px_x <= sample_meta.x;
+                            px_y <= sample_meta.y;
+                            px_depth <= sample_meta.depth;
+                            px_vz_f <= sample_meta.vz;
+                            tex_colour <= colour;
+                            conv_f_r <= sample_meta.shade;
+                            conv_eref_r <= 10'd151;
+                            state <= ST_PX_SHADE;
                         end
+                    end else if (!walking && consumed == reserved && !head_valid &&
+                                 !sample_pending && sent == shaded && !fb_wr_req) begin
+                        drawing <= 1'b0;
+                        state <= ST_IDLE;
+                    end
+                end
+
+                ST_PX_SHADE: begin
+                    logic signed [19:0] sh_q;
+                    sh_q = q12_conv_res;
+                    if (sh_q > 20'sd4096) sh_q = 20'sd4096;
+                    else if (sh_q < -20'sd4096) sh_q = -20'sd4096;
+                    sh_raw_q <= sh_q;
+                    sp_lobe_q <= 0;
+                    step <= 6'd2;
+                    conv_f_r <= density;
+                    fog_a_q <= 0;
+                    spec_cnt <= 0;
+                    spec_q <= 0;
+                    if (tri_r.lighting && tri_r.specular && tri_r.smooth_shading) begin
+                        spec_sq_q <= sh_q[19] ? 13'd0 : sh_q[12:0];
+                        spec_cnt <= 3'd3 + {1'b0, tri_r.shininess};
+                        state <= ST_PX_LIGHT;
                     end else begin
-                        do_advance = 1'b1;
+                        if (tri_r.lighting && tri_r.specular) spec_q <= mq0_res;
+                        if (tri_fog_en) state <= ST_PX_LIGHT;
+                        else if (tri_r.lighting && tri_spot_en) state <= ST_PX_SPOT;
+                        else state <= ST_PX_COMB1;
                     end
                 end
 
-                // Launch depth multiply overlapped with fb_rd_ack and shared blk_to_f32(u/w)
-                ST_PX_ZPRE: begin
-                    px_uiw_f   <= blk_conv_res;
-                    // The reciprocal and depth multiply both consume inv_w.
-                    // Start together and retain both results across Bank B stalls.
-                    rcp_start  <= 1'b1;
-                    rcp_in     <= px_iw_f;
-                    rcp_got    <= 1'b0;
-                    z_conv_cyc <= 2'd0;
-                    m0_v <= 1'b1;
-                    m0_a <= px_iw_f;
-                    m0_b <= dz_scale_f;
-                    if (fb_rd_ack) begin
-                        fb_rd_req <= 1'b0;
-                        z_rd_done <= 1'b1;
-                    end
-                    state <= ST_PX_ZCHK;
-                end
-
-                ST_PX_ZCHK: begin
-                    logic rd_ok, mul_ok;
-                    rd_ok  = z_rd_done;
-                    mul_ok = z_mul_done;
-                    case (z_conv_cyc)
-                        2'd0: px_viw_f  <= blk_conv_res;
-                        2'd1: px_lbiw_f <= blk_conv_res;
-                        2'd2: px_shiw_f <= blk_conv_res;
-                        2'd3: px_vziw_f <= blk_conv_res;
-                    endcase
-                    if (z_conv_cyc != 2'd3) z_conv_cyc <= z_conv_cyc + 2'd1;
-                    if (rcp_done) begin
-                        px_w_f  <= rcp_res;
-                        rcp_got <= 1'b1;
-                    end
-                    if (fb_rd_ack) begin
-                        fb_rd_req <= 1'b0;
-                        z_rd_done <= 1'b1;
-                        rd_ok      = 1'b1;
-                    end
-                    if (m0_ov) begin
-                        px_depth   <= m0_res;
-                        z_mul_done <= 1'b1;
-                        mul_ok      = 1'b1;
-                    end
-                    if (rd_ok && mul_ok && (rcp_got || rcp_done) && (z_conv_cyc == 2'd3)) begin
-                        logic [31:0] d_cur, d_norm;
-                        d_cur  = m0_ov ? m0_res : px_depth;
-                        d_norm = (d_cur[30:0] == 31'd0) ? 32'd0 : d_cur;
-                        if (d_norm[31] || (d_norm < fb_rd_depth)) begin
-                            do_advance = 1'b1;
-                        end else begin
-                            dbg_px_passed_z <= dbg_px_passed_z + 32'd1;
-                            mulw_cyc <= 3'd0;
-                            state    <= ST_PX_MULW;
-                        end
-                    end
-                end
-
-                // Perspective-correct multiplies on 3 parallel DSP pipes
-                ST_PX_MULW: begin
-                    case (mulw_cyc)
-                        3'd0: begin
-                            m0_v <= 1'b1; m0_a <= px_uiw_f;  m0_b <= px_w_f;
-                            m1_v <= 1'b1; m1_a <= px_viw_f;  m1_b <= px_w_f;
-                            m2_v <= 1'b1; m2_a <= px_lbiw_f; m2_b <= px_w_f;
-                            mulw_cyc <= 3'd1;
-                        end
-                        3'd1: begin
-                            m0_v <= 1'b1; m0_a <= px_shiw_f; m0_b <= px_w_f;
-                            m1_v <= 1'b1; m1_a <= px_vziw_f; m1_b <= px_w_f;
-                            mulw_cyc <= 3'd2;
-                        end
-                        3'd2: begin
-                            if (m0_ov) begin
-                                px_u_f  <= m0_res;
-                                px_v_f  <= m1_res;
-                                px_lb_f <= m2_res;
-                                if (tri_r.textured) begin
-                                    ts_req_valid     <= 1'b1;
-                                    ts_tex_page      <= tri_r.tex_page;
-                                    ts_tex_x         <= tri_r.tex_x;
-                                    ts_tex_y         <= tri_r.tex_y;
-                                    ts_tex_w_code    <= tri_r.tex_w_code;
-                                    ts_tex_h_code    <= tri_r.tex_h_code;
-                                    ts_tex_fmt       <= tri_r.tex_fmt;
-                                    ts_wrap_u        <= tri_r.wrap_u;
-                                    ts_wrap_v        <= tri_r.wrap_v;
-                                    ts_alpha_test    <= tri_r.alpha_test;
-                                    ts_trans_edge    <= tri_r.trans_edge;
-                                    ts_texture_alpha <= tri_r.texture_alpha;
-                                    ts_inverted      <= tri_r.inverted;
-                                    ts_micro_tex     <= tri_r.micro_tex;
-                                    ts_micro_id      <= tri_r.micro_id;
-                                    ts_micro_min_lod <= tri_r.micro_min_lod;
-                                    ts_u_f32         <= m0_res;
-                                    ts_v_f32         <= m1_res;
-                                    ts_inv_w_f32     <= px_iw_f;
-                                    ts_lod_base_f32  <= m2_res;
-                                    tex_done         <= 1'b0;
-                                end else begin
-                                    tex_done <= 1'b1;
-                                end
-                                mulw_cyc <= 3'd3;
-                            end
-                        end
-                        3'd3: begin
-                            if (m0_ov) begin
-                                px_sh_f     <= m0_res;
-                                px_vz_f     <= m1_res;
-                                conv_f_r    <= m0_res;
-                                conv_eref_r <= 10'd151;
-                                fog_conv_pend <= 1'b0;
-                                // Launch fog density multiply overlapped with tex_sample / specular
-                                if (tri_fog_en) begin
-                                    m0_v         <= 1'b1;
-                                    m0_a         <= {~m1_res[31], m1_res[30:0]};
-                                    m0_b         <= vp.fog_density;
-                                    fog_launched <= 1'b1;
-                                    fog_done     <= 1'b0;
-                                end else begin
-                                    fog_launched <= 1'b0;
-                                    fog_done     <= 1'b1;
-                                    fog_a_q      <= 20'sd0;
-                                end
-                                mulw_cyc <= 3'd4;
-                            end
-                        end
-                        3'd4: begin
-                            logic signed [19:0] sh_q;
-                            logic signed [19:0] sf_p;
-                            sh_q = q12_conv_res;
-                            if (sh_q > 20'sd4096)       sh_q = 20'sd4096;
-                            else if (sh_q < -20'sd4096) sh_q = -20'sd4096;
-                            sh_raw_q <= sh_q;
-                            sf_p = sh_q[19] ? 20'sd0 : sh_q;
-                            // Setup fixed-point specular squarings
-                            if (tri_r.lighting && tri_r.specular) begin
-                                if (tri_r.smooth_shading) begin
-                                    spec_sq_q <= sf_p[12:0];
-                                    spec_cnt  <= 3'd3 + {1'b0, tri_r.shininess};
-                                    spec_done <= 1'b0;
-                                end else begin
-                                    spec_q    <= mq0_res;
-                                    spec_done <= 1'b1;
-                                end
-                            end else begin
-                                spec_q    <= 20'sd0;
-                                spec_done <= 1'b1;
-                            end
-                            sp_lobe_q <= 20'sd0;
-                            spot_done <= !(tri_r.lighting && tri_spot_en);
-                            step      <= 6'd2;
-                            state     <= ST_PX_TEX_WT;
-                        end
-                        default: state <= ST_PX_TEX_WT;
-                    endcase
-                end
-
-                // Overlap texture sampling, fog multiply, and fixed-point specular squarings
-                ST_PX_TEX_WT: begin
-                    logic t_ok, f_ok, s_ok, sp_ok;
-                    logic t_disc;
-                    t_ok   = tex_done;
-                    f_ok   = fog_done;
-                    s_ok   = spec_done;
-                    sp_ok  = spot_done;
-                    t_disc = 1'b0;
-
-                    if (!tex_done && ts_resp_valid) begin
-                        tex_done <= 1'b1;
-                        t_ok      = 1'b1;
-                        if (ts_out_discard) t_disc = 1'b1;
-                    end
-                    if (!fog_done && fog_launched && m0_ov) begin
-                        conv_f_r      <= m0_res;
-                        conv_eref_r   <= 10'd151;
-                        fog_conv_pend <= 1'b1;
-                        fog_launched  <= 1'b0;
-                    end else if (fog_conv_pend) begin
-                        fog_a_q       <= mq0_res;
-                        fog_conv_pend <= 1'b0;
-                        fog_done      <= 1'b1;
-                        f_ok           = 1'b1;
-                    end
-                    if (!spec_done) begin
-                        if (spec_cnt <= 3'd1) begin
-                            spec_q    <= mq1_res;
-                            spec_done <= 1'b1;
-                            s_ok       = 1'b1;
-                        end else begin
-                            spec_sq_q <= spec_sq_next;
-                            spec_cnt  <= spec_cnt - 3'd1;
-                        end
-                    end
-
-                    if (t_disc) begin
-                        fog_conv_pend <= 1'b0;
-                        do_advance     = 1'b1;
-                    end else if (t_ok && f_ok && s_ok) begin
-                        if (!sp_ok) begin
-                            step  <= 6'd2;
-                            state <= ST_PX_SPOT;
-                        end else begin
-                            state <= ST_PX_COMB1;
-                        end
+                ST_PX_LIGHT: begin
+                    if (tri_fog_en) fog_a_q <= mq0_res;
+                    if (spec_cnt > 1) begin
+                        spec_sq_q <= spec_sq_next;
+                        spec_cnt <= spec_cnt - 3'd1;
+                    end else begin
+                        if (spec_cnt == 1) spec_q <= mq1_res;
+                        state <= (tri_r.lighting && tri_spot_en) ? ST_PX_SPOT : ST_PX_COMB1;
                     end
                 end
 
                 // Rare spotlight fallback (runs on shared u_fpu only when spot_en == 1)
                 ST_PX_SPOT: begin
                     case (step)
-                        6'd2:  begin step <= 6'd3;  call_fpu(FP32_ITOF, {22'd0, cur_x}, 32'd0, ST_PX_SPOT); end
+                        6'd2:  begin step <= 6'd3;  call_fpu(FP32_ITOF, {22'd0, px_x}, 32'd0, ST_PX_SPOT); end
                         6'd3:  begin step <= 6'd4;  call_fpu(FP32_ADD, fpu_res, F32_HALF, ST_PX_SPOT); end
                         6'd4:  begin step <= 6'd5;  call_fpu(FP32_SUB, fpu_res, vp.spot_cx, ST_PX_SPOT); end
                         6'd5:  begin step <= 6'd6;  call_fpu(FP32_MUL, fpu_res, vp.spot_rx_inv, ST_PX_SPOT); end
                         6'd6:  begin step <= 6'd7;  call_fpu(FP32_MUL, fpu_res, fpu_res, ST_PX_SPOT); end
-                        6'd7:  begin acc <= fpu_res; step <= 6'd8; call_fpu(FP32_ITOF, {22'd0, cur_y}, 32'd0, ST_PX_SPOT); end
+                        6'd7:  begin acc <= fpu_res; step <= 6'd8; call_fpu(FP32_ITOF, {22'd0, px_y}, 32'd0, ST_PX_SPOT); end
                         6'd8:  begin step <= 6'd9;  call_fpu(FP32_ADD, fpu_res, F32_HALF, ST_PX_SPOT); end
                         6'd9:  begin step <= 6'd10; call_fpu(FP32_SUB, fpu_res, vp.spot_cy, ST_PX_SPOT); end
                         6'd10: begin step <= 6'd11; call_fpu(FP32_MUL, fpu_res, vp.spot_ry_inv, ST_PX_SPOT); end
@@ -1415,7 +1341,6 @@ module r3d_raster
                             sp_en <= fpu_cmp[0] ? F32_ZERO : F32_ONE;
                             if (vp.spot_extent[30:23] == 8'd0 || fpu_cmp[0]) begin
                                 sp_lobe_q <= 20'sd0;
-                                spot_done <= 1'b1;
                                 state     <= ST_PX_COMB1;
                             end else begin
                                 step <= 6'd16; call_fpu(FP32_ADD, vp.spot_start, {1'b0, vp.spot_extent[30:0]}, ST_PX_SPOT);
@@ -1436,7 +1361,6 @@ module r3d_raster
                                 step <= 6'd24; call_fpu(FP32_MUL, fpu_res, sp_ell, ST_PX_SPOT);
                             end else begin
                                 sp_lobe_q <= 20'sd0;
-                                spot_done <= 1'b1;
                                 state     <= ST_PX_COMB1;
                             end
                         end
@@ -1447,7 +1371,6 @@ module r3d_raster
                         end
                         default: begin
                             sp_lobe_q <= q12_conv_res;
-                            spot_done <= 1'b1;
                             state     <= ST_PX_COMB1;
                         end
                     endcase
@@ -1479,7 +1402,7 @@ module r3d_raster
 
                 ST_PX_COMB2: begin
                     if (col_a_q < 20'sd128) begin // alpha < 1/32 (on registered col_a_q)
-                        do_advance = 1'b1;
+                        state <= ST_TRI_PX;
                     end else begin
                         if (tri_r.lighting) begin
                             logic signed [19:0] dr, dg, db;
@@ -1510,9 +1433,9 @@ module r3d_raster
                 ST_PX_OUT: begin
                     logic transl;
                     transl = !col_a_q[19] && (col_a_q < 20'sd4092);
-                    if (transl && ((cur_x[0] ^ cur_y[0]) != tri_r.trans_layer)) begin
-                        do_advance = 1'b1;
-                    end else begin
+                    if (transl && ((px_x[0] ^ px_y[0]) != tri_r.trans_layer)) begin
+                        state <= ST_TRI_PX;
+                    end else if (!fb_wr_req || fb_wr_ack) begin
                         logic [7:0] ur, ug, ub, ua;
                         ur = q12_to_u8(col_r_q);
                         ug = q12_to_u8(col_g_q);
@@ -1520,20 +1443,15 @@ module r3d_raster
                         ua = transl ? q12_to_u8(col_a_q) : 8'd255;
                         dbg_px_shaded <= dbg_px_shaded + 32'd1;
                         fb_wr_req     <= 1'b1;
-                        fb_wr_addr    <= fb_idx_w;
+                        fb_wr_addr    <= fb_idx(px_x, px_y);
                         fb_wr_rgba_we <= 1'b1;
                         fb_wr_rgba    <= {ur, ug, ub, ua};
                         fb_wr_mark    <= transl;
                         fb_wr_ds_we   <= 1'b1;
                         fb_wr_depth   <= px_depth;
                         fb_wr_stencil <= tri_r.no_los_return ? 8'd0 : 8'h80;
-                        wr_ret        <= ST_PX_ADV;
-                        state         <= ST_FB_WR_WAIT;
+                        state <= ST_TRI_PX;
                     end
-                end
-
-                ST_PX_ADV: begin
-                    do_advance = 1'b1;
                 end
 
                 // =============================================================
@@ -1597,12 +1515,11 @@ module r3d_raster
                 default: state <= ST_IDLE;
             endcase
 
-            if (do_advance) begin
+            if (advance) begin
                 if (adv_x_lt) begin
                     cur_x <= cur_x + 10'd1;
                     for (int ej = 0; ej < 3; ej++) e_cur[ej]   <= e_next[ej];
                     for (int bk = 0; bk < 7; bk++) blk_cur[bk] <= blk_next[bk];
-                    state <= ST_TRI_PX;
                 end else if (adv_y_lt) begin
                     cur_x <= min_x;
                     cur_y <= cur_y + 10'd1;
@@ -1614,9 +1531,8 @@ module r3d_raster
                         blk_row[bk] <= blk_next[bk];
                         blk_cur[bk] <= blk_next[bk];
                     end
-                    state <= ST_TRI_PX;
                 end else begin
-                    state <= ST_IDLE;
+                    walking <= 1'b0;
                 end
             end
         end

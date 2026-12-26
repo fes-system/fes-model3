@@ -122,7 +122,9 @@ int main(int argc, char** argv) {
         // Exercise both early acknowledgements and reads that outlast the
         // depth multiply and reciprocal. Leave normal cycle measurements intact.
         const bool stall_depth = std::getenv("R3D_STALL_DEPTH") != nullptr;
-        unsigned depth_wait = 0;
+        unsigned depth_wait = 0, write_wait = 0;
+        uint32_t held_addr = 0, held_colour = 0, held_depth = 0;
+        unsigned held_mark = 0, held_stencil = 0;
         uint64_t cycles = 0;
         bool done = false;
         const uint64_t max_cyc = (sc.name == "perf_bench" || sc.name == "frustum_clip") ? 100000000ull : 40000000ull;
@@ -158,7 +160,23 @@ int main(int argc, char** argv) {
             }
             // Serve framebuffer write port
             top->fb_wr_ack = 0;
-            if (top->fb_wr_req) {
+            if (write_wait && (!top->fb_wr_req || top->fb_wr_addr != held_addr ||
+                !top->fb_wr_ds_we || !top->fb_wr_rgba_we || top->fb_wr_rgba != held_colour ||
+                top->fb_wr_depth != held_depth || top->fb_wr_mark != held_mark ||
+                top->fb_wr_stencil != held_stencil)) {
+                std::fprintf(stderr, "framebuffer write changed during a stall in %s\n", sc.name.c_str());
+                return 1;
+            }
+            if (stall_depth && top->fb_wr_req && top->fb_wr_ds_we && top->fb_wr_rgba_we &&
+                write_wait < ((top->fb_wr_addr * 17u) & 31u)) {
+                held_addr = top->fb_wr_addr;
+                held_colour = top->fb_wr_rgba;
+                held_depth = top->fb_wr_depth;
+                held_mark = top->fb_wr_mark;
+                held_stencil = top->fb_wr_stencil;
+                ++write_wait;
+            } else if (top->fb_wr_req) {
+                write_wait = 0;
                 uint32_t a = top->fb_wr_addr;
                 if (a < uint32_t(W * H)) {
                     if (top->fb_wr_rgba_we) {
@@ -217,6 +235,10 @@ int main(int argc, char** argv) {
             }
         }
         bool ok = (bad_pct <= 0.5) && los_ok;
+        if (!stall_depth && sc.name == "perf_bench" && cycles > 1738400) {
+            std::fprintf(stderr, "synthetic scene exceeded one 4100 x 424 clock frame\n");
+            ok = false;
+        }
         if (!ok) fails++;
         std::printf("  %-14s %s  bad_px=%d (%.3f%%)  max_d=%d  los=%s  px=%u/%u  tc=%u/%u  cyc=%llu\n",
                     sc.name.c_str(), ok ? "PASS" : "FAIL",
