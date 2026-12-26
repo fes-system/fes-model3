@@ -17,10 +17,14 @@ module model3_sys #(
     parameter logic [31:0] CI_BASE             = 32'h0000_0000,
     parameter logic [31:0] CI_MASK             = 32'h0000_0000,
     parameter bit          FAST_CLEAR          = 1'b0,
+    parameter bit          EXTERNAL_SCANOUT    = 1'b0,
     parameter bit          ONCHIP_TG_PAL       = 1'b0
 ) (
     input  logic        clk,
     input  logic        rst,
+
+    // One pulse per requested output frame in the machine clock domain.
+    input  logic        scanout_tick,
 
     // Board / player active-low inputs & outputs
     input  logic [7:0]  in_sys_b0,
@@ -1014,7 +1018,11 @@ module model3_sys #(
     assign raw_y = prime_row ? 9'd0 : scan_y + 9'd1;
     assign raw_valid = vid_state == VID_SCAN_ROW &&
                        (fb_scan_ack || scan_x == 9'd496 || raw_y == 9'd384);
-    wire frame_trig = tg_in_active && !tg_in_active_prev;
+    // The guest raster owns IRQ and draw timing. An external display
+    // can scan the latest completed buffer independently. Coalesce a
+    // late request while a previous scan drains, never restart mid-row.
+    wire frame_trig = EXTERNAL_SCANOUT ? scanout_tick :
+                      (tg_in_active && !tg_in_active_prev);
 
     assign vid_de         = comp_re_d2;
     assign vid_x          = comp_x_d2;

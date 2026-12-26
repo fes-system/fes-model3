@@ -69,7 +69,7 @@ module m3_de25_system #(
     output logic [15:0]  cap_avm_byteenable,
     input  logic         cap_avm_waitrequest,
 
-    // Optional HDMI raster beacon from fes_de25_min_scanout
+    // Machine-clock HDMI raster beacon from fes_de25_min_scanout
     input  logic         beacon_valid,
     input  logic [31:0]  beacon_word,
 
@@ -228,10 +228,15 @@ module m3_de25_system #(
         .USART_TX_CYCLES     (USART_TX_CYCLES),
         .PVR_VAL             (PVR_VAL),
         .FAST_CLEAR          (1'b1),
+        .EXTERNAL_SCANOUT    (1'b1),
         .ONCHIP_TG_PAL       (1'b1)
     ) u_sys (
         .clk               (clk),
         .rst               (guest_rst),
+        // Start near mid-screen. The presentation worker can process
+        // the first stripes before the next top of frame. Line 352 is
+        // reported once per raster by fes_de25_model3_standard.
+        .scanout_tick      (beacon_valid && beacon_word[9:0] == 10'd352),
         .in_sys_b0         (in_sys_b0 & ext_sys_b0),
         .in_sys_b1         (in_sys_b1 & ext_sys_b1),
         .in_p1             (in_p1 & ext_p1),
