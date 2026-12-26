@@ -253,8 +253,8 @@ module ppc603e_spr
                     SPR_SPRG1:  sprg[1]   <= spr_wdata;
                     SPR_SPRG2:  sprg[2]   <= spr_wdata;
                     SPR_SPRG3:  sprg[3]   <= spr_wdata;
-                    SPR_TBL_W:  tbl       <= spr_wdata;
-                    SPR_TBU_W:  tbu       <= spr_wdata;
+                    SPR_TBL_W, SPR_TBL_R: tbl <= spr_wdata;
+                    SPR_TBU_W, SPR_TBU_R: tbu <= spr_wdata;
                     SPR_IBAT0U: ibat_u[0] <= spr_wdata;
                     SPR_IBAT0L: ibat_l[0] <= spr_wdata;
                     SPR_IBAT1U: ibat_u[1] <= spr_wdata;

@@ -118,6 +118,7 @@ int main(int argc, char** argv) {
     t->pci_addr_we = 0; t->pci_data_req = 0; t->pci_dir_we = 0;
     t->io_reg_req = 0; t->eep_host_en = 0; t->eep_host_we = 0;
     t->in_sys_b0 = 0xFE; t->in_sys_b1 = 0xFF; t->in_p1 = 0xAA; t->in_p2 = 0x55; t->in_dsw = 0x7F;
+    t->in_adc = 0x7766554433221100ULL;
     t->rtc_tick_1hz = 0; t->rtc_reg_we = 0;
     t->usart_reg_req = 0; t->midi_tx_ready = 1; t->midi_rx_valid = 0;
     t->sys_reg_req = 0;
@@ -194,6 +195,27 @@ int main(int argc, char** argv) {
     eep_send_bits(t, (0x7u << 6) | 5u, 9); eep_clk(t, 0, 0); tick(t); tick(t);
     uint16_t got_e = eep_read_word(t, 5);
     chk("io_5649_and_93c46", io_b0 && io_out && blank_ok && got_w == 0xBEEFu && got_e == 0xFFFFu);
+
+    // 3b. 315-5649 8-channel ADC read/auto-increment/wrap & explicit channel select
+    // Clock each read (matching m3_bus.sv 1-cycle strobe) so adc_ch advances.
+    auto io_rd_tick = [&](int idx) -> uint8_t {
+        t->io_reg_req = 1; t->io_reg_we = 0; t->io_reg_addr = idx;
+        t->eval();
+        uint8_t v = t->io_reg_rdata;
+        tick(t);
+        t->io_reg_req = 0;
+        return v;
+    };
+    io_wr(t, 0xF, 0x00);
+    bool adc_ok = true;
+    const uint8_t exp_adc[9] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x00};
+    for (int i = 0; i < 9; i++) {
+        uint8_t v = io_rd_tick(0xF);
+        if (v != exp_adc[i]) adc_ok = false;
+    }
+    io_wr(t, 0xF, 0x05);
+    adc_ok = adc_ok && (io_rd_tick(0xF) == 0x55) && (io_rd_tick(0xF) == 0x66);
+    chk("io_5649_adc_8ch", adc_ok);
 
     // 4. RTC-72421
     t->rtc_reg_addr = 0; t->eval();

@@ -753,7 +753,7 @@ int main(int argc, char** argv) {
     auto* top = new Vmodel3_sys;
     top->rst = 1;
     top->in_sys_b0 = 0xFF; top->in_sys_b1 = 0xFF;
-    top->in_p1 = 0xFF; top->in_p2 = 0xFF; top->in_dsw = 0xFF;
+    top->in_p1 = 0xFF; top->in_p2 = 0xFF; top->in_dsw = 0xFF; top->in_adc = 0x8080808080808080ULL;
     top->eep_host_en = 0; top->eep_host_we = 0; top->eep_host_addr = 0; top->eep_host_wdata = 0;
     top->midi_tx_ready = 1; top->midi_rx_valid = 0; top->midi_rx_data = 0;
     unsigned tex_row = 0;
