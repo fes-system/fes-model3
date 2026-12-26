@@ -61,7 +61,9 @@ module ppc603e_decode
             SPR_XER, SPR_LR, SPR_CTR,
             SPR_DSISR, SPR_DAR, SPR_DEC, SPR_SDR1, SPR_SRR0, SPR_SRR1,
             SPR_SPRG0, SPR_SPRG1, SPR_SPRG2, SPR_SPRG3,
-            SPR_TBL_W, SPR_TBU_W,
+            // MPC603e/Supermodel quirk: Sega Bass Fishing Deluxe (bassdx)
+            // writes TBL via SPR 268 (SPR_TBL_R).
+            SPR_TBL_W, SPR_TBU_W, SPR_TBL_R, SPR_TBU_R,
             SPR_IBAT0U, SPR_IBAT0L, SPR_IBAT1U, SPR_IBAT1L,
             SPR_IBAT2U, SPR_IBAT2L, SPR_IBAT3U, SPR_IBAT3L,
             SPR_DBAT0U, SPR_DBAT0L, SPR_DBAT1U, SPR_DBAT1L,
@@ -452,7 +454,7 @@ module ppc603e_decode
                     10'd467: begin // mtspr
                         if (!is_known_mtspr(spr_num)) begin
                             dec.unit = UNIT_EXC; dec.dec_exc = EXC_PROG_ILL;
-                        end else if (spr_is_priv && priv_mode) begin
+                        end else if ((spr_is_priv || spr_num == SPR_TBL_R || spr_num == SPR_TBU_R) && priv_mode) begin
                             dec.unit = UNIT_EXC; dec.dec_exc = EXC_PROG_PRV;
                         end else begin
                             dec.unit      = UNIT_SYS;
