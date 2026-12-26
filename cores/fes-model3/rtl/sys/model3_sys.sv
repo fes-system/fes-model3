@@ -28,6 +28,7 @@ module model3_sys #(
     input  logic [7:0]  in_p1,
     input  logic [7:0]  in_p2,
     input  logic [7:0]  in_dsw,
+    input  logic [63:0] in_adc,
     output logic [7:0]  out_port_e,
     output logic [7:0]  out_port_f,
 
@@ -599,6 +600,7 @@ module model3_sys #(
         .in_p1               (in_p1),
         .in_p2               (in_p2),
         .in_dsw              (in_dsw),
+        .in_adc              (in_adc),
         .out_port_e          (out_port_e),
         .out_port_f          (out_port_f),
         .eep_host_en         (eep_host_en),

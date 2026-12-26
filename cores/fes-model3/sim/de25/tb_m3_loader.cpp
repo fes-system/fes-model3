@@ -116,9 +116,9 @@ struct LoaderTB {
         tick();
     }
 
-    void write_reg(uint32_t addr, uint32_t val) {
+    void write_reg(uint32_t addr, uint32_t val, uint8_t be = 0xFu) {
         top.host_address = addr;
-        top.host_byteenable = 0xFu;
+        top.host_byteenable = be;
         top.host_read = 0;
         top.host_write = 1;
         top.host_writedata = val;
@@ -307,6 +307,21 @@ int main(int argc, char** argv) {
     tb.top.eval();
     tb.top.host_write = 0;
     tb.check("run_no_deadlock_on_axi_fault", run_unblocked_fault, run_unblocked_fault ? 1 : 0, 1);
+
+    // Verify INPUT_ADC_LO (0x9C) and INPUT_ADC_HI (0xA0) reset, full write, and byte-enabled writes
+    uint32_t adc_lo = tb.read_reg(kRegBase + 0x9Cu);
+    uint32_t adc_hi = tb.read_reg(kRegBase + 0xA0u);
+    tb.check("adc_lo_reset", adc_lo == 0x80808080u, adc_lo, 0x80808080u);
+    tb.check("adc_hi_reset", adc_hi == 0x80808080u, adc_hi, 0x80808080u);
+    tb.write_reg(kRegBase + 0x9Cu, 0x33221100u);
+    tb.write_reg(kRegBase + 0xA0u, 0x77665544u);
+    tb.write_reg(kRegBase + 0x9Cu, 0x0000AA00u, 0x2u);
+    tb.write_reg(kRegBase + 0xA0u, 0xBB000000u, 0x8u);
+    adc_lo = tb.read_reg(kRegBase + 0x9Cu);
+    adc_hi = tb.read_reg(kRegBase + 0xA0u);
+    tb.check("adc_lo_write_be", adc_lo == 0x3322AA00u, adc_lo, 0x3322AA00u);
+    tb.check("adc_hi_write_be", adc_hi == 0xBB665544u, adc_hi, 0xBB665544u);
+    tb.check("adc_out_port", tb.top.in_adc == 0xBB6655443322AA00ULL, tb.top.in_adc, 0xBB6655443322AA00ULL);
 
     if (tb.failures == 0) {
         std::printf("PASS: m3_de25_loader axi_idle backpressure (%d/%d checks, 0 failures)\n",
