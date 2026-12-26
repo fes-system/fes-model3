@@ -168,33 +168,25 @@ module r3d_raster
     // Fixed-point & Block-FP conversion helpers
     // -------------------------------------------------------------------------
     // Unsigned 8-bit [0..255] -> signed 20-bit Q7.12 [0..4096]
-    // Exact round(u * 4096 / 255) ~= (u * 4112 + 128) >> 8 (shift-add, 0 DSPs)
+    // (u * 4112 + 128) >> 8 is the concatenation of the byte
+    // and its high nibble, rounded up if bit 3 is set. Both endpoints
+    // are exact, including 255 -> 4096.
     function automatic logic signed [19:0] u8_to_q12(input logic [7:0] u);
-        logic [21:0] prod;
-        if (u == 8'd0)        u8_to_q12 = 20'sd0;
-        else if (u == 8'd255) u8_to_q12 = 20'sd4096;
-        else begin
-            prod = ({14'd0, u} << 12) + ({14'd0, u} << 4) + 22'd128;
-            u8_to_q12 = $signed({6'd0, prod[21:8]});
-        end
+        u8_to_q12 = $signed({8'd0, u, u[7:4]}) + $signed({19'd0, u[3]});
     endfunction
 
     function automatic logic signed [19:0] clamp01_q12(input logic signed [19:0] x);
-        if (x < 20'sd0)         clamp01_q12 = 20'sd0;
-        else if (x > 20'sd4096) clamp01_q12 = 20'sd4096;
-        else                    clamp01_q12 = x;
+        if (x[19])         clamp01_q12 = 20'sd0;
+        else if (|x[18:12]) clamp01_q12 = 20'sd4096;
+        else                clamp01_q12 = x;
     endfunction
 
     function automatic logic [7:0] q12_to_u8(input logic signed [19:0] x);
-        logic signed [19:0] c;
-        logic [21:0] p;
-        c = clamp01_q12(x);
-        if (c == 20'sd0)         q12_to_u8 = 8'd0;
-        else if (c == 20'sd4096) q12_to_u8 = 8'd255;
-        else begin
-            p = ({2'd0, c[19:0]} << 8) - {2'd0, c[19:0]} + 22'd2048;
-            q12_to_u8 = (p[21:12] > 10'd255) ? 8'd255 : p[19:12];
-        end
+        logic [19:0] p;
+        p = {x[11:0], 8'd0} - {8'd0, x[11:0]} + 20'd2048;
+        if (x[19])          q12_to_u8 = 8'd0;
+        else if (|x[18:12]) q12_to_u8 = 8'd255;
+        else                q12_to_u8 = p[19:12];
     endfunction
 
     function automatic logic signed [19:0] mul_q12(
@@ -221,28 +213,16 @@ module r3d_raster
         input logic [31:0] x,
         input logic [9:0]  e_max
     );
-        logic        sgn;
-        logic [7:0]  ex;
-        logic [23:0] mant;
-        logic signed [10:0] sh;
+        logic signed [10:0] shift;
         logic [39:0] mag;
-        sgn  = x[31];
-        ex   = x[30:23];
-        mant = {1'b1, x[22:0]};
-        if (ex == 8'd0) begin
-            f32_to_blk = 40'sd0;
-        end else begin
-            // bit 36 = 2^(e_max - 127); mant bit 23 = 2^(ex - 127) -> sh = ex - e_max + 13
-            sh = $signed({3'd0, ex}) - $signed({1'b0, e_max}) + 11'sd13;
-            if (sh >= 11'sd15)       mag = 40'h7F_FFFF_FFFF;
-            else if (sh >= 11'sd0)   mag = {16'd0, mant} << sh[3:0];
-            else if (sh > -11'sd24) begin
-                logic [10:0] rsh;
-                rsh = -sh;
-                mag = {16'd0, mant} >> rsh[4:0];
-            end else                 mag = 40'd0;
-            f32_to_blk = sgn ? (40'sd0 - $signed(mag)) : $signed(mag);
-        end
+        // Put the leading one at bit 38 and shift in one direction.
+        // Bit 36 represents 2^(e_max - 127), so the binary point
+        // moves by (e_max - exponent + 2). Saturate at either end.
+        shift = $signed({1'b0, e_max}) - $signed({3'd0, x[30:23]}) + 11'sd2;
+        if (x[30:23] == 0 || shift > 38) mag = 40'd0;
+        else if (shift <= 0) mag = 40'h7F_FFFF_FFFF;
+        else mag = {2'b01, x[22:0], 15'd0} >> shift[5:0];
+        f32_to_blk = x[31] ? -$signed(mag) : $signed(mag);
     endfunction
 
     // Linear row-major pixel address y*496 + x (496 = 512 - 16)

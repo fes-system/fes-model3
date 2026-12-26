@@ -276,13 +276,15 @@ int main(int argc, char** argv) {
     auto read_cold = [&](unsigned pixel, unsigned depth, unsigned stencil) {
         top->fb_rd_req = 1;
         top->fb_rd_addr = pixel;
-        for (unsigned i = 0; i < 80 && !top->fb_rd_ack; ++i) {
+        bool replied = false;
+        for (unsigned i = 0; i < 80 && !replied; ++i) {
             const bool ar = top->axi_arvalid;
             if (ar) {
                 ++zero_bursts;
                 zero_ok &= top->axi_araddr == 0x01800200u && top->axi_arlen == 15;
             }
             tick();
+            replied = top->fb_rd_ack;
             if (!ar) continue;
             for (int beat = 0; beat < 16; ++beat) {
                 for (int lane = 0; lane < 8; ++lane) top->axi_rdata[lane] = 0;
@@ -295,10 +297,15 @@ int main(int argc, char** argv) {
                 top->axi_rvalid = 1;
                 top->axi_rlast = beat == 15;
                 tick();
+                zero_ok &= bool(top->fb_rd_ack) == (beat == 1);
+                if (top->fb_rd_ack) {
+                    replied = true;
+                    top->fb_rd_req = 0;
+                }
             }
             top->axi_rvalid = 0;
         }
-        zero_ok &= top->fb_rd_ack && top->fb_rd_depth == depth && top->fb_rd_stencil == stencil;
+        zero_ok &= replied && top->fb_rd_depth == depth && top->fb_rd_stencil == stencil;
         tick();
         top->fb_rd_req = 0;
     };
@@ -344,11 +351,13 @@ int main(int argc, char** argv) {
         if (!expected) expected = pixel ^ 0xabcdef00u;
         top->fb_rd_addr = pixel;
         top->fb_rd_req = 1;
-        for (int n = 0; n < 100 && !top->fb_rd_ack; ++n) {
+        bool replied = false;
+        for (int n = 0; n < 100 && !replied; ++n) {
             bool ar = top->axi_arvalid;
             unsigned addr = top->axi_araddr;
             tick();
             ++cycles;
+            replied = top->fb_rd_ack;
             if (!ar) continue;
             ++bursts;
             unsigned tile = (pixel / 496 / 8) * 62 + (pixel % 496 / 8);
@@ -382,6 +391,12 @@ int main(int argc, char** argv) {
                 correct &= top->axi_rready;
                 tick();
                 ++cycles;
+                const unsigned requested = ((pixel / 496) % 8) * 2 + (pixel % 8) / 4;
+                correct &= bool(top->fb_rd_ack) == (beat == requested);
+                if (top->fb_rd_ack) {
+                    replied = true;
+                    top->fb_rd_req = 0;
+                }
                 if (write_pixel >= 0 && !same_tile && top->fb_wr_ack) {
                     update_during_fill = true;
                     top->fb_wr_req = 0;
@@ -393,7 +408,7 @@ int main(int argc, char** argv) {
                 top->axi_rvalid = 0;
             }
         }
-        correct &= top->fb_rd_ack && top->fb_rd_depth == expected
+        correct &= replied && top->fb_rd_depth == expected
                 && top->fb_rd_stencil == (pixel & 255);
         top->fb_rd_req = 0;
         tick();
@@ -444,6 +459,48 @@ int main(int argc, char** argv) {
     for (unsigned i = 0; i < 16; ++i) read_depth(104 + i / 2 * 496 + i % 2 * 4);
     chk("dual_write_other_set", correct && update_during_fill && refill_backpressure &&
         bursts == 12 && !top->axi_fault, bursts);
+
+    // Stream one more tile. Return the critical word, then hit a
+    // different lane of the completed beat while AXI is paused.
+    // The following read must wait for its own beat and there must be
+    // no duplicate completion at the end of the burst.
+    top->fb_rd_req = 1;
+    top->fb_rd_addr = 120;
+    for (int n = 0; n < 100 && !top->axi_arvalid; ++n) tick();
+    bool prefix_ok = top->axi_arvalid && top->axi_araddr == 0x01801e00 && top->axi_arlen == 15;
+    tick();
+    for (unsigned beat = 0; beat < 16; ++beat) {
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            top->axi_rdata[2 * lane] = 0x10000 + 4 * beat + lane;
+            top->axi_rdata[2 * lane + 1] = 4 * beat + lane;
+        }
+        top->axi_rvalid = 1;
+        top->axi_rlast = beat == 15;
+        prefix_ok &= top->axi_rready;
+        tick();
+        top->axi_rvalid = 0;
+        if (beat == 0) {
+            prefix_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10000;
+            tick();
+            top->fb_rd_addr = 123;
+            tick();
+            prefix_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10003 && top->fb_rd_stencil == 3;
+            tick();
+            top->fb_rd_addr = 126;
+            tick();
+            prefix_ok &= !top->fb_rd_ack;
+        } else if (beat == 1) {
+            prefix_ok &= !top->fb_rd_ack;
+            tick();
+            prefix_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10006 && top->fb_rd_stencil == 6;
+            tick();
+            top->fb_rd_req = 0;
+        } else {
+            prefix_ok &= !top->fb_rd_ack && !top->axi_arvalid;
+        }
+    }
+    tick();
+    chk("depth_forward_during_fill", prefix_ok && !top->axi_fault, top->fb_rd_depth);
 
     // A cached Z read must still complete in one RAM access if another
     // master is waiting on AXI. A simultaneous update of that same word
