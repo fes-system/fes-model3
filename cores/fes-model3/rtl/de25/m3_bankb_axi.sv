@@ -408,7 +408,6 @@ module m3_bankb_axi (
 
     typedef enum logic [2:0] {
         WR_IDLE      = 3'd0,
-        WR_POP_WAIT  = 3'd1,
         WR_ISSUE     = 3'd2,
         WR_CLR_DRAIN = 3'd3,
         WR_CLR_BURST = 3'd4,
@@ -585,7 +584,7 @@ module m3_bankb_axi (
                                : (snd_ram_buf_v && (snd_ram_buf_tag == snd_byte_addr[27:5]));
     wire fbs_rd_hit   = fbs_valid && (fbs_tag == {scan_slot, fb_scan_addr[17:7]});
 
-    wire sys_rd_elig  = req_sys_rd && (sys_ro || sys_rd_hit || (wr_cls_cnt[CLS_SYS] == 6'd0));
+    wire sys_rd_elig  = req_sys_rd && !sys_rd_hit && (sys_ro || (wr_cls_cnt[CLS_SYS] == 6'd0));
     wire r3d_rd_elig  = req_r3d_rd && !r3d_rd_hit && (r3d_ro || (wr_cls_cnt[CLS_R3D] == 6'd0));
     wire tc_rd_elig   = req_tc     && (wr_cls_cnt[CLS_TEX] == 6'd0);
     // A hit touches one 256-bit physical beat. Only serialize the
@@ -762,9 +761,15 @@ module m3_bankb_axi (
     // writes while wf_mem strictly drains to zero before clear/loader runs.
     assign wf_push      = wf_push_c;
     assign wf_push_data = wf_push_data_c;
-    // Prefetch the following word while a backpressured AW or W is
-    // held in the output registers. The FIFO head retires only on issue.
-    assign wf_re        = (wr_state == WR_IDLE || wr_state == WR_ISSUE) && (wf_cnt != 5'd0) && !wf_q_valid;
+    // wf_cnt includes the registered RAM output until it moves to AW/W.
+    // The read pointer already points at the next unread entry. Prefetch
+    // it on issue, so a ready bus accepts consecutive queued writes.
+    // Reserve a B slot for the pair finishing in WR_ISSUE.
+    wire write_sent = (aw_done || axi_awready) && (w_done || axi_wready);
+    wire wf_issue = wf_q_valid && memory_ready &&
+                    ((wr_state == WR_IDLE && b_cnt < 6'd16) ||
+                     (wr_state == WR_ISSUE && !wr_cur_is_ldr && write_sent && b_cnt < 6'd15));
+    assign wf_re = (!wf_q_valid || wf_issue) && wf_cnt > {4'd0, wf_q_valid};
 
     // fb_ds cache RAM control
     always_comb begin
@@ -992,6 +997,13 @@ module m3_bankb_axi (
             tg_pal_snoop_be   <= 2'b00;
             tg_pal_snoop_wdata <= 16'd0;
         end else begin
+            // A 32-byte PPC line refill repeats accesses to one beat.
+            // Buffer hits use no AR bandwidth and can run beside a burst.
+            if (req_sys_rd && sys_rd_hit && !guest_rst && memory_ready &&
+                !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight) begin
+                sys_mem_rdata <= ext_sys64(sys_buf_data, sys_byte_addr[4:3]);
+                sys_mem_ack   <= 1'b1;
+            end
             if (geo_re) r3d_mem_ack <= 1'b1;
             fbs_hit_pending <= fbs_re;
             if (fbs_hit_pending && !guest_rst && memory_ready) begin
@@ -1009,7 +1021,6 @@ module m3_bankb_axi (
 
             // Track B responses & decrement per-class / per-slot counters
             begin
-                logic       wf_pop_l;
                 logic       b_hs;
                 logic [6:0] b_meta;
                 logic       b_is_ldr;
@@ -1023,7 +1034,6 @@ module m3_bankb_axi (
                 logic       ldr_b_arrived;
                 logic       pal_clr_done;
 
-                wf_pop_l    = 1'b0;
                 b_hs        = axi_bvalid && axi_bready && (b_cnt != 6'd0);
                 b_meta      = b_fifo[b_rd_ptr];
                 b_is_ldr    = b_meta[6];
@@ -1187,7 +1197,8 @@ module m3_bankb_axi (
                 end
 
                 // Read-side wf_mem prefetch flag
-                if (wf_re) wf_q_valid <= 1'b1;
+                if (wf_re) wf_rd_ptr <= wf_rd_ptr + 4'd1;
+                if (wf_re || wf_issue) wf_q_valid <= wf_re;
 
                 // -------------------------------------------------------------
                 // AXI4 Write Engine (independent of Read Engine)
@@ -1201,26 +1212,7 @@ module m3_bankb_axi (
 
                         if (memory_ready) begin
                             // Strictly drain wf_mem BEFORE entering clear or loader paths.
-                            if (wf_q_valid && (b_cnt < 6'd16)) begin
-                                wr_cur_is_ldr  <= 1'b0;
-                                wr_cur_slot    <= wf_q[316:315];
-                                wr_cur_cls     <= wf_q[314:311];
-                                axi_awaddr     <= {wf_q[310:288], 5'b00000};
-                                axi_awlen      <= 8'd0;
-                                axi_awvalid    <= 1'b1;
-                                axi_wstrb      <= wf_q[287:256];
-                                axi_wdata      <= wf_q[255:0];
-                                axi_wlast      <= 1'b1;
-                                axi_wvalid     <= 1'b1;
-                                aw_done        <= 1'b0;
-                                w_done         <= 1'b0;
-                                wf_rd_ptr      <= wf_rd_ptr + 4'd1;
-                                wf_q_valid     <= 1'b0;
-                                wf_pop_l        = 1'b1;
-                                wr_state       <= WR_ISSUE;
-                            end else if (wf_re) begin
-                                wr_state <= WR_POP_WAIT;
-                            end else if (clr_pending && (wf_cnt == 5'd0) && !wf_q_valid &&
+                            if (clr_pending && (wf_cnt == 5'd0) && !wf_q_valid &&
                                          !fb_ds_pend && !ds_upd_active) begin
                                 wr_state <= WR_CLR_DRAIN;
                             end else if (req_ldr && ldr_we && (wf_cnt == 5'd0) && !wf_q_valid &&
@@ -1269,31 +1261,7 @@ module m3_bankb_axi (
                         end
                     end
 
-                    WR_POP_WAIT: begin
-                        if (wf_q_valid && (b_cnt < 6'd16)) begin
-                            wr_cur_is_ldr  <= 1'b0;
-                            wr_cur_slot    <= wf_q[316:315];
-                            wr_cur_cls     <= wf_q[314:311];
-                            axi_awaddr     <= {wf_q[310:288], 5'b00000};
-                            axi_awlen      <= 8'd0;
-                            axi_awvalid    <= 1'b1;
-                            axi_wstrb      <= wf_q[287:256];
-                            axi_wdata      <= wf_q[255:0];
-                            axi_wlast      <= 1'b1;
-                            axi_wvalid     <= 1'b1;
-                            aw_done        <= 1'b0;
-                            w_done         <= 1'b0;
-                            wf_rd_ptr      <= wf_rd_ptr + 4'd1;
-                            wf_q_valid     <= 1'b0;
-                            wf_pop_l        = 1'b1;
-                            wr_state       <= WR_ISSUE;
-                        end
-                    end
-
                     WR_ISSUE: begin
-                        logic aw_ok, w_ok;
-                        aw_ok = aw_done || axi_awready;
-                        w_ok  = w_done  || axi_wready;
                         if (axi_awvalid && axi_awready) begin
                             axi_awvalid <= 1'b0;
                             aw_done     <= 1'b1;
@@ -1302,7 +1270,7 @@ module m3_bankb_axi (
                             axi_wvalid <= 1'b0;
                             w_done     <= 1'b1;
                         end
-                        if (aw_ok && w_ok) begin
+                        if (write_sent) begin
                             push_b      = 1'b1;
                             push_b_meta = {wr_cur_is_ldr, wr_cur_slot, wr_cur_cls};
                             wr_state   <= WR_IDLE;
@@ -1380,8 +1348,26 @@ module m3_bankb_axi (
                     default: wr_state <= WR_IDLE;
                 endcase
 
+                // Reload the output registers only once both halves of any
+                // previous AXI transaction have been accepted.
+                if (wf_issue) begin
+                    wr_cur_is_ldr  <= 1'b0;
+                    wr_cur_slot    <= wf_q[316:315];
+                    wr_cur_cls     <= wf_q[314:311];
+                    axi_awaddr     <= {wf_q[310:288], 5'b00000};
+                    axi_awlen      <= 8'd0;
+                    axi_awvalid    <= 1'b1;
+                    axi_wstrb      <= wf_q[287:256];
+                    axi_wdata      <= wf_q[255:0];
+                    axi_wlast      <= 1'b1;
+                    axi_wvalid     <= 1'b1;
+                    aw_done        <= 1'b0;
+                    w_done         <= 1'b0;
+                    wr_state       <= WR_ISSUE;
+                end
+
                 // Maintain wf_cnt, b_cnt, wr_cls_cnt, slot_wr_cnt atomically
-                case ({wf_push_c, wf_pop_l})
+                case ({wf_push_c, wf_issue})
                     2'b10:   wf_cnt <= wf_cnt + 5'd1;
                     2'b01:   wf_cnt <= wf_cnt - 5'd1;
                     default: ;
@@ -1449,15 +1435,10 @@ module m3_bankb_axi (
                                     rd_client <= RCL_SYS;
                                     rd_beat   <= sys_byte_addr[27:5];
                                     rd_sub    <= {2'b00, sys_byte_addr[4:3]};
-                                    if (sys_rd_hit) begin
-                                        sys_mem_rdata <= ext_sys64(sys_buf_data, sys_byte_addr[4:3]);
-                                        sys_mem_ack   <= 1'b1;
-                                    end else begin
-                                        axi_araddr  <= {sys_byte_addr[27:5], 5'b00000};
-                                        axi_arlen   <= 8'd0;
-                                        axi_arvalid <= 1'b1;
-                                        rd_state    <= RD_AR;
-                                    end
+                                    axi_araddr  <= {sys_byte_addr[27:5], 5'b00000};
+                                    axi_arlen   <= 8'd0;
+                                    axi_arvalid <= 1'b1;
+                                    rd_state    <= RD_AR;
                                 end
                                 3'd1: begin // geometry or upload data
                                     rd_client          <= RCL_R3D;

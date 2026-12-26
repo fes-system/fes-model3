@@ -34,6 +34,8 @@ Depth/stencil and texture tiles both fit in one aligned 512-byte AXI burst. Tile
 
 A depth-only hit uses one synchronous RAM read even when the AXI read channel is busy. Separate tag lookup ports allow a previous pixel to update the cached depth while the next pixel is tested. The bridge serialises accesses to the updated word and read/write collisions on the same RAM beat. It waits for posted writes before refilling a tile.
 
+The posted write FIFO can issue one address/data pair per clock when both channels are ready. The registered head only advances when both halves of the previous write have transferred. An outstanding-response slot is reserved before each issue. PowerPC refill hits use the 32-byte system buffer even during an unrelated AXI read burst.
+
 ## Avalon-MM Host Map (`host_address[28:0]`)
 
 - `host_address[28] == 0`: 256 MiB Bank B aperture (R/W while `!running && !clear_active`; R/O while `running`).
