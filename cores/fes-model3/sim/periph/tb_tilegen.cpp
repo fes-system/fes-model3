@@ -23,15 +23,27 @@ static void tick(Vm3_tilegen* t) {
 // Service one outstanding row, including a draw that was left
 // waiting for VRAM during an overlapping compositor check.
 static int finish_line(Vm3_tilegen* t, const std::vector<uint32_t>& vram,
-                       const std::vector<uint16_t>& pal) {
+                       const std::vector<uint16_t>& pal, bool stall = false) {
     int cyc = 0;
+    bool held = false;
+    unsigned held_addr = 0;
 #ifdef STREAM_PALETTE
     bool pending = false;
     unsigned addr = 0;
 #endif
     while (!t->line_done && cyc < 20000) {
         t->vram_ack = 0; t->pal_ack = 0;
-        if (t->vram_req) { t->vram_rdata = vram[t->vram_addr]; t->vram_ack = 1; }
+        if (held && (!t->vram_req || held_addr != t->vram_addr)) {
+            std::fprintf(stderr, "FAIL: VRAM request changed under backpressure\n");
+            return -1;
+        }
+        t->vram_rdata = 0xdeadbeef;
+        if (t->vram_req && (!stall || (cyc % 7) >= 4)) {
+            t->vram_rdata = vram[t->vram_addr];
+            t->vram_ack = 1;
+        }
+        held = t->vram_req && !t->vram_ack;
+        held_addr = t->vram_addr;
 #ifdef STREAM_PALETTE
         // Model the local synchronous M20K port, including the last return
         // after pal_req has fallen.
@@ -227,7 +239,7 @@ int main(int argc, char** argv) {
 
     // Render line 5
     t->line_y = 5; t->line_start = 1; tick(t); t->line_start = 0;
-    int cyc = finish_line(t, vram, pal);
+    int cyc = finish_line(t, vram, pal, true);
     if (!t->line_done) { std::fprintf(stderr, "FAIL: tilegen line timeout\n"); return 1; }
 
     // Clearing the following page must leave the completed one intact.
@@ -297,7 +309,7 @@ int main(int argc, char** argv) {
             sregs[0x18] = (1u << 31) | uint32_t(sx0);
             for (uint32_t i = 0; i < 32; i++) reg_wr(t, i * 4, sregs[i]);
             t->line_y = 0; t->line_start = 1; tick(t); t->line_start = 0;
-            finish_line(t, svram, spal);
+            finish_line(t, svram, spal, sx0 & 1);
             if (!t->line_done) { skip_ok = false; break; }
             for (int x = 0; x < 496; x++) {
                 t->comp_re = 1; t->comp_x = x; t->r3d_rgba = 0;
@@ -313,6 +325,47 @@ int main(int argc, char** argv) {
             }
         }
         skip_ok = skip_ok && (skip_bad == 0);
+
+        // Reuse a single page, including a warm reset and a tag wrap.
+        // Leave the first opaque line in RAM and disable both layers.
+        // Transparency must survive every subsequent use of the page.
+        auto render_row = [&]() {
+            t->line_y = 0;
+            t->line_start = 1;
+            tick(t);
+            t->line_start = 0;
+            return finish_line(t, svram, spal);
+        };
+        auto verify_row = [&](bool visible) {
+            for (int x : {0, 31, 32, 63, 64, 495}) {
+                t->comp_x = x;
+                t->comp_re = 1;
+                t->r3d_rgba = 0;
+                tick(t);
+                t->comp_re = 0;
+                tick(t);
+                if (bool(t->comp_rgb) != visible) skip_ok = false;
+            }
+        };
+        for (int pass = 0; pass < 2; ++pass) {
+            t->rst = 1; tick(t); t->rst = 0;
+            for (unsigned i = 0; i < sregs.size(); ++i) reg_wr(t, i * 4, sregs[i]);
+            render_row();
+            if (!t->line_done) skip_ok = false;
+            verify_row(true);
+            if (pass == 0) { t->rst = 1; tick(t); t->rst = 0; }
+            reg_wr(t, 0x60, 0);
+            reg_wr(t, 0x64, 0);
+            unsigned short_rows = 0;
+            for (int i = 0; i < 256; ++i) {
+                if (render_row() < 496) ++short_rows;
+                if (!t->line_done) skip_ok = false;
+                verify_row(false);
+            }
+            if (short_rows < 254) skip_ok = false;
+            std::printf("  transparent row reuse after %s, %u short rows\n",
+                        pass ? "opaque line" : "warm reset", short_rows);
+        }
     }
 
     delete t;
