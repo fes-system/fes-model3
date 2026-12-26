@@ -475,6 +475,7 @@ def make_manifest(build_id: str, m3_rev: str, fes_rev: str, payload: Path, toolc
             {"id": "fes.fabric.de25-scanout", "major": 1, "minor": 3, "required": True},
             {"id": "fes.memory.hps-ddr", "major": 1, "minor": 0, "required": True},
             {"id": "fes.fabric.de25-hps-window", "major": 1, "minor": 0, "required": True},
+            {"id": "fes.fabric.de25-model3-loader", "major": 1, "minor": 0, "required": True},
             {"id": "fes.capture.de25-native", "major": 1, "minor": 0, "required": False},
         ],
         "build": {
