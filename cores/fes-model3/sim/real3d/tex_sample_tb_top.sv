@@ -48,7 +48,7 @@ module tex_sample_tb_top (
     logic        tc_req_valid, tc_req_page, tc_resp_valid, tc_busy;
     logic [10:0] tc_req_x;
     logic [9:0]  tc_req_y;
-    logic [15:0] tc_resp_texel, tc_resp_texel1;
+    logic [15:0] tc_resp_texel, tc_resp_texel1, tc_resp_texel2, tc_resp_texel3;
 
     r3d_tex_sample u_samp (
         .clk           (clk),
@@ -82,6 +82,8 @@ module tex_sample_tb_top (
         .tc_resp_valid (tc_resp_valid),
         .tc_resp_texel (tc_resp_texel),
         .tc_resp_texel1(tc_resp_texel1),
+        .tc_resp_texel2(tc_resp_texel2),
+        .tc_resp_texel3(tc_resp_texel3),
         .resp_valid    (resp_valid),
         .out_r         (out_r),
         .out_g         (out_g),
@@ -101,6 +103,8 @@ module tex_sample_tb_top (
         .resp_valid (tc_resp_valid),
         .resp_texel (tc_resp_texel),
         .resp_texel1(tc_resp_texel1),
+        .resp_texel2(tc_resp_texel2),
+        .resp_texel3(tc_resp_texel3),
         .busy       (tc_busy),
         .mem_req    (mem_req),
         .mem_addr   (mem_addr),
