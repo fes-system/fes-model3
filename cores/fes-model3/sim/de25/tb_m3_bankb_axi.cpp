@@ -739,12 +739,14 @@ int main(int argc, char** argv) {
     tick();
 
     // A PowerPC refill uses four 64-bit subwords of one 256-bit beat.
+    // Let the tag sweeps finish after the preceding guest reset.
+    for (unsigned i = 0; i < 1024; ++i) tick();
     top->sys_mem_req = 1;
     top->sys_mem_addr = 0x100;
     for (int i = 0; i < 80 && !top->axi_arvalid; ++i) tick();
-    bool ppc_ok = top->axi_arvalid && top->axi_araddr == 0x800 && top->axi_arlen == 0;
+    bool ppc_ok = top->axi_arvalid && top->axi_araddr == 0x800 && top->axi_arlen == 7;
     tick();
-    top->axi_rvalid = top->axi_rlast = 1;
+    top->axi_rvalid = 1; top->axi_rlast = 0;
     for (unsigned j = 0; j < 8; ++j) top->axi_rdata[j] = 0x03020100u + j * 0x04040404u;
     tick();
     top->axi_rvalid = 0;
@@ -753,6 +755,21 @@ int main(int argc, char** argv) {
         ppc_ok &= top->sys_mem_line[7-j] == 0x00010203u + j * 0x04040404u;
     top->sys_mem_req = 0;
     tick();
+    // Remaining R beats fill the read-ahead buffer without
+    // changing the critical line still in use by the PPC.
+    for (unsigned n = 1; n < 8; ++n) {
+        top->axi_rvalid = 1;
+        top->axi_rlast = n == 7;
+        for (unsigned j = 0; j < 8; ++j) top->axi_rdata[j] = n * 256 + j;
+        ppc_ok &= top->axi_rready;
+        tick();
+        ppc_ok &= !top->sys_mem_ack;
+        for (unsigned j = 0; j < 8; ++j)
+            ppc_ok &= top->sys_mem_line[7-j] == 0x00010203u + j * 0x04040404u;
+    }
+    top->axi_rvalid = 0;
+    tick();
+    chk("ppc_prefetch_holds_response", ppc_ok && !top->axi_fault, top->axi_rready);
     top->axi_arready = 0;
     top->r3d_mem_req = 1;
     top->r3d_mem_addr = 0x88;
@@ -767,6 +784,25 @@ int main(int argc, char** argv) {
         tick();
     }
     chk("ppc_refill_during_ar_stall", ppc_ok && top->axi_arvalid, top->sys_mem_rdata);
+    for (unsigned n = 1; n < 8; ++n) {
+        // The same M20K read port serves scanout first.
+        top->sys_mem_req = top->fb_scan_req = 1;
+        top->fb_scan_addr = n;
+        top->sys_mem_addr = 0x100 + 4 * n + 3;
+        tick();
+        ppc_ok &= !top->sys_mem_ack;
+        tick();
+        ppc_ok &= top->fb_scan_ack && top->fb_scan_rgba == 1000 + n;
+        top->fb_scan_req = 0;
+        tick();
+        ppc_ok &= top->sys_mem_ack &&
+            top->sys_mem_rdata == __builtin_bswap64((uint64_t(n * 256 + 7) << 32) | (n * 256 + 6));
+        for (unsigned j = 0; j < 8; ++j)
+            ppc_ok &= top->sys_mem_line[7-j] == __builtin_bswap32(n * 256 + j);
+        top->sys_mem_req = 0;
+        tick();
+    }
+    chk("ppc_prefetch_with_scanout", ppc_ok && top->axi_arvalid, top->sys_mem_rdata);
     unsigned scan_hits = 0, tile_hits = 0;
     for (unsigned x = 0; x < 128; ++x) {
         top->fb_scan_req = 1;
@@ -827,6 +863,48 @@ int main(int argc, char** argv) {
     geo_burst(0x7040);
     chk("r3d_posted_write_invalidates", geo_ok && !top->axi_fault, top->r3d_mem_rdata);
 
+    // A partial store to one prefetched line invalidates it. A
+    // subsequent refill of the previous line can run before its B
+    // response but may not publish the stale overlapping tail.
+    bool pf_ok = true;
+    top->sys_mem_req = top->sys_mem_we = 1;
+    top->sys_mem_addr = 0x10A;
+    top->sys_mem_be = 8;
+    b_delay = 100;
+    for (unsigned i = 0; i < 20 && !top->sys_mem_ack; ++i) tick();
+    pf_ok &= top->sys_mem_ack;
+    top->sys_mem_req = top->sys_mem_we = 0;
+    tick();
+    // Miss on another block using the same index as 0x104.
+    auto prefetch = [&](unsigned addr, unsigned n, bool wait_b) {
+        top->sys_mem_addr = addr;
+        top->sys_mem_req = 1;
+        for (unsigned i = 0; i < 160 && !top->axi_arvalid && !top->sys_mem_ack; ++i) tick();
+        pf_ok &= !top->sys_mem_ack && top->axi_arvalid &&
+                 top->axi_arlen == n - 1 && top->axi_araddr == ((addr << 3) & ~31u);
+        if (!top->axi_arvalid) {
+            top->sys_mem_req = 0;
+            tick();
+            return;
+        }
+        pf_ok &= wait_b == b_q.empty();
+        tick();
+        for (unsigned j = 0; j < n; ++j) {
+            top->axi_rvalid = 1;
+            top->axi_rlast = j + 1 == n;
+            tick();
+            pf_ok &= top->sys_mem_ack == (j == 0);
+            top->sys_mem_req = 0;
+        }
+        top->axi_rvalid = 0;
+        tick();
+    };
+    prefetch(0x904, 7, false);
+    prefetch(0x104, 7, false);
+    prefetch(0x10A, 1, true);
+    b_delay = 2;
+    chk("ppc_prefetch_respects_partial_store", pf_ok && !top->axi_fault, b_q.size());
+
     // Fill the posted write FIFO, release it at one beat per clock,
     // then stall AW and W independently. Verify the values while stalled
     // as well as the accepted order over multiple pointer wraps.
@@ -879,7 +957,9 @@ int main(int argc, char** argv) {
         top->sys_mem_addr = 0x403 + 4*mode;
         top->sys_mem_req = 1;
         top->axi_arready = mode != 1;
-        tick();
+        tick(); // check the prefetched line
+        ok &= !top->axi_arvalid && !top->sys_mem_ack;
+        tick(); // miss can now claim the address channel
         unsigned accepted = 0;
         for (unsigned j = 0; j < 16; ++j) {
             if (top->axi_arvalid) {

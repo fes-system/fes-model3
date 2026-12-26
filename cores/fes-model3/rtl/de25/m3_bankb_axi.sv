@@ -359,20 +359,16 @@ module m3_bankb_axi (
     end
 
     // -------------------------------------------------------------------------
-    // 16-beat (128 px / 512 B) burst fb_scan read buffer (2 M20Ks)
+    // Keep scanout in rows 0..15. The other rows in the same seven
+    // M20Ks hold prefetched system lines. Scanout keeps read priority.
+    // The ordered AXI read channel can only fill one row per cycle.
     // -------------------------------------------------------------------------
-    (* ramstyle = "M20K, no_rw_check" *) logic [255:0] fbs_buf [0:15];
+    (* ramstyle = "M20K, no_rw_check" *) logic [255:0] fbs_buf [0:511];
     logic         fbs_valid, fbs_hit_pending;
     logic [12:0]  fbs_tag; // {scan_slot[1:0], addr[17:7]}
     logic [255:0] fbs_buf_q;
     logic         fbs_we, fbs_re;
     logic [3:0]   fbs_waddr, fbs_raddr;
-    logic [255:0] fbs_wdata;
-
-    always_ff @(posedge clk) begin
-        if (fbs_we) fbs_buf[fbs_waddr] <= fbs_wdata;
-        if (fbs_re) fbs_buf_q          <= fbs_buf[fbs_raddr];
-    end
 
     // -------------------------------------------------------------------------
     // 16-entry posted Write FIFO ({slot[1:0], cls[3:0], beat[27:5], wstrb[31:0], wdata[255:0]})
@@ -399,7 +395,10 @@ module m3_bankb_axi (
     // Posted system writes retain a two-bit group through the B response.
     // Hash only physical line bits, so all lanes and aliases of a refill
     // see the same fence. Unrelated groups can issue reads in parallel.
-    wire [1:0] sys_group = sys_byte_addr[6:5] ^ sys_byte_addr[11:10] ^ sys_byte_addr[18:17];
+    function automatic logic [1:0] line_group(input logic [27:5] addr);
+        line_group = addr[6:5] ^ addr[11:10] ^ addr[18:17];
+    endfunction
+    wire [1:0] sys_group = line_group(sys_byte_addr[27:5]);
     logic [5:0] sys_wr_cnt [0:3];
 
     // -------------------------------------------------------------------------
@@ -642,7 +641,37 @@ module m3_bankb_axi (
                                : (snd_ram_buf_v && (snd_ram_buf_tag == snd_byte_addr[27:5]));
     wire fbs_rd_hit   = fbs_valid && (fbs_tag == {scan_slot, fb_scan_addr[17:7]});
 
-    wire sys_rd_elig  = req_sys_rd && !sys_rd_hit && (sys_ro || (sys_wr_cnt[sys_group] == 6'd0));
+    // A 32-byte critical line is returned immediately. For aligned
+    // system reads, continue to the end of the enclosing 256-byte
+    // block without crossing a page or a memory-region boundary.
+    // A posted store may alias a later line, even when the demand
+    // line is safe. Snapshot the eligible groups at AR allocation.
+    // No new system writes can post until this response has drained.
+    localparam int PF_BITS = 3;
+    logic [PF_BITS-1:0] sys_left;
+    logic [3:0] sys_safe;
+    logic sys_first;
+    wire [3:0] safe_now;
+    for (genvar i = 0; i < 4; i++) begin : gen_read_safe
+        assign safe_now[i] = sys_ro || sys_wr_cnt[i] == 0;
+    end
+    wire pf_reset = tgv_reset || axi_fault;
+    wire pf_eligible = tgv_init[10] && !pf_reset && sys_byte_addr[13:9] != 0 &&
+                       sys_mem_region != 2'd3;
+    wire [PF_BITS-1:0] read_ahead = pf_eligible && sys_byte_addr[4:3] == 0 ?
+                                    ~sys_byte_addr[5 +: PF_BITS] : '0;
+    (* ramstyle = "M20K, no_rw_check" *) logic [14:0] pf_tag [0:511];
+    logic [14:0] pf_q;
+    logic pf_checked;
+    wire pf_can_read = req_sys_rd && !sys_rd_hit && !sys_outstanding && pf_eligible &&
+                       !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
+    wire pf_lookup = pf_can_read && !pf_checked && !fbs_re;
+    wire pf_hit = pf_checked && pf_q == {1'b1, sys_byte_addr[27:14]};
+    wire pf_fill = rd_state == RD_R && rd_client == RCL_SYS && axi_rready && axi_rvalid &&
+                   !sys_aborted && !pf_reset && tgv_init[10] && rd_beat[13:9] != 0 &&
+                   sys_safe[line_group(rd_beat)] && axi_rresp == 0 && axi_rlast == (sys_left == 0);
+    wire sys_rd_elig = req_sys_rd && !sys_rd_hit && !sys_outstanding &&
+                       (!pf_eligible || (pf_checked && !pf_hit)) && safe_now[sys_group];
     wire r3d_rd_elig  = req_r3d_rd && !r3d_rd_hit && (r3d_ro || (wr_cls_cnt[CLS_R3D] == 6'd0));
     wire tc_rd_elig   = req_tc     && (wr_cls_cnt[CLS_TEX] == 6'd0);
     // A write can change the beat-valid mask in its tile tag.
@@ -1028,10 +1057,24 @@ module m3_bankb_axi (
         end
     end
 
+    // Scrub tags using the first half of the existing VRAM tag
+    // sweep. Invalidate even a partial store when it enters the FIFO.
+    always_ff @(posedge clk) begin
+        if (!tgv_init[10] && !tgv_init[9]) pf_tag[tgv_init[8:0]] <= 15'd0;
+        else if (pf_fill) pf_tag[rd_beat[13:5]] <= {1'b1, rd_beat[27:14]};
+        else if (wf_push_c && wf_push_cls_c == CLS_SYS)
+            pf_tag[sys_byte_addr[13:5]] <= 15'd0;
+        if (pf_lookup) pf_q <= pf_tag[sys_byte_addr[13:5]];
+        pf_checked <= pf_can_read && (pf_checked || pf_lookup);
+        if (fbs_we || pf_fill)
+            fbs_buf[fbs_we ? {5'd0, fbs_waddr} : rd_beat[13:5]] <= axi_rdata;
+        if (fbs_re || pf_lookup)
+            fbs_buf_q <= fbs_buf[fbs_re ? {5'd0, fbs_raddr} : sys_byte_addr[13:5]];
+    end
+
     // fb_scan burst buffer RAM control
     assign fbs_we    = (rd_state == RD_FBS_FILL) && axi_rvalid && axi_rready;
     assign fbs_waddr = rd_fill_cnt;
-    assign fbs_wdata = axi_rdata;
     // Hit traffic has its own RAM port and must not wait behind LPDDR
     // reads or consume read-arbiter turns.
     assign fbs_re    = req_fb_scn && fbs_rd_hit && !fbs_hit_pending &&
@@ -1106,6 +1149,9 @@ module m3_bankb_axi (
         if (rst) begin
             rd_state          <= RD_IDLE;
             sys_follow        <= 1'b0;
+            sys_left          <= '0;
+            sys_first         <= 1'b0;
+            sys_safe          <= 4'd0;
             follow_lane       <= 2'd0;
             sys_aborted       <= 1'b0;
             wr_state          <= WR_IDLE;
@@ -1222,6 +1268,13 @@ module m3_bankb_axi (
             if (req_sys_rd && sys_rd_hit && !sys_outstanding && !guest_rst && memory_ready &&
                 !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight) begin
                 sys_mem_rdata <= ext_sys64(sys_buf_data, sys_byte_addr[4:3]);
+                sys_mem_ack   <= 1'b1;
+            end
+            if (pf_can_read && pf_hit) begin
+                sys_buf_v     <= 1'b1;
+                sys_buf_tag   <= sys_byte_addr[27:5];
+                sys_buf_data  <= fbs_buf_q;
+                sys_mem_rdata <= ext_sys64(fbs_buf_q, sys_byte_addr[4:3]);
                 sys_mem_ack   <= 1'b1;
             end
             if (geo_re) geo_ack_q <= 1'b1;
@@ -1661,7 +1714,10 @@ module m3_bankb_axi (
                 follow_lane <= sys_byte_addr[4:3];
                 sys_aborted <= 1'b0;
                 axi_araddr  <= {sys_byte_addr[27:5], 5'b00000};
-                axi_arlen   <= 8'd0;
+                axi_arlen   <= 8'(read_ahead);
+                sys_left    <= read_ahead;
+                sys_first   <= 1'b1;
+                sys_safe    <= safe_now;
                 axi_arvalid <= 1'b1;
             end else if (sys_follow && axi_arready) begin
                 axi_arvalid <= 1'b0;
@@ -1679,6 +1735,7 @@ module m3_bankb_axi (
                         rd_client   <= RCL_SYS;
                         rd_beat     <= axi_araddr[27:5];
                         rd_sub      <= {2'b0, follow_lane};
+                        axi_arlen   <= 8'(sys_left);
                         if (axi_arvalid && !axi_arready) begin
                             axi_arvalid <= 1'b1;
                             rd_state    <= RD_AR;
@@ -1708,7 +1765,10 @@ module m3_bankb_axi (
                                     rd_beat   <= sys_byte_addr[27:5];
                                     rd_sub    <= {2'b00, sys_byte_addr[4:3]};
                                     axi_araddr  <= {sys_byte_addr[27:5], 5'b00000};
-                                    axi_arlen   <= 8'd0;
+                                    axi_arlen   <= 8'(read_ahead);
+                                    sys_left    <= read_ahead;
+                                    sys_first   <= 1'b1;
+                                    sys_safe    <= safe_now;
                                     axi_arvalid <= 1'b1;
                                     rd_state    <= RD_AR;
                                 end
@@ -1829,11 +1889,13 @@ module m3_bankb_axi (
 
                 RD_R: begin
                     if (axi_rvalid) begin
-                        if ((axi_rresp != 2'b00) || !axi_rlast) axi_fault <= 1'b1;
+                        if (axi_rresp != 2'b00 ||
+                            axi_rlast != (rd_client != RCL_SYS || sys_left == 0))
+                            axi_fault <= 1'b1;
                         axi_rready <= 1'b0;
                         unique case (rd_client)
-                            RCL_SYS: if (!sys_aborted && memory_ready && !guest_rst) begin
-                                sys_buf_v     <= axi_rresp == 2'b00 && axi_rlast;
+                            RCL_SYS: if (sys_first && !sys_aborted && memory_ready && !guest_rst) begin
+                                sys_buf_v     <= axi_rresp == 2'b00 && axi_rlast == (sys_left == 0);
                                 sys_buf_tag   <= rd_beat;
                                 sys_buf_data  <= axi_rdata;
                                 sys_mem_rdata <= ext_sys64(axi_rdata, rd_sub[1:0]);
@@ -1867,7 +1929,14 @@ module m3_bankb_axi (
                             end
                             default: ;
                         endcase
-                        rd_state <= RD_IDLE;
+                        if (rd_client == RCL_SYS && !axi_rlast) begin
+                            // Also drain an overlong response after flagging
+                            // it. Never return the prefetched tail to the CPU.
+                            axi_rready <= 1'b1;
+                            sys_first <= 1'b0;
+                            if (sys_left != 0) sys_left <= sys_left - 1'b1;
+                            rd_beat[5 +: PF_BITS] <= rd_beat[5 +: PF_BITS] + 1'b1;
+                        end else rd_state <= RD_IDLE;
                     end
                 end
 
