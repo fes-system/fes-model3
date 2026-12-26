@@ -200,7 +200,7 @@ struct SysMem {
 static constexpr uint32_t ISSUE_DATA = 0x00022000;
 static constexpr uint32_t BLOCKED_DATA = 0x80000018;
 
-static uint32_t build_synthetic_boot(SysMem& m, uint32_t& trap_pc) {
+static uint32_t build_synthetic_boot(SysMem& m, uint32_t& trap_pc, uint32_t& store_pc) {
     // Magic words for CROM bank test
     SysMem::put_be32(m.banked_crom, 0x00000000u, 0xBA000000u); // Bank 0
     SysMem::put_be32(m.banked_crom, 0x00800000u, 0xBA01C0DEu); // Bank 1
@@ -591,6 +591,29 @@ static uint32_t build_synthetic_boot(SysMem& m, uint32_t& trap_pc) {
     p.stw(8, 61, 27);
     p.lwz(9, 61, 27);
     p.stw(9, 72, 27);
+    // A split load and two independent aligned loads. Use both
+    // results immediately, including the last direct writeback.
+    while (p.pc() & 31u) p.ori(0, 0, 0);
+    p.lwz(10, 61, 27);
+    p.lwz(11, 4, 27);
+    p.lwz(12, 72, 27);
+    p.or_(12, 12, 11);
+    p.stw(10, 140, 27);
+    p.stw(12, 144, 27);
+    p.emit((48u << 26) | (21u << 21) | (27u << 16) | 4);   // lfs f21,4(r27)
+    p.emit((48u << 26) | (22u << 21) | (27u << 16) | 16);  // lfs f22,16(r27)
+    p.emit((52u << 26) | (22u << 21) | (27u << 16) | 148); // stfs f22,148(r27)
+    p.emit((52u << 26) | (21u << 21) | (27u << 16) | 152); // stfs f21,152(r27)
+    // The DSI belongs to the store. A younger increment must retire
+    // exactly once after RFI.
+    p.li(10, 100);
+    while ((p.pc() & 31u) > 12u) p.ori(0, 0, 0);
+    store_pc = p.pc();
+    p.stw(9, 0, 6);
+    p.addi(10, 10, 1);
+    p.stw(29, 156, 27);
+    p.stw(10, 160, 27);
+    p.stw(28, 164, 27);
     p.sync();
     // FE0/FE1 + invalid-operation enable. Keep both stores and
     // the trapping 0/0 on one I-cache line. The first store blocks
@@ -826,11 +849,11 @@ int main(int argc, char** argv) {
     SysMem m;
     m.init();
     bool vf3_mode = !vf3_zip.empty();
-    uint32_t fault_pc = 0, trap_pc = 0;
+    uint32_t fault_pc = 0, trap_pc = 0, store_pc = 0;
     if (vf3_mode) {
         if (!load_vf3_zip(vf3_zip, m)) return 2;
     } else {
-        fault_pc = build_synthetic_boot(m, trap_pc);
+        fault_pc = build_synthetic_boot(m, trap_pc, store_pc);
     }
 
     auto* top = new Vmodel3_sys;
@@ -1138,6 +1161,12 @@ int main(int argc, char** argv) {
     chk("post_store_fp_srr0", result(92) == trap_pc, result(92));
     chk("post_store_fp_srr1", (result(88) & 0x00100000u) != 0, result(88));
     chk("post_store_fp_prior", result(80) == 42 && result(84) == 0xD39B7EACu, result(84));
+    chk("split_then_load", result(140) == 0xD39B7EACu, result(140));
+    chk("adjacent_loads", result(144) == (0xD39B7EACu | 0x3F000000u), result(144));
+    chk("adjacent_fpr", result(148) == 0x40C00000u && result(152) == 0x3F000000u, result(148));
+    chk("denied_store_pc", result(156) == store_pc, result(156));
+    chk("denied_store_resume", result(160) == 101, result(160));
+    chk("denied_store_dar", result(164) == BLOCKED_DATA, result(164));
     chk("split_store_bytes", result(61) == 0xD39B7EACu, result(61));
     chk("split_load_after_store", result(72) == 0xD39B7EACu, result(72));
     chk("pending_fp_dsi_srr0", result(12) == fault_pc, result(12));

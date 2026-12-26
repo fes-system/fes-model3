@@ -77,6 +77,27 @@ int main() {
     };
     fill(a, data);
     fill(b, data + 4);
+
+    // Read one word a clock. The second probe shares the set
+    // whose PLRU is changing and the third uses another set.
+    auto stream = [&](uint32_t addr, uint64_t value, uint32_t next) {
+        d.probe = 1;
+        d.probe_index = (next >> 3) & 511;
+        request(addr);
+        check(d.cpu_ack && d.cpu_rdata == value && !d.mem_req, "chained read stalled or stale");
+        tick();
+        d.probe = 0;
+    };
+    request(a); // normal lookup, then three consecutive probed hits
+    check(!d.cpu_ack, "unexpected unprobed hit");
+    tick();
+    stream(a, data, a + 8);
+    stream(a + 8, data + 1, b);
+    stream(b, data + 4, a + 24);
+    stream(a + 24, data + 3, a);
+    d.cpu_req = 0;
+    tick();
+
     store(a);
     probe(b);  // different set during a's tag update
     request(b);
@@ -168,6 +189,29 @@ int main() {
     d.mem_ack = 0;
     d.eval();
     check(!d.store_pending && !d.mem_req, "repeated replacement");
+
+    // A shared set can probe a neighbour while a post updates
+    // the tag. Reading the written beat must wait for the new data.
+    store(a);
+    probe(a + 8);
+    request(a + 8);
+    held(a);
+    check(d.cpu_ack && d.cpu_rdata == data + 1, "same-set hit held behind post");
+    d.mem_ack = 1;
+    tick();
+    d.mem_ack = d.cpu_req = 0;
+    store(a);
+    probe(a);
+    request(a);
+    held(a);
+    check(!d.cpu_ack, "probe collided with data write");
+    d.mem_ack = 1;
+    tick();
+    d.mem_ack = 0;
+    d.eval();
+    check(d.cpu_ack && d.cpu_rdata == 0xa423456789abcd00ULL, "lost same-beat update");
+    tick();
+    d.cpu_req = 0;
 
     // A conflicting invalidation wins, even with a valid probe.
     store(a);

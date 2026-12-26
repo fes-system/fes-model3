@@ -77,6 +77,13 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   instructions (`mtmsr`, `rfi`, `sync`, `isync`, `eieio`, cache ops,
   `lmw`/`stmw`, `lsw*`/`stsw*`, `lwarx`/`stwcx.`, `tlbie`/`tlbsync`/`tlbld`/`tlbli`,
   and `mfspr`/`mtspr` other than XER/LR/CTR) drain the pipeline before running.
+  A plain scalar transfer can leave EX while it waits for memory. MEM
+  keeps its PC and instruction until the last reply or a fault. An
+  independent successor can execute on that last reply. A load result
+  is available on the following cycle through the LSU bypass. Update
+  forms, reservations, string operations and single stepping keep the
+  transfer in EX. On a fault, older results and posted writes drain
+  before the CPU saves the faulting PC and discards the successor.
 - **FPU.** Full IEEE-754 double precision (`fadd`/`fsub`/`fmul`/`fdiv`/`fmadd`/
   `fmsub`/`fnmadd`/`fnmsub`/`fres`/`frsqrte`/`fsel`/`frsp`/`fctiw`/`fctiwz`/
   `fmr`/`fneg`/`fabs`/`fnabs`/`fcmpu`/`fcmpo`, single/double loads & stores,
@@ -116,6 +123,10 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   port through acknowledgement. A cache hit can supply updated bytes
   during the wait. Misses, bypasses, cache maintenance and serializing
   instructions wait for both stores. MMIO and reservations stay synchronous.
+  A load can probe the next word on the current hit. When both words
+  share a set, the cache holds the valid and dirty bits and forwards
+  the new PLRU bits. A post can also overlap a probe to a different
+  word in the same set. A probe cannot read a word being written.
   The `icache` and `dcache` targets in `sim/ppc603e` check latency,
   aliases, line boundaries, invalidation and store ordering.
 - **Exceptions.** Full MPC603EUM Table 4-1 set: system reset (`0x0100`),
