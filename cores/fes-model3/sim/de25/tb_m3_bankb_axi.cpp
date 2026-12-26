@@ -319,6 +319,54 @@ int main(int argc, char** argv) {
     read_depth(96);
     chk("dual_write_during_depth_refill", correct && bursts == 11 && !top->axi_fault, bursts);
 
+    // A cached Z read must still complete in one RAM access if another
+    // master is waiting on AXI. A simultaneous update of that same word
+    // has to win, even with color and depth posted on separate cycles.
+    top->tg_vram_req = 1;
+    top->tg_vram_addr = 0x210;
+    for (int n = 0; n < 100 && !top->axi_arvalid; ++n) tick();
+    bool overlap_ok = top->axi_arvalid && top->axi_araddr == 0x01400840 && !top->axi_arlen;
+    tick();
+    top->fb_rd_req = 1;
+    top->fb_rd_addr = 97;
+    tick();
+    overlap_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x13572468 && !top->tg_vram_ack;
+    const uint32_t cached_depth = top->fb_rd_depth;
+    tick();  // consume the registered data
+    top->fb_rd_req = 0;
+    chk("depth_hit_during_tile_miss", overlap_ok, cached_depth);
+    uint32_t updated_depth = 0;
+    for (unsigned dual : {0u, 1u}) {
+        top->fb_wr_req = top->fb_rd_req = 1;
+        top->fb_wr_addr = top->fb_rd_addr = 97;
+        top->fb_wr_rgba_we = dual;
+        top->fb_wr_ds_we = 1;
+        top->fb_wr_depth = 0x10203040u + dual;
+        top->fb_wr_stencil = 0x51u + dual;
+        for (int n = 0; n < 20 && !top->fb_wr_ack; ++n) {
+            tick();
+            overlap_ok &= !top->fb_rd_ack;
+        }
+        overlap_ok &= top->fb_wr_ack;
+        tick();
+        top->fb_wr_req = 0;
+        for (int n = 0; n < 20 && !top->fb_rd_ack; ++n) tick();
+        updated_depth = top->fb_rd_depth;
+        overlap_ok &= top->fb_rd_ack && updated_depth == 0x10203040u + dual &&
+                      top->fb_rd_stencil == 0x51u + dual && !top->axi_arvalid;
+        tick();
+        top->fb_rd_req = 0;
+    }
+    top->axi_rdata[0] = 0x68000;
+    top->axi_rvalid = top->axi_rlast = 1;
+    tick();
+    top->axi_rvalid = 0;
+    for (int n = 0; n < 20 && !top->tg_vram_ack; ++n) tick();
+    overlap_ok &= top->tg_vram_ack && top->tg_vram_rdata == 0x68000 && !top->axi_fault;
+    top->tg_vram_req = 0;
+    tick();
+    chk("depth_update_before_hit", overlap_ok, updated_depth);
+
     // Check both ends of all rows, including the final lane and the
     // non-power-of-two pitch. This also covers every 4 KiB boundary.
     for (unsigned y = 0; y < 384; ++y) {
