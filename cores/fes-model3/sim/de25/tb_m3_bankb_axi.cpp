@@ -300,6 +300,104 @@ int main(int argc, char** argv) {
             correct && bursts == 34 && !top->axi_fault, bursts);
     }
 
+    // Tile patterns, names and line masks alternate. Check all lanes,
+    // a conflicting tag, a posted byte write, and the post-reset tag walk.
+    unsigned vram_reads = 0;
+    bool tile_ok = true;
+    auto read_tile = [&](unsigned word, unsigned expected, bool miss) {
+        unsigned before = vram_reads;
+        top->tg_vram_req = 1;
+        top->tg_vram_we = 0;
+        top->tg_vram_addr = word;
+        for (int n = 0; n < 1100 && !top->tg_vram_ack; ++n) {
+            bool ar = top->axi_arvalid;
+            unsigned addr = top->axi_araddr;
+            tick();
+            if (!ar) continue;
+            tile_ok &= addr == 0x01400000u + (word & ~7u) * 4 && top->axi_arlen == 0;
+            ++vram_reads;
+            for (int j = 0; j < 20; ++j) tick();
+            for (unsigned j = 0; j < 8; ++j)
+                top->axi_rdata[j] = j == (word & 7) ? expected : (word & ~7u) + j;
+            top->axi_rvalid = 1;
+            top->axi_rlast = 1;
+            tick();
+            top->axi_rvalid = 0;
+        }
+        tile_ok &= top->tg_vram_ack && top->tg_vram_rdata == expected;
+        tile_ok &= vram_reads == before + unsigned(miss);
+        top->tg_vram_req = 0;
+        tick();
+    };
+    read_tile(0x350, 0x350, true);
+    read_tile(0x3e000, 0x3e000, true);
+    for (unsigned i = 0x350; i < 0x358; ++i) read_tile(i, i, false);
+    read_tile(0x2357, 0x2357, true);
+    read_tile(0x357, 0x357, true);
+    chk("tile_cache_lanes_and_alias", tile_ok, vram_reads);
+    top->tg_vram_req = 1;
+    top->tg_vram_we = 1;
+    top->tg_vram_be = 1;
+    top->tg_vram_wdata = 0xAB;
+    for (int i = 0; i < 64 && !top->tg_vram_ack; ++i) tick();
+    tile_ok &= top->tg_vram_ack;
+    top->tg_vram_req = 0;
+    tick();
+    read_tile(0x357, 0x3AB, true);
+    read_tile(0x357, 0x3AB, false);
+    read_tile(0x3e000, 0x3e000, false);
+    chk("tile_posted_invalidation", tile_ok && !top->axi_fault, vram_reads);
+    top->guest_rst = 1;
+    tick();
+    top->guest_rst = 0;
+    read_tile(0x357, 0x1234, true);
+    chk("tile_reset_miss", tile_ok && !top->axi_fault, vram_reads);
+
+    // Fill one scanout burst. Neither read hit should need a turn on
+    // DDR, even if an unrelated Real3D AR is held under backpressure.
+    top->fb_scan_req = 1;
+    top->fb_scan_addr = 3;
+    for (int i = 0; i < 64 && !top->axi_arvalid; ++i) tick();
+    bool burst_ok = top->axi_arvalid && top->axi_arlen == 15;
+    tick();
+    for (unsigned beat = 0; beat < 16; ++beat) {
+        burst_ok &= top->axi_rready;
+        for (unsigned j = 0; j < 8; ++j) top->axi_rdata[j] = 1000 + beat * 8 + j;
+        top->axi_rvalid = 1;
+        top->axi_rlast = beat == 15;
+        tick();
+    }
+    top->axi_rvalid = 0;
+    top->fb_scan_req = 0;
+    chk("scan_fill", burst_ok && top->fb_scan_ack && top->fb_scan_rgba == 1003, top->fb_scan_rgba);
+    tick();
+    top->axi_arready = 0;
+    top->r3d_mem_req = 1;
+    top->r3d_mem_addr = 0x88;
+    for (int i = 0; i < 64 && !top->axi_arvalid; ++i) tick();
+    unsigned scan_hits = 0, tile_hits = 0;
+    for (unsigned x = 0; x < 128; ++x) {
+        top->fb_scan_req = 1;
+        top->fb_scan_addr = x;
+        top->tg_vram_req = 1;
+        top->tg_vram_addr = 0x357;
+        tick();
+        tick();
+        scan_hits += top->fb_scan_ack && top->fb_scan_rgba == 1000 + x;
+        tile_hits += top->tg_vram_ack && top->tg_vram_rdata == 0x1234;
+        top->fb_scan_req = 0;
+        top->tg_vram_req = 0;
+        tick();
+    }
+    chk("concurrent_video_hits_during_ar_stall",
+        scan_hits == 128 && tile_hits == 128 && top->axi_arvalid && top->axi_araddr == 0x02000220u &&
+        !top->axi_fault, (scan_hits << 16) | tile_hits);
+    top->axi_arready = 1;
+    tick();
+    top->axi_rvalid = 1;
+    tick();
+    chk("r3d_read_after_stall", top->r3d_mem_ack && !top->axi_fault, top->r3d_mem_rdata);
+
     std::printf("%s: m3_bankb_axi (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     delete top;
     return fails ? 1 : 0;

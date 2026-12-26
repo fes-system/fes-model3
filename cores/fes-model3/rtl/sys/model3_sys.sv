@@ -285,6 +285,7 @@ module model3_sys #(
 
     logic        comp_re;
     logic [8:0]  comp_x;
+    logic [8:0]  scan_x, scan_y;
     logic [31:0] comp_r3d_rgba;
     logic [23:0] comp_rgb;
 
@@ -448,7 +449,10 @@ module model3_sys #(
     // -------------------------------------------------------------------------
     // Mainboard peripherals (M3a)
     // -------------------------------------------------------------------------
-    m3_periph_top #(.USART_TX_CYCLES(USART_TX_CYCLES)) u_periph (
+    m3_periph_top #(
+        .USART_TX_CYCLES(USART_TX_CYCLES),
+        .STREAM_PALETTE(ONCHIP_TG_PAL)
+    ) u_periph (
         .clk                 (clk),
         .rst                 (rst),
         .tg_reg_req          (tg_reg_req),
@@ -476,6 +480,7 @@ module model3_sys #(
         .tg_pal_rdata        (tg_pal_rd_rdata),
         .comp_re             (comp_re),
         .comp_x              (comp_x),
+        .comp_page           (scan_y[0]),
         .r3d_rgba            (comp_r3d_rgba),
         .comp_rgb            (comp_rgb),
         .scsi_reg_req        (scsi_reg_req),
@@ -844,7 +849,7 @@ module model3_sys #(
             logic [7:0] pal_lo_q, pal_hi_q;
             logic       pal_rd_ack_r;
             wire        pal_wr_fire   = tg_pal_bus_req && tg_pal_bus_we && tg_pal_ack;
-            wire        pal_rd_en     = tg_pal_rd_req && !pal_rd_ack_r;
+            wire        pal_rd_en     = tg_pal_rd_req;
             wire        pal_ram_we_lo = tg_pal_snoop_we ? tg_pal_snoop_be[0] : (pal_wr_fire && tg_pal_bus_be[0]);
             wire        pal_ram_we_hi = tg_pal_snoop_we ? tg_pal_snoop_be[1] : (pal_wr_fire && tg_pal_bus_be[1]);
             wire [14:0] pal_ram_waddr = tg_pal_snoop_we ? tg_pal_snoop_addr  : tg_pal_bus_addr;
@@ -923,10 +928,9 @@ module model3_sys #(
     endgenerate
 
     // -------------------------------------------------------------------------
-    // Complete-frame sequential scanline compositor (0..383 x 0..495, zero drop)
-    // Strictly separates Tilegen render, FB scanout, and compositor pipeline
-    // drain so tg_line_done can never collide with a new render or overwrite
-    // scan_y / row_base / line buffers while pixels are being read.
+    // Render row N+1 while the compositor scans row N. Each engine has
+    // exclusive use of its page until both have finished, including the
+    // registered compositor drain. Hold early line_done pulses until consumed.
     // -------------------------------------------------------------------------
     typedef enum logic [1:0] {
         VID_IDLE       = 2'd0,
@@ -938,7 +942,7 @@ module model3_sys #(
     vid_state_t  vid_state;
     logic        tg_in_active_prev;
     logic        vid_frame_pend;
-    logic [8:0]  scan_x, scan_y;
+    logic        row_ready;
     logic [17:0] row_base;
     logic        comp_re_d1, comp_re_d2;
     logic [8:0]  comp_x_d1, comp_x_d2;
@@ -950,7 +954,7 @@ module model3_sys #(
     assign vid_x          = comp_x_d2;
     assign vid_y          = scan_y_d2;
     assign vid_rgb        = comp_rgb;
-    assign vid_hsync      = (vid_state == VID_WAIT_TG) && tg_line_done;
+    assign vid_hsync      = (vid_state == VID_WAIT_TG) && (row_ready || tg_line_done);
     assign vid_vsync      = (vid_state == VID_IDLE);
     assign vid_frame_done = comp_re_d2 && (comp_x_d2 == 9'd495) && (scan_y_d2 == 9'd383);
     assign fb_scan_sof    = (vid_state == VID_IDLE) && (vid_frame_pend || frame_trig) && !tg_line_busy;
@@ -960,6 +964,7 @@ module model3_sys #(
             vid_state         <= VID_IDLE;
             tg_in_active_prev <= 1'b0;
             vid_frame_pend    <= 1'b0;
+            row_ready         <= 1'b0;
             tg_line_start     <= 1'b0;
             tg_line_y         <= 9'd0;
             scan_x            <= 9'd0;
@@ -983,6 +988,7 @@ module model3_sys #(
 
             // Latch start-of-active-frame trigger from Tilegen's 424-line raster timer
             if (frame_trig) vid_frame_pend <= 1'b1;
+            if (tg_line_done) row_ready <= 1'b1;
 
             // 2-cycle pipeline matching m3_tilegen M20K + compositor latency
             comp_re_d1 <= comp_re;
@@ -1007,7 +1013,12 @@ module model3_sys #(
                 end
 
                 VID_WAIT_TG: begin
-                    if (tg_line_done) begin
+                    if (row_ready || tg_line_done) begin
+                        row_ready <= 1'b0;
+                        if (scan_y != 9'd383) begin
+                            tg_line_start <= 1'b1;
+                            tg_line_y     <= scan_y + 9'd1;
+                        end
                         scan_x       <= 9'd0;
                         fb_scan_req  <= 1'b1;
                         fb_scan_addr <= row_base;
@@ -1038,8 +1049,6 @@ module model3_sys #(
                         end else begin
                             scan_y        <= scan_y + 9'd1;
                             row_base      <= row_base - 18'd496;
-                            tg_line_start <= 1'b1;
-                            tg_line_y     <= scan_y + 9'd1;
                             vid_state     <= VID_WAIT_TG;
                         end
                     end

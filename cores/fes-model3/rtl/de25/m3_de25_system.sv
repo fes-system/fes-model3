@@ -590,6 +590,8 @@ module m3_de25_system #(
         .cap_last_seq      (cap_last_seq),
         .cap_dropped       (cap_dropped),
         .checkstop         (checkstop),
+        .fb_frame_done     (fb_frame_done),
+        .fb_scan_sof       (fb_scan_sof),
         .dbg_retire        (dbg_retire),
         .dbg_pc            (dbg_pc),
         .dbg_inst          (dbg_inst),

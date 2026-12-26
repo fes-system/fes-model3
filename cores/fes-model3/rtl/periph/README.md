@@ -12,7 +12,7 @@ data is copied or included.
 | Module | Purpose |
 | --- | --- |
 | `m3_sdpram.sv` | Simple dual-port registered-read RAM primitive (Agilex 5 M20K). |
-| `m3_tilegen.sv` | 4-layer 4bpp/8bpp Tilegen, line scroll, screen-space stencil mask (incl. mask-switch quirk), Pair A/B color offsets, 424-line raster timer, and 2D/3D straight-alpha compositor (`2× 512×25` M20K line buffers). |
+| `m3_tilegen.sv` | 4-layer 4bpp/8bpp Tilegen, line scroll, screen-space stencil mask (incl. mask-switch quirk), Pair A/B color offsets, 424-line raster timer, and 2D/3D straight-alpha compositor (`2× 1024×25` M20K line buffers with alternating row pages). |
 | `m3_53c810.sv` | NCR 53C810A initiator-mode SCRIPTS DMA (`MEMORY MOVE`, `JUMP`/`CALL`/`RETURN`, `INT`/`INTFLY`, `RMW`/register moves, `ISTAT.SRST`, `DSTAT` clear-on-read, and the Step 1.0 `vf3` write-`DSP`-then-`DCNTL=0x14` single-step quirk). |
 | `m3_mpc105.sv` | Motorola MPC105 PCI bridge (Address Map B, Dev 0 MPC105 in 1 M20K, Dev 13 Real3D Mercury `0x16C311DB`, Dev 14 NCR 53C810A `0x00011000`, direct `0xF8FFF000` writes). |
 | `m3_jtag.sv` | IEEE 1149.1 TAP FSM and 10-device Step 1.0 daisy chain (`Jupiter`, `Mercury`, `Venus`, `Earth0`, `3D-RAM 0..3`, `Mars00`, `Mars01`), modewords (`block_culling`, `sun_clamp_en`), and Mercury 57-bit `IR=0x09` config register. |

@@ -37,6 +37,7 @@
 //     0x68 (R)  : DBG_SND_STAT   = {midi_rx_cnt[15:0], irq_cnt[7:0], active_slots[6:0], boot_valid}
 //     0x6C (R)  : DBG_SND_AUDIO  = {peak_l[15:0], peak_r[15:0]}
 //     0x70 (R)  : DBG_SND_SAMPLE = {audio_left[15:0], audio_right[15:0]}
+//     0x74 (R)  : {new 3D scanouts, completed Real3D frames}, modulo 65536
 
 module m3_de25_loader #(
     parameter int CLEAR_MAIN_BEATS = 262144,  // 8 MiB @ 32 B/beat (0x0000_0000..0x007F_FFFF)
@@ -85,6 +86,8 @@ module m3_de25_loader #(
     input  logic [31:0] cap_dropped,
     input  logic        checkstop,
     input  logic        dbg_retire,
+    input  logic        fb_frame_done,
+    input  logic        fb_scan_sof,
     input  logic [31:0] dbg_pc,
     input  logic [31:0] dbg_inst,
     input  logic [31:0] dbg_tris_out,
@@ -259,6 +262,23 @@ module m3_de25_loader #(
         end
     end
 
+    // A scan picks the latest completed slot, including a completion
+    // on that clock. Repeated scans count once, superseded frames count
+    // only in rendered. Neither counter implies an FVC1 or HDMI delivery.
+    logic [15:0] rendered, scanned;
+    logic fresh;
+    always_ff @(posedge clk) begin
+        if (rst || !running || guest_hold || memory_reset || !memory_ready || (stop_cmd && !host_waitrequest)) begin
+            rendered <= 16'd0;
+            scanned  <= 16'd0;
+            fresh    <= 1'b0;
+        end else begin
+            if (fb_frame_done) rendered <= rendered + 16'd1;
+            if (fb_scan_sof && (fresh || fb_frame_done)) scanned <= scanned + 16'd1;
+            fresh <= !fb_scan_sof && (fresh || fb_frame_done);
+        end
+    end
+
     assign eep_host_addr  = eep_ctrl_reg[5:0];
     assign eep_host_we    = eep_ctrl_reg[31];
     assign eep_host_wdata = eep_wdata_reg;
@@ -355,6 +375,7 @@ module m3_de25_loader #(
                         8'h68: host_readdata <= {dbg_snd_midi_rx_cnt, dbg_snd_irq_cnt,
                                                  dbg_snd_active_slots, dbg_snd_boot_valid};
                         8'h6C: host_readdata <= {dbg_snd_peak_l, dbg_snd_peak_r};
+                        8'h74: host_readdata <= {scanned, rendered};
                         8'h70: host_readdata <= {dbg_snd_audio_l, dbg_snd_audio_r};
                         default: host_readdata <= 32'h0000_0000;
                     endcase

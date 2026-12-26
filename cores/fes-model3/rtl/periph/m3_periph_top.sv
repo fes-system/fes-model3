@@ -3,7 +3,8 @@
 // Step 1.0 mainboard peripherals (excludes PPC 603e and Real3D).
 
 module m3_periph_top #(
-    parameter int USART_TX_CYCLES = 21120
+    parameter int USART_TX_CYCLES = 21120,
+    parameter bit STREAM_PALETTE = 1'b0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -34,6 +35,7 @@ module m3_periph_top #(
     input  logic [15:0] tg_pal_rdata,
     input  logic        comp_re,
     input  logic [8:0]  comp_x,
+    input  logic        comp_page,
     input  logic [31:0] r3d_rgba,
     output logic [23:0] comp_rgb,
 
@@ -130,7 +132,7 @@ module m3_periph_top #(
     logic       scsi_irq, usart_irq;
     logic       jtag_trst_n, jtag_tck, jtag_tdi, jtag_tms, jtag_tdo;
 
-    m3_tilegen u_tilegen (
+    m3_tilegen #(.STREAM_PALETTE(STREAM_PALETTE)) u_tilegen (
         .clk              (clk),
         .rst              (rst),
         .reg_req          (tg_reg_req),
@@ -162,6 +164,7 @@ module m3_periph_top #(
         .pal_rdata        (tg_pal_rdata),
         .comp_re          (comp_re),
         .comp_x           (comp_x),
+        .comp_page        (comp_page),
         .r3d_rgba         (r3d_rgba),
         .comp_rgb         (comp_rgb)
     );

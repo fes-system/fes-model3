@@ -7,6 +7,7 @@
 //     plus separate depth/stencil/mark buffer (0x0180_0000..0x019F_FFFF)
 //   - 16-beat 256-bit bulk clear bursts (1,488 fb_col / 2,976 fb_ds bursts)
 //   - 32 KiB direct-mapped write-update fb_ds cache (4-beat burst refill)
+//   - 32 KiB M20K Tilegen read cache with posted-write invalidation
 //   - 16-beat (128 px / 512 B) burst fb_scan read buffer (57.5 Hz scanout)
 //
 // Bank B 256 MiB address map (zero-extended to 30-bit EMIF address):
@@ -281,9 +282,9 @@ module m3_bankb_axi (
     // -------------------------------------------------------------------------
     // 1-line (32-byte) coherent read-hit buffers
     // -------------------------------------------------------------------------
-    logic         sys_buf_v, r3d_buf_v, tgv_buf_v, fbc_buf_v, snd_rom_buf_v, snd_ram_buf_v;
-    logic [27:5]  sys_buf_tag, r3d_buf_tag, tgv_buf_tag, fbc_buf_tag, snd_rom_buf_tag, snd_ram_buf_tag;
-    logic [255:0] sys_buf_data, r3d_buf_data, tgv_buf_data, fbc_buf_data, snd_rom_buf_data, snd_ram_buf_data;
+    logic         sys_buf_v, r3d_buf_v, fbc_buf_v, snd_rom_buf_v, snd_ram_buf_v;
+    logic [27:5]  sys_buf_tag, r3d_buf_tag, fbc_buf_tag, snd_rom_buf_tag, snd_ram_buf_tag;
+    logic [255:0] sys_buf_data, r3d_buf_data, fbc_buf_data, snd_rom_buf_data, snd_ram_buf_data;
 
     // -------------------------------------------------------------------------
     // 32 KiB direct-mapped write-update fb_ds cache
@@ -326,7 +327,7 @@ module m3_bankb_axi (
     // 16-beat (128 px / 512 B) burst fb_scan read buffer (2 M20Ks)
     // -------------------------------------------------------------------------
     (* ramstyle = "M20K, no_rw_check" *) logic [255:0] fbs_buf [0:15];
-    logic         fbs_valid;
+    logic         fbs_valid, fbs_hit_pending;
     logic [12:0]  fbs_tag; // {scan_slot[1:0], addr[17:7]}
     logic [255:0] fbs_buf_q;
     logic         fbs_we, fbs_re;
@@ -377,8 +378,7 @@ module m3_bankb_axi (
         RD_FBC_CHK   = 4'd5,
         RD_FBC_AR    = 4'd6,
         RD_FBC_R     = 4'd7,
-        RD_FBS_HIT   = 4'd8,
-        RD_FBS_FILL  = 4'd9
+        RD_FBS_FILL  = 4'd8
     } rd_state_t;
 
     typedef enum logic [2:0] {
@@ -450,7 +450,7 @@ module m3_bankb_axi (
     logic [2:0]  pal_clr_idx;
     logic        ldr_wr_b_pend;
 
-    assign axi_idle = (rd_state == RD_IDLE) &&
+    assign axi_idle = (rd_state == RD_IDLE) && !fbs_hit_pending &&
                       (wr_state == WR_IDLE) &&
                       (wf_cnt == 5'd0) &&
                       (b_cnt == 6'd0) &&
@@ -484,7 +484,47 @@ module m3_bankb_axi (
     // Per-client RAW-safe read eligibility
     wire sys_rd_hit   = sys_buf_v && (sys_buf_tag == sys_byte_addr[27:5]);
     wire r3d_rd_hit   = r3d_buf_v && (r3d_buf_tag == r3d_byte_addr[27:5]);
-    wire tgv_rd_hit   = tgv_buf_v && (tgv_buf_tag == tgv_byte_addr[27:5]);
+    // Tile patterns recur across rows. The single VRAM port holds the
+    // request (including address) through ack, so a lookup cannot race a
+    // CPU write. Invalidate the affected line as soon as the write posts.
+    // Misses still wait for outstanding TGV writes before going to DDR.
+    (* ramstyle = "M20K, no_rw_check" *) logic [255:0] tgv_lines [0:1023];
+    (* ramstyle = "M20K, no_rw_check" *) logic [5:0] tgv_tags [0:1023];
+    logic [255:0] tgv_q;
+    logic [5:0] tgv_tag_q;
+    logic [10:0] tgv_init;
+    logic tgv_checked;
+    wire tgv_reset = rst || guest_rst || !memory_ready || (ldr_req && ldr_we);
+    wire tgv_fill = rd_state == RD_R && rd_client == RCL_TGV && axi_rready && axi_rvalid;
+    wire tgv_lookup = req_tgv_rd && !tgv_checked && tgv_init[10] && !tgv_reset;
+    wire tgv_rd_hit = tgv_checked && tgv_tag_q == {1'b1, tg_vram_addr[17:13]};
+    always_ff @(posedge clk) begin
+        if (tgv_reset) begin
+            tgv_init    <= 11'd0;
+            tgv_checked <= 1'b0;
+        end else begin
+            if (!tgv_init[10]) tgv_init <= tgv_init + 11'd1;
+            tgv_checked <= req_tgv_rd && (tgv_checked || tgv_lookup);
+        end
+    end
+
+    // A valid bit in the tag RAM avoids a wide resettable register array.
+    // The scrub starts on guest release, before the first active scanline.
+    always_ff @(posedge clk) begin
+        if (!tgv_init[10]) begin
+            tgv_tags[tgv_init[9:0]] <= 6'd0;
+        end else if (tgv_fill) begin
+            tgv_tags[rd_beat[14:5]] <= {axi_rresp == 2'b00 && axi_rlast, rd_beat[19:15]};
+            tgv_lines[rd_beat[14:5]] <= axi_rdata;
+        end else if (req_tgv_wr) begin
+            tgv_tags[tg_vram_addr[12:3]] <= 6'd0;
+        end
+        if (tgv_lookup) begin
+            tgv_q     <= tgv_lines[tg_vram_addr[12:3]];
+            tgv_tag_q <= tgv_tags[tg_vram_addr[12:3]];
+        end
+    end
+
     wire snd_rd_hit   = snd_ro ? (snd_rom_buf_v && (snd_rom_buf_tag == snd_byte_addr[27:5]))
                                : (snd_ram_buf_v && (snd_ram_buf_tag == snd_byte_addr[27:5]));
     wire fbs_rd_hit   = fbs_valid && (fbs_tag == {scan_slot, fb_scan_addr[17:7]});
@@ -493,8 +533,8 @@ module m3_bankb_axi (
     wire r3d_rd_elig  = req_r3d_rd && (r3d_ro || r3d_rd_hit || (wr_cls_cnt[CLS_R3D] == 6'd0));
     wire tc_rd_elig   = req_tc     && (wr_cls_cnt[CLS_TEX] == 6'd0);
     wire fb_rd_elig   = req_fb_rd  && !ds_upd_active && !fb_ds_pend;
-    wire fbs_rd_elig  = req_fb_scn && (fbs_rd_hit || (slot_wr_cnt[scan_slot] == 6'd0));
-    wire tgv_rd_elig  = req_tgv_rd && (tgv_rd_hit || (wr_cls_cnt[CLS_TGV] == 6'd0));
+    wire fbs_rd_elig  = req_fb_scn && !fbs_rd_hit && !fbs_hit_pending && (slot_wr_cnt[scan_slot] == 6'd0);
+    wire tgv_rd_elig  = req_tgv_rd && tgv_checked && !tgv_rd_hit && (wr_cls_cnt[CLS_TGV] == 6'd0);
     wire tgp_rd_elig  = req_tgp_rd && (wr_cls_cnt[CLS_TGP] == 6'd0);
     wire snd_rd_elig  = req_snd_rd && (snd_ro || snd_rd_hit || (wr_cls_cnt[CLS_SND] == 6'd0));
 
@@ -714,8 +754,10 @@ module m3_bankb_axi (
     assign fbs_we    = (rd_state == RD_FBS_FILL) && axi_rvalid && axi_rready;
     assign fbs_waddr = rd_fill_cnt;
     assign fbs_wdata = axi_rdata;
-    assign fbs_re    = (rd_state == RD_IDLE) && memory_ready && !guest_rst && !req_ldr &&
-                       !ldr_rd_inflight && !ldr_wr_inflight && rd_found && (rd_pick == 3'd4) && fbs_rd_hit;
+    // Hit traffic has its own RAM port and must not wait behind LPDDR
+    // reads or consume read-arbiter turns.
+    assign fbs_re    = req_fb_scn && fbs_rd_hit && !fbs_hit_pending &&
+                       memory_ready && !guest_rst && !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
     assign fbs_raddr = fb_scan_addr[6:3];
 
     // -------------------------------------------------------------------------
@@ -784,24 +826,22 @@ module m3_bankb_axi (
             ldr_rdata         <= 32'd0;
             sys_buf_v         <= 1'b0;
             r3d_buf_v         <= 1'b0;
-            tgv_buf_v         <= 1'b0;
             fbc_buf_v         <= 1'b0;
             snd_rom_buf_v     <= 1'b0;
             snd_ram_buf_v     <= 1'b0;
             sys_buf_tag       <= 23'd0;
             r3d_buf_tag       <= 23'd0;
-            tgv_buf_tag       <= 23'd0;
             fbc_buf_tag       <= 23'd0;
             snd_rom_buf_tag   <= 23'd0;
             snd_ram_buf_tag   <= 23'd0;
             sys_buf_data      <= 256'd0;
             r3d_buf_data      <= 256'd0;
-            tgv_buf_data      <= 256'd0;
             fbc_buf_data      <= 256'd0;
             snd_rom_buf_data  <= 256'd0;
             snd_ram_buf_data  <= 256'd0;
             fbds_valid        <= 256'd0;
             fbs_valid         <= 1'b0;
+            fbs_hit_pending   <= 1'b0;
             fbs_tag           <= 13'd0;
             wf_wr_ptr         <= 4'd0;
             wf_rd_ptr         <= 4'd0;
@@ -840,6 +880,17 @@ module m3_bankb_axi (
             tg_pal_snoop_be   <= 2'b00;
             tg_pal_snoop_wdata <= 16'd0;
         end else begin
+            fbs_hit_pending <= fbs_re;
+            if (fbs_hit_pending && !guest_rst && memory_ready) begin
+                fb_scan_rgba <= ext_w32(fbs_buf_q, fb_scan_addr[2:0]);
+                fb_scan_ack  <= 1'b1;
+            end
+            if (req_tgv_rd && tgv_rd_hit && !tgv_reset && !req_ldr &&
+                !ldr_wr_inflight && !ldr_rd_inflight) begin
+                tg_vram_rdata <= ext_w32(tgv_q, tg_vram_addr[2:0]);
+                tg_vram_ack   <= 1'b1;
+            end
+
             // Always accept B responses immediately
             axi_bready <= 1'b1;
 
@@ -914,7 +965,6 @@ module m3_bankb_axi (
                 if (guest_rst || !memory_ready) begin
                     sys_buf_v     <= 1'b0;
                     r3d_buf_v     <= 1'b0;
-                    tgv_buf_v     <= 1'b0;
                     fbc_buf_v     <= 1'b0;
                     snd_rom_buf_v <= 1'b0;
                     snd_ram_buf_v <= 1'b0;
@@ -1011,7 +1061,6 @@ module m3_bankb_axi (
                                 end
                             end
                             3'd4: begin
-                                tgv_buf_v   <= 1'b0;
                                 tg_vram_ack <= 1'b1;
                             end
                             3'd5: begin
@@ -1081,7 +1130,6 @@ module m3_bankb_axi (
                                 ldr_wr_inflight <= 1'b1;
                                 sys_buf_v       <= 1'b0;
                                 r3d_buf_v       <= 1'b0;
-                                tgv_buf_v       <= 1'b0;
                                 fbc_buf_v       <= 1'b0;
                                 snd_rom_buf_v   <= 1'b0;
                                 snd_ram_buf_v   <= 1'b0;
@@ -1345,29 +1393,20 @@ module m3_bankb_axi (
                                     rd_fb_addr_r   <= fb_scan_addr;
                                     rd_scan_slot_r <= scan_slot;
                                     rd_scan_tag_r  <= {scan_slot, fb_scan_addr[17:7]};
-                                    if (fbs_rd_hit) begin
-                                        rd_state <= RD_FBS_HIT;
-                                    end else begin
-                                        rd_fill_cnt <= 4'd0;
-                                        axi_araddr  <= fb_sc_burst_byte;
-                                        axi_arlen   <= 8'd15;
-                                        axi_arvalid <= 1'b1;
-                                        rd_state    <= RD_AR;
-                                    end
+                                    rd_fill_cnt <= 4'd0;
+                                    axi_araddr  <= fb_sc_burst_byte;
+                                    axi_arlen   <= 8'd15;
+                                    axi_arvalid <= 1'b1;
+                                    rd_state    <= RD_AR;
                                 end
                                 3'd5: begin // tgv_rd
                                     rd_client <= RCL_TGV;
                                     rd_beat   <= tgv_byte_addr[27:5];
                                     rd_sub    <= {1'b0, tgv_byte_addr[4:2]};
-                                    if (tgv_rd_hit) begin
-                                        tg_vram_rdata <= ext_w32(tgv_buf_data, tgv_byte_addr[4:2]);
-                                        tg_vram_ack   <= 1'b1;
-                                    end else begin
-                                        axi_araddr  <= {tgv_byte_addr[27:5], 5'b00000};
-                                        axi_arlen   <= 8'd0;
-                                        axi_arvalid <= 1'b1;
-                                        rd_state    <= RD_AR;
-                                    end
+                                    axi_araddr  <= {tgv_byte_addr[27:5], 5'b00000};
+                                    axi_arlen   <= 8'd0;
+                                    axi_arvalid <= 1'b1;
+                                    rd_state    <= RD_AR;
                                 end
                                 3'd6: begin // tgp_rd (direct AXI read; hot path uses ONCHIP_TG_PAL)
                                     rd_client   <= RCL_TGP;
@@ -1396,12 +1435,6 @@ module m3_bankb_axi (
                             endcase
                         end
                     end
-                end
-
-                RD_FBS_HIT: begin
-                    fb_scan_rgba <= ext_w32(fbs_buf_q, rd_fb_addr_r[2:0]);
-                    fb_scan_ack  <= 1'b1;
-                    rd_state     <= RD_IDLE;
                 end
 
                 RD_FBDS_TAG: begin
@@ -1473,9 +1506,6 @@ module m3_bankb_axi (
                                 tc_mem_ack   <= 1'b1;
                             end
                             RCL_TGV: begin
-                                tgv_buf_v     <= 1'b1;
-                                tgv_buf_tag   <= rd_beat;
-                                tgv_buf_data  <= axi_rdata;
                                 tg_vram_rdata <= ext_w32(axi_rdata, rd_sub[2:0]);
                                 tg_vram_ack   <= 1'b1;
                             end

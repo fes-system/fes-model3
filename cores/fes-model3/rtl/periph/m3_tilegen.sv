@@ -3,7 +3,7 @@
 // 2D/3D compositor.
 //
 // Internal word endianness: 32-bit little-endian (PPC BE writes are swapped).
-// Line buffers: two 512 x 25-bit M20K ({opaque, R8, G8, B8}).
+// Line buffers: two double-buffered 512 x 25-bit M20K ({opaque, R8, G8, B8}).
 //
 // VRAM word offsets (inside 1 MiB Tilegen VRAM, 18-bit word address):
 //   0x00000..0x3D7FF: Tile patterns (4bpp=8 words/tile, 8bpp=16 words/tile)
@@ -11,7 +11,11 @@
 //   0x3DC00..0x3DDFF: Per-line stencil mask table (512 words; [31:16]=A, [15:0]=B)
 //   0x3E000..0x3FFFF: Name tables (4 layers x 2048 words; 32 pairs x 64 rows)
 
-module m3_tilegen (
+module m3_tilegen #(
+    // The local palette accepts a request every clock, with a registered
+    // response one cycle later. The external bus uses held requests.
+    parameter bit STREAM_PALETTE = 1'b0
+) (
     input  logic        clk,
     input  logic        rst,
 
@@ -57,6 +61,7 @@ module m3_tilegen (
     // Scanout compositor read port (1-cycle registered latency)
     input  logic        comp_re,
     input  logic [8:0]  comp_x,
+    input  logic        comp_page,
     input  logic [31:0] r3d_rgba, // straight-alpha 3D pixel {R8, G8, B8, A8}
     output logic [23:0] comp_rgb  // composited {R8, G8, B8}
 );
@@ -105,29 +110,29 @@ module m3_tilegen (
     endfunction
 
     // -------------------------------------------------------------------------
-    // Two 512 x 25-bit M20K line buffers: {opaque, R8, G8, B8}
+    // Even and odd rows of both 512 x 25-bit M20K line buffers: {opaque, R8, G8, B8}
     // -------------------------------------------------------------------------
     logic        bot_we, top_we;
-    logic [8:0]  buf_waddr;
+    logic [9:0]  buf_waddr;
     logic [24:0] buf_wdata, bot_rdata, top_rdata;
 
-    m3_sdpram #(.WIDTH(25), .DEPTH(512)) u_bot_buf (
+    m3_sdpram #(.WIDTH(25), .DEPTH(1024)) u_bot_buf (
         .clk   (clk),
         .we    (bot_we),
         .waddr (buf_waddr),
         .wdata (buf_wdata),
         .re    (comp_re),
-        .raddr (comp_x),
+        .raddr ({comp_page, comp_x}),
         .rdata (bot_rdata)
     );
 
-    m3_sdpram #(.WIDTH(25), .DEPTH(512)) u_top_buf (
+    m3_sdpram #(.WIDTH(25), .DEPTH(1024)) u_top_buf (
         .clk   (clk),
         .we    (top_we),
         .waddr (buf_waddr),
         .wdata (buf_wdata),
         .re    (comp_re),
-        .raddr (comp_x),
+        .raddr ({comp_page, comp_x}),
         .rdata (top_rdata)
     );
 
@@ -204,6 +209,13 @@ module m3_tilegen (
     logic [31:0] pat_w [0:3];
     logic [1:0]  pat_idx;
 
+    // Accompany a palette request through the registered output and RAM.
+    logic [8:0] issue_x, return_x;
+    logic issue_pb, return_pb, issue_above, return_above;
+    wire [8:0] pal_x = STREAM_PALETTE ? return_x : cur_x[8:0];
+    wire pal_pb = STREAM_PALETTE ? return_pb : !cur_pair;
+    wire pal_above = STREAM_PALETTE ? return_above : above3d[layer_idx];
+
     assign line_busy = (state != ST_IDLE);
 
     // Mask bit helper (screen-space MSB-first: x=0..31 -> bit 15)
@@ -233,7 +245,7 @@ module m3_tilegen (
             pal_addr         <= 15'd0;
             bot_we           <= 1'b0;
             top_we           <= 1'b0;
-            buf_waddr        <= 9'd0;
+            buf_waddr        <= 10'd0;
             buf_wdata        <= 25'd0;
             cur_y            <= 9'd0;
             cur_x            <= 10'd0;
@@ -257,6 +269,26 @@ module m3_tilegen (
             line_done        <= 1'b0;
             bot_we           <= 1'b0;
             top_we           <= 1'b0;
+
+            if (STREAM_PALETTE) begin
+                pal_req <= 1'b0;
+                issue_x      <= cur_x[8:0];
+                issue_pb     <= !cur_pair;
+                issue_above  <= above3d[layer_idx];
+                return_x     <= issue_x;
+                return_pb    <= issue_pb;
+                return_above <= issue_above;
+            end
+            if (pal_ack && (STREAM_PALETTE || state == ST_PX_WAIT) &&
+                !pal_rdata[15] && pal_x < 9'd496) begin
+                buf_waddr <= {cur_y[0], pal_x};
+                buf_wdata <= {1'b1,
+                    expand_ch(pal_rdata[4:0],   col_off_chan(pal_pb, 2'd0)),
+                    expand_ch(pal_rdata[9:5],   col_off_chan(pal_pb, 2'd1)),
+                    expand_ch(pal_rdata[14:10], col_off_chan(pal_pb, 2'd2))};
+                bot_we <= !pal_above;
+                top_we <=  pal_above;
+            end
 
             // Register writes
             if (reg_req && reg_we) begin
@@ -299,7 +331,7 @@ module m3_tilegen (
                 ST_CLEAR: begin
                     bot_we    <= 1'b1;
                     top_we    <= 1'b1;
-                    buf_waddr <= cur_x[8:0];
+                    buf_waddr <= {cur_y[0], cur_x[8:0]};
                     buf_wdata <= 25'd0;
                     if (cur_x == 10'd495) begin
                         cur_x    <= 10'd0;
@@ -450,32 +482,11 @@ module m3_tilegen (
                         pal_addr <= {tsel[14:8], px8};
                     end
                     pal_req <= 1'b1;
-                    state   <= ST_PX_WAIT;
+                    if (!STREAM_PALETTE) state <= ST_PX_WAIT;
                 end
 
                 ST_PX_WAIT: begin
-                    if (pal_ack) begin
-                        pal_req <= 1'b0;
-                        if (!pal_rdata[15] && cur_x < 10'd496) begin
-                            logic [7:0] r8, g8, b8;
-                            logic       pb;
-                            pb = ~cur_pair; // Pair B = 1, Pair A = 0
-                            r8 = expand_ch(pal_rdata[4:0],   col_off_chan(pb, 2'd0));
-                            g8 = expand_ch(pal_rdata[9:5],   col_off_chan(pb, 2'd1));
-                            b8 = expand_ch(pal_rdata[14:10], col_off_chan(pb, 2'd2));
-                            buf_waddr <= cur_x[8:0];
-                            buf_wdata <= {1'b1, r8, g8, b8};
-                            bot_we    <= !above3d[layer_idx];
-                            top_we    <=  above3d[layer_idx];
-                        end
-                        cur_x <= cur_x + 10'd1;
-                        if ((h_cur + 5'd1 >= h_end) || (cur_x + 10'd1 >= 10'd496)) begin
-                            state <= ST_PAIR_CHK;
-                        end else begin
-                            h_cur <= h_cur + 5'd1;
-                            state <= ST_PX_PAL;
-                        end
-                    end
+                    if (pal_ack) pal_req <= 1'b0;
                 end
 
                 ST_DONE: begin
@@ -485,6 +496,18 @@ module m3_tilegen (
 
                 default: state <= ST_IDLE;
             endcase
+
+            // Advance at issue for the local RAM, at completion on the bus.
+            if ((STREAM_PALETTE && state == ST_PX_PAL) ||
+                (!STREAM_PALETTE && state == ST_PX_WAIT && pal_ack)) begin
+                cur_x <= cur_x + 10'd1;
+                if (h_cur + 5'd1 >= h_end || cur_x == 10'd495) begin
+                    state <= ST_PAIR_CHK;
+                end else begin
+                    h_cur <= h_cur + 5'd1;
+                    state <= ST_PX_PAL;
+                end
+            end
         end
     end
 

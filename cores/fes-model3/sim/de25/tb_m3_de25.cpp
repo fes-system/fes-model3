@@ -1011,6 +1011,8 @@ int main(int argc, char** argv) {
                      (t_ptok == t_seq) && ((t_pmeta & 0x3FFu) == uint32_t(SCREEN_H)) &&
                      (t_ftok == t_seq) && (t_fmagic == FVC1_MAGIC) &&
                      (sim.cap.page_violations == 0) && (sim.cap.range_violations == 0);
+    const uint32_t frames = sim.host_read(REG_BASE + 0x74);
+    chk("one_render_and_one_fresh_scan", frames == 0x00010001u, frames);
     chk("fvc1_rast_beacon", beacon_ok, s0_bval);
     chk("fvc1_slot_committed", slot_ok, t_magic);
     chk("fvc1_slot_rotation", fc_after_r3d >= 2u && (ci_end >> 16) >= 2u, ci_end);
