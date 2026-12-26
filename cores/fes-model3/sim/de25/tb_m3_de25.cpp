@@ -971,7 +971,8 @@ int main(int argc, char** argv) {
     uint32_t dstat = sim.read_be32_from_axi(BACKUP_BASE + 0x14);
     uint32_t virq  = sim.read_be32_from_axi(BACKUP_BASE + 0x18);
     uint16_t tex0  = uint16_t(sim.axi.mem[0x03000000u] | (sim.axi.mem[0x03000001u] << 8));
-    uint16_t tex32 = uint16_t(sim.axi.mem[0x03000000u + 64] | (sim.axi.mem[0x03000001u + 64] << 8));
+    // x=32, y=0 starts the third 512-byte tile in Bank B.
+    uint16_t tex32 = uint16_t(sim.axi.mem[0x03000400u] | (sim.axi.mem[0x03000401u] << 8));
 
     chk("boot_sentinel_cafebabe", sentinel_hit && !top->checkstop, AxiBankB::be32(&sim.axi.mem[BACKUP_BASE]));
     chk("no_axi_fault_or_drops", (st_end & ((1u << 2) | (1u << 3) | (1u << 7))) == 0u && cap_drp == 0u, st_end);

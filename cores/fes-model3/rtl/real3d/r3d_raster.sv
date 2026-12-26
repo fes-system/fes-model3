@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Sega Model 3 Step 1.0 Real3D rasteriser, shader, fog and LOS.
 //
-// M4c-2 fast inner loop:
-//   - Per-triangle setup on the shared r3d_fp32 (EXT_FPU=1) converts plane
-//     attributes (1/w, u/w, v/w, lod/w, shade/w, view_z/w, face_dot/w) into
-//     48-bit signed Block-FP (Q4.44) incremental steppers (1-cycle/px, 0 DSPs).
+//   - Pipelined triangle setup converts the seven perspective-correct
+//     attributes to 40-bit signed block floating-point planes (Q4.36).
 //   - Dedicated 3-cycle r3d_fast_rcp (2 DSPs, 2 M20Ks) + 3x r3d_fp32_mul_pipe
 //     (3 DSPs) execute perspective correction & depth overlapped with fb_rd.
 //   - Fixed-point Q5.12 combiner/lighting/fog/specular runs in 0 u_fpu cycles
@@ -164,7 +162,7 @@ module r3d_raster
     endgenerate
 
     // -------------------------------------------------------------------------
-    // Dedicated fast per-pixel DSP engines (5 DSPs, 2 M20Ks)
+    // Dedicated per-pixel reciprocal and multiply engines
     // -------------------------------------------------------------------------
     logic        rcp_start, rcp_done;
     logic [31:0] rcp_in, rcp_res;
@@ -402,7 +400,6 @@ module r3d_raster
     // Attr indices: 0=iw, 1=u_iw, 2=v_iw, 3=lb_iw, 4=sh_iw, 5=vz_iw, 6=fd_iw
     r3d_vp_t  vp;
     r3d_tri_t tri_r;
-    logic [31:0] cur_a0, cur_a1, cur_a2;
     logic signed [31:0] sx_q[0:2], sy_q[0:2];
     logic signed [39:0] e_row[0:2], e_cur[0:2], e_dx[0:2], e_dy[0:2];
     logic signed [39:0] blk_row[0:6], blk_cur[0:6], blk_dx[0:6], blk_dy[0:6];
@@ -411,9 +408,7 @@ module r3d_raster
     logic signed [47:0] sm_p0, sm_p1;
     logic [1:0]  sm_idx;
     logic        tl[0:2];
-    logic [31:0] inv_area_f, z_bias_f, dz_scale_f;
-    logic [31:0] fx1_f, fx2_f, fy1_f, fy2_f, b1_start_f, b2_start_f;
-    logic [31:0] ps_d1, ps_d2, ps_s_f, ps_dx_f, ps_dy_f;
+    logic [31:0] z_bias_f, dz_scale_f;
     logic [2:0]  ps_idx;
     logic        tri_need_fd, tri_fog_en, tri_spot_en, tri_need_vz, tri_orig_a_lt1;
 
@@ -634,8 +629,7 @@ module r3d_raster
     wire signed [19:0] lg_eff = comb2_clamp_neg ? clamp01_q12(amb_int_q + (vp.spot_col[1] ? sp_lobe_q : 20'sd0)) : lg_q;
     wire signed [19:0] lb_eff = comb2_clamp_neg ? clamp01_q12(amb_int_q + (vp.spot_col[0] ? sp_lobe_q : 20'sd0)) : lb_q;
 
-    // Helper: advance ring buffer index modulo 3
-    // Combinational helpers for active attribute skip in ST_TRI_SETUP
+    // Disabled attributes contribute zero to each plane.
     function automatic logic attr_needed(
         input logic [2:0] idx,
         input logic       textured,
@@ -655,8 +649,82 @@ module r3d_raster
         endcase
     endfunction
 
+    // Screen-space gradients. Winding is final at step 3. The four
+    // differences, two products, subtraction and reciprocal therefore
+    // finish while the integer edge setup converts the first sample.
+    function automatic logic [31:0] negate(input logic [31:0] a);
+        negate = {~a[31], a[30:0]};
+    endfunction
+    logic [31:0] x10, y10, x20, y20, x02, area_p, area_n, area, inv_area;
+    logic [31:0] edge1, edge2;
+    logic [31:0] grad1 [0:2], grad2 [0:2];
+    r3d_fp32_lane sub_x10 (.clk, .a(tri_r.v1.sx), .b(negate(tri_r.v0.sx)), .q(x10));
+    r3d_fp32_lane sub_y10 (.clk, .a(tri_r.v1.sy), .b(negate(tri_r.v0.sy)), .q(y10));
+    r3d_fp32_lane sub_x20 (.clk, .a(tri_r.v2.sx), .b(negate(tri_r.v0.sx)), .q(x20));
+    r3d_fp32_lane sub_y20 (.clk, .a(tri_r.v2.sy), .b(negate(tri_r.v0.sy)), .q(y20));
+    r3d_fp32_lane sub_x02 (.clk, .a(tri_r.v0.sx), .b(negate(tri_r.v2.sx)), .q(x02));
+    r3d_fp32_lane #(.MUL(1)) pos_area (.clk, .a(x10), .b(y20), .q(area_p));
+    r3d_fp32_lane #(.MUL(1)) neg_area (.clk, .a(x20), .b(y10), .q(area_n));
+    r3d_fp32_lane sub_area (.clk, .a(area_p), .b(negate(area_n)), .q(area));
+    r3d_rcp_pipe area_rcp (.clk, .a(area), .q(inv_area));
+    r3d_fp32_lane #(.MUL(1)) b1 (.clk, .a(edge1),       .b(inv_area), .q(grad1[0]));
+    r3d_fp32_lane #(.MUL(1)) b2 (.clk, .a(edge2),       .b(inv_area), .q(grad2[0]));
+    r3d_fp32_lane #(.MUL(1)) mul_fx1 (.clk, .a(y20),        .b(inv_area), .q(grad1[1]));
+    r3d_fp32_lane #(.MUL(1)) mul_fx2 (.clk, .a(negate(y10)),.b(inv_area), .q(grad2[1]));
+    r3d_fp32_lane #(.MUL(1)) mul_fy1 (.clk, .a(x02),        .b(inv_area), .q(grad1[2]));
+    r3d_fp32_lane #(.MUL(1)) mul_fy2 (.clk, .a(x10),        .b(inv_area), .q(grad2[2]));
+    r3d_fp32_lane #(.MUL(1)) depth_scale (.clk, .a(tri_r.proj_3_2), .b(z_bias_f), .q(dz_scale_f));
+
+    // One attribute every three clocks. The three independent gradients
+    // retain the scalar order base + ((factor1*d1) + (factor2*d2)).
+    // Delay dx and dy by one edge to line up with the extra base add.
+    function automatic logic [31:0] attr(input r3d_svert_t v, input logic [2:0] idx);
+        case (idx)
+            3'd0: attr = F32_ONE;
+            3'd1: attr = v.u;
+            3'd2: attr = v.v;
+            3'd3: attr = v.lod_base;
+            3'd4: attr = v.shade;
+            3'd5: attr = v.view_z;
+            default: attr = v.face_dot;
+        endcase
+    endfunction
+    logic [2:0] ps_src;
+    logic [31:0] a0, a1, a2, d1, d2, base_q [0:2], plane [0:2], result [0:2];
+    wire use_attr = attr_needed(ps_src, tri_r.textured, tri_r.lighting, tri_need_vz, tri_need_fd);
+    r3d_fp32_lane #(.MUL(1)) attr0 (.clk, .a(use_attr ? attr(tri_r.v0, ps_src) : F32_ZERO), .b(tri_r.v0.inv_w), .q(a0));
+    r3d_fp32_lane #(.MUL(1)) attr1 (.clk, .a(use_attr ? attr(tri_r.v1, ps_src) : F32_ZERO), .b(tri_r.v1.inv_w), .q(a1));
+    r3d_fp32_lane #(.MUL(1)) attr2 (.clk, .a(use_attr ? attr(tri_r.v2, ps_src) : F32_ZERO), .b(tri_r.v2.inv_w), .q(a2));
+    r3d_fp32_lane delta1 (.clk, .a(a1), .b(negate(a0)), .q(d1));
+    r3d_fp32_lane delta2 (.clk, .a(a2), .b(negate(a0)), .q(d2));
+    for (genvar f = 0; f < 3; ++f) begin : gen_coefficient
+        logic [31:0] p1, p2;
+        r3d_fp32_lane #(.MUL(1)) mul1 (.clk, .a(grad1[f]), .b(d1), .q(p1));
+        r3d_fp32_lane #(.MUL(1)) mul2 (.clk, .a(grad2[f]), .b(d2), .q(p2));
+        r3d_fp32_lane sum (.clk, .a(p1), .b(p2), .q(plane[f]));
+    end
+    always_ff @(posedge clk) begin
+        base_q[0] <= a0;
+        base_q[1] <= base_q[0];
+        base_q[2] <= base_q[1];
+        result[1] <= plane[1];
+        result[2] <= plane[2];
+    end
+    r3d_fp32_lane add_base (.clk, .a(base_q[2]), .b(plane[0]), .q(result[0]));
+    wire [9:0] e0 = f32_eff_exp(result[0], 10'd0);
+    wire [9:0] e1 = f32_eff_exp(result[1], 10'd9);
+    wire [9:0] e2 = f32_eff_exp(result[2], 10'd9);
+    wire [9:0] plane_exp = (e0 > e1) ? ((e0 > e2) ? e0 : e2) : ((e1 > e2) ? e1 : e2);
+
     // Single shared pixel-advance adder bank (was duplicated 7x via advance_pixel task)
-    wire adv_x_lt = (cur_x < max_x);
+    // A negative decreasing edge stays outside for the rest of the
+    // row. Bound both operands to leave room for every remaining step
+    // even for malformed coordinates. At most 495 * 2^29 < 2^38.
+    wire [2:0] past_span;
+    for (genvar i = 0; i < 3; ++i) begin : gen_row_end
+        assign past_span[i] = &e_cur[i][39:38] && &e_dx[i][39:29];
+    end
+    wire adv_x_lt = (cur_x < max_x) && !(|past_span);
     wire adv_y_lt = (cur_y < max_y);
     wire signed [39:0] e_next[0:2];
     wire signed [39:0] blk_next[0:6];
@@ -708,7 +776,7 @@ module r3d_raster
             for (int i = 0; i < 4; i++) los_val[i] <= 32'd0;
             vp    <= '0;
             tri_r <= '0;
-            cur_a0 <= 32'd0; cur_a1 <= 32'd0; cur_a2 <= 32'd0;
+            ps_src <= 3'd0;
             for (int i = 0; i < 7; i++) begin
                 blk_row[i] <= 40'sd0; blk_cur[i] <= 40'sd0;
                 blk_dx[i]  <= 40'sd0; blk_dy[i]  <= 40'sd0;
@@ -978,70 +1046,24 @@ module r3d_raster
                                 step   <= 6'd4;
                             end else begin
                                 step <= 6'd6;
-                                call_fpu(FP32_SUB, tri_r.v1.sx, tri_r.v0.sx, ST_TRI_SETUP);
+                                call_fpu(FP32_ITOF, e_row[1][39:8], 32'd0, ST_TRI_SETUP);
                             end
                         end
-                        // Compute inv_area, dz_scale, b1/b2 start, fx/fy derivatives
-                        6'd6:  begin acc <= fpu_res; step <= 6'd7; call_fpu(FP32_SUB, tri_r.v2.sy, tri_r.v0.sy, ST_TRI_SETUP); end
-                        6'd7:  begin fy1_f <= fpu_res; step <= 6'd8; call_fpu(FP32_MUL, acc, fpu_res, ST_TRI_SETUP); end
-                        6'd8:  begin reg_a <= fpu_res; step <= 6'd9; call_fpu(FP32_SUB, tri_r.v2.sx, tri_r.v0.sx, ST_TRI_SETUP); end
-                        6'd9:  begin acc <= fpu_res; step <= 6'd10; call_fpu(FP32_SUB, tri_r.v1.sy, tri_r.v0.sy, ST_TRI_SETUP); end
-                        6'd10: begin fy2_f <= fpu_res; step <= 6'd11; call_fpu(FP32_MUL, acc, fpu_res, ST_TRI_SETUP); end
-                        6'd11: begin step <= 6'd12; call_fpu(FP32_SUB, reg_a, fpu_res, ST_TRI_SETUP); end
-                        6'd12: begin step <= 6'd13; call_fpu(FP32_RCP, fpu_res, 32'd0, ST_TRI_SETUP); end
-                        6'd13: begin
-                            inv_area_f <= fpu_res;
-                            e_cur[0]   <= e_row[0];
-                            e_cur[1]   <= e_row[1];
-                            e_cur[2]   <= e_row[2];
-                            // fx1 = (sy2 - sy0) * inv_area
-                            step <= 6'd14; call_fpu(FP32_MUL, fy1_f, fpu_res, ST_TRI_SETUP);
+                        6'd6: begin
+                            for (int j = 0; j < 3; ++j) e_cur[j] <= e_row[j];
+                            edge1 <= f32_exp_sub(fpu_res, 5'd8);
+                            step <= 6'd7;
+                            call_fpu(FP32_ITOF, e_row[2][39:8], 32'd0, ST_TRI_SETUP);
                         end
-                        6'd14: begin
-                            fx1_f <= fpu_res;
-                            // fx2 = (sy0 - sy1) * inv_area = -(sy1 - sy0) * inv_area
-                            step <= 6'd15; call_fpu(FP32_MUL, {~fy2_f[31], fy2_f[30:0]}, inv_area_f, ST_TRI_SETUP);
-                        end
-                        6'd15: begin
-                            fx2_f <= fpu_res;
-                            step <= 6'd16; call_fpu(FP32_SUB, tri_r.v0.sx, tri_r.v2.sx, ST_TRI_SETUP);
-                        end
-                        6'd16: begin
-                            step <= 6'd17; call_fpu(FP32_MUL, fpu_res, inv_area_f, ST_TRI_SETUP);
-                        end
-                        6'd17: begin
-                            fy1_f <= fpu_res;
-                            step <= 6'd18; call_fpu(FP32_SUB, tri_r.v1.sx, tri_r.v0.sx, ST_TRI_SETUP);
-                        end
-                        6'd18: begin
-                            step <= 6'd19; call_fpu(FP32_MUL, fpu_res, inv_area_f, ST_TRI_SETUP);
-                        end
-                        6'd19: begin
-                            fy2_f <= fpu_res;
-                            step <= 6'd20; call_fpu(FP32_ITOF, e_row[1][39:8], 32'd0, ST_TRI_SETUP);
-                        end
-                        6'd20: begin
-                            step <= 6'd21; call_fpu(FP32_MUL, f32_exp_sub(fpu_res, 5'd8), inv_area_f, ST_TRI_SETUP);
-                        end
-                        6'd21: begin
-                            b1_start_f <= fpu_res;
-                            step <= 6'd22; call_fpu(FP32_ITOF, e_row[2][39:8], 32'd0, ST_TRI_SETUP);
-                        end
-                        6'd22: begin
-                            step <= 6'd23; call_fpu(FP32_MUL, f32_exp_sub(fpu_res, 5'd8), inv_area_f, ST_TRI_SETUP);
-                        end
-                        6'd23: begin
-                            b2_start_f <= fpu_res;
-                            step <= 6'd24; call_fpu(FP32_MUL, tri_r.proj_3_2, z_bias_f, ST_TRI_SETUP);
-                        end
-                        6'd24: begin
-                            dz_scale_f <= fpu_res;
+                        6'd7: begin
+                            edge2 <= f32_exp_sub(fpu_res, 5'd8);
+                            ps_src <= 3'd0;
                             if (tri_r.lighting && tri_r.specular) begin
                                 step <= 6'd25;
                                 call_fpu(FP32_ITOF, {26'd0, tri_r.spec_val}, 32'd0, ST_TRI_SETUP);
                             end else begin
                                 ps_idx <= 3'd0;
-                                step   <= 6'd40;
+                                step   <= 6'd31;
                             end
                         end
                         6'd25: begin step <= 6'd26; call_fpu(FP32_MUL, fpu_res, F32_INV63, ST_TRI_SETUP); end
@@ -1069,134 +1091,41 @@ module r3d_raster
                         6'd29: begin
                             spec_gain_q <= q12_conv_res;
                             ps_idx      <= 3'd0;
-                            step        <= 6'd40;
+                            step        <= 6'd31;
                         end
 
-                        // On-demand attribute pre-multiply result capture (saves 672 FFs + 3x 7:1 muxes)
-                        6'd38: begin
-                            if (m0_ov) begin
-                                cur_a0 <= m0_res;
-                                cur_a1 <= m1_res;
-                                cur_a2 <= m2_res;
-                                step   <= 6'd41;
-                                call_fpu(FP32_SUB, m1_res, m0_res, ST_TRI_SETUP);
+                        // Start a new plane every three cycles. Five clocks
+                        // fill the DSP pipeline, followed by three conversions
+                        // per plane on the shared FP32 to block converter.
+                        6'd31, 6'd32, 6'd33, 6'd34, 6'd35: begin
+                            if (step == 6'd33) ps_src <= 3'd1;
+                            step <= step + 6'd1;
+                        end
+                        6'd36, 6'd39: begin
+                            if (step == 6'd39) begin
+                                blk_dy[ps_idx] <= blk_in_res;
+                                ps_idx <= ps_idx + 3'd1;
                             end
-                        end
-
-                        // Plane stepper loop for ps_idx = 0..6 (only active attributes)
-                        6'd40: begin
-                            if (!attr_needed(ps_idx, tri_r.textured, tri_r.lighting, tri_need_vz, tri_need_fd)) begin
-                                blk_row[ps_idx] <= 40'sd0; blk_cur[ps_idx] <= 40'sd0;
-                                blk_dx[ps_idx]  <= 40'sd0; blk_dy[ps_idx]  <= 40'sd0;
-                                blk_exp[ps_idx] <= 10'd0;
-                                if (ps_idx == 3'd6) state <= ST_TRI_PX;
-                                else ps_idx <= ps_idx + 3'd1;
-                            end else if (ps_idx == 3'd0) begin
-                                cur_a0 <= tri_r.v0.inv_w;
-                                cur_a1 <= tri_r.v1.inv_w;
-                                cur_a2 <= tri_r.v2.inv_w;
-                                step   <= 6'd41;
-                                call_fpu(FP32_SUB, tri_r.v1.inv_w, tri_r.v0.inv_w, ST_TRI_SETUP);
-                            end else begin
-                                logic [31:0] v0a, v1a, v2a;
-                                case (ps_idx)
-                                    3'd1: begin v0a = tri_r.v0.u;        v1a = tri_r.v1.u;        v2a = tri_r.v2.u;        end
-                                    3'd2: begin v0a = tri_r.v0.v;        v1a = tri_r.v1.v;        v2a = tri_r.v2.v;        end
-                                    3'd3: begin v0a = tri_r.v0.lod_base; v1a = tri_r.v1.lod_base; v2a = tri_r.v2.lod_base; end
-                                    3'd4: begin v0a = tri_r.v0.shade;    v1a = tri_r.v1.shade;    v2a = tri_r.v2.shade;    end
-                                    3'd5: begin v0a = tri_r.v0.view_z;   v1a = tri_r.v1.view_z;   v2a = tri_r.v2.view_z;   end
-                                    default: begin v0a = tri_r.v0.face_dot; v1a = tri_r.v1.face_dot; v2a = tri_r.v2.face_dot; end
-                                endcase
-                                m0_v <= 1'b1; m0_a <= v0a; m0_b <= tri_r.v0.inv_w;
-                                m1_v <= 1'b1; m1_a <= v1a; m1_b <= tri_r.v1.inv_w;
-                                m2_v <= 1'b1; m2_a <= v2a; m2_b <= tri_r.v2.inv_w;
-                                step <= 6'd38;
-                            end
-                        end
-                        6'd41: begin
-                            ps_d1 <= fpu_res;
-                            step  <= 6'd42;
-                            call_fpu(FP32_SUB, cur_a2, cur_a0, ST_TRI_SETUP);
-                        end
-                        6'd42: begin
-                            ps_d2 <= fpu_res;
-                            // Launch 3 pipelined multiplies in parallel!
-                            // m0: b1_start*d1, m1: fx1*d1, m2: fy1*d1
-                            m0_v <= 1'b1; m0_a <= b1_start_f; m0_b <= ps_d1;
-                            m1_v <= 1'b1; m1_a <= fx1_f;      m1_b <= ps_d1;
-                            m2_v <= 1'b1; m2_a <= fy1_f;      m2_b <= ps_d1;
-                            step <= 6'd43;
-                        end
-                        6'd43: begin
-                            // m0: b2_start*d2, m1: fx2*d2, m2: fy2*d2
-                            m0_v <= 1'b1; m0_a <= b2_start_f; m0_b <= ps_d2;
-                            m1_v <= 1'b1; m1_a <= fx2_f;      m1_b <= ps_d2;
-                            m2_v <= 1'b1; m2_a <= fy2_f;      m2_b <= ps_d2;
-                            step <= 6'd44;
-                        end
-                        6'd44: begin
-                            if (m0_ov) begin
-                                ps_s_f  <= m0_res;
-                                ps_dx_f <= m1_res;
-                                ps_dy_f <= m2_res;
-                                step    <= 6'd45;
-                            end
-                        end
-                        6'd45: begin
-                            if (m0_ov) begin
-                                // Store second products in d1, d2, reg_a
-                                ps_d1 <= m0_res;
-                                ps_d2 <= m1_res;
-                                reg_a <= m2_res;
-                                step  <= 6'd46;
-                                call_fpu(FP32_ADD, ps_s_f, m0_res, ST_TRI_SETUP);
-                            end
-                        end
-                        6'd46: begin
-                            step <= 6'd47;
-                            call_fpu(FP32_ADD, cur_a0, fpu_res, ST_TRI_SETUP);
-                        end
-                        6'd47: begin
-                            ps_s_f <= fpu_res;
-                            step   <= 6'd48;
-                            call_fpu(FP32_ADD, ps_dx_f, ps_d2, ST_TRI_SETUP);
-                        end
-                        6'd48: begin
-                            ps_dx_f <= fpu_res;
-                            step    <= 6'd49;
-                            call_fpu(FP32_ADD, ps_dy_f, reg_a, ST_TRI_SETUP);
-                        end
-                        6'd49: begin
-                            logic [9:0] e0, e1, e2, em;
-                            ps_dy_f <= fpu_res;
-                            e0 = f32_eff_exp(ps_s_f,  10'd0);
-                            e1 = f32_eff_exp(ps_dx_f, 10'd9);
-                            e2 = f32_eff_exp(fpu_res, 10'd9);
-                            em = (e0 > e1) ? ((e0 > e2) ? e0 : e2) : ((e1 > e2) ? e1 : e2);
-                            blk_exp[ps_idx] <= em;
-                            conv_f_r        <= ps_s_f;
-                            conv_eref_r     <= em;
-                            step            <= 6'd50;
-                        end
-                        6'd50: begin
-                            blk_row[ps_idx] <= blk_in_res;
-                            blk_cur[ps_idx] <= blk_in_res;
-                            conv_f_r        <= ps_dx_f;
-                            step            <= 6'd51;
-                        end
-                        6'd51: begin
-                            blk_dx[ps_idx] <= blk_in_res;
-                            conv_f_r       <= ps_dy_f;
-                            step           <= 6'd52;
-                        end
-                        6'd52: begin
-                            blk_dy[ps_idx] <= blk_in_res;
-                            if (ps_idx == 3'd6) begin
+                            if (step == 6'd39 && ps_idx == 3'd6) begin
                                 state <= ST_TRI_PX;
                             end else begin
-                                ps_idx <= ps_idx + 3'd1;
-                                step   <= 6'd40;
+                                if (ps_src < 3'd6) ps_src <= ps_src + 3'd1;
+                                conv_eref_r <= plane_exp;
+                                conv_f_r <= result[0];
+                                step <= 6'd37;
                             end
+                        end
+                        6'd37: begin
+                            blk_exp[ps_idx] <= conv_eref_r;
+                            blk_row[ps_idx] <= blk_in_res;
+                            blk_cur[ps_idx] <= blk_in_res;
+                            conv_f_r <= result[1];
+                            step <= 6'd38;
+                        end
+                        6'd38: begin
+                            blk_dx[ps_idx] <= blk_in_res;
+                            conv_f_r <= result[2];
+                            step <= 6'd39;
                         end
                         // Shared sequential registered f32_to_blk (Q8 coords + Q12 constants) & u8_to_q12 fog color
                         6'd53: begin sx_q[0] <= q8_conv_res; conv_f_r <= tri_r.v0.sy; step <= 6'd54; end

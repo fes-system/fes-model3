@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Verilator testbench for r3d_geom: runs all 10 synthetic Step 1.0 scenes with
+// Verilator testbench for r3d_geom: runs all synthetic Step 1.0 scenes with
 // random memory waits and checks triangle counts, culling counts, and cycle budget.
 #include "Vr3d_geom.h"
 #include "verilated.h"
@@ -205,9 +205,9 @@ int main(int argc, char** argv) {
                 ok = false;
                 reason = "node visited/culled count mismatch";
             }
-            if (ok && sc.name == "perf_bench" && total_cyc >= 650000) {
+            if (ok && sc.name == "perf_bench" && total_cyc >= 105000) {
                 ok = false;
-                reason = "perf_bench exceeded 650k cycles";
+                reason = "perf_bench exceeded 105k cycles";
             }
             if (ok) {
                 std::printf("  %-14s PASS  tris=%zu  nod=%u/%u  max_pos=%.2e  max_attr=%.2e  cyc=%llu\n",

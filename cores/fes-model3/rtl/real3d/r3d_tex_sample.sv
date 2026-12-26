@@ -6,7 +6,7 @@
 //   - MIP_X_BASE/MIP_Y_BASE flat mipmap chain + trilinear blend
 //   - Microtexture blending (page ^ 1, 128x128 blocks 0..7)
 //   - Alpha-test pixel dilate, inverted, contour discard, and transEdge
-// Uses 0 DSPs: all coordinates and blends run in fixed-point integers;
+// Coordinates and blends use fixed-point arithmetic.
 // LOD uses log2(inv_w^2 * lod_base) = 2*log2(inv_w) + log2(lod_base) via r3d_fp32_luts.svh.
 
 module r3d_tex_sample (
@@ -41,6 +41,7 @@ module r3d_tex_sample (
     output logic        tc_req_page,
     output logic [10:0] tc_req_x,
     output logic [9:0]  tc_req_y,
+    input  logic        tc_busy,
     input  logic        tc_resp_valid,
     input  logic [15:0] tc_resp_texel,
     input  logic [15:0] tc_resp_texel1,
@@ -294,7 +295,7 @@ module r3d_tex_sample (
     logic        second_is_micro;
     logic [3:0]  i_level;
     logic [8:0]  blend_t;    // trilinear frac or microtex blend factor (0..256)
-    logic [1:0]  tap_idx;    // 0..3 -> p00, p10, p01, p11
+    logic [1:0]  issue_idx, tap_idx;    // 0..3 -> p00, p10, p01, p11
     logic [31:0] taps [0:3];
     logic [31:0] col_pass0;
     logic [10:0] cur_lx, cur_i0, cur_i1;
@@ -305,7 +306,11 @@ module r3d_tex_sample (
 
     wire [10:0] tap_x0      = cur_lx + cur_i0;
     wire [10:0] tap_x1      = cur_lx + cur_i1;
-    wire        cur_pair_ok = (tap_x1 == (tap_x0 + 11'd1)) && (tap_x0[2:0] != 3'd7);
+    wire        cur_pair_ok = (tap_x1 == (tap_x0 + 11'd1)) && !(&tap_x0[3:0]);
+    assign tc_req_valid = state == ST_REQ_TAP;
+    assign tc_req_page  = cur_page;
+    assign tc_req_x     = issue_idx[0] ? tap_x1 : tap_x0;
+    assign tc_req_y     = cur_ly + (issue_idx[1] ? cur_j1[9:0] : cur_j0[9:0]);
     wire [31:0] dec_t0      = decode_texel(r_fmt, tc_resp_texel);
     wire [31:0] dec_t1      = decode_texel(r_fmt, tc_resp_texel1);
 
@@ -406,10 +411,6 @@ module r3d_tex_sample (
     always_ff @(posedge clk) begin
         if (rst) begin
             state        <= ST_IDLE;
-            tc_req_valid <= 1'b0;
-            tc_req_page  <= 1'b0;
-            tc_req_x     <= 11'd0;
-            tc_req_y     <= 10'd0;
             resp_valid   <= 1'b0;
             out_r        <= 8'd0;
             out_g        <= 8'd0;
@@ -447,6 +448,7 @@ module r3d_tex_sample (
             i_level      <= 4'd0;
             blend_t      <= 9'd0;
             tap_idx      <= 2'd0;
+            issue_idx    <= 2'd0;
             col_pass0    <= 32'd0;
             cur_lx       <= 11'd0;
             cur_ly       <= 10'd0;
@@ -459,7 +461,6 @@ module r3d_tex_sample (
             cur_fy       <= 9'd0;
             for (int i = 0; i < 4; i++) taps[i] <= 32'd0;
         end else begin
-            tc_req_valid <= 1'b0;
             resp_valid   <= 1'b0;
 
             unique case (state)
@@ -534,47 +535,25 @@ module r3d_tex_sample (
                     cur_j1  <= loc_o1;
                     cur_fy  <= loc_f;
                     tap_idx <= 2'd0;
+                    issue_idx <= 2'd0;
                     state   <= ST_REQ_TAP;
                 end
 
-                ST_REQ_TAP: begin
-                    logic [10:0] sx, sy;
-                    sx = cur_lx + (tap_idx[0] ? cur_i1 : cur_i0);
-                    sy = {1'b0, cur_ly} + (tap_idx[1] ? cur_j1 : cur_j0);
-                    tc_req_valid <= 1'b1;
-                    tc_req_page  <= cur_page;
-                    tc_req_x     <= sx[10:0];
-                    tc_req_y     <= sy[9:0];
-                    state        <= ST_WAIT_TAP;
-                end
-
-                ST_WAIT_TAP: begin
+                ST_REQ_TAP, ST_WAIT_TAP: begin
+                    // Issue ahead of the ordered responses. Hold the
+                    // address when a miss freezes the lookup pipeline.
+                    if (tc_req_valid && !tc_busy) begin
+                        issue_idx <= issue_idx + (cur_pair_ok ? 2'd2 : 2'd1);
+                        if (issue_idx[1] && (cur_pair_ok || issue_idx[0]))
+                            state <= ST_WAIT_TAP;
+                    end
                     if (tc_resp_valid) begin
                         taps[tap_idx] <= dec_t0;
-                        if (tap_idx == 2'd0 && cur_pair_ok) begin
-                            // Capture horizontal pair (t0, t1) in one lookup and issue row 1 immediately
-                            taps[2'd1]   <= dec_t1;
-                            tap_idx      <= 2'd2;
-                            tc_req_valid <= 1'b1;
-                            tc_req_page  <= cur_page;
-                            tc_req_x     <= tap_x0;
-                            tc_req_y     <= cur_ly + cur_j1[9:0];
-                        end else if ((tap_idx == 2'd2 && cur_pair_ok) || (tap_idx == 2'd3)) begin
-                            if (tap_idx == 2'd2 && cur_pair_ok)
-                                taps[2'd3] <= dec_t1;
+                        if (cur_pair_ok) taps[{tap_idx[1], 1'b1}] <= dec_t1;
+                        tap_idx <= tap_idx + (cur_pair_ok ? 2'd2 : 2'd1);
+                        if (tap_idx[1] && (cur_pair_ok || tap_idx[0])) begin
                             bilin_step <= r_at ? 3'd0 : 3'd1;
                             state      <= ST_BILIN;
-                        end else begin
-                            logic [1:0]  next_idx;
-                            logic [10:0] nsx, nsy;
-                            next_idx     = tap_idx + 2'd1;
-                            nsx          = cur_lx + (next_idx[0] ? cur_i1 : cur_i0);
-                            nsy          = {1'b0, cur_ly} + (next_idx[1] ? cur_j1 : cur_j0);
-                            tap_idx      <= next_idx;
-                            tc_req_valid <= 1'b1;
-                            tc_req_page  <= cur_page;
-                            tc_req_x     <= nsx[10:0];
-                            tc_req_y     <= nsy[9:0];
                         end
                     end
                 end

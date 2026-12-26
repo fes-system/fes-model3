@@ -144,7 +144,7 @@ static bool run_sample(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex
     }
     if (!q.tex_alpha && !q.alpha_test) ec.a = 1.0f;
 
-    // Drive DUT with simulated 128-bit memory refill latency
+    // Drive DUT with random stalls between 256-bit tile rows
     top->tex_page = q.page;
     top->tex_x = q.tx; top->tex_y = q.ty;
     top->tex_w_code = q.twc; top->tex_h_code = q.thc;
@@ -164,19 +164,20 @@ static bool run_sample(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex
     top->req_valid = 0;
 
     int wait = 0;
-    // The first request can overlap the 2048-set reset walk.
-    const int limit = (top->dbg_hits || top->dbg_misses) ? 500 : 2048 + 500;
+    unsigned row = 0;
+    // The first request can overlap the 128-entry reset walk.
+    const int limit = (top->dbg_hits || top->dbg_misses) ? 500 : 128 + 500;
     for (int cyc = 0; cyc < limit; cyc++) {
         top->mem_ack = 0;
         if (top->mem_req) {
             if (wait == 0) {
-                uint32_t line_addr = top->mem_addr; // {page, y[9:0], x[10:3]}
-                int base = int(line_addr) * 8;
-                uint32_t words[4] = {0, 0, 0, 0};
-                for (int i = 0; i < 4; i++) {
-                    words[i] = uint32_t(tex_ram[base + i * 2]) | (uint32_t(tex_ram[base + i * 2 + 1]) << 16);
-                }
-                for (int i = 0; i < 4; i++) top->mem_rdata[i] = words[i];
+                const unsigned tile = top->mem_addr;
+                const unsigned base = ((tile / 128) * 16 + row) * SHEET_W + (tile % 128) * 16;
+                top->mem_row = row;
+                for (int i = 0; i < 8; ++i)
+                    top->mem_rdata[i] = uint32_t(tex_ram[base + 2*i]) |
+                                        (uint32_t(tex_ram[base + 2*i+1]) << 16);
+                row = (row + 1) % 16;
                 top->mem_ack = 1;
                 wait = int(rng() % 3);
             } else wait--;
@@ -261,6 +262,15 @@ int main(int argc, char** argv) {
     tests.push_back({ "alpha_test_dilate", 0, 0, 0, 0, 0, 0, 0, 0, true,  true,  true, false, false, 0, 0, 0.50f, 0.50f, 1.0f, 1.0f });
     tests.push_back({ "alpha_test_dilate_seq", 0, 128, 64, 0, 0, 7, 1, 1, true, false, true, false, false, 0, 0, 1.0f / 32.0f, 1.0f / 32.0f, 1.0f, 1.0f });
     tests.push_back({ "no_tex_alpha",      0, 0, 0, 0, 0, 0, 0, 0, false, false, false, false, false, 0, 0, 0.25f, 0.25f, 1.0f, 1.0f });
+
+    // Cross both X and Y boundaries, hit a warm tile, replace the
+    // same index with a high tag and read the original tile again.
+    for (int x : {64, 64, 192, 64, 2016}) {
+        tests.push_back({ "tile_corner", 1, x, 992, 0, 0, 7, 0, 0, false, false, true, false,
+                          false, 0, 0, 0.5f, 0.5f, 1.0f, 1.0f });
+    }
+    tests.push_back({ "tile_page_wrap", 1, 2016, 992, 0, 0, 7, 0, 0, false, false, true, false,
+                      false, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f });
 
     int fails = 0;
     std::printf("r3d_tex_cache + r3d_tex_sample verification (%zu cases)\n", tests.size());

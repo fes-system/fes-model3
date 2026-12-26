@@ -3,7 +3,7 @@
 // Integrates:
 //   - r3d_tex_upload (VROM -> 8 MiB tex_ram de-swizzler)
 //   - r3d_geom       (viewport walk, culling, matrix/trav stacks, T&L, clipper)
-//   - r3d_tex_cache  (64 KiB 2-way set-associative M20K texture cache)
+//   - r3d_tex_cache  (64 KiB M20K texture cache with 16x16 tile refills)
 //   - r3d_tex_sample (12 formats, bilinear/trilinear/micro, dilate/contour)
 //   - r3d_raster     (immediate-mode reverse-Z raster, lighting, fog, LOS)
 //   - r3d_resolve    (streaming 4-neighbour checkerboard resolve during scanout)
@@ -49,11 +49,12 @@ module r3d_top
     output logic [1:0]   tex_be,
     input  logic         tex_ack,
 
-    // tex_ram 128-bit refill read port (for texture cache)
+    // tex_ram 16x16 tile refill port (for texture cache)
     output logic         tc_mem_req,
-    output logic [18:0]  tc_mem_addr,
+    output logic [13:0]  tc_mem_addr,
     input  logic         tc_mem_ack,
-    input  logic [127:0] tc_mem_rdata,
+    input  logic [3:0]   tc_mem_row,
+    input  logic [255:0] tc_mem_rdata,
 
     // Framebuffer read/write ports (496x384 = 190,464 pixels)
     output logic         fb_rd_req,
@@ -273,6 +274,7 @@ module r3d_top
         .mem_req    (tc_mem_req),
         .mem_addr   (tc_mem_addr),
         .mem_ack    (tc_mem_ack),
+        .mem_row    (tc_mem_row),
         .mem_rdata  (tc_mem_rdata),
         .dbg_hits   (dbg_tc_hits),
         .dbg_misses (dbg_tc_misses)
@@ -306,6 +308,7 @@ module r3d_top
         .tc_req_page   (tc_req_page),
         .tc_req_x      (tc_req_x),
         .tc_req_y      (tc_req_y),
+        .tc_busy       (tc_busy),
         .tc_resp_valid (tc_resp_valid),
         .tc_resp_texel (tc_resp_texel),
         .tc_resp_texel1(tc_resp_texel1),

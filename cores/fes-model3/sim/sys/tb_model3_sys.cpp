@@ -707,6 +707,7 @@ int main(int argc, char** argv) {
     top->in_p1 = 0xFF; top->in_p2 = 0xFF; top->in_dsw = 0xFF;
     top->eep_host_en = 0; top->eep_host_we = 0; top->eep_host_addr = 0; top->eep_host_wdata = 0;
     top->midi_tx_ready = 1; top->midi_rx_valid = 0; top->midi_rx_data = 0;
+    unsigned tex_row = 0;
     top->sys_mem_ack = 0; top->r3d_mem_ack = 0; top->tex_ack = 0; top->tc_mem_ack = 0;
     top->fb_rd_ack = 0; top->fb_wr_ack = 0; top->fb_scan_ack = 0; top->fb_clr_ack = 0;
     top->tg_pal_snoop_we = 0; top->tg_pal_snoop_addr = 0; top->tg_pal_snoop_be = 0; top->tg_pal_snoop_wdata = 0;
@@ -789,11 +790,14 @@ int main(int argc, char** argv) {
             top->tex_ack = 1;
         }
 
-        // Serve 128-bit texture cache refill
+        // Serve one row of a 16x16 texture tile per cycle
         top->tc_mem_ack = 0;
         if (top->tc_mem_req) {
-            uint32_t base = top->tc_mem_addr * 8u;
-            for (int i = 0; i < 4; i++) {
+            const unsigned tile = top->tc_mem_addr;
+            const unsigned base = ((tile / 128) * 16 + tex_row) * 2048 + (tile % 128) * 16;
+            top->tc_mem_row = tex_row;
+            tex_row = (tex_row + 1) % 16;
+            for (int i = 0; i < 8; i++) {
                 top->tc_mem_rdata[i] = uint32_t(m.tex_ram[base + i * 2]) | (uint32_t(m.tex_ram[base + i * 2 + 1]) << 16);
             }
             top->tc_mem_ack = 1;

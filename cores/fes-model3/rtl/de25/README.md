@@ -6,7 +6,7 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 
 ## Modules
 
-- `m3_bankb_axi.sv`: Unified 256-bit AXI4 bridge & arbiter targeting FPGA LPDDR4 Bank B (256 MiB window zero-extended to 30-bit EMIF address). Serves all 9 `model3_sys` memory ports with rotating round-robin arbitration, BE64↔LE64 swapping on `sys_mem`, guest ROM write protection, 32-byte read buffers for system and Real3D, a 32 KiB depth/stencil cache, and the host loader. Scanout uses 128-pixel bursts and Tilegen uses a 32 KiB direct-mapped VRAM cache. Both can return hits while DDR serves another client. Posted VRAM writes invalidate their line. Reset and loader writes trigger a 1,024-cycle tag scrub before guest VRAM reads resume.
+- `m3_bankb_axi.sv`: Unified 256-bit AXI4 bridge & arbiter targeting FPGA LPDDR4 Bank B (256 MiB window zero-extended to 30-bit EMIF address). Serves all 9 `model3_sys` memory ports with rotating round-robin arbitration, BE64↔LE64 swapping on `sys_mem`, guest ROM write protection, a 32-byte system read buffer, a 16 KiB geometry and upload read cache, a write-through depth/stencil cache holding 128 tiles, and the host loader. Scanout uses 128-pixel bursts and Tilegen uses a 32 KiB direct-mapped VRAM cache. Both can return hits while DDR serves another client. Posted VRAM writes invalidate their line. Reset and loader writes trigger a 1,024-cycle tag scrub before guest VRAM reads resume.
 - `m3_fvc1_capture.sv`: Synchronous 100 MHz `FVC1` (`BGRX8888`) raw-frame DDR capture writer (`496×384`, 3×2 MiB slots at word offset `0x000A_0000` / byte `0x00A0_0000`, stride `200` 128-bit words = `3,200` B/row, 4 KiB burst boundary splitting, `TRAILER+3` stripe watermark every 16 lines, slot-0 `TRAILER+4` `"RAST"` beacon).
 - `m3_de25_loader.sv`: 32-bit Avalon-MM host loader, hardware zero-clear FSM (`CLR!` over Main RAM + GFX RAM while preserving ROMs and Backup RAM), board input/EEPROM registers, and live telemetry.
 - `m3_de25_system.sv`: Single-clock (100 MHz) top-level wrapper integrating `model3_sys`, `m3_bankb_axi`, `m3_fvc1_capture`, and `m3_de25_loader`.
@@ -20,14 +20,17 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 | `0x0100_0000` | 128 KiB | Backup RAM (`sys_mem` reg 3) | R/W (BE64↔LE64) |
 | `0x0140_0000` | 1 MiB | Tilegen VRAM (`tg_vram`) | R/W |
 | `0x0150_0000` | 128 KiB | Tilegen Palette (`tg_pal`) | R/W |
-| `0x0180_0000` | 4 MiB | Real3D Internal FB (`16 B/px` slot) | R/W |
+| `0x0180_0000` | 2 MiB | Real3D depth/stencil, 8×8 tiles, 8 bytes per pixel | R/W |
+| `0x01C0_0000` | 4 MiB | Real3D colour, three linear 1 MiB slots and one reserved | R/W |
 | `0x0200_0000` | 4 MiB | Real3D `cull_lo` (`r3d_mem` reg 0) | R/W |
 | `0x0240_0000` | 1 MiB | Real3D `cull_hi` (`r3d_mem` reg 1) | R/W |
 | `0x0280_0000` | 4 MiB | Real3D `poly_ram` (`r3d_mem` reg 2) | R/W |
 | `0x02C0_0000` | 1 MiB | Real3D `tex_fifo` (`r3d_mem` reg 4) | R/W |
-| `0x0300_0000` | 8 MiB | Real3D Texture RAM (`tex_wr` / `tc_mem`) | R/W |
+| `0x0300_0000` | 8 MiB | Real3D texture RAM, 16×16 tiles, 2 bytes per texel | R/W |
 | `0x0400_0000` | 32 MiB | Real3D VROM (`r3d_mem` reg 3) | R/O |
 | `0x0800_0000` | 128 MiB | Banked CROM (`sys_mem` reg 2) | R/O |
+
+Depth/stencil and texture tiles both fit in one aligned 512-byte AXI burst. Tiles are stored left to right, then top to bottom, as are the pixels within each tile. There are 62 depth tiles per row and 128 texture tiles per row. The guest and renderer continue to issue linear writes. A raw Bank B dump sees the tiled order. The three colour slots have separate on-chip checkerboard marks, so a depth clear preserves already rendered translucent layers.
 
 ## Avalon-MM Host Map (`host_address[28:0]`)
 

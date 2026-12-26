@@ -67,7 +67,7 @@ module model3_sys #(
     input  logic        r3d_mem_ack,
     input  logic [31:0] r3d_mem_rdata,
 
-    // Real3D Texture RAM (8 MiB) write & 128-bit refill read ports
+    // Real3D Texture RAM (8 MiB) write and 16-row, 256-bit tile refill ports
     output logic        tex_req,
     output logic [21:0] tex_addr,
     output logic [15:0] tex_wdata,
@@ -75,9 +75,10 @@ module model3_sys #(
     input  logic        tex_ack,
 
     output logic        tc_mem_req,
-    output logic [18:0] tc_mem_addr,
+    output logic [13:0] tc_mem_addr,
     input  logic        tc_mem_ack,
-    input  logic [127:0] tc_mem_rdata,
+    input  logic [3:0]   tc_mem_row,
+    input  logic [255:0] tc_mem_rdata,
 
     // Real3D Framebuffer read/write ports (496x384 = 190,464 pixels)
     output logic        fb_rd_req,
@@ -415,6 +416,7 @@ module model3_sys #(
         .tc_mem_req        (tc_mem_req),
         .tc_mem_addr       (tc_mem_addr),
         .tc_mem_ack        (tc_mem_ack),
+        .tc_mem_row        (tc_mem_row),
         .tc_mem_rdata      (tc_mem_rdata),
         .fb_rd_req         (fb_rd_req),
         .fb_rd_need_rgba   (fb_rd_need_rgba),

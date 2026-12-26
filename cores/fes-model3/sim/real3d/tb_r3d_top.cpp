@@ -72,20 +72,42 @@ int main(int argc, char** argv) {
     top->rst = 0;
 
     r3d_ref::RefRenderer ref;
+    unsigned tex_row = 0;
+    auto serve_tile = [&] {
+        top->tc_mem_ack = top->tc_mem_req;
+        if (!top->tc_mem_req) return;
+        const unsigned tile = top->tc_mem_addr;
+        const unsigned base = ((tile / 128) * 16 + tex_row) * 2048 + (tile % 128) * 16;
+        top->tc_mem_row = tex_row;
+        for (int i = 0; i < 8; ++i)
+            top->tc_mem_rdata[i] = uint32_t(ref.tex_ram.at(base + 2*i)) |
+                                  (uint32_t(ref.tex_ram.at(base + 2*i+1)) << 16);
+        tex_row = (tex_row + 1) % 16;
+    };
     FbMem fb;
     auto scenes = r3d_ref::get_all_scenes();
     int fails = 0;
 
     std::printf("r3d_top end-to-end verification across %zu synthetic Step 1.0 scenes\n", scenes.size());
     for (const auto& sc : scenes) {
-        // Synthetic scenes mutate ref.tex_ram directly without going through r3d_tex_upload;
-        // reset before mip_micro and frustum_clip so they do not read stale cached texels.
-        // Do NOT reset before perf_bench, which asserts LOS clears on frame_start.
-        if (sc.name == "mip_micro" || sc.name == "frustum_clip") {
-            top->rst = 1;
-            for (int i = 0; i < 2; i++) { top->clk = 0; top->eval(); top->clk = 1; top->eval(); }
-            top->rst = 0;
+        // The reference replaces tex_ram directly. Complete an empty
+        // upload to invalidate cached tiles, without resetting geometry
+        // or LOS between priority_los and perf_bench.
+        auto clock = [&] { top->clk = 0; top->eval(); top->clk = 1; top->eval(); };
+        top->txup_start = 1;
+        top->txup_vrom_addr = 0;
+        clock();
+        top->txup_start = 0;
+        top->txup_vrom_ack = top->txup_vrom_req;
+        top->txup_vrom_rdata = 0;
+        clock();
+        top->txup_vrom_ack = 0;
+        if (!top->txup_done || tex_row != 0) {
+            std::fprintf(stderr, "Incomplete tile or upload before %s\n", sc.name.c_str());
+            return 1;
         }
+        clock();
+        if (top->dbg_tc_hits || top->dbg_tc_misses) return 1;
         ref.reset_memory();
         sc.build(ref);
         ref.render_frame(sc.sun_clamp, sc.block_culling);
@@ -118,17 +140,7 @@ int main(int argc, char** argv) {
                 top->geom_mem_rdata = w;
                 top->geom_mem_ack = 1;
             }
-            // Serve texture cache refill port (128-bit = 8 texels from ref.tex_ram)
-            top->tc_mem_ack = 0;
-            if (top->tc_mem_req) {
-                uint32_t base = top->tc_mem_addr * 8u;
-                for (int i = 0; i < 4; i++) {
-                    uint32_t lo = (base + i * 2 < ref.tex_ram.size()) ? ref.tex_ram[base + i * 2] : 0u;
-                    uint32_t hi = (base + i * 2 + 1 < ref.tex_ram.size()) ? ref.tex_ram[base + i * 2 + 1] : 0u;
-                    top->tc_mem_rdata[i] = lo | (hi << 16);
-                }
-                top->tc_mem_ack = 1;
-            }
+            serve_tile();
             // Serve framebuffer read port
             top->fb_rd_ack = 0;
             if (top->fb_rd_req && stall_depth && !top->fb_rd_need_rgba &&
@@ -257,16 +269,7 @@ int main(int argc, char** argv) {
                 top->geom_mem_rdata = w;
                 top->geom_mem_ack = 1;
             }
-            top->tc_mem_ack = 0;
-            if (top->tc_mem_req) {
-                uint32_t base = top->tc_mem_addr * 8u;
-                for (int i = 0; i < 4; i++) {
-                    uint32_t lo = (base + i * 2 < ref.tex_ram.size()) ? ref.tex_ram[base + i * 2] : 0u;
-                    uint32_t hi = (base + i * 2 + 1 < ref.tex_ram.size()) ? ref.tex_ram[base + i * 2 + 1] : 0u;
-                    top->tc_mem_rdata[i] = lo | (hi << 16);
-                }
-                top->tc_mem_ack = 1;
-            }
+            serve_tile();
             top->fb_rd_ack = 0;
             if (top->fb_rd_req) {
                 uint32_t a = top->fb_rd_addr;
@@ -350,16 +353,7 @@ int main(int argc, char** argv) {
                 top->geom_mem_rdata = w;
                 top->geom_mem_ack = 1;
             }
-            top->tc_mem_ack = 0;
-            if (top->tc_mem_req) {
-                uint32_t base = top->tc_mem_addr * 8u;
-                for (int i = 0; i < 4; i++) {
-                    uint32_t lo = (base + i * 2 < ref.tex_ram.size()) ? ref.tex_ram[base + i * 2] : 0u;
-                    uint32_t hi = (base + i * 2 + 1 < ref.tex_ram.size()) ? ref.tex_ram[base + i * 2 + 1] : 0u;
-                    top->tc_mem_rdata[i] = lo | (hi << 16);
-                }
-                top->tc_mem_ack = 1;
-            }
+            serve_tile();
             top->fb_rd_ack = 0;
             if (top->fb_rd_req) {
                 uint32_t a = top->fb_rd_addr;

@@ -18,14 +18,22 @@ references; no source code or ROM data is copied or included.
 | `r3d_fp32.sv` | Area-folded, 2-stage pipelined IEEE-754 FP32 multi-op ALU (shared ADD/SUB, single 24×24 MUL, Newton-Raphson `RCP`/`RSQRT`, LUT `LOG2`, `ITOF`/`FTOI`/`PF16`/`CMP`). |
 | `r3d_tex_upload.sv` | VROM-to-`tex_ram` texture uploader and de-swizzler (8 MiB `tex_ram` byte-enabled writes). |
 | `r3d_geom.sv` | Viewport traversal, frustum culling, LOD selection, matrix/traversal stacks, pipelined position and normal transforms, flat/smooth lighting, and near-plane Sutherland-Hodgman clipper. |
-| `r3d_tex_cache.sv` | 64 KiB 2-way set-associative M20K texture cache (2048 sets × 2 ways × 8 × 16-bit texels, M20K tag pair RAM, LRU replacement). |
+| `r3d_tex_cache.sv` | 64 KiB direct-mapped M20K texture cache with 128 hashed 16×16 tiles. Accepts one horizontal pair per clock on hits. |
 | `r3d_tex_sample.sv` | All 12 Step 1.0 texture formats, repeat/clamp/mirror wrapping, bilinear/trilinear/micro-texturing, pixel dilation, contour alpha discard, inverted RGB, and `transEdge`. |
 | `r3d_raster.sv` | Immediate-mode Q12.8 top-left edge rasteriser, reverse-Z test, perspective-correct interpolation, spotlight/specular/lighting, per-pixel fog, ambient fog rect, LOS capture, and pipelined 4-neighbour scanout resolve. |
 | `r3d_top.sv` | Top-level Real3D core integrating uploader, geometry, texture cache, sampler, rasteriser, and a single shared `r3d_fp32` ALU (arbitrated between `u_geom` and `u_rast`). |
 
+## Texture refills
+
+The sampler holds each request until the cache accepts it. It can issue the second row before the first row returns. At a tile boundary or a wrap it fetches the individual texels in order. Telemetry counts one hit or miss per lookup, including a pair served together. Replaying a lookup after refill does not count twice.
+
+The refill port holds `tc_mem_req` and the tile number `{page, y[9:4], x[10:4]}` until row 15 arrives. Each `tc_mem_ack` qualifies one 256-bit row, indexed by `tc_mem_row`. Gaps are allowed. The tag becomes visible only after the final row. Texture uploads still use linear texel addresses and byte enables. Upload completion flushes all tags.
+
 ## Rendering and scanout
 
-At model entry the geometry engine loads the active affine matrix from the matrix stack. Three dot products transform each position, then each smooth normal. Every product and addition rounds independently in the scalar evaluation order. The Quartus build uses registered Agilex FP32 DSP operations. Other builds use the integer FP32 model in `r3d_fp32.sv`.
+At model entry the geometry engine loads the active affine matrix from the matrix stack. Position, texture scale and normal decoding overlap the reads of each polygon. The vertex buffer stores one field per RAM so a shared vertex takes one clock to copy. Three dot products transform the position and normal on successive clocks. The projection stage accepts one vertex per clock and uses a seven-stage reciprocal with the same two Newton iterations as the scalar ALU. Every product and addition rounds independently in the scalar evaluation order. The Quartus build uses registered Agilex FP32 DSP operations. Other builds use the integer FP32 model in `r3d_fp32.sv`.
+
+The rasteriser computes the signed area and its reciprocal alongside integer edge setup. It computes a 40-bit plane for each perspective attribute every three clocks after the pipeline fills. When an edge is negative and decreasing and cannot wrap by the end of the row, the rasteriser advances to the next row.
 
 Frame completion publishes raw colour plus one checkerboard mark per pixel. The scanner can read the previous frame while rendering proceeds. A depth-only clear preserves colour and marks across viewport priorities. On DE25 the scan slot stays fixed until the next scan starts.
 
@@ -42,13 +50,13 @@ make test
 ```
 
 Targets:
-- `ref`: C++ golden software reference across 10 synthetic Step 1.0 scenes (`496×384 @ 57.52 Hz`).
+- `ref`: C++ golden software reference across 12 synthetic Step 1.0 scenes (`496×384 @ 57.52 Hz`).
 - `lint`: `verilator --lint-only -Wall` across all top modules (0 warnings).
-- `test-fp32`: 100k vectors per op (`ADD`/`SUB`/`MUL`/`ITOF` `max_ulp=0`).
+- `test-fp32`: 100k vectors per op (`ADD`/`SUB`/`MUL`/`ITOF` `max_ulp=0`), and back-to-back reciprocal results checked against the scalar unit.
 - `test-tex-upload`: 9 bit-exact upload cases across the full 8 MiB `tex_ram`.
-- `test-geom`: 10 synthetic scenes vs golden reference (`ClippedTriRef`).
+- `test-geom`: 12 synthetic scenes vs golden reference (`ClippedTriRef`), including a strip with shared vertices and changing shading modes.
 - `test-tex-sample`: 22 cases covering all 12 formats, wrapping, mip/micro, invert, contour, and dilation.
-- `test-top`: end-to-end `r3d_top` across all 10 scenes (`bad_px <= 0.5%`, `los=OK`).
+- `test-top`: end-to-end `r3d_top` across all 12 scenes (`bad_px <= 0.5%`, `los=OK`).
 
 Out-of-context Agilex 5 fit results live in
 [`cores/fes-model3/fit/real3d/RESULTS.md`](../../fit/real3d/RESULTS.md).

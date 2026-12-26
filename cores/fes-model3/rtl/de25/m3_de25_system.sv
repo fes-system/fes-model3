@@ -130,8 +130,9 @@ module m3_de25_system #(
     wire [1:0]  tex_be;
 
     wire        tc_mem_req, tc_mem_ack;
-    wire [18:0] tc_mem_addr;
-    wire [127:0] tc_mem_rdata;
+    wire [13:0] tc_mem_addr;
+    wire [3:0]   tc_mem_row;
+    wire [255:0] tc_mem_rdata;
 
     wire        fb_rd_req, fb_rd_need_rgba, fb_rd_ack;
     wire [17:0] fb_rd_addr;
@@ -263,6 +264,7 @@ module m3_de25_system #(
         .tc_mem_req        (tc_mem_req),
         .tc_mem_addr       (tc_mem_addr),
         .tc_mem_ack        (tc_mem_ack),
+        .tc_mem_row        (tc_mem_row),
         .tc_mem_rdata      (tc_mem_rdata),
         .fb_rd_req         (fb_rd_req),
         .fb_rd_need_rgba   (fb_rd_need_rgba),
@@ -413,6 +415,7 @@ module m3_de25_system #(
         .tc_mem_req     (tc_mem_req),
         .tc_mem_addr    (tc_mem_addr),
         .tc_mem_ack     (tc_mem_ack),
+        .tc_mem_row     (tc_mem_row),
         .tc_mem_rdata   (tc_mem_rdata),
         .fb_rd_req         (fb_rd_req),
         .fb_rd_need_rgba   (fb_rd_need_rgba),

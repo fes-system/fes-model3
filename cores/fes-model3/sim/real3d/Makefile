@@ -12,7 +12,7 @@ VFLAGS   := -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -I$(RTL)
 SRCS     := $(addprefix $(RTL)/, r3d_pkg.sv r3d_sdpram.sv r3d_fp32.sv r3d_fp32_mul_pipe.sv r3d_fast_rcp.sv r3d_tex_upload.sv r3d_geom.sv r3d_tex_cache.sv r3d_tex_sample.sv r3d_raster.sv r3d_top.sv)
 
 REF_BIN  := $(BUILD)/r3d_ref
-FP32_SIM := $(BUILD)/fp32/Vr3d_fp32
+FP32_SIM := $(BUILD)/fp32/Vfp32_tb_top
 TXUP_SIM := $(BUILD)/tex_upload/Vr3d_tex_upload
 GEOM_SIM := $(BUILD)/geom/Vr3d_geom
 TXSP_SIM := $(BUILD)/tex_sample/Vtex_sample_tb_top
@@ -41,11 +41,11 @@ lint:
 	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_raster $(SRCS)
 	$(VERILATOR) --lint-only $(VFLAGS) --top-module r3d_top $(SRCS)
 
-$(FP32_SIM): $(SRCS) $(RTL)/r3d_fp32_luts.svh tb_fp32.cpp
+$(FP32_SIM): $(SRCS) $(RTL)/r3d_fp32_luts.svh fp32_tb_top.sv tb_fp32.cpp
 	@mkdir -p $(BUILD)
 	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --x-assign fast --x-initial fast \
-		--no-timing $(VFLAGS) --top-module r3d_fp32 -CFLAGS "-O2 -std=c++17" \
-		--Mdir $(BUILD)/fp32 $(SRCS) $(abspath tb_fp32.cpp) > $(BUILD)/fp32.log || { tail -40 $(BUILD)/fp32.log; exit 1; }
+		--no-timing $(VFLAGS) --top-module fp32_tb_top -CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/fp32 $(SRCS) fp32_tb_top.sv $(abspath tb_fp32.cpp) > $(BUILD)/fp32.log || { tail -40 $(BUILD)/fp32.log; exit 1; }
 
 test-fp32: $(FP32_SIM)
 	./$(FP32_SIM)
