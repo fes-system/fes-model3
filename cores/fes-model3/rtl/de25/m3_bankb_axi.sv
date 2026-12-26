@@ -69,6 +69,7 @@ module m3_bankb_axi (
 
     input  logic         tc_mem_req,
     input  logic [13:0]  tc_mem_addr,
+    input  logic [14:0]  tc_mem_next,
     output logic         tc_mem_ack,
     output logic [3:0]   tc_mem_row,
     output logic [255:0] tc_mem_rdata,
@@ -436,7 +437,8 @@ module m3_bankb_axi (
         RD_FBC_R     = 4'd7,
         RD_FBS_FILL  = 4'd8,
         RD_TC_FILL   = 4'd9,
-        RD_R3D_FILL  = 4'd10
+        RD_R3D_FILL  = 4'd10,
+        RD_VERIFY    = 4'd11
     } rd_state_t;
 
     typedef enum logic [2:0] {
@@ -565,6 +567,8 @@ module m3_bankb_axi (
     wire req_r3d_rd = r3d_mem_req && !r3d_mem_we && !r3d_mem_ack;
     wire req_r3d_wr = r3d_mem_req &&  r3d_mem_we && !r3d_mem_ack;
     logic tc_error;
+    logic anticipating, cancelled;
+    logic [4:0] verify_limit;
     wire req_tc     = tc_mem_req  && !tc_mem_ack;
     wire req_tex    = tex_req     && !tex_ack;
     wire req_fb_rd  = fb_rd_req   && !fb_rd_ack;
@@ -1295,6 +1299,9 @@ module m3_bankb_axi (
             tc_mem_row        <= 4'd0;
             tc_mem_rdata      <= 256'd0;
             tc_error          <= 1'b0;
+            anticipating      <= 1'b0;
+            cancelled         <= 1'b0;
+            verify_limit      <= '0;
             fb_rd_rgba        <= 32'd0;
             held_depth       <= 32'd0;
             held_stencil     <= 8'd0;
@@ -1867,6 +1874,8 @@ module m3_bankb_axi (
                     (rd_state == RD_AR && rd_client == RCL_TC))
                     tc_error <= 1'b1;
             end
+            if (anticipating && (guest_rst || !memory_ready || req_tex || req_ldr))
+                cancelled <= 1'b1;
             if (allow_system && follow_slot && sys_rd_elig) begin
                 queued      <= NEXT_SYS;
                 follow_lane <= sys_byte_addr[4:3];
@@ -1890,6 +1899,16 @@ module m3_bankb_axi (
                     geo_valid[geo_set] <= 1'b0;
                     axi_araddr         <= {r3d_byte_addr[27:9], 9'b0};
                 end
+            end else if (follow_slot && allow_graphics && rd_state == RD_TC_FILL &&
+                         tc_mem_next[14] && !tc_error && wr_cls_cnt[CLS_TEX] == 0 && !req_tex) begin
+                // The tag pipeline has identified the next miss. Use
+                // only the free follow-up slot behind a demand burst.
+                anticipating <= 1'b1;
+                cancelled <= 1'b0;
+                queued       <= NEXT_TC;
+                axi_araddr   <= {5'b0011_0, tc_mem_next[13:0], 9'd0};
+                axi_arlen    <= 8'd15;
+                axi_arvalid  <= 1'b1;
             end else if (has_follow && axi_arready) begin
                 axi_arvalid <= 1'b0;
             end
@@ -1913,6 +1932,8 @@ module m3_bankb_axi (
                         if (axi_arvalid && !axi_arready) begin
                             axi_arvalid <= 1'b1;
                             rd_state    <= RD_AR;
+                        end else if (anticipating) begin
+                            rd_state <= RD_VERIFY;
                         end else begin
                             axi_rready  <= 1'b1;
                             rd_state    <= sys_follow ? RD_R :
@@ -2049,7 +2070,10 @@ module m3_bankb_axi (
                     if (axi_arready) begin
                         axi_arvalid <= 1'b0;
                         axi_rready  <= rd_client != RCL_FB_RD || !updating_next;
-                        if (rd_client == RCL_FB_RD) begin
+                        if (anticipating) begin
+                            axi_rready <= 1'b0;
+                            rd_state <= RD_VERIFY;
+                        end else if (rd_client == RCL_FB_RD) begin
                             rd_state <= RD_FBDS_FILL;
                             ds_replied <= 1'b0;
                             if (guest_rst || !memory_ready) ds_fill_error <= 1'b1;
@@ -2123,6 +2147,19 @@ module m3_bankb_axi (
                     end
                 end
 
+                RD_VERIFY: begin
+                    // AR may already be accepted. A changed or cancelled
+                    // hint drains through RLAST without publishing any row.
+                    if (req_tc || (&verify_limit) || tc_error || cancelled || guest_rst || !memory_ready) begin
+                        if (!tc_rd_elig || tc_mem_addr != rd_beat[22:9] || cancelled ||
+                            req_tex || req_ldr || guest_rst || !memory_ready)
+                            tc_error <= 1'b1;
+                        anticipating <= 1'b0;
+                        verify_limit <= 0;
+                        rd_state <= RD_TC_FILL;
+                        axi_rready <= 1'b1;
+                    end else verify_limit <= verify_limit + 5'd1;
+                end
                 RD_TC_FILL: begin
                     if (axi_rvalid) begin
                         // A bad or short burst cannot publish row 15. Drain

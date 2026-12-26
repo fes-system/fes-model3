@@ -83,6 +83,7 @@ module model3_sys #(
 
     output logic        tc_mem_req,
     output logic [13:0] tc_mem_addr,
+    output logic [14:0] tc_mem_next,
     input  logic        tc_mem_ack,
     input  logic [3:0]   tc_mem_row,
     input  logic [255:0] tc_mem_rdata,
@@ -461,6 +462,7 @@ module model3_sys #(
         .tex_ack           (tex_ack),
         .tc_mem_req        (tc_mem_req),
         .tc_mem_addr       (tc_mem_addr),
+        .tc_mem_next       (tc_mem_next),
         .tc_mem_ack        (tc_mem_ack),
         .tc_mem_row        (tc_mem_row),
         .tc_mem_rdata      (tc_mem_rdata),

@@ -52,6 +52,7 @@ module r3d_top
     // tex_ram 16x16 tile refill port (for texture cache)
     output logic         tc_mem_req,
     output logic [13:0]  tc_mem_addr,
+    output logic [14:0]  tc_mem_next,
     input  logic         tc_mem_ack,
     input  logic [3:0]   tc_mem_row,
     input  logic [255:0] tc_mem_rdata,
@@ -277,6 +278,7 @@ module r3d_top
         .busy       (tc_busy),
         .mem_req    (tc_mem_req),
         .mem_addr   (tc_mem_addr),
+        .mem_next   (tc_mem_next),
         .mem_ack    (tc_mem_ack),
         .mem_row    (tc_mem_row),
         .mem_rdata  (tc_mem_rdata),
