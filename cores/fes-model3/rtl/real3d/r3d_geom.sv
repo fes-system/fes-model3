@@ -324,11 +324,6 @@ module r3d_geom
     wire frustum = state == ST_FRUST_CALC;
     wire [31:0] plane_term = sub_step[0] ? reg_c :
                              (sub_step[1] ? {~reg_a[31], reg_a[30:0]} : reg_b);
-    r3d_fp32_lane #(.MUL(1)) mm_mul (
-        .clk, .a(mram_a_rdata), .b(frustum ? plane_term : mram_b_rdata), .q(mm_product));
-    always_ff @(posedge clk) mm_first <= mm_product;
-    r3d_fp32_lane mm_add (.clk, .a(frustum || mm_cycle[1:0] == 0 ? mm_first : mm_sum),
-                          .b(mm_product), .q(mm_sum));
     // Broadcast each right-hand operand to all four rows. Three
     // extra read ports mirror the matrix and use the same registered
     // addresses and product/add order as row zero. A write always
@@ -774,14 +769,24 @@ module r3d_geom
     // Lerp A + (B-A)*t with the same three rounding points as the FPU.
     wire [31:0] cl_a_val = cvert_get(cl_prv_v, cl_f);
     wire [31:0] cl_b_val = cvert_get(cl_cur_v, cl_f);
-    logic [31:0] cl_a_q, cl_a_qq, cl_diff, cl_prod;
+    logic [31:0] cl_a_q, cl_a_qq, cl_diff;
     always_ff @(posedge clk) begin
         cl_a_q <= cl_a_val;
         cl_a_qq <= cl_a_q;
     end
     r3d_fp32_lane lerp_diff (.clk, .a(cl_b_val), .b({~cl_a_val[31], cl_a_val[30:0]}), .q(cl_diff));
-    r3d_fp32_lane #(.MUL(1)) lerp_mul (.clk, .a(cl_diff), .b(cl_t), .q(cl_prod));
-    r3d_fp32_lane lerp_add (.clk, .a(cl_a_qq), .b(cl_prod), .q(cl_lerp));
+    // Clipping, matrix products and frustum tests never overlap.
+    // The last two stages of A + (B-A)*t use row zero's existing
+    // multiplier and adder, with exactly the same rounding points.
+    wire lerp = state == ST_TRI_CLIP;
+    r3d_fp32_lane #(.MUL(1)) mm_mul (
+        .clk, .a(lerp ? cl_diff : mram_a_rdata),
+        .b(lerp ? cl_t : frustum ? plane_term : mram_b_rdata), .q(mm_product));
+    always_ff @(posedge clk) mm_first <= mm_product;
+    r3d_fp32_lane mm_add (
+        .clk, .a(lerp ? cl_a_qq : (frustum || mm_cycle[1:0] == 0) ? mm_first : mm_sum),
+        .b(mm_product), .q(mm_sum));
+    assign cl_lerp = mm_sum;
 
     always_comb begin
         logic [3:0] p_idx;
