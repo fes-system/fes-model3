@@ -332,7 +332,7 @@ module r3d_top
     logic        r_vp_load, r_tri_valid, r_tri_ready, r_busy, r_done;
     r3d_vp_t     r_vp_in;
     r3d_tri_t    r_tri_in;
-    logic        r_clear_ds, r_clear_fb, r_fog_rect, r_los;
+    logic        start_clear_ds, r_clear_ds, r_clear_fb, r_fog_rect, r_los;
     logic [1:0]  r_los_pri;
     logic [7:0]  r_fr, r_fg, r_fb, r_fa, r_fatt, r_famb;
 
@@ -355,7 +355,7 @@ module r3d_top
         .tri_valid        (r_tri_valid),
         .tri_ready        (r_tri_ready),
         .tri_in           (r_tri_in),
-        .cmd_clear_ds     (r_clear_ds),
+        .cmd_clear_ds     (start_clear_ds),
         .cmd_clear_fb     (r_clear_fb),
         .cmd_fog_rect     (r_fog_rect),
         .fog_rect_r       (r_fr),
@@ -471,14 +471,23 @@ module r3d_top
     logic vp_pending;
     wire tri_empty = tri_wr == tri_rd;
     wire tri_full = (tri_wr[9] != tri_rd[9]) && (tri_wr[8:0] == tri_rd[8:0]);
-    // During a depth clear only the write channel is active. Geometry
-    // can queue the next viewport, but rasterization must wait for the
-    // final write response, even if the whole list fits in the FIFO.
-    logic clearing;
+    // Geometry can fill the FIFO while the write port clears the
+    // colour and depth surfaces. Serialize the two commands at the
+    // rasterizer, and fence the FIFO until the second response.
+    logic clearing, colour_pending, deferred_depth;
+    assign start_clear_ds = (r_clear_ds || deferred_depth) && !colour_pending;
     always_ff @(posedge clk) begin
-        if (rst) clearing <= 1'b0;
-        else if (r_clear_ds) clearing <= 1'b1;
-        else if (r_done) clearing <= 1'b0;
+        if (rst) begin
+            clearing      <= 1'b0;
+            colour_pending <= 1'b0;
+            deferred_depth <= 1'b0;
+        end else begin
+            if (r_clear_fb) colour_pending <= 1'b1;
+            else if (r_done) colour_pending <= 1'b0;
+            deferred_depth <= (deferred_depth || r_clear_ds) && colour_pending;
+            if (r_clear_ds) clearing <= 1'b1;
+            else if (r_done && !colour_pending) clearing <= 1'b0;
+        end
     end
     wire no_triangles = tri_empty && !r_tri_valid;
     wire tri_drained = no_triangles && !r_busy && !clearing;
@@ -650,7 +659,7 @@ module r3d_top
                 end
 
                 ST_CLR_FB: begin
-                    if (r_done) begin
+                    if (FAST_CLEAR || r_done) begin
                         pv_addr <= 24'h80_0000;
                         pv_step <= 6'd0;
                         pv_cnt  <= 7'd0;
@@ -662,7 +671,11 @@ module r3d_top
                     if (pv_cnt >= 7'd64 || !pre_cull_addr_ok(pv_addr)) begin
                         logic [1:0] ap;
                         ap = pri_seen[0] ? 2'd0 : pri_seen[1] ? 2'd1 : pri_seen[2] ? 2'd2 : 2'd3;
-                        if ((pri_seen != 4'd0) && afog_found[ap]) begin
+                        // Background draws still own the rasterizer,
+                        // and even an empty list must wait for colour.
+                        if (colour_pending && (pri_seen == 0 || afog_found[ap] || sfog_found)) begin
+                            state <= ST_PRE_VP_RD;
+                        end else if ((pri_seen != 4'd0) && afog_found[ap]) begin
                             afog_sel_pri <= ap;
                             fog_is_amb   <= 1'b1;
                             r_fr         <= 8'd0;
