@@ -30,6 +30,7 @@ module tex_sample_tb_top (
 
     output logic         mem_req,
     output logic [13:0]  mem_addr,
+    output logic [14:0]  mem_next,
     input  logic         mem_ack,
     input  logic [3:0]   mem_row,
     input  logic [255:0] mem_rdata,
@@ -108,6 +109,7 @@ module tex_sample_tb_top (
         .busy       (tc_busy),
         .mem_req    (mem_req),
         .mem_addr   (mem_addr),
+        .mem_next   (mem_next),
         .mem_ack    (mem_ack),
         .mem_row    (mem_row),
         .mem_rdata  (mem_rdata),

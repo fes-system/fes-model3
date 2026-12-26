@@ -38,6 +38,12 @@ A depth-only hit uses one synchronous RAM read even when the AXI read channel is
 
 The posted write FIFO can issue one address/data pair per clock when both channels are ready. The registered head only advances when both halves of the previous write have transferred. An outstanding-response slot is reserved before each issue. PowerPC refill hits use the 32-byte system buffer even during an unrelated AXI read burst.
 
+The display burst buffer uses the first 16 entries of a 512 × 256-bit RAM. The remaining entries hold read-ahead lines for the PowerPC and demand lines for the sound memory port. The sound index folds the upper address bits into the lower bits to keep interleaved streams apart. The tags distinguish both apertures. A line mapping to a display entry bypasses the cache. Posted writes invalidate the indexed entry and take priority over a simultaneous fill. A host write invalidates the guest caches.
+
+A second AXI read can follow a texture burst if the tag pipeline has already identified the next miss. An eligible system or geometry request has priority. The bridge checks the tile against the held request before forwarding data. If the hint expires or is cancelled, the bridge drains the response through RLAST without acknowledging any row.
+
+After the first depth clear, the write engine can clear the unused colour slot between foreground writes. It waits until the current scan uses the latest image and excludes both the scan and render slots. Each issued burst finishes both AXI channels, even if a new frame starts. The next frame can reuse this clear only for a full-width transparent fill of the prepared slot, after all 1,488 bursts and their write responses have drained. A partial preparation still requires the regular clear. The mark planes retain their separate clear operation.
+
 ## Avalon-MM Host Map (`host_address[28:0]`)
 
 - `host_address[28] == 0`: 256 MiB Bank B aperture (R/W while `!running && !clear_active`; R/O while `running`).

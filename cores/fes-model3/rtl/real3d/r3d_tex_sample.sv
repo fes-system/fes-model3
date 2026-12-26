@@ -344,7 +344,7 @@ module r3d_tex_sample (
 
     // Fetch the whole footprint at once inside a tile. At tile
     // boundaries and wrap seams, split into rows or individual taps.
-    // A miss stalls subsequent lookups at the same tap.
+    // The address and filter metadata advance on the same acceptance.
     logic level_valid, level_pass, level_second;
     logic [3:0] level_fmt;
     logic [3:0] level_flags;
@@ -456,15 +456,27 @@ module r3d_tex_sample (
         end
     end
 
-    // Cache has one lookup register and a registered result. Metadata
-    // stays in lookup during a refill and advances with the replay hit.
-    tap_t lookup, reply;
+    // The cache can queue 15 lookups plus its lookup and response
+    // stages. Keep the matching filter metadata in request order.
+    (* ramstyle = "MLAB, no_rw_check" *) tap_t filters [0:31];
+    logic [4:0] filter_put, filter_get;
+    wire tap_t reply = filters[filter_get];
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            filter_put <= '0;
+            filter_get <= '0;
+        end else begin
+            if (advance_tap) begin
+                filters[filter_put] <= {issue_filter, issue_fmt, issue_idx, pair_ok, quad_ok};
+                filter_put <= filter_put + 1'b1;
+            end
+            if (tc_resp_valid) filter_get <= filter_get + 1'b1;
+        end
+    end
     logic [31:0] taps [0:3];
     logic group_valid;
     filter_t group_filter;
     always_ff @(posedge clk) begin
-        if (advance_tap) lookup <= {issue_filter, issue_fmt, issue_idx, pair_ok, quad_ok};
-        reply <= lookup;
         group_valid <= !rst && tc_resp_valid &&
                        (reply.quad_ok || (reply.tap[1] && (reply.pair_ok || reply.tap[0])));
         if (tc_resp_valid) begin

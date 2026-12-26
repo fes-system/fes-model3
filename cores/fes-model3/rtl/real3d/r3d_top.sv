@@ -52,6 +52,7 @@ module r3d_top
     // tex_ram 16x16 tile refill port (for texture cache)
     output logic         tc_mem_req,
     output logic [13:0]  tc_mem_addr,
+    output logic [14:0]  tc_mem_next,
     input  logic         tc_mem_ack,
     input  logic [3:0]   tc_mem_row,
     input  logic [255:0] tc_mem_rdata,
@@ -92,7 +93,7 @@ module r3d_top
     output logic [31:0]  dbg_nodes_visited,
     output logic [31:0]  dbg_nodes_culled,
     output logic [31:0]  dbg_tris_out,
-    output logic [31:0]  dbg_px_tested,
+    output logic [31:0]  pix_trace, dbg_px_tested,
     output logic [31:0]  dbg_px_passed_z,
     output logic [31:0]  dbg_px_shaded,
     output logic [31:0]  dbg_tc_hits,
@@ -277,6 +278,7 @@ module r3d_top
         .busy       (tc_busy),
         .mem_req    (tc_mem_req),
         .mem_addr   (tc_mem_addr),
+        .mem_next   (tc_mem_next),
         .mem_ack    (tc_mem_ack),
         .mem_row    (tc_mem_row),
         .mem_rdata  (tc_mem_rdata),
@@ -417,7 +419,7 @@ module r3d_top
         .fb_wr_depth      (fb_wr_depth),
         .fb_wr_stencil    (fb_wr_stencil),
         .fb_wr_ack        (fb_wr_ack),
-        .dbg_px_tested    (dbg_px_tested),
+        .pix_trace, .dbg_px_tested    (dbg_px_tested),
         .dbg_px_passed_z  (dbg_px_passed_z),
         .dbg_px_shaded    (dbg_px_shaded)
     );

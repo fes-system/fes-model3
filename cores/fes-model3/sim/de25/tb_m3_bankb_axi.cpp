@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
     top->r3d_mem_req = 0; top->r3d_mem_we = 0; top->r3d_mem_region = 0; top->r3d_mem_addr = 0;
     top->r3d_mem_be = 0; top->r3d_mem_wdata = 0;
     top->tex_req = 0; top->tex_addr = 0; top->tex_wdata = 0; top->tex_be = 0;
-    top->tc_mem_req = 0; top->tc_mem_addr = 0;
+    top->tc_mem_req = 0; top->tc_mem_addr = 0; top->tc_mem_next = 0;
     top->fb_rd_req = 0; top->fb_rd_need_rgba = 0; top->fb_rd_addr = 0;
     top->fb_wr_req = 0; top->fb_wr_addr = 0; top->fb_wr_rgba_we = 0; top->fb_wr_rgba = 0;
     top->fb_wr_mark = 0; top->fb_wr_ds_we = 0; top->fb_wr_depth = 0; top->fb_wr_stencil = 0;
@@ -1242,46 +1242,68 @@ int main(int argc, char** argv) {
     // One depth beat covers the same eight lanes as one colour beat. Keep W and AW stalled
     // while rendering, then drain them on opposite cycles. Rewriting
     // pixel two must replace its entire value. Holes stay masked.
-    begin();
-    top->axi_awready = top->axi_wready = 0;
-    unsigned stamp = 0;
-    uint32_t stamps[8] = {};
-    for (unsigned i : {1u, 2u, 2u, 0u, 4u, 5u, 7u}) {
-        stamps[i] = ++stamp;
-        top->fb_wr_rgba = 0x55AA0000u | stamp;
-        top->fb_wr_depth = 0x5E000000u | stamp;
-        top->fb_wr_stencil = 0x80;
-        put(i, true);
-    }
-    for (int n = 0; n < 20; ++n) tick();
-    unsigned na = 0, nw = 0;
-    bool packed_ok = marks_ok && !top->axi_idle;
-    for (int n = 0; n < 100 && !top->axi_idle; ++n) {
-        top->axi_awready = n & 1;
-        top->axi_wready = !(n & 1);
-        if (top->axi_awvalid && top->axi_awready) {
-            uint32_t addr = top->axi_awaddr;
-            packed_ok &= top->axi_awlen == 0 &&
-                         (na == 0 ? (addr & 0x03CFFFFFu) == 0x01C00000u
-                                  : addr == 0x01800000u);
-            ++na;
+    // With thirteen unrelated beats ahead of the pair, one is on
+    // AW/W and fourteen remain queued. This still leaves room for
+    // a dual write. All its lanes should join the two reserved slots.
+    for (unsigned prefix : {0u, 13u}) {
+        begin();
+        top->axi_awready = top->axi_wready = 0;
+        for (unsigned i = 1; i <= prefix; ++i) {
+            top->fb_wr_rgba = 0xCAB00000u | i;
+            put(i * 8, false);
         }
-        if (top->axi_wvalid && top->axi_wready) {
-            uint32_t mask = 0;
-            for (unsigned i = 0; i < 8; ++i) {
-                if (stamps[i] == 0) continue;
-                uint32_t base = nw == 0 ? 0x55AA0000u : 0xDE000000u;
-                packed_ok &= top->axi_wdata[i] == (base | stamps[i]);
-                mask |= 0xFu << (4 * i);
+        unsigned stamp = 0;
+        uint32_t stamps[8] = {};
+        for (unsigned i : {1u, 2u, 2u, 0u, 4u, 5u, 7u}) {
+            stamps[i] = ++stamp;
+            top->fb_wr_rgba = 0x55AA0000u | stamp;
+            top->fb_wr_depth = 0x5E000000u | stamp;
+            top->fb_wr_stencil = 0x80;
+            put(i, true);
+        }
+        for (int n = 0; n < 20; ++n) tick();
+        unsigned na = 0, nw = 0;
+        bool packed_ok = marks_ok && !top->axi_idle;
+        for (int n = 0; n < 100 && !top->axi_idle; ++n) {
+            top->axi_awready = n & 1;
+            top->axi_wready = !(n & 1);
+            if (top->axi_awvalid && top->axi_awready) {
+                uint32_t addr = top->axi_awaddr;
+                packed_ok &= top->axi_awlen == 0;
+                if (na <= prefix) {
+                    unsigned offset = na < prefix ? (na + 1) * 32 : 0;
+                    packed_ok &= (addr & 0x03CFFFFFu) == 0x01C00000u + offset;
+                } else {
+                    packed_ok &= addr == 0x01800000u;
+                }
+                ++na;
             }
-            packed_ok &= top->axi_wlast && top->axi_wstrb == mask;
-            ++nw;
+            if (top->axi_wvalid && top->axi_wready) {
+                if (nw < prefix) {
+                    packed_ok &= top->axi_wlast && top->axi_wstrb == 0xf &&
+                                 top->axi_wdata[0] == (0xCAB00000u | (nw + 1));
+                    ++nw;
+                    tick();
+                    continue;
+                }
+                uint32_t mask = 0;
+                for (unsigned i = 0; i < 8; ++i) {
+                    if (stamps[i] == 0) continue;
+                    uint32_t base = nw == prefix ? 0x55AA0000u : 0xDE000000u;
+                    packed_ok &= top->axi_wdata[i] == (base | stamps[i]);
+                    mask |= 0xFu << (4 * i);
+                }
+                packed_ok &= top->axi_wlast && top->axi_wstrb == mask;
+                ++nw;
+            }
+            tick();
         }
-        tick();
+        top->axi_awready = top->axi_wready = 1;
+        chk(prefix ? "combined_behind_backlog" : "combined_pixel_beats",
+            packed_ok && top->axi_idle && na == prefix + 2 && nw == prefix + 2 &&
+            !top->axi_fault, (na << 16) | nw);
+        marks_ok = true;
     }
-    top->axi_awready = top->axi_wready = 1;
-    chk("combined_pixel_beats", packed_ok && top->axi_idle && na == 2 && nw == 2 &&
-                                 !top->axi_fault, (na << 16) | nw);
 
     begin();
     for (unsigned i = 0; i < 8; ++i) put(i, true);
@@ -1312,6 +1334,172 @@ int main(int argc, char** argv) {
     scan(0, false);
     scan(190463, false);
     chk("marks_follow_front_slot_and_clear", marks_ok && !top->axi_fault, marks_ok);
+
+    // Start from scan = latest = 0. Use slot 1 and prepare slot 2.
+    // Backpressure address and data independently, including a complete
+    // data burst before the first address. Check the last lane too.
+    top->rst = 1;
+    tick();
+    top->rst = 0;
+    tick();
+    top->fb_clr_width = 496;
+    top->fb_clr_rgba = 0;
+    begin();
+    clear(false);
+    bool spare_ok = marks_ok;
+    unsigned blanks = 0, zeros = 0;
+    for (unsigned n = 0; n < 80000 && !top->axi_idle; ++n) {
+        top->axi_awready = n >= 32 && n % 5 != 3;
+        top->axi_wready = n % 3 != 1;
+        if (top->axi_awvalid && top->axi_awready) {
+            spare_ok &= top->axi_awaddr == 0x01E00000u + blanks * 512 && top->axi_awlen == 15;
+            ++blanks;
+        }
+        if (top->axi_wvalid && top->axi_wready) {
+            spare_ok &= top->axi_wstrb == 0xffffffffu && bool(top->axi_wlast) == (zeros % 16 == 15);
+            for (int i = 0; i < 8; ++i) spare_ok &= top->axi_wdata[i] == 0;
+            ++zeros;
+        }
+        tick();
+    }
+    top->axi_awready = top->axi_wready = 1;
+    spare_ok &= top->axi_idle && zeros == 1488 * 16 && blanks == 1488;
+    put(0, true);
+    put(190463, true);
+    present(true);
+    unsigned before_clear = fb_clr_bursts;
+    begin();
+    spare_ok &= fb_clr_bursts == before_clear;
+    scan(0, true);
+    scan(190463, true);
+    clear(false);
+    // Finish early with a partially cleared spare. Keep the old scan.
+    for (int i = 0; i < 64; ++i) tick();
+    present(false);
+    for (int i = 0; i < 128 && !top->axi_idle; ++i) tick();
+    before_clear = fb_clr_bursts;
+    begin();
+    spare_ok &= fb_clr_bursts == before_clear + 1488;
+    clear(false);
+    // All slots are live until the scanner moves. No spare may be written.
+    before_clear = fb_clr_bursts;
+    for (int i = 0; i < 128; ++i) tick();
+    spare_ok &= fb_clr_bursts == before_clear && top->axi_idle;
+    scan(0, true);
+    scan(190463, true);
+    present(true);
+    scan(0, false);
+    scan(190463, false);
+    chk("clear_only_unscanned_spare", spare_ok && marks_ok && !top->axi_fault, blanks);
+
+    // The scan RAM also holds the system read-ahead and sample lines.
+    // Interleave distinct channels, then collide two lines *only* in the
+    // high address bits. Check all lanes and the actual AXI address.
+    top->guest_rst = 1;
+    tick();
+    top->guest_rst = 0;
+    for (int i = 0; i < 1030; ++i) tick();
+    bool samples_ok = true;
+    unsigned sample_reads = 0;
+    auto sample = [&](unsigned region, unsigned offset, unsigned data, bool miss) {
+        const unsigned base[] = {0x06000000, 0x06100000, 0x06200000, 0x07000000};
+        top->snd_mem_req = 1;
+        top->snd_mem_region = region;
+        top->snd_mem_addr = offset >> 1;
+        bool seen = false;
+        for (int i = 0; i < 160 && !top->snd_mem_ack; ++i) {
+            if (top->axi_arvalid) {
+                samples_ok &= !seen && b_q.empty() && top->axi_arlen == 0 &&
+                              top->axi_araddr == base[region] + (offset & ~31u);
+                ++sample_reads;
+                seen = true;
+                tick();
+                for (unsigned j = 0; j < 8; ++j)
+                    top->axi_rdata[j] = ((data + j * 2 + 1) << 16) | (data + j * 2);
+                top->axi_rvalid = top->axi_rlast = 1;
+            }
+            tick();
+            top->axi_rvalid = 0;
+        }
+        samples_ok &= top->snd_mem_ack && seen == miss &&
+                      top->snd_mem_rdata == data + (offset >> 1 & 15);
+        top->snd_mem_req = 0;
+        tick();
+    };
+    for (unsigned i = 0; i < 16; ++i) {
+        sample(0, 0x1240 + 2 * i, 0x8000, i == 0);
+        sample(1, 0x1240 + 2 * i, 0x1120, i == 0);
+        sample(2, 0x1240 + 2 * i, 0x6220, i == 0);
+        sample(3, 0x0660 + 2 * i, 0x7010, i == 0);
+        sample(3, 0x1260 + 2 * i, 0x7020, i == 0);
+    }
+    sample(3, 0x80126e, 0x7330, true);
+    sample(3, 0x00126e, 0x7020, true);
+    // Folded index zero is reserved for display data.
+    sample(3, 0x2000, 0x7380, true);
+    sample(3, 0x2002, 0x7380, true);
+    chk("shared_lines_interleaved", samples_ok && !top->axi_fault, sample_reads);
+
+    samples_ok = true;
+    auto sample_write = [&](unsigned region) {
+        top->snd_mem_req = top->snd_mem_we = 1;
+        top->snd_mem_region = region;
+        top->snd_mem_addr = 0x1240 / 2;
+        top->snd_mem_be = 1;
+        top->snd_mem_wdata = 0xabcd;
+        for (int i = 0; i < 80 && !top->snd_mem_ack; ++i) tick();
+        samples_ok &= top->snd_mem_ack;
+        top->snd_mem_req = top->snd_mem_we = 0;
+        tick();
+    };
+    sample_write(2); // ROM stays unchanged.
+    sample(2, 0x1240, 0x6220, false);
+    b_delay = 70;
+    sample_write(0);
+    sample(0, 0x1240, 0x80cd, true);
+    b_delay = 2;
+    sample(0, 0x1240, 0x80cd, false);
+    sample(1, 0x124e, 0x1120, false);
+    chk("shared_lines_partial_store", samples_ok && !top->axi_fault, sample_reads);
+
+    // Invalidate a system line in the same cycle a sample line
+    // returns. Both requests must complete. Dropping the cache fill
+    // must not let its data alias the old tag.
+    samples_ok = true;
+    top->snd_mem_req = 1;
+    top->snd_mem_region = 3;
+    top->snd_mem_addr = 0x801260 / 2;
+    for (int i = 0; i < 100 && !top->axi_arvalid; ++i) tick();
+    samples_ok &= top->axi_arvalid && top->axi_araddr == 0x07801260;
+    tick();
+    top->sys_mem_req = top->sys_mem_we = 1;
+    top->sys_mem_addr = 0x1700 / 8;
+    top->sys_mem_be = 1;
+    top->axi_rvalid = top->axi_rlast = 1;
+    top->axi_rdata[0] = 0xdeadbeef;
+    tick();
+    samples_ok &= top->snd_mem_ack && top->snd_mem_rdata == 0xbeef && top->sys_mem_ack;
+    top->snd_mem_req = top->sys_mem_req = top->sys_mem_we = top->axi_rvalid = 0;
+    for (int i = 0; i < 24; ++i) tick();
+    sample(3, 0x1260, 0x7020, false);
+    sample(3, 0x801260, 0x7330, true);
+    chk("shared_lines_store_and_fill", samples_ok && !top->axi_fault, sample_reads);
+
+    samples_ok = true;
+    top->ldr_req = top->ldr_we = 1;
+    top->ldr_addr = 0x07801260 / 4;
+    top->ldr_be = 0xf;
+    top->ldr_wdata = 0x99999998;
+    for (int i = 0; i < 80 && !top->ldr_ack; ++i) {
+        tick();
+        if (top->ldr_started) top->ldr_req = 0;
+    }
+    samples_ok &= top->ldr_ack;
+    top->ldr_req = top->ldr_we = 0;
+    for (int i = 0; i < 1030; ++i) tick();
+    sample(3, 0x801260, 0x9998, true);
+    sample(3, 0x801262, 0x9998, false);
+    chk("shared_lines_loader_flush", samples_ok && !top->axi_fault, sample_reads);
 
     // Last texel of page one, high byte only. An immediately following
     // refill must drain this write before reading the tile, including when
@@ -1372,6 +1560,72 @@ int main(int argc, char** argv) {
     top->tc_mem_req = 0;
     tick();
     chk("texture_page_last_tile", tex_ok && !top->axi_fault && top->axi_idle, tex_ok);
+
+    // The following miss may claim the second AR during a refill,
+    // but no data may escape until the actual demand matches it.
+    // Hold AR beyond the first RLAST, delay the demand, withdraw
+    // it, or reset the guest with the second address in flight.
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        const unsigned tile = 0x2100 + mode;
+        const bool late_ar = mode == 1;
+        const bool correct = mode == 0;
+        top->tc_mem_addr = 0x3fff;
+        top->tc_mem_req = 1;
+        accept_tile();
+        top->tc_mem_next = 0x4000 | tile;
+        tick();
+        tex_ok &= top->axi_arvalid && top->axi_arlen == 15 &&
+                  top->axi_araddr == 0x03000000 + (tile << 9);
+        top->axi_arready = !late_ar;
+        for (unsigned row = 0; row < 16; ++row) {
+            send_row(row, row == 15, false);
+            tex_ok &= top->tc_mem_ack && top->tc_mem_row == row &&
+                      bool(top->axi_arvalid) == late_ar;
+        }
+        top->tc_mem_req = top->tc_mem_next = 0;
+        tick();
+        if (late_ar) {
+            for (int i = 0; i < 10; ++i) {
+                tex_ok &= top->axi_arvalid && top->axi_arlen == 15 &&
+                          top->axi_araddr == 0x03000000 + (tile << 9) && !top->axi_rready;
+                tick();
+            }
+            top->axi_arready = 1;
+            tick();
+        }
+        top->axi_arready = 0;
+        top->axi_rdata[0] = 0;
+        top->axi_rvalid = 1;
+        top->axi_rlast = 0;
+        for (int i = 0; i < 12; ++i) {
+            tick();
+            tex_ok &= !top->axi_rready && !top->tc_mem_ack && !top->axi_idle;
+        }
+        top->guest_rst = mode == 3;
+        top->tc_mem_req = correct || late_ar;
+        top->tc_mem_addr = correct ? tile : 0x3fff;
+        for (int i = 0; i < 40 && !top->axi_rready; ++i) tick();
+        tex_ok &= top->axi_rready && !top->tc_mem_ack;
+        top->guest_rst = 0;
+        for (unsigned row = 0; row < 16; ++row) {
+            send_row(row, row == 15, false);
+            tex_ok &= bool(top->tc_mem_ack) == correct;
+            if (correct)
+                tex_ok &= top->tc_mem_row == row && top->tc_mem_rdata[7] == row * 8 + 7;
+        }
+        if (late_ar) {
+            // The mismatching demand is still waiting. Issue its own AR.
+            accept_tile();
+            for (unsigned row = 0; row < 16; ++row) {
+                send_row(row, row == 15, false);
+                tex_ok &= top->tc_mem_ack && top->tc_mem_row == row;
+            }
+        }
+        top->tc_mem_req = 0;
+        tick();
+        chk("texture_verify_next_tile", tex_ok && !top->axi_fault && top->axi_idle, mode);
+    }
+    top->tc_mem_addr = 0x3fff;
 
     // Interrupted bursts must never qualify the row which commits the tag.
     top->tc_mem_req = 1;
