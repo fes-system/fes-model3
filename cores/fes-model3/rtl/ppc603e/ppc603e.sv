@@ -350,15 +350,26 @@ module ppc603e
     logic [31:0] fpu_fpscr_out;
     logic [3:0]  fpu_crf_out;
 
+    // FPU issue serializes naturally in EX. Forward a completed
+    // older operation to the next one without a trip through the FPR
+    // RAM. Check wr_fpr because an exception can suppress writeback.
+    // If EX holds past completion, the result stays in the finish latch
+    // through the next FPU start.
+    logic fp_hold_write;
+    wire fp_bypass = (fp_pending && fpu_wr_fpr) || fp_hold_write;
+    always_ff @(posedge clk) begin
+        if (rst || !ex_stall || fpu_start || lsu_start) fp_hold_write <= 1'b0;
+        else if (fp_pending && fpu_wr_fpr && (is_fpu || is_lsu)) fp_hold_write <= 1'b1;
+    end
     ppc603e_fpu u_fpu (
         .clk       (clk),
         .rst       (rst),
         .start     (fpu_start),
         .hold_result (lsu_fp_rf_we),
         .op        (id_ex_dec.fp_op),
-        .fra       (fpr_ra_data),
-        .frb       (fpr_rb_data),
-        .frc       (fpr_rc_data),
+        .fra       (fp_bypass && fp_dest == id_ex_dec.ra ? fpu_fpr_res : fpr_ra_data),
+        .frb       (fp_bypass && fp_dest == id_ex_dec.rb ? fpu_fpr_res : fpr_rb_data),
+        .frc       (fp_bypass && fp_dest == id_ex_dec.frc ? fpu_fpr_res : fpr_rc_data),
         .fpscr_in  (fpu_finish && fpu_wr_fpscr ? fpu_fpscr_out : fpscr),
         .fm        (id_ex_dec.crm),
         .imm4      (id_ex_dec.rb[4:1]),
@@ -589,7 +600,7 @@ module ppc603e
         .nb_field    (id_ex_dec.sh),
         .xer_cnt     (xer_fwd[6:0]),
         .store_val    (ex_rs_fwd),
-        .fp_store_val (fpr_rc_data),
+        .fp_store_val (fp_bypass && fp_dest == id_ex_dec.rs ? fpu_fpr_res : fpr_rc_data),
         .rf_raddr     (lsu_rf_raddr),
         .rf_rdata     (rf_rs_data),
         .rf_we        (lsu_rf_we),
@@ -969,8 +980,9 @@ module ppc603e
                            iabr_hit || power_halt || checkstop_r || checkstop_enter ||
                            (!sreset_pend && mcp_pend && hid0[HID0_EMCP] && !msr[MSR_ME]);
     assign md_start  = is_md  && !md_started  && !ex_block_exec;
+    wire store_wait = id_ex_dec.rd_fpr && fp_pending && !fpu_done && fp_dest == id_ex_dec.rs;
     assign lsu_start = is_lsu && !lsu_started && (pipe_drained || simple_mem) &&
-                       !async_irq_any && !ex_block_exec;
+                       !store_wait && !async_irq_any && !ex_block_exec;
     // A trapping operation may finish on the very next edge. Its
     // exception is a pulse, so launch only at a precise boundary,
     // including the last posted store.
@@ -998,14 +1010,12 @@ module ppc603e
     assign dbg_lsu_stall = ex_stall && is_lsu;
     assign dbg_fpu_stall = (ex_stall && is_fpu) || (!id_ex_valid && if_id_valid && fp_wait);
 
-    // A non-dependent FPU instruction can wait in EX. Do not fetch
-    // stale operands from a pending destination. A load to a different
-    // FPR can overlap. If both finish together, give the load the write
-    // port and keep the older result pending until the next edge.
+    // Stores wait in EX for their source. Keep a load to the pending
+    // destination out of EX until the older result is irrevocable.
+    // A colliding load gets the write port for one cycle.
     wire [4:0] fp_out = fp_issue ? id_ex_dec.rd : fp_dest;
     wire fp_wait = (fp_issue || (fp_pending && !fpu_done)) &&
-                   (id_dec.is_serial || (id_dec.unit == UNIT_LSU && id_dec.wr_fpr && id_dec.rd == fp_out) ||
-                    (id_dec.rd_fpr && (id_dec.ra == fp_out || id_dec.rb == fp_out || id_frc == fp_out)));
+                   (id_dec.is_serial || (id_dec.unit == UNIT_LSU && id_dec.wr_fpr && id_dec.rd == fp_out));
 
     // Floating point consumers still wait for the registered FPR
     // write bypass. GPR loads forward directly to EX above.
