@@ -642,8 +642,8 @@ module m3_bus (
                         tg_pal_bus_wdata <= bswap32(cur_wdata);
                         wt_src           <= WT_TGP;
                         state            <= ST_BEAT_WT;
-                    end else if (a[31:8] == 24'hF118_00) begin
-                        // Tilegen Registers (0xF118_0000..0xF118_00FF)
+                    end else if (a[31:8] == 24'hF118_00 && !a[7]) begin
+                        // Tilegen Registers (0xF118_0000..0xF118_007F)
                         tg_reg_req   <= 1'b1;
                         tg_reg_we    <= tx_we;
                         tg_reg_addr  <= a[6:2];

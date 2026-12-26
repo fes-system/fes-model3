@@ -9,6 +9,7 @@
 
 module model3_sys #(
     parameter int          CYCLES_PER_LINE = 2706,
+    parameter int          RETIRE_PER_LINE = 0,
     parameter int          CYCLES_PER_SEC  = 66_000_000,
     parameter int          USART_TX_CYCLES = 21120,
     parameter logic [31:0] PVR_VAL         = 32'h0007_1202,
@@ -176,42 +177,96 @@ module model3_sys #(
     // -------------------------------------------------------------------------
     // Timebase / RTC / Tilegen line tick dividers
     // -------------------------------------------------------------------------
-    logic [1:0]  tb_div;
     logic        tb_tick;
     logic [26:0] rtc_div;
     logic        rtc_tick_1hz;
-    logic [15:0] line_div;
     logic        tg_line_tick;
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            tb_div         <= 2'd0;
-            tb_tick        <= 1'b0;
-            rtc_div        <= 27'd0;
-            rtc_tick_1hz   <= 1'b0;
-            line_div       <= 16'd0;
-            tg_line_tick   <= 1'b0;
+            rtc_div      <= 27'd0;
+            rtc_tick_1hz <= 1'b0;
+        end else if (rtc_div + 27'd1 >= 27'(CYCLES_PER_SEC)) begin
+            rtc_div      <= 27'd0;
+            rtc_tick_1hz <= 1'b1;
         end else begin
-            tb_div  <= tb_div + 2'd1;
-            tb_tick <= (tb_div == 2'd3);
-
-            if (rtc_div + 27'd1 >= 27'(CYCLES_PER_SEC)) begin
-                rtc_div      <= 27'd0;
-                rtc_tick_1hz <= 1'b1;
-            end else begin
-                rtc_div      <= rtc_div + 27'd1;
-                rtc_tick_1hz <= 1'b0;
-            end
-
-            if (line_div + 16'd1 >= 16'(CYCLES_PER_LINE)) begin
-                line_div     <= 16'd0;
-                tg_line_tick <= 1'b1;
-            end else begin
-                line_div     <= line_div + 16'd1;
-                tg_line_tick <= 1'b0;
-            end
+            rtc_div      <= rtc_div + 27'd1;
+            rtc_tick_1hz <= 1'b0;
         end
     end
+
+    generate
+        if (RETIRE_PER_LINE == 0) begin : g_clk_pace
+            logic [1:0]  tb_div;
+            logic [15:0] line_div;
+
+            always_ff @(posedge clk) begin
+                if (rst) begin
+                    tb_div       <= 2'd0;
+                    tb_tick      <= 1'b0;
+                    line_div     <= 16'd0;
+                    tg_line_tick <= 1'b0;
+                end else begin
+                    tb_div  <= tb_div + 2'd1;
+                    tb_tick <= (tb_div == 2'd3);
+
+                    if (line_div + 16'd1 >= 16'(CYCLES_PER_LINE)) begin
+                        line_div     <= 16'd0;
+                        tg_line_tick <= 1'b1;
+                    end else begin
+                        line_div     <= line_div + 16'd1;
+                        tg_line_tick <= 1'b0;
+                    end
+                end
+            end
+        end else begin : g_retire_pace
+            // Pace scanlines by retired PPC instructions with a real-time floor
+            // of CYCLES_PER_LINE clocks, and emit exactly RETIRE_PER_LINE/4
+            // timebase/DEC ticks per scanline (RETIRE_PER_LINE must be % 4 == 0).
+            logic [1:0]  tb_div;
+            logic [15:0] line_div;
+            logic [15:0] line_retire;
+
+            always_ff @(posedge clk) begin
+                if (rst) begin
+                    tb_div       <= 2'd0;
+                    tb_tick      <= 1'b0;
+                    line_div     <= 16'd0;
+                    line_retire  <= 16'd0;
+                    tg_line_tick <= 1'b0;
+                end else begin
+                    logic        ret_step;
+                    logic [15:0] next_div;
+                    logic [15:0] next_ret;
+                    logic        div_ready;
+                    logic        ret_ready;
+
+                    ret_step  = dbg_retire && (line_retire < 16'(RETIRE_PER_LINE));
+                    next_div  = (line_div < 16'(CYCLES_PER_LINE)) ? (line_div + 16'd1) : line_div;
+                    next_ret  = ret_step ? (line_retire + 16'd1) : line_retire;
+                    div_ready = (next_div >= 16'(CYCLES_PER_LINE));
+                    ret_ready = (next_ret >= 16'(RETIRE_PER_LINE));
+
+                    if (ret_step) begin
+                        tb_div  <= tb_div + 2'd1;
+                        tb_tick <= (tb_div == 2'd3);
+                    end else begin
+                        tb_tick <= 1'b0;
+                    end
+
+                    if (div_ready && ret_ready) begin
+                        line_div     <= 16'd0;
+                        line_retire  <= 16'd0;
+                        tg_line_tick <= 1'b1;
+                    end else begin
+                        line_div     <= next_div;
+                        line_retire  <= next_ret;
+                        tg_line_tick <= 1'b0;
+                    end
+                end
+            end
+        end
+    endgenerate
 
     // -------------------------------------------------------------------------
     // Internal interconnects

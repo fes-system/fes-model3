@@ -374,7 +374,7 @@ module m3_tilegen (
                         lsel     = lsel_bit ? lr1 : lr0;
                         if (!lsel[31]) begin
                             // Selected layer disabled: skip to next 32-px boundary
-                            cur_x <= cur_x + (10'd32 - {6'd0, cur_x[3:0]});
+                            cur_x <= cur_x + (10'd32 - {5'd0, cur_x[4:0]});
                         end else begin
                             msw    = (m0 != m1);
                             cur_sx = scr_x[lidx];
@@ -384,7 +384,7 @@ module m3_tilegen (
                             hs     = {1'b0, cur_x[3:0] + cur_sx[3:0]};
                             he     = msw ? (5'd16 - {1'b0, cur_x[3:0]}) : 5'd16;
                             if (hs >= he) begin
-                                cur_x <= cur_x + (10'd32 - {6'd0, cur_x[3:0]});
+                                cur_x <= cur_x + (10'd32 - {5'd0, cur_x[4:0]});
                             end else begin
                                 layer_idx <= lidx;
                                 mask_sw   <= msw;

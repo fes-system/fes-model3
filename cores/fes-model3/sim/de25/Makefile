@@ -135,7 +135,7 @@ test-de25: fetch-m68k
 	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
 		$(LINT_FLAGS) --top-module m3_de25_system \
 		-GCLEAR_MAIN_BEATS=128 -GCLEAR_GFX_BEATS=128 -GCLEAR_SND_BEATS=128 \
-		-GCYCLES_PER_LINE=2706 -GCYCLES_PER_SEC=66000000 -GUSART_TX_CYCLES=21120 \
+		-GCYCLES_PER_LINE=2706 -GRETIRE_PER_LINE=0 -GCYCLES_PER_SEC=66000000 -GUSART_TX_CYCLES=21120 \
 		-GPCM_ACC_INC=16\'d8 -GPCM_ACC_MOD=16\'d11000 \
 		-CFLAGS "-O2 -std=c++17" -LDFLAGS "-lz" \
 		--Mdir $(BUILD)/de25 $(ALL_SRCS) $(CURDIR)/tb_m3_de25.cpp > $(BUILD)/de25.log \
