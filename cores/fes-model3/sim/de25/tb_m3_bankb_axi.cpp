@@ -908,6 +908,51 @@ int main(int argc, char** argv) {
         top->fb_scan_req = 0;
         tick();
     };
+    // Two depth beats share one colour beat. Keep W and AW stalled
+    // while rendering, then drain them on opposite cycles. Rewriting
+    // pixel two must replace its entire value. Holes stay masked.
+    begin();
+    top->axi_awready = top->axi_wready = 0;
+    unsigned stamp = 0;
+    uint32_t stamps[8] = {};
+    for (unsigned i : {1u, 2u, 2u, 0u, 4u, 5u, 7u}) {
+        stamps[i] = ++stamp;
+        top->fb_wr_rgba = 0x55AA0000u | stamp;
+        top->fb_wr_depth = 0xDE000000u | stamp;
+        top->fb_wr_stencil = 0x80u | stamp;
+        put(i, true);
+    }
+    for (int n = 0; n < 20; ++n) tick();
+    unsigned na = 0, nw = 0;
+    bool packed_ok = marks_ok && !top->axi_idle;
+    for (int n = 0; n < 100 && !top->axi_idle; ++n) {
+        top->axi_awready = n & 1;
+        top->axi_wready = !(n & 1);
+        if (top->axi_awvalid && top->axi_awready) {
+            uint32_t addr = top->axi_awaddr;
+            packed_ok &= top->axi_awlen == 0 &&
+                         (na == 0 ? (addr & 0x03CFFFFFu) == 0x01C00000u
+                                  : addr == 0x01800000u + (na - 1) * 32u);
+            ++na;
+        }
+        if (top->axi_wvalid && top->axi_wready) {
+            uint32_t mask = 0;
+            for (unsigned i = 0; i < 8; ++i) {
+                unsigned px = nw == 0 ? i : (nw - 1) * 4 + (i / 2);
+                if (px >= 8 || stamps[px] == 0) continue;
+                uint32_t base = nw == 0 ? 0x55AA0000u : (i & 1) ? 0x80u : 0xDE000000u;
+                packed_ok &= top->axi_wdata[i] == (base | stamps[px]);
+                mask |= 0xFu << (4 * i);
+            }
+            packed_ok &= top->axi_wlast && top->axi_wstrb == mask;
+            ++nw;
+        }
+        tick();
+    }
+    top->axi_awready = top->axi_wready = 1;
+    chk("combined_pixel_beats", packed_ok && top->axi_idle && na == 3 && nw == 3 &&
+                                 !top->axi_fault, (na << 16) | nw);
+
     begin();
     for (unsigned i = 0; i < 8; ++i) put(i, true);
     put(3, false);

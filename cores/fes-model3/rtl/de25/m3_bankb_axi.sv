@@ -377,18 +377,11 @@ module m3_bankb_axi (
     // -------------------------------------------------------------------------
     // 16-entry posted Write FIFO ({slot[1:0], cls[3:0], beat[27:5], wstrb[31:0], wdata[255:0]})
     // -------------------------------------------------------------------------
-    (* ramstyle = "M20K, no_rw_check" *) logic [316:0] wf_mem [0:15];
     logic [316:0] wf_q;
     logic [3:0]   wf_wr_ptr, wf_rd_ptr;
     logic [4:0]   wf_cnt;
     logic         wf_q_valid;
     logic         wf_push, wf_re;
-    logic [316:0] wf_push_data;
-
-    always_ff @(posedge clk) begin
-        if (wf_push) wf_mem[wf_wr_ptr] <= wf_push_data;
-        if (wf_re)   wf_q              <= wf_mem[wf_rd_ptr];
-    end
 
     // -------------------------------------------------------------------------
     // 32-entry B-response class FIFO ({is_bulk, slot[1:0], cls[3:0]})
@@ -835,8 +828,83 @@ module m3_bankb_axi (
 
     // Never suppress wf_re on clr_pending or req_ldr: can_push_wr stops new guest
     // writes while wf_mem strictly drains to zero before clear/loader runs.
-    assign wf_push      = wf_push_c;
-    assign wf_push_data = wf_push_data_c;
+    // Hold the most recent colour and depth beats in their existing
+    // FIFO slots. Adjacent pixels update lanes in place, including the
+    // common interleaved C,D,C,D case. The first pixel reserves the
+    // slot and the outstanding-write credit until its B response.
+    typedef struct packed {
+        logic        active;
+        logic [3:0]  slot;
+        logic [4:0]  age;
+        logic [22:0] beat;
+        logic [7:0]  mask;
+    } combine_t;
+    combine_t col_group, ds_group;
+    wire [22:0] next_beat = wf_push_data_c[310:288];
+    wire [31:0] next_mask = wf_push_data_c[287:256];
+    wire add_col = wf_push_c && wf_push_cls_c == CLS_FB_COL;
+    wire add_ds = wf_push_c && wf_push_cls_c == CLS_FB_DS;
+    wire join_col = col_group.active && add_col && next_beat == col_group.beat;
+    wire join_ds = ds_group.active && add_ds && next_beat == ds_group.beat;
+    wire [7:0] prior_lanes = join_col ? col_group.mask : join_ds ? ds_group.mask : 8'd0;
+    wire [7:0] lanes;
+    wire [3:0] insert_at = join_col ? col_group.slot : join_ds ? ds_group.slot : wf_wr_ptr;
+    wire open_head = (col_group.active && wf_rd_ptr == col_group.slot) ||
+                     (ds_group.active && wf_rd_ptr == ds_group.slot);
+    assign wf_push = wf_push_c && !(join_col || join_ds);
+
+    // Updating the mask separately permits arbitrary byte writes from
+    // other clients. Only framebuffer pixels may merge and these always
+    // replace whole 32-bit lanes. Reads cannot target an open entry.
+    (* ramstyle = "M20K, no_rw_check" *) logic [60:0] headers [0:15];
+    wire [31:0] accumulated;
+    always_ff @(posedge clk) begin
+        if (wf_push_c) headers[insert_at] <= {wf_push_data_c[316:288], accumulated};
+        if (wf_re) wf_q[316:256] <= headers[wf_rd_ptr];
+    end
+    for (genvar n = 0; n < 8; n++) begin : gen_wf_lane
+        (* ramstyle = "M20K, no_rw_check" *) logic [31:0] data [0:15];
+        assign lanes[n] = |next_mask[4*n +: 4];
+        assign accumulated[4*n +: 4] = next_mask[4*n +: 4] | {4{prior_lanes[n]}};
+        always_ff @(posedge clk) begin
+            if (wf_push_c && lanes[n]) data[insert_at] <= wf_push_data_c[32*n +: 32];
+            if (wf_re) wf_q[32*n +: 32] <= data[wf_rd_ptr];
+        end
+    end
+
+    // Bounded from the first pixel even for continuous writes to one
+    // address. Close on reset or a fence so that the queue can drain.
+    wire close_groups = guest_rst || !memory_ready || req_ldr || fb_clr_req ||
+                        clr_pending || fb_frame_done || wf_cnt >= 5'd14;
+    for (genvar j = 0; j < 2; j++) begin : gen_group
+        combine_t group_q;
+        wire add = (j == 0) ? add_col : add_ds;
+        wire reuse = (j == 0) ? join_col : join_ds;
+        if (j == 0) begin : gen_col
+            assign col_group = group_q;
+        end else begin : gen_ds
+            assign ds_group = group_q;
+        end
+        always_ff @(posedge clk) begin
+            if (add) begin
+                group_q.slot <= insert_at;
+                group_q.beat <= next_beat;
+                group_q.mask <= prior_lanes | lanes;
+            end
+            if (rst || close_groups) begin
+                group_q.active <= 1'b0;
+                group_q.age <= 0;
+            end else if (add && !reuse) begin
+                group_q.active <= 1'b1;
+                group_q.age <= 0;
+            end else if (group_q.active) begin
+                if (group_q.age == 5'd15 || (add && &(prior_lanes | lanes)))
+                    group_q.active <= 1'b0;
+                group_q.age <= group_q.age + 1'b1;
+            end
+        end
+    end
+
     // wf_cnt includes the registered RAM output until it moves to AW/W.
     // The read pointer already points at the next unread entry. Prefetch
     // it on issue, so a ready bus accepts consecutive queued writes.
@@ -845,7 +913,7 @@ module m3_bankb_axi (
     wire wf_issue = wf_q_valid && memory_ready &&
                     ((wr_state == WR_IDLE && b_cnt < 6'd32) ||
                      (wr_state == WR_ISSUE && !wr_cur_is_ldr && write_sent && b_cnt < 6'd31));
-    assign wf_re = (!wf_q_valid || wf_issue) && wf_cnt > {4'd0, wf_q_valid};
+    assign wf_re = !open_head && (!wf_q_valid || wf_issue) && wf_cnt > {4'd0, wf_q_valid};
 
     // A complete depth clear writes each tile once. Track subsequent
     // writes to avoid fetching a tile that is still entirely zero.
@@ -1248,9 +1316,9 @@ module m3_bankb_axi (
                 if (ds_upd_active) ds_upd_active <= 1'b0;
 
                 // Guest Write Push -> Write FIFO
+                if (wf_push) wf_wr_ptr <= wf_wr_ptr + 4'd1;
                 if (wf_push_c) begin
-                    wf_wr_ptr   <= wf_wr_ptr + 4'd1;
-                    cnt_inc_cls  = 1'b1;
+                    cnt_inc_cls  = wf_push;
                     inc_cls      = wf_push_cls_c;
                     inc_slot     = wf_push_slot_c;
 
@@ -1494,7 +1562,7 @@ module m3_bankb_axi (
                 end
 
                 // Maintain wf_cnt, b_cnt, wr_cls_cnt, slot_wr_cnt atomically
-                case ({wf_push_c, wf_issue})
+                case ({wf_push, wf_issue})
                     2'b10:   wf_cnt <= wf_cnt + 5'd1;
                     2'b01:   wf_cnt <= wf_cnt - 5'd1;
                     default: ;

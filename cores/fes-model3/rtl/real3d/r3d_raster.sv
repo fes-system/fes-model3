@@ -831,7 +831,13 @@ module r3d_raster
     // even for malformed coordinates. At most 495 * 2^29 < 2^38.
     wire [2:0] past_span, before_span;
     for (genvar i = 0; i < 3; ++i) begin : gen_span
-        assign past_span[i] = &e_cur[i][39:38] && &e_dx[i][39:29];
+        // The current sample may be on the very last covered column.
+        // If E is nonnegative but strictly below -dx, do not visit the
+        // next (negative) sample. A strict comparison on high bits
+        // rounds conservatively, including at a top-left tie.
+        wire last_column = !e_cur[i][39] && !(|e_cur[i][38:29]) &&
+                           e_cur[i][28:9] < ~e_dx[i][28:9];
+        assign past_span[i] = (&e_cur[i][39:38] || last_column) && &e_dx[i][39:29];
         // For a negative edge, ~edge = -edge-1. Compare rounded-down
         // distances in units of 8192. Strict inequality guarantees
         // -edge-1 >= 8*dx even with the discarded bits. Nonnegative dx
