@@ -16,6 +16,8 @@ int main() {
     Vppc603e_icache dut;
     dut.rst = dut.ice = 1;
     dut.ilock = dut.flash_inv = dut.ci_en = dut.cpu_req = dut.mem_ack = dut.icbi_req = 0;
+    dut.discard = 0;
+    dut.next_index = 0;
     dut.cpu_wimg = 0;
     auto tick = [&]() {
         dut.clk = 1;
@@ -35,7 +37,8 @@ int main() {
 
     constexpr uint32_t addr = 0x10002500, alias = addr + 0x1000;
     uint32_t revision = 0;
-    auto fetch = [&](uint32_t pa, int reads, int clocks = 0) {
+    auto fetch = [&](uint32_t pa, int reads, int clocks = 0, uint32_t next = 0) {
+        dut.next_index = ((next ? next : pa + 4) >> 2) & 1023;
         dut.cpu_req = 1;
         dut.cpu_paddr = pa >> 2;
         dut.cpu_vaddr = (0x80800000 | (pa & 4095)) >> 2;
@@ -76,6 +79,31 @@ int main() {
     fetch(addr + 20, 0, 2);  // branch
     fetch(alias + 24, 8);    // same virtual word, different physical tag
     fetch(addr, 0, 2);
+    fetch(addr + 4, 0, 1, addr + 32);
+    fetch(addr + 32, 0, 1, alias);
+    fetch(alias, 0, 1, addr);
+    fetch(addr, 0, 1);
+    // Drop an unissued wrong-path miss. No external request. The
+    // cached target was read while discarding it.
+    dut.cpu_req = dut.discard = 1;
+    dut.cpu_paddr = dut.cpu_vaddr = (addr + 512) >> 2;
+    dut.next_index = (addr >> 2) & 1023;
+    dut.eval();
+    check(dut.cpu_ack && !dut.mem_req, "discarded fetch went to memory", addr);
+    tick();
+    dut.discard = 0;
+    fetch(addr, 0, 1);
+    // Also discard in the tag lookup before the refill starts.
+    dut.cpu_req = 1;
+    dut.cpu_paddr = dut.cpu_vaddr = (addr + 512) >> 2;
+    dut.next_index = (addr >> 2) & 1023;
+    tick();
+    dut.discard = 1;
+    dut.eval();
+    check(dut.cpu_ack && !dut.mem_req, "discarded tag lookup refilled", addr);
+    tick();
+    dut.discard = 0;
+    fetch(addr, 0, 1);
     dut.icbi_vidx = (addr >> 5) & 127;
     dut.icbi_ptag = addr >> 12;
     dut.icbi_req = 1;

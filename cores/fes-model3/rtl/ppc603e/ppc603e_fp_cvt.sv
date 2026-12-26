@@ -120,19 +120,15 @@ package ppc603e_fp_pkg;
     function automatic logic [31:0] fp_double_to_single_store(input logic [63:0] b);
         logic        s;
         logic [10:0] e;
-        logic [51:0] f;
-        logic [52:0] mant;
-        logic [9:0]  sh;
         s = b[63];
         e = b[62:52];
-        f = b[51:0];
-        if (e > 11'd896 || (e == 11'd0 && f == 52'd0)) begin
+        if (e > 11'd896) begin
             fp_double_to_single_store = {b[63:62], b[58:29]};
         end else if (e >= 11'd874) begin
-            logic [52:0] shifted_m;
-            mant      = {1'b1, f};
-            sh        = (10'd897 - e[9:0]) + 10'd29;
-            shifted_m = mant >> sh;
+            // The shift is 897-e (1..23) after discarding all the
+            // fraction bits below the single-precision significand.
+            logic [23:0] shifted_m;
+            shifted_m = {1'b1, b[51:29]} >> (5'd1 - e[4:0]);
             fp_double_to_single_store = {s, 8'd0, shifted_m[22:0]};
         end else begin
             fp_double_to_single_store = {s, 31'd0};

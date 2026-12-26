@@ -649,6 +649,8 @@ int main(int argc, char** argv) {
     tick();
     top->axi_rvalid = 0;
     ppc_ok &= top->sys_mem_ack && top->sys_mem_rdata == 0x0001020304050607ull;
+    for (unsigned j = 0; j < 8; ++j)
+        ppc_ok &= top->sys_mem_line[7-j] == 0x00010203u + j * 0x04040404u;
     top->sys_mem_req = 0;
     tick();
     top->axi_arready = 0;
@@ -763,6 +765,88 @@ int main(int argc, char** argv) {
     chk("posted_write_stream", stream_ok && consecutive == 16, consecutive);
     top->sys_mem_we = 0;
     top->axi_awready = top->axi_wready = 1;
+    b_delay = 2;
+
+    // Insert a system read behind a graphics burst, both with AR
+    // accepted early and with AR backpressured past graphics RLAST.
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        bool ok = true;
+        top->r3d_mem_addr = 0x300u + 128*mode;
+        top->r3d_mem_req = 1;
+        for (int i = 0; i < 80 && !top->axi_arvalid; ++i) tick();
+        ok &= top->axi_arvalid && top->axi_arlen == 15;
+        tick();
+        top->sys_mem_addr = 0x403 + 4*mode;
+        top->sys_mem_req = 1;
+        top->axi_arready = mode != 1;
+        tick();
+        unsigned accepted = 0;
+        for (unsigned j = 0; j < 16; ++j) {
+            if (top->axi_arvalid) {
+                ok &= top->axi_araddr == 0x2000u + mode*32 && top->axi_arlen == 0;
+                accepted += top->axi_arready;
+            } else ok &= accepted == 1;
+            top->axi_rvalid = 1;
+            top->axi_rlast = j == 15;
+            for (unsigned k = 0; k < 8; ++k) top->axi_rdata[k] = 0x1000*mode + j*8+k;
+            ok &= top->axi_rready;
+            tick();
+            ok &= !top->sys_mem_ack;
+        }
+        // Keep the next R response valid across the one-cycle handover.
+        top->axi_rvalid = mode != 1;
+        for (unsigned k = 0; k < 8; ++k) top->axi_rdata[k] = 0x03020100u + k * 0x04040404u;
+        tick();
+        ok &= top->r3d_mem_ack && top->r3d_mem_rdata == 0x1000*mode;
+        top->r3d_mem_req = 0;
+        if (mode == 1) {
+            ok &= !top->axi_rready && top->axi_arvalid && !top->axi_idle;
+            top->axi_arready = 1;
+            tick();
+            ++accepted;
+            top->axi_rvalid = 1;
+        }
+        if (mode == 2) top->guest_rst = 1;
+        ok &= top->axi_rready && !top->axi_arvalid && accepted == 1;
+        tick();
+        if (mode == 2) ok &= !top->sys_mem_ack;
+        else ok &= top->sys_mem_ack && top->sys_mem_rdata == 0x18191a1b1c1d1e1full;
+        top->sys_mem_req = top->axi_rvalid = top->guest_rst = 0;
+        tick();
+        chk(mode == 0 ? "ppc_follow_early" : mode == 1 ? "ppc_follow_late" : "ppc_follow_reset",
+            ok && !top->axi_fault, accepted);
+    }
+
+    // Two posted stores to different words of the same line. A second
+    // group can read while both B responses are pending. A read of
+    // another word in the stored line must wait for both responses.
+    b_delay = 68;
+    bool fence_ok = true;
+    for (unsigned j : {0u, 3u}) {
+        top->sys_mem_req = top->sys_mem_we = 1;
+        top->sys_mem_addr = 0x228 + j;
+        for (int t = 0; t < 32 && !top->sys_mem_ack; ++t) tick();
+        fence_ok &= top->sys_mem_ack;
+        top->sys_mem_req = top->sys_mem_we = 0;
+        tick();
+    }
+    for (int t = 0; t < 10 && b_q.size() < 2; ++t) tick();
+    fence_ok &= b_q.size() == 2;
+    for (unsigned addr : {0x22cu, 0x229u}) {
+        top->sys_mem_addr = addr;
+        top->sys_mem_req = 1;
+        for (int t = 0; t < 120 && !top->axi_arvalid; ++t) tick();
+        fence_ok &= top->axi_arvalid && top->axi_arlen == 0 &&
+                    top->axi_araddr == ((addr << 3) & ~31u);
+        fence_ok &= addr == 0x22c ? b_q.size() == 2 : b_q.empty();
+        tick();
+        top->axi_rvalid = top->axi_rlast = 1;
+        tick();
+        fence_ok &= top->sys_mem_ack;
+        top->axi_rvalid = top->sys_mem_req = 0;
+        tick();
+    }
+    chk("ppc_posted_line_fence", fence_ok && !top->axi_fault, b_q.size());
     b_delay = 2;
 
     // A translucent colour written before the next priority's depth clear

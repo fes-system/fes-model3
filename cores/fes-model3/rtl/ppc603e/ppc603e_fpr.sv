@@ -4,11 +4,9 @@
 // implemented as three ppc603e_sdpram instances so all three banks map to M20K
 // on Agilex 5 instead of falling back to flip-flops.
 //
-// No read-during-write bypass is needed: the core's FP scoreboard
-// (fp_pipe_busy) stalls any FP reader in ID while an FPR writer (including an
-// LSU FP load, which sets wr_fpr in id_ex) is in EX, MEM, or WB. fp_trap_wr_fpr
-// coincides with a redirect (ex_redirect=1), which deasserts re, so an FP
-// reader never captures in the same cycle as an FPR write.
+// Forward a colliding write on each affected port. Suppress that RAM
+// read to avoid mixed-port collisions and hold the bypass through any
+// EX stall just as the M20K holds each non-conflicting read.
 
 module ppc603e_fpr (
     input  logic        clk,
@@ -28,14 +26,30 @@ module ppc603e_fpr (
     input  logic [63:0] wdata
 );
 
+    logic [63:0] forwarded;
+    logic [2:0] select_w;
+    wire match_a = we && waddr == ra_addr;
+    wire match_b = we && waddr == rb_addr;
+    wire match_c = we && waddr == rc_addr;
+    logic [63:0] a, b, c;
+    always_ff @(posedge clk) begin
+        if (re) begin
+            select_w <= {match_a, match_b, match_c};
+            forwarded <= wdata;
+        end
+    end
+    assign ra_data = select_w[2] ? forwarded : a;
+    assign rb_data = select_w[1] ? forwarded : b;
+    assign rc_data = select_w[0] ? forwarded : c;
+
     ppc603e_sdpram #(.WIDTH(64), .DEPTH(32)) u_bank_a (
         .clk   (clk),
         .we    (we),
         .waddr (waddr),
         .wdata (wdata),
-        .re    (re),
+        .re    (re && !match_a),
         .raddr (ra_addr),
-        .rdata (ra_data)
+        .rdata (a)
     );
 
     ppc603e_sdpram #(.WIDTH(64), .DEPTH(32)) u_bank_b (
@@ -43,9 +57,9 @@ module ppc603e_fpr (
         .we    (we),
         .waddr (waddr),
         .wdata (wdata),
-        .re    (re),
+        .re    (re && !match_b),
         .raddr (rb_addr),
-        .rdata (rb_data)
+        .rdata (b)
     );
 
     ppc603e_sdpram #(.WIDTH(64), .DEPTH(32)) u_bank_c (
@@ -53,9 +67,9 @@ module ppc603e_fpr (
         .we    (we),
         .waddr (waddr),
         .wdata (wdata),
-        .re    (re),
+        .re    (re && !match_c),
         .raddr (rc_addr),
-        .rdata (rc_data)
+        .rdata (c)
     );
 
 endmodule

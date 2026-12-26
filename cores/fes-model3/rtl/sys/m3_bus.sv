@@ -13,6 +13,7 @@ module m3_bus (
 
     // Master 0: PPC 603e data port (64-bit BE)
     input  logic        d_req,
+    input  logic        d_fill,
     input  logic        d_we,
     input  logic [31:3] d_addr,
     input  logic [7:0]  d_be,
@@ -22,6 +23,7 @@ module m3_bus (
 
     // Master 1: PPC 603e instruction port (32-bit BE)
     input  logic        i_req,
+    input  logic        i_fill,
     input  logic [31:2] i_addr,
     output logic        i_ack,
     output logic [31:0] i_rdata,
@@ -49,6 +51,7 @@ module m3_bus (
     output logic [63:0] sys_mem_wdata,
     input  logic        sys_mem_ack,
     input  logic [63:0] sys_mem_rdata,
+    input  logic [255:0] sys_mem_line,
 
     // Real3D bus memory port (32-bit LE: 0=cull_lo, 1=cull_hi, 2=poly_ram)
     output logic        r3d_bus_req,
@@ -203,7 +206,8 @@ module m3_bus (
         ST_BEAT_WT  = 3'd3,
         ST_BYTE_RUN = 3'd4,
         ST_BYTE_GAP = 3'd5,
-        ST_MMIO_WT  = 3'd6
+        ST_MMIO_WT  = 3'd6,
+        ST_STREAM   = 3'd7
     } state_t;
 
     typedef enum logic [2:0] {
@@ -230,6 +234,7 @@ module m3_bus (
     } byte_tgt_t;
 
     state_t      state;
+    logic [2:0]  stream_word;
     wt_src_t     wt_src;
     mm_src_t     mm_src;
     byte_tgt_t   byte_tgt;
@@ -277,6 +282,7 @@ module m3_bus (
     always_ff @(posedge clk) begin
         if (rst) begin
             state              <= ST_IDLE;
+            stream_word        <= 3'd0;
             wt_src             <= WT_R3D;
             mm_src             <= MM_STAT;
             byte_tgt           <= BT_SCSI;
@@ -426,6 +432,11 @@ module m3_bus (
                                 if (arb_sel == 2'd0) d_ack <= 1'b1;
                                 else if (arb_sel == 2'd2) scsi_dma_ack <= 1'b1;
                             end else begin
+                                // The bus owns the RAM write from this edge
+                                // until memory acknowledges it. No read, DMA
+                                // or MMIO access can pass it. Release only the
+                                // CPU store, retaining the registered payload.
+                                if (arb_sel == 2'd0 && swe) d_ack <= 1'b1;
                                 sys_mem_req    <= 1'b1;
                                 sys_mem_we     <= swe;
                                 sys_mem_region <= sreg;
@@ -458,7 +469,7 @@ module m3_bus (
                         sys_mem_we  <= 1'b0;
                         if (owner == 2'd0) begin
                             d_rdata <= sys_mem_rdata;
-                            d_ack   <= 1'b1;
+                            d_ack   <= !sys_mem_we;
                         end else if (owner == 2'd1) begin
                             i_rdata <= tx_dbe[7] ? sys_mem_rdata[63:32] : sys_mem_rdata[31:0];
                             i_ack   <= 1'b1;
@@ -466,7 +477,34 @@ module m3_bus (
                             scsi_dma_rdata <= tx_dbe[7:4] != 4'd0 ? sys_mem_rdata[63:32] : sys_mem_rdata[31:0];
                             scsi_dma_ack   <= 1'b1;
                         end
-                        state <= ST_IDLE;
+                        // A cache fill holds its request even if invalidated
+                        // mid-transfer. Only word zero can start a stream.
+                        // MMIO, writebacks, DMA and scalar reads stay single.
+                        if (owner == 2'd1 && i_fill && i_addr[4:2] == 3'd0) begin
+                            state       <= ST_STREAM;
+                            stream_word <= 3'd1;
+                        end else if (owner == 2'd0 && d_fill && !sys_mem_we && d_addr[4:3] == 2'd0) begin
+                            state       <= ST_STREAM;
+                            stream_word <= 3'd2;
+                        end else begin
+                            state <= ST_IDLE;
+                        end
+                    end
+                end
+
+                // Finish this line before rotating to the next master. The
+                // already fetched Bank B beat supplies one word per clock.
+                ST_STREAM: begin
+                    if (owner == 2'd1) begin
+                        i_ack       <= 1'b1;
+                        i_rdata     <= sys_mem_line[{~stream_word, 5'b0} +: 32];
+                        stream_word <= stream_word + 3'd1;
+                        if (stream_word == 3'd7) state <= ST_IDLE;
+                    end else begin
+                        d_ack       <= 1'b1;
+                        d_rdata     <= sys_mem_line[{~stream_word[2:1], 6'b0} +: 64];
+                        stream_word <= stream_word + 3'd2;
+                        if (stream_word == 3'd6) state <= ST_IDLE;
                     end
                 end
 
