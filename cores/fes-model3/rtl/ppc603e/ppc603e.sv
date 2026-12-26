@@ -371,13 +371,15 @@ module ppc603e
         .fp_trap   (fpu_fp_trap)
     );
 
-    // Multiplex rs_addr with LSU read port when LSU starts or is busy (serialised, so ID is stalled).
+    // String and multiple transfers borrow the third read port.
+    // A regular transfer takes store data from EX and leaves the port
+    // free for the next instruction on its last beat.
     logic rf_re_ab, rf_re_s;
     assign rf_re_ab   = !ex_redirect && !ex_stall && if_id_valid && !id_stall;
     assign rf_re_s    = lsu_start || lsu_busy || rf_re_ab;
     assign rf_ra_addr = id_dec.ra;
     assign rf_rb_addr = id_dec.rb;
-    assign rf_rs_addr = (lsu_start || lsu_busy) ? lsu_rf_raddr : id_dec.rs;
+    assign rf_rs_addr = ((lsu_start || lsu_busy) && !simple_mem) ? lsu_rf_raddr : id_dec.rs;
 
     // Single write port: LSU writes directly while serialised/stalled; else WB writes rd (or ra).
     // Note: if WB has both wr_rd and wr_ra (never happens for LSU here because LSU writes rd directly),
@@ -533,7 +535,7 @@ module ppc603e
     );
 
     // LSU
-    logic        lsu_started;
+    logic        lsu_started, lsu_last_ack;
     logic        lsu_start;
     logic [31:0] lsu_ea;
     logic        lsu_no_offset;
@@ -589,6 +591,7 @@ module ppc603e
         .fp_rf_wdata  (lsu_fp_rf_wdata),
         .busy        (lsu_busy),
         .done        (lsu_done),
+        .last_ack    (lsu_last_ack),
         .align_exc       (lsu_align_exc),
         .dsi_exc         (lsu_dsi_exc),
         .dtlb_miss_exc   (lsu_dtlb_miss_exc),
@@ -952,7 +955,7 @@ module ppc603e
           trace_pending || iabr_hit || lsu_fault) && !pipe_drained) ||
         (is_md  && !md_done) ||
         (is_fpu && !fp_issue && !(fpu_started && fpu_done)) ||
-        (is_lsu && !(lsu_started && lsu_done))
+        (is_lsu && !(lsu_started && (lsu_done || (simple_mem && lsu_last_ack))))
     );
 
     assign dbg_lsu_stall = ex_stall && is_lsu;
@@ -972,6 +975,15 @@ module ppc603e
                    (id_dec.is_serial || (id_dec.unit == UNIT_LSU && id_dec.wr_fpr) ||
                     (id_dec.rd_fpr && (id_dec.ra == fp_out || id_dec.rb == fp_out || id_frc == fp_out)));
 
+    // An ordinary load writes one edge after its final acknowledge.
+    // Hold a dependent ID read for the register file bypass. An FPR
+    // consumer must also observe the same-edge interlock above.
+    wire load_use = is_lsu && lsu_started && !lsu_done &&
+        ((id_ex_dec.lsu_op == LSU_LOAD &&
+          (id_dec.ra == id_ex_dec.rd || id_dec.rb == id_ex_dec.rd || id_dec.rs == id_ex_dec.rd)) ||
+         (id_ex_dec.lsu_op == LSU_FLOAD && id_dec.rd_fpr &&
+          (id_dec.ra == id_ex_dec.rd || id_dec.rb == id_ex_dec.rd || id_frc == id_ex_dec.rd)));
+
     // Serialising instructions wait in ID until EX, MEM, WB are all empty.
     // Also hold ID while an MSR/SPR write is still propagating through MEM/WB so
     // decode observes the updated MSR and DEC/SPR state immediately.
@@ -980,7 +992,7 @@ module ppc603e
                       (ex_mem.valid && (ex_mem.wr_msr || ex_mem.wr_spr)) ||
                       (mem_wb.valid && (mem_wb.wr_msr || mem_wb.wr_spr)) ||
                       (if_id_valid && id_dec.is_serial && (id_ex_valid || ex_mem.valid || mem_wb.valid)) ||
-                      (if_id_valid && (fp_conflict || fp_wait)) ||
+                      (if_id_valid && (fp_conflict || fp_wait || load_use)) ||
                       (id_ex_valid && id_ex_dec.is_serial);
 
     // Branch / rfi / exception redirects.

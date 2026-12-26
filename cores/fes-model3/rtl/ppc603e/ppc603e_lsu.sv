@@ -72,6 +72,7 @@ module ppc603e_lsu
     // Completion status
     output logic        busy,
     output logic        done,
+    output logic        last_ack,
     output logic        align_exc,
     output logic        dsi_exc,
     output logic        dtlb_miss_exc,
@@ -407,6 +408,10 @@ module ppc603e_lsu
     // Count bytes that fit in the first beat.
     logic [3:0] first_fit;
     assign first_fit = 4'd8 - {1'b0, cur_ea[2:0]};
+    // On the last beat of a regular load/store only the registered
+    // writeback remains. Permission checks are already complete.
+    assign last_ack = state == ST_REQ && d_ack &&
+                      (split_second || nbytes_single[3:0] <= first_fit);
 
     always_ff @(posedge clk) begin
         if (rst) begin
