@@ -237,6 +237,72 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 80000 && (i < 64 || !top->axi_idle); i++) tick();
     chk("ds_clr_exact_2976", ds_ack_seen && ds_clr_bursts == 2976u && fb_clr_bursts == 1488u, ds_clr_bursts);
 
+    // A cold tile can be represented by an empty mask after a full
+    // clear. Populate two lanes of one beat, then evict the tile. Only
+    // the read of the written tile after eviction may go to memory.
+    bool zero_ok = true;
+    unsigned zero_bursts = 0;
+    auto read_cold = [&](unsigned pixel, unsigned depth, unsigned stencil) {
+        top->fb_rd_req = 1;
+        top->fb_rd_addr = pixel;
+        for (unsigned i = 0; i < 80 && !top->fb_rd_ack; ++i) {
+            const bool ar = top->axi_arvalid;
+            if (ar) {
+                ++zero_bursts;
+                zero_ok &= top->axi_araddr == 0x01800200u && top->axi_arlen == 15;
+            }
+            tick();
+            if (!ar) continue;
+            for (int beat = 0; beat < 16; ++beat) {
+                for (int lane = 0; lane < 8; ++lane) top->axi_rdata[lane] = 0;
+                if (beat == 1) {
+                    top->axi_rdata[2] = 0x1234;
+                    top->axi_rdata[3] = 0x80;
+                    top->axi_rdata[6] = 0x5678;
+                    top->axi_rdata[7] = 0x42;
+                }
+                top->axi_rvalid = 1;
+                top->axi_rlast = beat == 15;
+                tick();
+            }
+            top->axi_rvalid = 0;
+        }
+        zero_ok &= top->fb_rd_ack && top->fb_rd_depth == depth && top->fb_rd_stencil == stencil;
+        tick();
+        top->fb_rd_req = 0;
+    };
+    auto write_cold = [&](unsigned pixel, unsigned depth, unsigned stencil) {
+        top->fb_wr_addr = pixel;
+        top->fb_wr_depth = depth;
+        top->fb_wr_stencil = stencil;
+        top->fb_wr_ds_we = top->fb_wr_req = 1;
+        for (unsigned n = 0; n < 100 && !top->fb_wr_ack; ++n) tick();
+        zero_ok &= top->fb_wr_ack;
+        tick();
+        top->fb_wr_req = 0;
+    };
+    read_cold(15, 0, 0);
+    write_cold(15, 0x5678, 0x42);
+    write_cold(13, 0x1234, 0x80);
+    read_cold(13, 0x1234, 0x80);
+    read_cold(14, 0, 0);
+    read_cold(15, 0x5678, 0x42);
+    read_cold(8, 0, 0);
+    read_cold(16 * 496 + 37 * 8 + 7, 0, 0); // evict tile 1 using tile 161
+    zero_ok &= zero_bursts == 0;
+    read_cold(15, 0x5678, 0x42);
+    read_cold(13, 0x1234, 0x80);
+    read_cold(14, 0, 0);
+    read_cold(190463, 0, 0);
+    chk("clear_then_partial_beat_and_evict", zero_ok && zero_bursts == 1 && !top->axi_fault, zero_bursts);
+
+    // From here on use a different, nonzero backing store. Reset must
+    // invalidate both the tile cache and the record of a previous clear.
+    top->guest_rst = 1;
+    tick();
+    top->guest_rst = 0;
+    tick();
+
     // Two passes over a 64x8 tile at the native 496-pixel pitch. Model
     // fixed read latency and gaps between beats, checking every returned lane.
     unsigned bursts = 0, cycles = 0;
