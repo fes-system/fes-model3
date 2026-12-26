@@ -233,55 +233,15 @@ module model3_sys #(
                 end
             end
         end else begin : g_retire_pace
-            // Pace scanlines by retired PPC instructions with a real-time floor
-            // of CYCLES_PER_LINE clocks, and emit exactly RETIRE_PER_LINE/4
-            // timebase/DEC ticks per scanline (RETIRE_PER_LINE must be % 4 == 0).
-            // While ppc_power_halted (DOZE/NAP/SLEEP with MSR[POW]) is asserted,
-            // advance virtual retirement at 1 step/clk up to RETIRE_PER_LINE per
-            // scanline so TB/DEC and VBL wakeups continue firing without altering
-            // normal non-halted retire pacing.
-            logic [1:0]  tb_div;
-            logic [15:0] line_div;
-            logic [15:0] line_retire;
-
-            always_ff @(posedge clk) begin
-                if (rst) begin
-                    tb_div       <= 2'd0;
-                    tb_tick      <= 1'b0;
-                    line_div     <= 16'd0;
-                    line_retire  <= 16'd0;
-                    tg_line_tick <= 1'b0;
-                end else begin
-                    logic        ret_step;
-                    logic [15:0] next_div;
-                    logic [15:0] next_ret;
-                    logic        div_ready;
-                    logic        ret_ready;
-
-                    ret_step  = (dbg_retire || ppc_power_halted) && (line_retire < 16'(RETIRE_PER_LINE));
-                    next_div  = (line_div < 16'(CYCLES_PER_LINE)) ? (line_div + 16'd1) : line_div;
-                    next_ret  = ret_step ? (line_retire + 16'd1) : line_retire;
-                    div_ready = (next_div >= 16'(CYCLES_PER_LINE));
-                    ret_ready = (next_ret >= 16'(RETIRE_PER_LINE));
-
-                    if (ret_step) begin
-                        tb_div  <= tb_div + 2'd1;
-                        tb_tick <= (tb_div == 2'd3);
-                    end else begin
-                        tb_tick <= 1'b0;
-                    end
-
-                    if (div_ready && ret_ready) begin
-                        line_div     <= 16'd0;
-                        line_retire  <= 16'd0;
-                        tg_line_tick <= 1'b1;
-                    end else begin
-                        line_div     <= next_div;
-                        line_retire  <= next_ret;
-                        tg_line_tick <= 1'b0;
-                    end
-                end
-            end
+            // The registered line tick advances Tilegen on the next
+            // edge. Active line 383 starts the VBL interrupt period.
+            m3_retire_pacer #(
+                .CYCLES_PER_LINE(CYCLES_PER_LINE), .RETIRE_PER_LINE(RETIRE_PER_LINE)
+            ) u_pacer (
+                .clk, .rst, .retire(dbg_retire), .halted(ppc_power_halted),
+                .next_vbl(tg_in_active && tg_active_y == 9'd382),
+                .tb_tick, .line_tick(tg_line_tick)
+            );
         end
     endgenerate
 
@@ -1174,4 +1134,50 @@ module model3_sys #(
         end
     end
 
+endmodule
+
+// Keep the full instruction budget on every scanline, including the
+// interval between the programmed ping-pong line and VBL. A late line
+// can use up the idle time on a subsequent fast line in the same frame.
+// Discard remaining lateness at VBL, so no frame can run ahead of the
+// native period or borrow time from an earlier, slower frame.
+module m3_retire_pacer #(
+    parameter int CYCLES_PER_LINE = 4100,
+    parameter int RETIRE_PER_LINE = 1600
+) (
+    input  logic clk, rst,
+    input  logic retire, halted, next_vbl,
+    output logic tb_tick, line_tick
+);
+    localparam int WALL_BITS = $clog2(424 * CYCLES_PER_LINE + 1);
+    localparam int RET_BITS = $clog2(RETIRE_PER_LINE + 1);
+    logic [WALL_BITS-1:0] elapsed;
+    logic [RET_BITS-1:0] retired;
+
+    // Saturation during a long memory stall can only discard lateness.
+    wire [WALL_BITS-1:0] clocks = (&elapsed) ? elapsed : elapsed + 1'b1;
+    // Keep TB/DEC and interrupt wakeups alive during DOZE/NAP/SLEEP.
+    wire step = (retire || halted) && retired < RET_BITS'(RETIRE_PER_LINE);
+    wire [RET_BITS-1:0] count = step ? retired + 1'b1 : retired;
+    wire advance = clocks >= WALL_BITS'(CYCLES_PER_LINE) &&
+                   count == RET_BITS'(RETIRE_PER_LINE);
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            elapsed   <= '0;
+            retired   <= '0;
+            line_tick <= 1'b0;
+            tb_tick   <= 1'b0;
+        end else begin
+            // RETIRE_PER_LINE is a multiple of four. Emit exactly
+            // one timebase tick per four steps, even on a late line.
+            tb_tick   <= step && &retired[1:0];
+            line_tick <= advance;
+            retired   <= advance ? '0 : count;
+            if (advance)
+                elapsed <= next_vbl ? '0 : clocks - WALL_BITS'(CYCLES_PER_LINE);
+            else
+                elapsed <= clocks;
+        end
+    end
 endmodule
