@@ -537,8 +537,15 @@ module m3_bankb_axi (
                         ((rd_state == RD_AR) && rd_client == RCL_FB_RD) ||
                         rd_state == RD_FBC_CHK || rd_state == RD_FBC_AR || rd_state == RD_FBC_R;
     wire filling_depth = rd_state == RD_FBDS_FILL || (rd_state == RD_AR && rd_client == RCL_FB_RD);
-    wire independent_write = filling_depth && !rd_fb_need_rgba_r &&
-                             depth_index(ds_write) != depth_index(rd_ds_addr_r);
+    // A held request may overlap a fill after checking the set on
+    // the previous edge. The rasterizer cannot change the address
+    // until ack. Never carry the comparison into a new depth read.
+    logic different_set;
+    always_ff @(posedge clk) begin
+        different_set <= depth_locked && fb_wr_req && !fb_wr_ack &&
+                         depth_index(ds_write) != depth_index(rd_ds_addr_r);
+    end
+    wire independent_write = filling_depth && !rd_fb_need_rgba_r && different_set;
     // A dual write uses the tag port on its second cycle. Its colour
     // half can overlap a previous depth update even in the same set.
     wire req_fb_wr  = fb_wr_req && !fb_wr_ack && !fb_ds_pend &&
@@ -678,7 +685,7 @@ module m3_bankb_axi (
     // Avoid same-address mixed-port accesses to either RAM.
     wire ds_collision = (ds_upd_active && ds_upd_set[10:4] == depth_index(ds_read)) ||
                         (fb_ds_pend && fb_ds_pend_addr == ds_read) ||
-                        (req_fb_wr && ds_write == ds_read);
+                        (req_fb_wr && fb_wr_addr == fb_rd_addr);
     // Check the tag and data before competing for AXI. A pure
     // depth hit can finish while unrelated bursts continue.
     // After forwarding the requested beat the rasterizer often needs
@@ -686,7 +693,7 @@ module m3_bankb_axi (
     // only beats strictly behind the fill pointer. The tag is not valid
     // yet, and its RAM port can be writing the final beat.
     assign fbds_prefix = rd_state == RD_FBDS_FILL && ds_replied && !ds_fill_error &&
-                         !(fb_wr_req && fb_wr_ds_we && ds_write == ds_read) &&
+                         !(fb_wr_req && fb_wr_ds_we && fb_wr_addr == fb_rd_addr) &&
                          !fb_rd_need_rgba && ds_read[17:6] == rd_ds_addr_r[17:6] &&
                          ds_read[5:2] < rd_fill_cnt;
     wire fbds_hit = fbds_prefix_q || (fbds_line_valid && fbds_tag_q[20:16] == ds_read[17:13]);
@@ -703,7 +710,7 @@ module m3_bankb_axi (
     logic sequential;
     logic [17:0] following;
     wire modifying_beat = (fb_ds_pend && fb_ds_pend_addr[17:2] == ds_read[17:2]) ||
-                          (fb_wr_req && fb_wr_ds_we && ds_write[17:2] == ds_read[17:2]) ||
+                          (fb_wr_req && fb_wr_ds_we && fb_wr_addr[17:2] == fb_rd_addr[17:2]) ||
                           (ds_upd_active && ds_upd_set == depth_beat(ds_read));
     wire reuse_blocked = rst || guest_rst || !memory_ready || req_ldr ||
                          ldr_wr_inflight || ldr_rd_inflight || fb_clr_req || clr_pending ||
@@ -889,12 +896,15 @@ module m3_bankb_axi (
         logic [7:0]  mask;
     } combine_t;
     combine_t col_group, ds_group;
-    wire [22:0] next_beat = wf_push_data_c[310:288];
+    // Compare each producer before arbitration. In particular, keep the
+    // depth address multiplier out of the arbiter-to-FIFO address path.
+    wire [22:0] col_beat = fb_wr_col_byte[27:5];
+    wire [22:0] ds_beat = fb_ds_pend ? wf_dsa[27:5] : fb_wr_ds_byte[27:5];
     wire [31:0] next_mask = wf_push_data_c[287:256];
     wire add_col = wf_push_c && wf_push_cls_c == CLS_FB_COL;
     wire add_ds = wf_push_c && wf_push_cls_c == CLS_FB_DS;
-    wire join_col = col_group.active && add_col && next_beat == col_group.beat;
-    wire join_ds = ds_group.active && add_ds && next_beat == ds_group.beat;
+    wire join_col = col_group.active && add_col && col_beat == col_group.beat;
+    wire join_ds = ds_group.active && add_ds && ds_beat == ds_group.beat;
     wire [7:0] prior_lanes = join_col ? col_group.mask : join_ds ? ds_group.mask : 8'd0;
     wire [7:0] lanes;
     wire [3:0] insert_at = join_col ? col_group.slot : join_ds ? ds_group.slot : wf_wr_ptr;
@@ -939,7 +949,7 @@ module m3_bankb_axi (
         always_ff @(posedge clk) begin
             if (add) begin
                 group_q.slot <= insert_at;
-                group_q.beat <= next_beat;
+                group_q.beat <= j == 0 ? col_beat : ds_beat;
                 group_q.mask <= prior_lanes | lanes;
             end
             if (rst || close_groups) begin
