@@ -289,11 +289,19 @@ module m3_bankb_axi (
     // 496 = 31*16. For all 14-bit q, (q*16913)>>19 == floor(q/31):
     // 16913*31 = 2^19 + 15 and 15*q < 2^19.
     function automatic logic [17:0] depth_pixel(input logic [17:0] pixel);
+        logic [13:0] q;
+        logic [19:0] hi;
+        logic [18:0] lo;
         logic [28:0] prod;
         logic [8:0] y;
         logic [4:0] col;
         logic [10:0] tile;
-        prod = pixel[17:4] * 15'd16913;
+        // 16913 = 33*512 + 17. Keep the two address maps out of
+        // the DSP columns used by geometry and shading.
+        q = pixel[17:4];
+        hi = {1'b0, q, 5'b0} + {6'b0, q};
+        lo = {1'b0, q, 4'b0} + {5'b0, q};
+        prod = {hi, 9'b0} + {10'b0, lo};
         y = prod[27:19];
         col = pixel[8:4] + y[4:0];
         tile = {y[8:3], col} - {5'b0, y[8:3]};
@@ -983,7 +991,7 @@ module m3_bankb_axi (
     // Bounded from the first pixel even for continuous writes to one
     // address. Close on reset or a fence so that the queue can drain.
     wire close_groups = guest_rst || !memory_ready || req_ldr || fb_clr_req ||
-                        clr_pending || fb_frame_done || wf_cnt >= 5'd14;
+                        clr_pending || fb_frame_done;
     for (genvar j = 0; j < 2; j++) begin : gen_group
         combine_t group_q;
         wire add = (j == 0) ? add_col : add_ds;
