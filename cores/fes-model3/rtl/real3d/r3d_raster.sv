@@ -3,7 +3,7 @@
 //
 //   - Pipelined triangle setup converts the seven perspective-correct
 //     attributes to 40-bit signed block floating-point planes (Q4.36).
-//   - A 16-entry queue joins independent depth reads with pipelined
+//   - A 128-entry queue joins independent depth reads with pipelined
 //     perspective correction. Texture and combiner work can overlap.
 //   - Fixed-point Q5.12 combiner/lighting/fog/specular runs in 0 u_fpu cycles
 //     (optional spotlight falls back to shared u_fpu only when active).
@@ -168,33 +168,25 @@ module r3d_raster
     // Fixed-point & Block-FP conversion helpers
     // -------------------------------------------------------------------------
     // Unsigned 8-bit [0..255] -> signed 20-bit Q7.12 [0..4096]
-    // Exact round(u * 4096 / 255) ~= (u * 4112 + 128) >> 8 (shift-add, 0 DSPs)
+    // (u * 4112 + 128) >> 8 is the concatenation of the byte
+    // and its high nibble, rounded up if bit 3 is set. Both endpoints
+    // are exact, including 255 -> 4096.
     function automatic logic signed [19:0] u8_to_q12(input logic [7:0] u);
-        logic [21:0] prod;
-        if (u == 8'd0)        u8_to_q12 = 20'sd0;
-        else if (u == 8'd255) u8_to_q12 = 20'sd4096;
-        else begin
-            prod = ({14'd0, u} << 12) + ({14'd0, u} << 4) + 22'd128;
-            u8_to_q12 = $signed({6'd0, prod[21:8]});
-        end
+        u8_to_q12 = $signed({8'd0, u, u[7:4]}) + $signed({19'd0, u[3]});
     endfunction
 
     function automatic logic signed [19:0] clamp01_q12(input logic signed [19:0] x);
-        if (x < 20'sd0)         clamp01_q12 = 20'sd0;
-        else if (x > 20'sd4096) clamp01_q12 = 20'sd4096;
-        else                    clamp01_q12 = x;
+        if (x[19])         clamp01_q12 = 20'sd0;
+        else if (|x[18:12]) clamp01_q12 = 20'sd4096;
+        else                clamp01_q12 = x;
     endfunction
 
     function automatic logic [7:0] q12_to_u8(input logic signed [19:0] x);
-        logic signed [19:0] c;
-        logic [21:0] p;
-        c = clamp01_q12(x);
-        if (c == 20'sd0)         q12_to_u8 = 8'd0;
-        else if (c == 20'sd4096) q12_to_u8 = 8'd255;
-        else begin
-            p = ({2'd0, c[19:0]} << 8) - {2'd0, c[19:0]} + 22'd2048;
-            q12_to_u8 = (p[21:12] > 10'd255) ? 8'd255 : p[19:12];
-        end
+        logic [19:0] p;
+        p = {x[11:0], 8'd0} - {8'd0, x[11:0]} + 20'd2048;
+        if (x[19])          q12_to_u8 = 8'd0;
+        else if (|x[18:12]) q12_to_u8 = 8'd255;
+        else                q12_to_u8 = p[19:12];
     endfunction
 
     function automatic logic signed [19:0] mul_q12(
@@ -221,28 +213,16 @@ module r3d_raster
         input logic [31:0] x,
         input logic [9:0]  e_max
     );
-        logic        sgn;
-        logic [7:0]  ex;
-        logic [23:0] mant;
-        logic signed [10:0] sh;
+        logic signed [10:0] shift;
         logic [39:0] mag;
-        sgn  = x[31];
-        ex   = x[30:23];
-        mant = {1'b1, x[22:0]};
-        if (ex == 8'd0) begin
-            f32_to_blk = 40'sd0;
-        end else begin
-            // bit 36 = 2^(e_max - 127); mant bit 23 = 2^(ex - 127) -> sh = ex - e_max + 13
-            sh = $signed({3'd0, ex}) - $signed({1'b0, e_max}) + 11'sd13;
-            if (sh >= 11'sd15)       mag = 40'h7F_FFFF_FFFF;
-            else if (sh >= 11'sd0)   mag = {16'd0, mant} << sh[3:0];
-            else if (sh > -11'sd24) begin
-                logic [10:0] rsh;
-                rsh = -sh;
-                mag = {16'd0, mant} >> rsh[4:0];
-            end else                 mag = 40'd0;
-            f32_to_blk = sgn ? (40'sd0 - $signed(mag)) : $signed(mag);
-        end
+        // Put the leading one at bit 38 and shift in one direction.
+        // Bit 36 represents 2^(e_max - 127), so the binary point
+        // moves by (e_max - exponent + 2). Saturate at either end.
+        shift = $signed({1'b0, e_max}) - $signed({3'd0, x[30:23]}) + 11'sd2;
+        if (x[30:23] == 0 || shift > 38) mag = 40'd0;
+        else if (shift <= 0) mag = 40'h7F_FFFF_FFFF;
+        else mag = {2'b01, x[22:0], 15'd0} >> shift[5:0];
+        f32_to_blk = x[31] ? -$signed(mag) : $signed(mag);
     endfunction
 
     // Linear row-major pixel address y*496 + x (496 = 512 - 16)
@@ -353,7 +333,7 @@ module r3d_raster
     logic [9:0]  blk_exp[0:6];
     logic signed [23:0] sm_a0, sm_b0, sm_a1, sm_b1;
     logic signed [47:0] sm_p0, sm_p1;
-    logic [1:0]  sm_idx;
+    logic signed [31:0] sm_dy;
     logic        tl[0:2];
     logic [31:0] z_bias_f, dz_scale_f;
     logic [2:0]  ps_idx;
@@ -565,27 +545,19 @@ module r3d_raster
     wire signed [19:0] lg_eff = comb2_clamp_neg ? clamp01_q12(amb_int_q + (vp.spot_col[1] ? sp_lobe_q : 20'sd0)) : lg_q;
     wire signed [19:0] lb_eff = comb2_clamp_neg ? clamp01_q12(amb_int_q + (vp.spot_col[0] ? sp_lobe_q : 20'sd0)) : lb_q;
 
-    // Disabled attributes contribute zero to each plane.
-    function automatic logic attr_needed(
-        input logic [2:0] idx,
-        input logic       textured,
-        input logic       lighting,
-        input logic       need_vz,
-        input logic       need_fd
-    );
-        case (idx)
-            3'd0:    attr_needed = 1'b1;
-            3'd1,
-            3'd2,
-            3'd3:    attr_needed = textured;
-            3'd4:    attr_needed = lighting;
-            3'd5:    attr_needed = need_vz;
-            3'd6:    attr_needed = need_fd;
-            default: attr_needed = 1'b0;
-        endcase
+    // Plane zero (1/w) is mandatory. The walker never uses the
+    // other planes without their enable, so skip their setup entirely.
+    // Code 7 ends the sequence. The triangle and its enables are stable
+    // from starting setup through the FIFO handshake.
+    function automatic logic [2:0] next_plane(input logic [2:0] idx);
+        if (idx < 3 && tri_in.textured)      next_plane = idx + 3'd1;
+        else if (idx < 4 && tri_in.lighting) next_plane = 3'd4;
+        else if (idx < 5 && prep_need_vz) next_plane = 3'd5;
+        else if (idx < 6 && prep_need_fd) next_plane = 3'd6;
+        else                              next_plane = 3'd7;
     endfunction
 
-    // Screen-space gradients. Winding is final at step 3. The four
+    // Screen-space gradients. Winding is final at step 62. The four
     // differences, two products, subtraction and reciprocal therefore
     // finish while the integer edge setup converts the first sample.
     function automatic logic [31:0] negate(input logic [31:0] a);
@@ -631,10 +603,9 @@ module r3d_raster
     endfunction
     logic [2:0] ps_src;
     logic [31:0] a0, a1, a2, d1, d2, base_q [0:2], plane [0:2], result [0:2];
-    wire use_attr = attr_needed(ps_src, tri_in.textured, tri_in.lighting, prep_need_vz, prep_need_fd);
-    r3d_fp32_lane #(.MUL(1)) attr0 (.clk, .a(use_attr ? attr(tri_in.v0, ps_src) : F32_ZERO), .b(tri_in.v0.inv_w), .q(a0));
-    r3d_fp32_lane #(.MUL(1)) attr1 (.clk, .a(use_attr ? attr(tri_in.v1, ps_src) : F32_ZERO), .b(tri_in.v1.inv_w), .q(a1));
-    r3d_fp32_lane #(.MUL(1)) attr2 (.clk, .a(use_attr ? attr(tri_in.v2, ps_src) : F32_ZERO), .b(tri_in.v2.inv_w), .q(a2));
+    r3d_fp32_lane #(.MUL(1)) attr0 (.clk, .a(attr(tri_in.v0, ps_src)), .b(tri_in.v0.inv_w), .q(a0));
+    r3d_fp32_lane #(.MUL(1)) attr1 (.clk, .a(attr(tri_in.v1, ps_src)), .b(tri_in.v1.inv_w), .q(a1));
+    r3d_fp32_lane #(.MUL(1)) attr2 (.clk, .a(attr(tri_in.v2, ps_src)), .b(tri_in.v2.inv_w), .q(a2));
     r3d_fp32_lane delta1 (.clk, .a(prep_flip ? a2 : a1), .b(negate(a0)), .q(d1));
     r3d_fp32_lane delta2 (.clk, .a(prep_flip ? a1 : a2), .b(negate(a0)), .q(d2));
     for (genvar f = 0; f < 3; ++f) begin : gen_coefficient
@@ -671,14 +642,17 @@ module r3d_raster
     } shade_t;
     logic drawing, walking;
     logic phase;
-    logic [3:0] reserved, calculated, returned, consumed;
+    // Use the unused depth in the existing M20Ks to absorb
+    // short texture bursts while the depth walker keeps issuing.
+    localparam int FRAG_BITS = 7;
+    logic [FRAG_BITS-1:0] reserved, calculated, returned, consumed;
     logic [2:0] covered;
     for (genvar edge_i = 0; edge_i < 3; ++edge_i) begin : gen_inside
         assign covered[edge_i] = e_cur[edge_i] > 0 || (e_cur[edge_i] == 0 && tl[edge_i]);
     end
     wire face_ok = !blk_cur[0][39] && |blk_cur[0] &&
                    (!tri_need_fd || blk_cur[6][39] || !(|blk_cur[6]));
-    wire has_room = (reserved + 4'd1) != consumed;
+    wire has_room = (reserved + 1'b1) != consumed;
     wire issue = walking && !phase && &covered && face_ok &&
                  has_room && (!fb_rd_req || fb_rd_ack);
     wire advance = walking && (phase || (!phase && (!(&covered) || !face_ok)));
@@ -800,10 +774,10 @@ module r3d_raster
     wire pop = head_valid && (!pass_z || dispatch);
     wire fetch = (!head_valid || pop) && consumed != calculated && consumed != returned;
     wire z_ack = drawing && fb_rd_req && fb_rd_ack;
-    r3d_sdpram #(.WIDTH($bits(fragment_t)), .DEPTH(16), .RAM_STYLE("M20K, no_rw_check")) u_fragments (
+    r3d_sdpram #(.WIDTH($bits(fragment_t)), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_fragments (
         .clk, .we(result_valid), .waddr(calculated), .wdata(evaluated),
         .re(fetch), .raddr(consumed), .rdata(head));
-    r3d_sdpram #(.WIDTH(32), .DEPTH(16), .RAM_STYLE("M20K, no_rw_check")) u_depths (
+    r3d_sdpram #(.WIDTH(32), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_depths (
         .clk, .we(z_ack), .waddr(returned), .wdata(fb_rd_depth),
         .re(fetch), .raddr(consumed), .rdata(old_depth));
 
@@ -817,12 +791,12 @@ module r3d_raster
             head_valid <= 1'b0;
         end else begin
             if (issue) begin
-                reserved <= reserved + 4'd1;
+                reserved <= reserved + 1'b1;
                 phase <= 1;
             end else phase <= 1'b0;
-            if (result_valid) calculated <= calculated + 4'd1;
-            if (z_ack) returned <= returned + 4'd1;
-            if (fetch) consumed <= consumed + 4'd1;
+            if (result_valid) calculated <= calculated + 1'b1;
+            if (z_ack) returned <= returned + 1'b1;
+            if (fetch) consumed <= consumed + 1'b1;
             head_valid <= fetch || (head_valid && !pop);
         end
     end
@@ -983,6 +957,22 @@ module r3d_raster
             if (!EXT_FPU || state != ST_FPU_WAIT || fpu_gnt) fpu_start <= 1'b0;
             if (vp_load) vp <= vp_in;
 
+            // Shared signed products first determine winding, then
+            // stream the three edge determinants with a two-cycle delay.
+            if (prep_step == 6'd60 || prep_step <= 6'd2) begin
+                sm_p0 <= $signed(sm_a0) * $signed(sm_b0);
+                sm_p1 <= $signed(sm_a1) * $signed(sm_b1);
+            end
+            if (prep_step <= 6'd2) begin
+                prep_e_dx[0] <= prep_e_dx[1];
+                prep_e_dx[1] <= prep_e_dx[2];
+                prep_e_dx[2] <= -(40'(sm_dy) <<< 8);
+            end
+            if (prep_step >= 6'd1 && prep_step <= 6'd3) begin
+                prep_e_row[0] <= prep_e_row[1];
+                prep_e_row[1] <= prep_e_row[2];
+                prep_e_row[2] <= sm_p0[39:0] - sm_p1[39:0];
+            end
             case (prep_step)
                 PREP_IDLE: if (tri_valid) begin
                     logic fd0_pos, fd1_pos, fd2_pos;
@@ -1007,21 +997,28 @@ module r3d_raster
                     end
                 end
                 PREP_READY, PREP_SKIP: if (tri_valid && tri_ready) prep_step <= PREP_IDLE;
-                6'd0: begin
+                // Overlap orientation and bounds with conversion of the
+                // five colour and light constants. Once the winding has
+                // settled, use one pair of differences per clock.
+                6'd59: begin
                     logic signed [31:0] dx1, dy1, dx2, dy2;
+                    prep_ca_q <= prep_q12_conv_res;
+                    prep_conv_f_r <= vp.sun_int;
                     dx1 = sx_q[1] - sx_q[0]; dy1 = sy_q[1] - sy_q[0];
                     dx2 = sx_q[2] - sx_q[0]; dy2 = sy_q[2] - sy_q[0];
                     sm_a0 <= dx1[23:0]; sm_b0 <= dy2[23:0];
                     sm_a1 <= dx2[23:0]; sm_b1 <= dy1[23:0];
-                    prep_step  <= 6'd1;
+                    prep_step  <= 6'd60;
                 end
-                6'd1: begin
-                    sm_p0 <= $signed(sm_a0) * $signed(sm_b0);
-                    sm_p1 <= $signed(sm_a1) * $signed(sm_b1);
-                    prep_step  <= 6'd2;
+                6'd60: begin
+                    prep_sun_int_q <= prep_q12_conv_res;
+                    prep_conv_f_r <= vp.ambient_int;
+                    prep_step <= 6'd61;
                 end
-                6'd2: begin
+                6'd61: begin
                     logic signed [47:0] area_q16;
+                    prep_amb_int_q <= prep_q12_conv_res;
+                    prep_conv_f_r <= vp.fog_start;
                     area_q16 = sm_p0 - sm_p1;
                     if (area_q16 == 48'sd0) begin
                         prep_step <= PREP_SKIP;
@@ -1031,12 +1028,14 @@ module r3d_raster
                             sy_q[1] <= sy_q[2]; sy_q[2] <= sy_q[1];
                             prep_flip <= 1'b1;
                         end
-                        prep_step <= 6'd3;
+                        prep_step <= 6'd62;
                     end
                 end
-                6'd3: begin
+                6'd62: begin
                     logic signed [11:0] fx0, fx1, fx2, fy0, fy1, fy2;
                     logic signed [11:0] bmnx, bmxx, bmny, bmxy, vmnx, vmxx, vmny, vmxy;
+                    prep_fog_start_q <= prep_q12_conv_res;
+                    prep_conv_f_r <= tri_in.flat_spec_rz;
                     fx0 = f32_floor_px(sx_q[0]); fx1 = f32_floor_px(sx_q[1]); fx2 = f32_floor_px(sx_q[2]);
                     fy0 = f32_floor_px(sy_q[0]); fy1 = f32_floor_px(sy_q[1]); fy2 = f32_floor_px(sy_q[2]);
                     bmnx = (fx0 < fx1) ? ((fx0 < fx2) ? fx0 : fx2) : ((fx1 < fx2) ? fx1 : fx2);
@@ -1058,54 +1057,38 @@ module r3d_raster
                     if (bmnx > bmxx || bmny > bmxy) begin
                         prep_step <= PREP_SKIP;
                     end else begin
-                        logic signed [31:0] dx0, dy0, rx0, ry0;
                         prep_min_x <= bmnx[9:0]; prep_max_x <= bmxx[9:0];
                         prep_min_y <= bmny[9:0]; prep_max_y <= bmxy[9:0];
-                        for (int e = 0; e < 3; e++) begin
-                            logic [1:0] ia, ib;
-                            logic signed [31:0] dx, dy;
-                            ia = (e == 0) ? 2'd1 : ((e == 1) ? 2'd2 : 2'd0);
-                            ib = (e == 0) ? 2'd2 : ((e == 1) ? 2'd0 : 2'd1);
-                            dx = sx_q[ib] - sx_q[ia];
-                            dy = sy_q[ib] - sy_q[ia];
-                            prep_tl[e]   <= (dy < 32'sd0) || (dy == 32'sd0 && dx > 32'sd0);
-                            prep_e_dx[e] <= -(40'(dy) <<< 8);
-                            prep_e_dy[e] <=  (40'(dx) <<< 8);
-                        end
-                        dx0 = sx_q[2] - sx_q[1]; dy0 = sy_q[2] - sy_q[1];
-                        rx0 = ({14'd0, bmnx[9:0], 8'h80}) - sx_q[1];
-                        ry0 = ({14'd0, bmny[9:0], 8'h80}) - sy_q[1];
-                        sm_a0  <= dx0[23:0]; sm_b0 <= ry0[23:0];
-                        sm_a1  <= dy0[23:0]; sm_b1 <= rx0[23:0];
-                        sm_idx <= 2'd0;
-                        prep_step   <= 6'd4;
+                        prep_step <= 6'd63;
                     end
                 end
-                6'd4: begin
-                    sm_p0 <= $signed(sm_a0) * $signed(sm_b0);
-                    sm_p1 <= $signed(sm_a1) * $signed(sm_b1);
-                    prep_step  <= 6'd5;
-                end
-                6'd5: begin
-                    logic signed [47:0] diff_e;
-                    diff_e = sm_p0 - sm_p1;
-                    prep_e_row[sm_idx] <= diff_e[39:0];
-                    if (sm_idx < 2'd2) begin
-                        logic [1:0] ia, ib;
-                        logic signed [31:0] dxe, dye, rxe, rye;
-                        ia = (sm_idx == 2'd0) ? 2'd2 : 2'd0;
-                        ib = (sm_idx == 2'd0) ? 2'd0 : 2'd1;
-                        dxe = sx_q[ib] - sx_q[ia]; dye = sy_q[ib] - sy_q[ia];
-                        rxe = ({14'd0, prep_min_x, 8'h80}) - sx_q[ia];
-                        rye = ({14'd0, prep_min_y, 8'h80}) - sy_q[ia];
-                        sm_a0  <= dxe[23:0]; sm_b0 <= rye[23:0];
-                        sm_a1  <= dye[23:0]; sm_b1 <= rxe[23:0];
-                        sm_idx <= sm_idx + 2'd1;
-                        prep_step   <= 6'd4;
-                    end else begin
-                        prep_step <= 6'd6;
+                6'd63, 6'd0, 6'd1: begin
+                    logic signed [31:0] dx, dy, rx, ry;
+                    if (prep_step == 6'd63) prep_flat_spec_q <= prep_q12_conv_res;
+                    // Rotate the coordinates through (1,2), (2,0), (0,1).
+                    // The full differences define top-left and pixel steps.
+                    // Keep the original signed 24-bit seed products.
+                    dx = sx_q[2] - sx_q[1];
+                    dy = sy_q[2] - sy_q[1];
+                    rx = {14'd0, prep_min_x, 8'h80} - sx_q[1];
+                    ry = {14'd0, prep_min_y, 8'h80} - sy_q[1];
+                    for (int e = 0; e < 3; e++) begin
+                        sx_q[e] <= sx_q[(e+1)%3];
+                        sy_q[e] <= sy_q[(e+1)%3];
                     end
+                    prep_tl[0] <= prep_tl[1];
+                    prep_tl[1] <= prep_tl[2];
+                    prep_tl[2] <= dy < 0 || (dy == 0 && dx > 0);
+                    prep_e_dy[0] <= prep_e_dy[1];
+                    prep_e_dy[1] <= prep_e_dy[2];
+                    prep_e_dy[2] <= 40'(dx) <<< 8;
+                    sm_dy <= dy;
+                    sm_a0 <= dx[23:0]; sm_b0 <= ry[23:0];
+                    sm_a1 <= dy[23:0]; sm_b1 <= rx[23:0];
+                    prep_step <= prep_step + 6'd1;
                 end
+                6'd2: prep_step <= 6'd3;
+                6'd3: prep_step <= 6'd6;
                 6'd6, 6'd7: prep_step <= prep_step + 1'b1;
                 6'd8: begin edge1 <= edge_fp; prep_step <= 6'd9; end
                 6'd9: begin
@@ -1122,18 +1105,18 @@ module r3d_raster
                 // fill the DSP pipeline, followed by three conversions
                 // per plane on the shared FP32 to block converter.
                 6'd31, 6'd32, 6'd33, 6'd34, 6'd35: begin
-                    if (prep_step == 6'd33) ps_src <= 3'd1;
+                    if (prep_step == 6'd33) ps_src <= next_plane(ps_src);
                     prep_step <= prep_step + 6'd1;
                 end
                 6'd36, 6'd39: begin
                     if (prep_step == 6'd39) begin
                         blk_dy[ps_idx] <= prep_blk_in_res;
-                        ps_idx <= ps_idx + 3'd1;
+                        ps_idx <= next_plane(ps_idx);
                     end
-                    if (prep_step == 6'd39 && ps_idx == 3'd6) begin
+                    if (prep_step == 6'd39 && next_plane(ps_idx) == 3'd7) begin
                         prep_step <= PREP_READY;
                     end else begin
-                        if (ps_src < 3'd6) ps_src <= ps_src + 3'd1;
+                        ps_src <= next_plane(ps_src);
                         prep_conv_eref_r <= plane_exp;
                         prep_conv_f_r <= result[0];
                         prep_step <= 6'd37;
@@ -1162,15 +1145,6 @@ module r3d_raster
                     prep_conv_eref_r <= 10'd151;
                     prep_step        <= 6'd59;
                 end
-                6'd59: begin
-                    prep_ca_q <= prep_q12_conv_res;
-                    prep_conv_f_r <= vp.sun_int;
-                    prep_step     <= 6'd60;
-                end
-                6'd60: begin prep_sun_int_q   <= prep_q12_conv_res; prep_conv_f_r <= vp.ambient_int;     prep_step <= 6'd61; end
-                6'd61: begin prep_amb_int_q   <= prep_q12_conv_res; prep_conv_f_r <= vp.fog_start;       prep_step <= 6'd62; end
-                6'd62: begin prep_fog_start_q <= prep_q12_conv_res; prep_conv_f_r <= tri_in.flat_spec_rz; prep_step <= 6'd63; end
-                6'd63: begin prep_flat_spec_q <= prep_q12_conv_res; prep_step <= 6'd0;  end
                 default: prep_step <= PREP_IDLE;
             endcase
 

@@ -20,6 +20,35 @@ static void tick(Vm3_tilegen* t) {
     t->clk = 1; t->eval();
 }
 
+// Service one outstanding row, including a draw that was left
+// waiting for VRAM during an overlapping compositor check.
+static int finish_line(Vm3_tilegen* t, const std::vector<uint32_t>& vram,
+                       const std::vector<uint16_t>& pal) {
+    int cyc = 0;
+#ifdef STREAM_PALETTE
+    bool pending = false;
+    unsigned addr = 0;
+#endif
+    while (!t->line_done && cyc < 20000) {
+        t->vram_ack = 0; t->pal_ack = 0;
+        if (t->vram_req) { t->vram_rdata = vram[t->vram_addr]; t->vram_ack = 1; }
+#ifdef STREAM_PALETTE
+        // Model the local synchronous M20K port, including the last return
+        // after pal_req has fallen.
+        t->pal_ack = pending;
+        t->pal_rdata = pal[addr];
+        pending = t->pal_req;
+        addr = t->pal_addr;
+#else
+        if (t->pal_req && (cyc % 3)) { t->pal_rdata = pal[t->pal_addr]; t->pal_ack = 1; }
+#endif
+        tick(t); cyc++;
+    }
+    t->vram_ack = 0;
+    t->pal_ack = 0;
+    return cyc;
+}
+
 static void reg_wr(Vm3_tilegen* t, uint32_t off, uint32_t val) {
     t->reg_req = 1; t->reg_we = 1; t->reg_addr = off >> 2; t->reg_wdata = val;
     tick(t);
@@ -198,26 +227,7 @@ int main(int argc, char** argv) {
 
     // Render line 5
     t->line_y = 5; t->line_start = 1; tick(t); t->line_start = 0;
-    int cyc = 0;
-#ifdef STREAM_PALETTE
-    bool pending = false;
-    unsigned addr = 0;
-#endif
-    while (!t->line_done && cyc < 20000) {
-        t->vram_ack = 0; t->pal_ack = 0;
-        if (t->vram_req) { t->vram_rdata = vram[t->vram_addr]; t->vram_ack = 1; }
-#ifdef STREAM_PALETTE
-        // Model the local synchronous M20K port, including the last return
-        // after pal_req has fallen.
-        t->pal_ack = pending;
-        t->pal_rdata = pal[addr];
-        pending = t->pal_req;
-        addr = t->pal_addr;
-#else
-        if (t->pal_req && (cyc % 3)) { t->pal_rdata = pal[t->pal_addr]; t->pal_ack = 1; }
-#endif
-        tick(t); cyc++;
-    }
+    int cyc = finish_line(t, vram, pal);
     if (!t->line_done) { std::fprintf(stderr, "FAIL: tilegen line timeout\n"); return 1; }
 
     // Clearing the following page must leave the completed one intact.
@@ -251,38 +261,14 @@ int main(int argc, char** argv) {
     }
     bool timing_ok = (cnt_vbe == 1 && cnt_pp == 1 && pp_at == 239 && cnt_vbl == 1 && vbl_at == 383 && draw_ok);
 
-    // Regression: disabled-layer skip when cur_x[4]==1 must land on next 32-px boundary (x=32),
-    // not overshoot to x=48. Enable L2 for x=0..15? Wait: mask bit is per 32-px strip.
-    // Put L0 enabled with line-scroll=15 on row 6 (hs>=he at cur_x=16 when msw=1!),
-    // with mask transitioning from 1->0 at x=32 (bit15=1, bit14=0, bit13=1):
-    // L0 disabled, L1 enabled, mask=0xBFFF => x=0..31 selects L0 (disabled), x=32..63 selects L1.
-    // Also test hs>=he at cur_x=16: mask=0x7FFF => x=0..31 selects L1 (enabled, scr_x=15) -> at cx=16,
-    // m0=mask(16)=0, m1=mask(31)=0, and test cx=16 disabled skip by setting msw=0, lsel disabled,
-    // wait — cur_x starts at 0, so to reach cur_x=16 with !lsel[31], use a line with L0 enabled
-    // and L1 disabled, mask 0x8000 (x=0..31 L0, x=32..63 L1): at x=0 L0 renders 0..15, at x=16
-    // L0 renders with msw=1? No, mask_at(16)=1 and mask_at(31)=1. To reach cur_x=16 with !lsel[31]:
-    // Wait: at cx=0, if L0 is enabled and renders only 16px (0..15), then next cx=16. If L1 is disabled
-    // and mbit(16)==0 while mbit(0)==1, that happens when mask transitions inside [0..31] — wait
-    // mbit only changes every 32 px. At cx=0..31, mbit(cx)==mbit(16), EXCEPT when cx advances by
-    // (16 - h_start) < 16! E.g. L0 enabled with scr_x=1: cx=0 renders h=1..15 (15px) -> cx=15;
-    // Wait: cur_x=16 is reached after cx=0 with scr_x=0 (16px)! At cx=16, mbit(16)==1, L0 enabled.
-    // With L0 enabled and scr_x=15, at cx=16: pair_x=31, hs=15, he=16, wait what if msw=1 at cx=16?
-    // That happens when cur_x=17..31 and cur_x+15 >= 32! E.g. scr_x=15 -> cx=0 renders 1px -> cx=1,
-    // cx=1 renders 15px? No: hs=(1+15)&15=0 -> renders 16px -> cx=17!
-    // At cx=17: m0=mask_at(17)=1 (L0), m1=mask_at(32)=0 (L1) -> msw=1!
-    // hs = (17+15)&15 = 0, he = 16 - (17&15) = 15, so renders 15px -> cx=32.
-    // If scr_x=2 -> cx=0: hs=2, he=16 -> renders 14px -> cx=14. cx=14: hs=0, he=16 -> renders 16px -> cx=30.
-    // At cx=30: m0=mask_at(30)=1 (L0), m1=mask_at(45)=0 (L1) -> msw=1!
-    // hs = (30+2)&15 = 0, he = 16 - 14 = 2. Wait: if scr_x=12:
-    // cx=0: hs=12, he=16 -> 4px -> cx=4. cx=4: hs=0, he=16 -> 16px -> cx=20.
-    // At cx=20: m0=mask_at(20)=1, m1=mask_at(35)=0 -> msw=1!
-    // hs = (20+12)&15 = 0, he = 16 - 4 = 12 -> 12px -> cx=32!
-    // What makes hs >= he when cur_x[4]==1? ANY case where (cur_x[3:0] + sx[3:0]) >= 16!
-    // Wait: in SV, hs = {1'b0, cur_x[3:0] + cur_sx[3:0]} (4-bit wrap!), and he = 16 - cur_x[3:0] when msw=1.
-    // If cur_x=24 (cur_x[4]=1, cur_x[3:0]=8), sx=1: cx=0 renders 15px -> cx=15 -> ...
-    // If cur_x=28 (cur_x[3:0]=12), sx=0: msw=1, hs=12, he=4 => hs >= he!
-    // With previous bug (cur_x[3:0]=12), cur_x jumped 28 + (32-12) = 48 (skipping x=32..47)!
-    // With fix (cur_x[4:0]=28), cur_x jumps 28 + (32-28) = 32 (rendering x=32..47 properly)!
+    // Row 6 was deliberately stalled while checking row 5. Finish it
+    // before replacing VRAM or pulsing line_start for the next row.
+    finish_line(t, vram, pal);
+    if (!t->line_done) { std::fprintf(stderr, "FAIL: row 6 did not drain\n"); return 1; }
+
+    // Exercise both mask transitions at x=32 and x=64 for all 16
+    // sub-tile scroll offsets. Even rows are stored in page 0.
+    t->comp_page = 0;
     bool skip_ok = true;
     int skip_bad = 0;
     {
@@ -304,28 +290,6 @@ int main(int argc, char** argv) {
         }
         // Row 0 mask: bit15=1 (x=0..31 -> L0), bit14=0 (x=32..63 -> L1), rest 1
         svram[0x3DC00 + 0] = (0xBFFFu << 16);
-        // L0/L1 4bpp, both above3d=1; L0 scroll_x=0? Wait to reach cx=28 with sx=0:
-        // Use L0 line_scroll=4? Wait: hs=(cx+sx)&15 -> cx advances by 16 - (cx+sx)&15,
-        // so after first tile cx+sx is ALWAYS 0 mod 16!
-        // To trigger hs >= he at cur_x=28: we need cur_x[3:0]=12 and (12+sx)&15 >= (16-12)=4.
-        // With sx=12:
-        //   cx=0:  hs=(0+12)&15=12, he=16 -> renders 4px  -> cx=4
-        //   cx=4:  hs=(4+12)&15=0,  he=16 -> renders 16px -> cx=20
-        //   cx=20: m0=1, m1=0 (msw=1!), hs=(20+12)&15=0, he=16-4=12 -> renders 12px -> cx=32
-        // With sx=10:
-        //   cx=0:  hs=10, he=16 -> 6px  -> cx=6
-        //   cx=6:  hs=0,  he=16 -> 16px -> cx=22
-        //   cx=22: msw=1, hs=0, he=10 -> 10px -> cx=32
-        // Notice in SV, hs = {1'b0, cur_x[3:0] + cur_sx[3:0]} (NOT 5-bit!).
-        // Check with L0 scroll_x = 12, L1 scroll_x = 0, AND line 0 mask = 0xBFFF,
-        // Wait: when L0 renders cx=0..3 then cx=4..19 then cx=20..31, at cx=20 hs=0 < he=12.
-        // What if we use L0 scroll_x = 1?
-        //   cx=0:  hs=1, he=16 -> 15px -> cx=15
-        //   cx=15: m0=1, m1=mask(30)=1 -> msw=0, hs=0, he=16 -> 16px -> cx=31
-        //   cx=31: m0=1, m1=mask(46)=0 -> msw=1!
-        //   Wait: at cx=31, cur_x[4]=1, cur_x[3:0]=15, he=16-15=1, hs=(15+1)&15=0 < 1 -> renders 1px -> cx=32.
-        // Oh! Wait: to get hs >= he at cur_x[4]==1, use cur_x=32? No, cur_x[4]==0 there.
-        // Even better: verify L0 + L1 across ALL scrolls sx in 0..15 with mask=0xBFFF matches ref_render_pixel!
         sregs[0x08] = (0x3u << 12) | (0x3u << 8); // L0,L1 4bpp, above3d
         sregs[0x18] = (1u << 31) | 0u;
         sregs[0x19] = (1u << 31) | 0u;
@@ -333,15 +297,9 @@ int main(int argc, char** argv) {
             sregs[0x18] = (1u << 31) | uint32_t(sx0);
             for (uint32_t i = 0; i < 32; i++) reg_wr(t, i * 4, sregs[i]);
             t->line_y = 0; t->line_start = 1; tick(t); t->line_start = 0;
-            int scyc = 0;
-            while (!t->line_done && scyc < 20000) {
-                t->vram_ack = 0; t->pal_ack = 0;
-                if (t->vram_req) { t->vram_rdata = svram[t->vram_addr]; t->vram_ack = 1; }
-                if (t->pal_req)  { t->pal_rdata  = spal[t->pal_addr];   t->pal_ack  = 1; }
-                tick(t); scyc++;
-            }
+            finish_line(t, svram, spal);
             if (!t->line_done) { skip_ok = false; break; }
-            for (int x = 0; x < 96; x++) {
+            for (int x = 0; x < 496; x++) {
                 t->comp_re = 1; t->comp_x = x; t->r3d_rgba = 0;
                 tick(t);
                 t->comp_re = 0;
@@ -354,10 +312,6 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        // Directly verify the exact cur_x=28, hs>=he skip boundary (x=28 -> 32, NOT 48!)
-        // Force L0 disabled at cx=24 by switching mask/line-scroll isn't reachable from cx=0 unless
-        // cur_x[4]==1 hits !lsel[31] OR hs>=he; the sweep above checks all 16 scroll alignments across
-        // the 0xBFFF 32-px boundary (x=0..95) including x=32..47.
         skip_ok = skip_ok && (skip_bad == 0);
     }
 

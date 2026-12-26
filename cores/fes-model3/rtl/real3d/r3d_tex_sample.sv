@@ -143,34 +143,17 @@ module r3d_tex_sample (
         decode_texel = {r, g, b, a};
     endfunction
 
-    // Approximate FP32 -> Q15.16 signed fixed-point (wraps integer modulo 2^15 for repeat/mirror)
-    function automatic logic signed [31:0] f32_to_q16(input logic [31:0] x);
-        logic        sgn;
-        logic [7:0]  exp;
-        logic [23:0] mant;
-        logic signed [9:0] sh;
-        logic [31:0] mag;
-        sgn  = x[31];
-        exp  = x[30:23];
-        mant = {1'b1, x[22:0]};
-        if (exp == 8'd0) begin
-            f32_to_q16 = 32'sd0;
-        end else begin
-            // Value = mant * 2^(exp - 127 - 23); Q16 = mant * 2^(exp - 134)
-            sh = {2'b00, exp} - 10'sd134;
-            if (sh >= 10'sd32) begin
-                mag = 32'd0; // huge multiple of 2^16 -> wraps to 0 mod 2^16
-            end else if (sh >= 10'sd0) begin
-                mag = {8'd0, mant} << sh[4:0];
-            end else if (sh > -10'sd24) begin
-                logic [9:0] rsh;
-                rsh = -sh;
-                mag = {8'd0, mant} >> rsh[4:0];
-            end else begin
-                mag = 32'd0;
-            end
-            f32_to_q16 = sgn ? (32'sd0 - $signed(mag)) : $signed(mag);
-        end
+    // Wrap coordinates modulo two. Repeat only consumes the
+    // fractional bits. Mirror and a detail texture at half scale
+    // also use the parity bit. No other integer bits reach the taps.
+    function automatic logic [16:0] f32_to_q16(input logic [31:0] x);
+        logic [39:0] shifted;
+        logic [16:0] mag;
+        logic [7:0] dist_r;
+        dist_r = 8'd150 - x[30:23];
+        shifted = {1'b1, x[22:0], 16'd0} >> dist_r[5:0];
+        mag = (dist_r > 8'd39) ? 17'd0 : shifted[16:0];
+        f32_to_q16 = x[31] ? -mag : mag;
     endfunction
 
     // Compute approximate signed Q8.8 log2(x) for positive normal FP32 x
@@ -207,11 +190,11 @@ module r3d_tex_sample (
         };
     endfunction
 
-    // Compute bilinear tap indices i0, i1 and Q0.8 frac from Q15.16 coord and log2(size)
+    // Compute bilinear tap indices i0, i1 and Q0.8 frac from wrapped Q1.16 coord and log2(size)
     task automatic calc_tex_loc(
         input  logic [1:0]         wmode,
         input  logic [3:0]         log_sz,  // 0..10 (size = 1 << log_sz)
-        input  logic signed [31:0] q_coord,
+        input  logic [16:0]        q_coord,
         output logic [10:0]        i0,
         output logic [10:0]        i1,
         output logic [8:0]         frac_q8
@@ -268,10 +251,10 @@ module r3d_tex_sample (
 
     settings_t prep, cfg;
     logic prep_valid, prep_bad;
-    logic signed [31:0] prep_uq, r_uq, r_vq;
+    logic [16:0] prep_uq, r_uq, r_vq;
     logic signed [15:0] prep_log, r_lod_q8;
     logic [31:0] prep_v, prep_lb;
-    wire signed [31:0] q16_res = f32_to_q16(prep_valid ? prep_v : u_f32);
+    wire [16:0] q16_res = f32_to_q16(prep_valid ? prep_v : u_f32);
     wire signed [15:0] log2_res = f32_log2_q8(prep_valid ? prep_lb : inv_w_f32);
     assign busy = prep_valid;
 
@@ -285,12 +268,12 @@ module r3d_tex_sample (
     logic page;
 
     // Calculate U and V in parallel, once per level.
-    logic [3:0]         st_num_lvls, st_min_dim_log, st_lvl_i, st_lvl2;
+    logic [3:0]         st_num_lvls, st_min_dim_log, st_lvl_i, st_level;
     logic signed [15:0] st_max_lod_q8, st_f_lvl;
     logic [8:0]         st_frac_l;
     logic [1:0]         loc_wu, loc_wv;
     logic [3:0]         loc_lu, loc_lv;
-    logic signed [31:0] loc_qu, loc_qv;
+    logic [16:0]        loc_qu, loc_qv;
     logic [10:0]        loc_o0, loc_o1, loc_p0, loc_p1;
     logic [8:0]         loc_f, loc_g;
     logic [10:0]        st_cur_lx;
@@ -307,7 +290,7 @@ module r3d_tex_sample (
         else                                st_f_lvl = r_lod_q8;
         st_lvl_i  = st_f_lvl[11:8];
         st_frac_l = {1'b0, st_f_lvl[7:0]};
-        st_lvl2   = i_level + 4'd1;
+        st_level  = pass ? i_level + 4'd1 : st_lvl_i;
 
         case (cfg.mml)
             2'd0:    msh = 4'd1;
@@ -318,33 +301,23 @@ module r3d_tex_sample (
         sc_sh_u = {1'b0, cfg.twc} + msh;
         sc_sh_v = {1'b0, cfg.thc} + msh;
 
-        if (!pass) begin
+        if (!pass || !second_is_micro) begin
             loc_wu      = cfg.wu;
             loc_wv      = cfg.wv;
-            loc_lu      = (({1'b0, cfg.twc} + 4'd5) > st_lvl_i) ? (({1'b0, cfg.twc} + 4'd5) - st_lvl_i) : 4'd0;
-            loc_lv      = (({1'b0, cfg.thc} + 4'd5) > st_lvl_i) ? (({1'b0, cfg.thc} + 4'd5) - st_lvl_i) : 4'd0;
+            loc_lu      = (({1'b0, cfg.twc} + 4'd5) > st_level) ? (({1'b0, cfg.twc} + 4'd5) - st_level) : 4'd0;
+            loc_lv      = (({1'b0, cfg.thc} + 4'd5) > st_level) ? (({1'b0, cfg.thc} + 4'd5) - st_level) : 4'd0;
             loc_qu      = r_uq;
             loc_qv      = r_vq;
             st_cur_page = cfg.page;
-            st_cur_lx   = mip_x_base(st_lvl_i) + (cfg.tx >> st_lvl_i);
-            st_cur_ly   = mip_y_base(st_lvl_i) + (cfg.ty >> st_lvl_i);
-        end else if (!second_is_micro) begin
-            loc_wu      = cfg.wu;
-            loc_wv      = cfg.wv;
-            loc_lu      = (({1'b0, cfg.twc} + 4'd5) > st_lvl2) ? (({1'b0, cfg.twc} + 4'd5) - st_lvl2) : 4'd0;
-            loc_lv      = (({1'b0, cfg.thc} + 4'd5) > st_lvl2) ? (({1'b0, cfg.thc} + 4'd5) - st_lvl2) : 4'd0;
-            loc_qu      = r_uq;
-            loc_qv      = r_vq;
-            st_cur_page = cfg.page;
-            st_cur_lx   = mip_x_base(st_lvl2) + (cfg.tx >> st_lvl2);
-            st_cur_ly   = mip_y_base(st_lvl2) + (cfg.ty >> st_lvl2);
+            st_cur_lx   = mip_x_base(st_level) + (cfg.tx >> st_level);
+            st_cur_ly   = mip_y_base(st_level) + (cfg.ty >> st_level);
         end else begin
             loc_wu      = 2'd0;
             loc_wv      = 2'd0;
             loc_lu      = 4'd7;
             loc_lv      = 4'd7;
-            loc_qu      = (sc_sh_u >= 4'd2) ? (r_uq <<< (sc_sh_u - 4'd2)) : (r_uq >>> (4'd2 - sc_sh_u));
-            loc_qv      = (sc_sh_v >= 4'd2) ? (r_vq <<< (sc_sh_v - 4'd2)) : (r_vq >>> (4'd2 - sc_sh_v));
+            loc_qu      = (sc_sh_u >= 4'd2) ? (r_uq << (sc_sh_u - 4'd2)) : (r_uq >> 1);
+            loc_qv      = (sc_sh_v >= 4'd2) ? (r_vq << (sc_sh_v - 4'd2)) : (r_vq >> 1);
             st_cur_page = ~cfg.page;
             st_cur_lx   = cfg.mid[1] ? 11'd128 : 11'd0;
             st_cur_ly   = {1'b0, cfg.mid[2], cfg.mid[0], 7'd0};

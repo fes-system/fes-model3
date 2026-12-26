@@ -329,6 +329,31 @@ module r3d_geom
     always_ff @(posedge clk) mm_first <= mm_product;
     r3d_fp32_lane mm_add (.clk, .a(frustum || mm_cycle[1:0] == 0 ? mm_first : mm_sum),
                           .b(mm_product), .q(mm_sum));
+    // Broadcast each right-hand operand to all four rows. Three
+    // extra read ports mirror the matrix and use the same registered
+    // addresses and product/add order as row zero. A write always
+    // targets the opposite page while these ports are reading.
+    logic [31:0] rows [1:3], pending_rows [1:3];
+    for (genvar r = 1; r < 4; r++) begin : gen_mm_row
+        logic [31:0] value, product, first;
+        r3d_sdpram #(.WIDTH(32), .DEPTH(64), .RAM_STYLE("M20K, no_rw_check")) mirror (
+            .clk, .we(mram_a_we), .waddr(mram_a_waddr), .wdata(mram_a_wdata),
+            .re(state == ST_MM_STEP && mram_a_re),
+            .raddr({mram_a_raddr[5:2], 2'(r)}), .rdata(value));
+        r3d_fp32_lane #(.MUL(1)) mul (.clk, .a(value), .b(mram_b_rdata), .q(product));
+        always_ff @(posedge clk) first <= product;
+        r3d_fp32_lane add (.clk, .a(mm_cycle[1:0] == 0 ? first : rows[r]),
+                           .b(product), .q(rows[r]));
+    end
+    always_ff @(posedge clk) begin
+        if (mm_cycle[1:0] == 3) begin
+            for (int r = 1; r < 4; r++) pending_rows[r] <= rows[r];
+        end else begin
+            pending_rows[1] <= pending_rows[2];
+            pending_rows[2] <= pending_rows[3];
+        end
+    end
+
     logic [31:0] vp_raw [0:1];
     logic [23:0] cur_vp_addr, cur_node_addr, cur_plist_addr;
     logic [11:0] cur_plist_idx;
@@ -1311,22 +1336,21 @@ module r3d_geom
                     endcase
                 end
 
-                // Scanning {column,row,k} issues 64 reads. The registered
-                // address, M20K read, multiply and add take four clocks.
-                // Write a result into the other matrix page every four
-                // clocks starting with cell (0,0) at clock 7.
+                // Issue one k per clock. Column zero is ready on
+                // clock 7. Serialize it into the alternate page while
+                // accumulating the next column, finishing on clock 22.
                 ST_MM_STEP: begin
                     mm_cycle <= mm_cycle + 7'd1;
-                    mram_a_re <= !mm_cycle[6];
-                    mram_b_re <= !mm_cycle[6];
-                    mram_a_raddr <= {1'b0, mat_bank, mm_cycle[1:0], mm_cycle[3:2]};
-                    mram_b_raddr <= {1'b0, mm_cycle[5:4], mm_cycle[1:0]};
-                    if (mm_cycle >= 7 && mm_cycle[1:0] == 3) begin
+                    mram_a_re <= mm_cycle < 16;
+                    mram_b_re <= mm_cycle < 16;
+                    mram_a_raddr <= {1'b0, mat_bank, mm_cycle[1:0], 2'd0};
+                    mram_b_raddr <= {1'b0, mm_cycle[3:0]};
+                    if (mm_cycle >= 7) begin
                         mram_a_we <= 1'b1;
-                        mram_a_waddr <= {1'b0, ~mat_bank, mm_cycle[5:2] - 4'd1};
-                        mram_a_wdata <= mm_sum;
+                        mram_a_waddr <= {1'b0, ~mat_bank, mm_cycle[3:0] - 4'd7};
+                        mram_a_wdata <= mm_cycle[1:0] == 3 ? mm_sum : pending_rows[1];
                     end
-                    if (mm_cycle == 7'd67) begin
+                    if (mm_cycle == 7'd22) begin
                         mat_bank <= ~mat_bank;
                         state <= mm_ret;
                     end
