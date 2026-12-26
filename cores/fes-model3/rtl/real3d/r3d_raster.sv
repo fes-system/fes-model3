@@ -285,13 +285,14 @@ module r3d_raster
         state     <= ST_FPU_WAIT;
     endtask
 
+    logic [17:0] direct_addr;
     task automatic call_fb_rd(
         input logic [17:0] addr_i,
         input state_t      ret_i,
         input logic        need_rgba_i
     );
         fb_rd_req       <= 1'b1;
-        fb_rd_addr      <= addr_i;
+        direct_addr     <= addr_i;
         fb_rd_need_rgba <= need_rgba_i;
         rd_ret          <= ret_i;
         state           <= ST_FB_RD_WAIT;
@@ -644,8 +645,29 @@ module r3d_raster
     wire face_ok = !blk_cur[0][39] && |blk_cur[0] &&
                    (!tri_need_fd || blk_cur[6][39] || !(|blk_cur[6]));
     wire has_room = (reserved + 1'b1) != consumed;
-    wire issue = walking && &covered && face_ok &&
-                 has_room && (!fb_rd_req || fb_rd_ack);
+    wire issue = walking && &covered && face_ok && has_room;
+    // Buffer each covered address under the same reservation as its
+    // attributes. A busy read port need not stall span traversal.
+    // Bypass an empty queue, including on an acknowledgement edge.
+    // Both the address and selection hold until the reply.
+    logic [FRAG_BITS-1:0] requested;
+    wire waiting = requested != reserved;
+    wire launch_depth = drawing && (!fb_rd_req || fb_rd_ack) && (waiting || issue);
+    logic queued;
+    logic [17:0] queued_addr;
+    r3d_sdpram #(.WIDTH(18), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_addresses (
+        .clk, .we(issue), .waddr(reserved), .wdata(fb_idx_w),
+        .re(launch_depth && waiting), .raddr(requested), .rdata(queued_addr));
+    assign fb_rd_addr = queued ? queued_addr : direct_addr;
+    always_ff @(posedge clk) begin
+        if (rst || !drawing) begin
+            requested <= '0;
+            queued <= 1'b0;
+        end else if (launch_depth) begin
+            requested <= requested + 1'b1;
+            queued <= waiting;
+        end
+    end
     wire advance = walking && (issue || !(&covered) || !face_ok);
 
     // All six lanes now accept consecutive fragments. Coordinates and
@@ -864,7 +886,7 @@ module r3d_raster
             cmd_done        <= 1'b0;
             fb_rd_req       <= 1'b0;
             fb_rd_need_rgba <= 1'b0;
-            fb_rd_addr      <= 18'd0;
+            direct_addr     <= 18'd0;
             fb_clr_req      <= 1'b0;
             fb_clr_is_fb    <= 1'b0;
             bg_uniform      <= 1'b0;
@@ -915,9 +937,9 @@ module r3d_raster
                     dbg_px_tested <= dbg_px_tested + 32'd1;
                 if (dispatch) dbg_px_passed_z <= dbg_px_passed_z + 32'd1;
                 if (z_ack) fb_rd_req <= 1'b0;
-                if (issue) begin
+                if (launch_depth) begin
                     fb_rd_req <= 1'b1;
-                    fb_rd_addr <= fb_idx_w;
+                    direct_addr <= fb_idx_w;
                     fb_rd_need_rgba <= 1'b0;
                 end
                 if (fb_wr_ack) begin
