@@ -234,14 +234,20 @@ module ppc603e_dcache #(
     end
 
     // Combinational RAM / external bus control
-    // A posted store owns the request registers and the external port
-    // through mem_ack. After its tag update we can service probed load
-    // hits from the RAMs. Misses, new stores and CMOs need the request
-    // registers, so can only replace the store on its final edge.
+    // The request registers keep the newest posted store. Once its
+    // tag update has completed, a second store can take those registers
+    // while the first one waits on the external port. Keep the oldest
+    // payload unchanged until its own acknowledgement. Read hits may
+    // still use the cache. Misses, bypasses and CMOs wait for both.
+    logic older;
+    logic [31:3] older_addr;
+    logic [7:0] older_be;
+    logic [63:0] older_data;
     wire post = COHERENT_WT && post_ok && cpu_we && cpu_cmo == CMO_NONE;
     wire probe_hit = probed && !cpu_we && (cpu_cmo == CMO_NONE) &&
                      cpu_vaddr[11:3] == probe_q && any_hit;
-    wire may_replace = !store_pending || mem_ack;
+    wire final_ack = mem_ack && !older;
+    wire may_replace = !store_pending || final_ack || (post && (!older || mem_ack));
 
     always_comb begin
         ram_re     = 1'b0;
@@ -405,6 +411,12 @@ module ppc603e_dcache #(
 
             default: ;
         endcase
+        if (older) begin
+            mem_req  = 1'b1;
+            mem_we   = 1'b1;
+            mem_addr = older_addr;
+            mem_be   = older_be;
+        end
         if (take_probe) begin
             ram_re = 1'b1;
             meta_re = 1'b1;
@@ -418,7 +430,8 @@ module ppc603e_dcache #(
                     req_cmo == CMO_NONE && req_we && req_w_bit;
 
     // Separate continuous assigns avoid false UNOPTFLAT loop through LSU's shared rotator.
-    assign mem_wdata = (state == ST_WB_WR) ? data_q[wb_way] :
+    assign mem_wdata = older ? older_data :
+                       (state == ST_WB_WR) ? data_q[wb_way] :
                        (state == ST_BYPASS || wt_issue || store_pending) ? req_wdata :
                        (state == ST_DCBZ_FILL) ? 64'd0 :
                        cpu_wdata;
@@ -430,6 +443,7 @@ module ppc603e_dcache #(
             state      <= ST_IDLE;
             probed     <= 1'b0;
             store_pending <= 1'b0;
+            older      <= 1'b0;
             wb_after   <= ST_RESP;
             req_we     <= 1'b0;
             req_w_bit  <= 1'b0;
@@ -455,7 +469,8 @@ module ppc603e_dcache #(
         end else begin
             probed    <= take_probe;
             if (take_probe) probe_q <= probe_index;
-            if (store_pending && mem_ack) store_pending <= 1'b0;
+            if (mem_ack) older <= 1'b0;
+            if (store_pending && final_ack) store_pending <= 1'b0;
             stat_hit  <= 1'b0;
             stat_miss <= 1'b0;
 
@@ -485,6 +500,13 @@ module ppc603e_dcache #(
                     end else if (!flash_inv && !bypass_now && cpu_req && probe_hit) begin
                         stat_hit <= 1'b1;
                     end else if (!flash_inv && !bypass_now && cpu_req && may_replace) begin
+                        if (store_pending && !final_ack) begin
+                            // Also handles replacement on an older ack.
+                            older      <= 1'b1;
+                            older_addr <= {req_ptag, req_set, req_beat};
+                            older_be   <= req_be;
+                            older_data <= req_wdata;
+                        end
                         store_pending <= post;
                         req_we    <= cpu_we;
                         req_w_bit <= cpu_wimg[3] || COHERENT_WT;
@@ -619,7 +641,7 @@ module ppc603e_dcache #(
                     end
                 end
 
-                ST_BYPASS: if (mem_ack) state <= ST_IDLE;
+                ST_BYPASS: if (final_ack) state <= ST_IDLE;
 
                 ST_RESP: begin
                     state <= ST_IDLE;
