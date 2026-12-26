@@ -764,9 +764,9 @@ module r3d_raster
                 mq3_a = u8q_res3; mq3_b = tri_ca_q;
             end
             ST_PX_COMB2: begin
-                mq0_a = col_r_q; mq0_b = lr_q;
-                mq1_a = col_g_q; mq1_b = lg_q;
-                mq2_a = col_b_q; mq2_b = lb_q;
+                mq0_a = col_r_q; mq0_b = lr_eff;
+                mq1_a = col_g_q; mq1_b = lg_eff;
+                mq2_a = col_b_q; mq2_b = lb_eff;
             end
             ST_PX_COMB3: begin
                 mq0_a = fog_cr_q - col_r_q; mq0_b = fog_a_q;
@@ -777,12 +777,18 @@ module r3d_raster
         endcase
     end
 
-    wire signed [19:0] comb1_ca_w = tri_r.textured ? mq3_res : tri_ca_q;
-    wire signed [19:0] comb1_sf_w = (sh_raw_q[19] && (vp.sun_clamp || (comb1_ca_w < 20'sd4092))) ? 20'sd0 : sh_raw_q;
+    // Decouple mq4_a from mq3_res (breaks cascaded mq3->mq4 DSP chain in ST_PX_COMB1)
+    wire signed [19:0] comb1_sf_w = (sh_raw_q[19] && vp.sun_clamp) ? 20'sd0 : sh_raw_q;
     always_comb begin
         mq4_a = comb1_sf_w;
         mq4_b = sun_int_q;
     end
+
+    // Apply translucent negative-shade clamp in ST_PX_COMB2 on registered col_a_q
+    wire comb2_clamp_neg = sh_raw_q[19] && !vp.sun_clamp && (col_a_q < 20'sd4092);
+    wire signed [19:0] lr_eff = comb2_clamp_neg ? clamp01_q12(amb_int_q + (vp.spot_col[2] ? sp_lobe_q : 20'sd0)) : lr_q;
+    wire signed [19:0] lg_eff = comb2_clamp_neg ? clamp01_q12(amb_int_q + (vp.spot_col[1] ? sp_lobe_q : 20'sd0)) : lg_q;
+    wire signed [19:0] lb_eff = comb2_clamp_neg ? clamp01_q12(amb_int_q + (vp.spot_col[0] ? sp_lobe_q : 20'sd0)) : lb_q;
 
     // Helper: advance ring buffer index modulo 3
     function automatic logic [1:0] rb_inc(input logic [1:0] r);
@@ -1720,35 +1726,35 @@ module r3d_raster
                         cb = tri_cb_q;
                         ca = tri_ca_q;
                     end
-                    if (ca < 20'sd128) begin // alpha < 1/32
-                        do_advance = 1'b1;
-                    end else begin
-                        col_r_q <= cr; col_g_q <= cg; col_b_q <= cb; col_a_q <= ca;
-                        base_l = mq4_res + amb_int_q;
-                        lr_q <= clamp01_q12(base_l + (vp.spot_col[2] ? sp_lobe_q : 20'sd0));
-                        lg_q <= clamp01_q12(base_l + (vp.spot_col[1] ? sp_lobe_q : 20'sd0));
-                        lb_q <= clamp01_q12(base_l + (vp.spot_col[0] ? sp_lobe_q : 20'sd0));
-                        state <= ST_PX_COMB2;
-                    end
+                    col_r_q <= cr; col_g_q <= cg; col_b_q <= cb; col_a_q <= ca;
+                    base_l = mq4_res + amb_int_q;
+                    lr_q <= clamp01_q12(base_l + (vp.spot_col[2] ? sp_lobe_q : 20'sd0));
+                    lg_q <= clamp01_q12(base_l + (vp.spot_col[1] ? sp_lobe_q : 20'sd0));
+                    lb_q <= clamp01_q12(base_l + (vp.spot_col[0] ? sp_lobe_q : 20'sd0));
+                    state <= ST_PX_COMB2;
                 end
 
                 ST_PX_COMB2: begin
-                    if (tri_r.lighting) begin
-                        logic signed [19:0] dr, dg, db;
-                        dr = mq0_res + spec_q;
-                        dg = mq1_res + spec_q;
-                        db = mq2_res + spec_q;
-                        col_r_q <= clamp01_q12(dr);
-                        col_g_q <= clamp01_q12(dg);
-                        col_b_q <= clamp01_q12(db);
-                        if (tri_orig_a_lt1 && !spec_q[19] && (spec_q > col_a_q))
-                            col_a_q <= spec_q;
+                    if (col_a_q < 20'sd128) begin // alpha < 1/32 (on registered col_a_q)
+                        do_advance = 1'b1;
                     end else begin
-                        col_r_q <= clamp01_q12(col_r_q);
-                        col_g_q <= clamp01_q12(col_g_q);
-                        col_b_q <= clamp01_q12(col_b_q);
+                        if (tri_r.lighting) begin
+                            logic signed [19:0] dr, dg, db;
+                            dr = mq0_res + spec_q;
+                            dg = mq1_res + spec_q;
+                            db = mq2_res + spec_q;
+                            col_r_q <= clamp01_q12(dr);
+                            col_g_q <= clamp01_q12(dg);
+                            col_b_q <= clamp01_q12(db);
+                            if (tri_orig_a_lt1 && !spec_q[19] && (spec_q > col_a_q))
+                                col_a_q <= spec_q;
+                        end else begin
+                            col_r_q <= clamp01_q12(col_r_q);
+                            col_g_q <= clamp01_q12(col_g_q);
+                            col_b_q <= clamp01_q12(col_b_q);
+                        end
+                        state <= tri_fog_en ? ST_PX_COMB3 : ST_PX_OUT;
                     end
-                    state <= tri_fog_en ? ST_PX_COMB3 : ST_PX_OUT;
                 end
 
                 ST_PX_COMB3: begin
