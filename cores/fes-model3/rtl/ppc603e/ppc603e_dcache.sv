@@ -192,7 +192,13 @@ module ppc603e_dcache #(
 
     // A virtual probe cannot issue a transaction. Authorize a hit
     // only on the following cycle with the real translated request.
-    wire take_probe = state == ST_IDLE && !cpu_req && probe && !inv_active && !flash_inv;
+    // After a posted store, the following load can probe while the
+    // store updates its way. Avoid same-address read-during-write on
+    // the metadata RAM, even if the two words differ.
+    logic [11:3] probe_q;
+    wire probe_slot = state == ST_IDLE ||
+                      (state == ST_TAG && store_pending && probe_index[11:5] != req_set);
+    wire take_probe = probe_slot && !cpu_req && probe && !inv_active && !flash_inv;
     wire [19:0] lookup_ptag = state == ST_IDLE ? cpu_paddr[31:12] : req_ptag;
     // Hit detection (valid in ST_TAG or on the probed load)
     logic [3:0] hit_vec;
@@ -228,12 +234,14 @@ module ppc603e_dcache #(
     end
 
     // Combinational RAM / external bus control
-    // ST_TAG already holds address, bytes and data until accepted.
-    // Once posted it owns the port exclusively. The next CPU request
-    // must not see the older transaction's downstream acknowledgement.
+    // A posted store owns the request registers and the external port
+    // through mem_ack. After its tag update we can service probed load
+    // hits from the RAMs. Misses, new stores and CMOs need the request
+    // registers, so can only replace the store on its final edge.
     wire post = COHERENT_WT && post_ok && cpu_we && cpu_cmo == CMO_NONE;
     wire probe_hit = probed && !cpu_we && (cpu_cmo == CMO_NONE) &&
-                     cpu_vaddr[11:3] == {req_set, req_beat} && any_hit;
+                     cpu_vaddr[11:3] == probe_q && any_hit;
+    wire may_replace = !store_pending || mem_ack;
 
     always_comb begin
         ram_re     = 1'b0;
@@ -265,17 +273,12 @@ module ppc603e_dcache #(
                     meta_we    = 1'b1;
                     meta_waddr = snoop_pick;
                     meta_wdata = 11'd0;
-                end else if (take_probe) begin
-                    ram_re = 1'b1;
-                    meta_re = 1'b1;
-                    tag_raddr = probe_index[11:5];
-                    meta_raddr = probe_index[11:5];
-                    data_raddr = probe_index;
                 end else if (!flash_inv && !bypass_now && cpu_req && probe_hit) begin
                     cpu_ack = 1'b1;
                     meta_we = 1'b1;
+                    meta_waddr = probe_q[11:5];
                     meta_wdata = {valid_q, dirty_q, next_plru(plru_q, hit_way)};
-                end else if (!flash_inv && !bypass_now && cpu_req) begin
+                end else if (!flash_inv && !bypass_now && cpu_req && may_replace) begin
                     cpu_ack    = post;
                     ram_re     = 1'b1;
                     meta_re    = 1'b1;
@@ -283,7 +286,12 @@ module ppc603e_dcache #(
                     data_raddr = cpu_vaddr[11:3];
                     meta_raddr = cpu_vaddr[11:5];
                 end
-                if (bypass_now) begin
+                if (store_pending) begin
+                    mem_req  = 1'b1;
+                    mem_we   = 1'b1;
+                    mem_addr = {req_ptag, req_set, req_beat};
+                    mem_be   = req_be;
+                end else if (bypass_now) begin
                     mem_req  = cpu_req;
                     mem_we   = cpu_we;
                     mem_addr = cpu_paddr;
@@ -397,6 +405,13 @@ module ppc603e_dcache #(
 
             default: ;
         endcase
+        if (take_probe) begin
+            ram_re = 1'b1;
+            meta_re = 1'b1;
+            tag_raddr = probe_index[11:5];
+            meta_raddr = probe_index[11:5];
+            data_raddr = probe_index;
+        end
     end
 
     wire wt_issue = state == ST_TAG && !op_aborted && !flash_inv &&
@@ -404,7 +419,7 @@ module ppc603e_dcache #(
 
     // Separate continuous assigns avoid false UNOPTFLAT loop through LSU's shared rotator.
     assign mem_wdata = (state == ST_WB_WR) ? data_q[wb_way] :
-                       (state == ST_BYPASS || wt_issue) ? req_wdata :
+                       (state == ST_BYPASS || wt_issue || store_pending) ? req_wdata :
                        (state == ST_DCBZ_FILL) ? 64'd0 :
                        cpu_wdata;
     assign cpu_rdata = (state == ST_BYPASS || bypass_now) ? mem_rdata :
@@ -439,6 +454,7 @@ module ppc603e_dcache #(
             stat_miss  <= 1'b0;
         end else begin
             probed    <= take_probe;
+            if (take_probe) probe_q <= probe_index;
             if (store_pending && mem_ack) store_pending <= 1'b0;
             stat_hit  <= 1'b0;
             stat_miss <= 1'b0;
@@ -466,12 +482,9 @@ module ppc603e_dcache #(
                     end else if (!flash_inv && snoop_due) begin
                         if (!(COHERENT_WT && snoop_inv_en && snoop_inv_set == snoop_pick))
                             snoop_pend[snoop_pick] <= 1'b0;
-                    end else if (take_probe) begin
-                        req_set <= probe_index[11:5];
-                        req_beat <= probe_index[4:3];
                     end else if (!flash_inv && !bypass_now && cpu_req && probe_hit) begin
                         stat_hit <= 1'b1;
-                    end else if (!flash_inv && !bypass_now && cpu_req) begin
+                    end else if (!flash_inv && !bypass_now && cpu_req && may_replace) begin
                         store_pending <= post;
                         req_we    <= cpu_we;
                         req_w_bit <= cpu_wimg[3] || COHERENT_WT;
@@ -545,11 +558,11 @@ module ppc603e_dcache #(
                             default: begin // CMO_NONE
                                 if (any_hit) begin
                                     stat_hit <= 1'b1;
-                                    state <= req_we && req_w_bit && !mem_ack ? ST_BYPASS : ST_IDLE;
+                                    state <= req_we && req_w_bit && !mem_ack && !store_pending ? ST_BYPASS : ST_IDLE;
                                 end else begin
                                     stat_miss <= 1'b1;
                                     if (dlock || (req_we && req_w_bit)) begin
-                                        state <= (wt_issue && mem_ack) ? ST_IDLE : ST_BYPASS;
+                                        state <= (wt_issue && (mem_ack || store_pending)) ? ST_IDLE : ST_BYPASS;
                                     end else begin
                                         fill_way  <= victim_way;
                                         fill_beat <= 2'd0;

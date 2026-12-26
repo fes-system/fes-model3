@@ -37,7 +37,7 @@ int main() {
 
     constexpr uint32_t addr = 0x10002500, alias = addr + 0x1000;
     uint32_t revision = 0;
-    auto fetch = [&](uint32_t pa, int reads, int clocks = 0, uint32_t next = 0) {
+    auto fetch = [&](uint32_t pa, int reads, int clocks = 0, uint32_t next = 0, int hint = -1) {
         dut.next_index = ((next ? next : pa + 4) >> 2) & 1023;
         dut.cpu_req = 1;
         dut.cpu_paddr = pa >> 2;
@@ -56,6 +56,9 @@ int main() {
                 dut.eval();
             }
             const bool ack = dut.cpu_ack;
+            if (ack && hint >= 0)
+                check((dut.branch_hint & 0x80 ? dut.branch_hint : 0) == hint,
+                      "wrong local branch prediction", pa);
             if (ack) check(dut.cpu_rdata == (pa ^ revision), "stale or wrong word", pa);
             tick();
             hits += dut.stat_hit;
@@ -141,5 +144,22 @@ int main() {
     fetch(alias, 1);
     dut.ilock = 0;
     fetch(alias, 8);
+    // Fill each line with a chosen instruction at pa, then revisit
+    // it and inspect the hint. Only a hit may redirect the next probe.
+    auto branch = [&](uint32_t pa, uint32_t inst, int hint) {
+        revision = inst ^ pa;
+        fetch(pa, 8, 0, 0, 0);
+        fetch(pa, 0, 2, 0, hint);
+    };
+    branch(0x41010, 0x4082fff4, 0x81);  // bne -12
+    fetch(0x41004, 0, 1);
+    branch(0x41024, 0x48000009, 0x8b);  // bl +8
+    branch(0x41044, 0x4800000a, 0);     // absolute
+    branch(0x41064, 0x40820008, 0);     // forward conditional
+    branch(0x41084, 0x4bfffffc, 0xa0);  // b -4
+    branch(0x410a4, 0x48000200, 0);     // same index in the next block
+    branch(0x411fc, 0x48000004, 0);     // overflow
+    branch(0x41200, 0x4082fffc, 0);     // underflow
+    branch(0x10004010, 0x4082fff4, 0); // outside RAM and CROM
     std::puts("PASS: icache latency, refill, branch, aliases, invalidation, inhibition and lock");
 }

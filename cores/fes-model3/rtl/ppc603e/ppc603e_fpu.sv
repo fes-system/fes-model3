@@ -19,6 +19,7 @@ module ppc603e_fpu
     input  logic        rst,
 
     input  logic        start,
+    input  logic        hold_result,
     input  fp_op_t      op,
     input  logic [63:0] fra,
     input  logic [63:0] frb,
@@ -136,7 +137,7 @@ module ppc603e_fpu
         .est_frac (rsq_frac)
     );
 
-    assign busy = (state != ST_IDLE && state != ST_FINISH);
+    assign busy = state != ST_IDLE && !done;
 
     // Helpers
     function automatic logic [63:0] pick_qnan(
@@ -297,7 +298,7 @@ module ppc603e_fpu
     // same edge. Moves leave FPSCR unchanged. Status instructions
     // supply the complete new FPSCR, including the MCRFS clears.
     always_comb begin
-        done      = state == ST_FINISH;
+        done      = state == ST_FINISH && !hold_result;
         wr_fpr    = done && fin_wr_fpr;
         fpr_res   = fin_res;
         wr_crf    = done && fin_wr_crf;
@@ -347,7 +348,9 @@ module ppc603e_fpu
 
             unique case (state)
                 ST_IDLE, ST_FINISH: begin
-                    state <= ST_IDLE;
+                    // Preserve both the exception status and the FPR result
+                    // when the LSU uses the one physical write port.
+                    if (state == ST_IDLE || done) state <= ST_IDLE;
                     if (start) begin
                         logic        s_a, s_b, s_c;
                         logic [10:0] e_a, e_b, e_c;
@@ -817,8 +820,10 @@ module ppc603e_fpu
                             pe = ea + ec;
                             pm = {mul_prod[104:0], 5'd0};
                         end
-                        if (cur_is_mul) begin
-                            sign_a     <= ps;
+                        // A nonzero product plus signed zero needs just
+                        // one rounding, including negated fused forms.
+                        if (cur_is_mul || (b_zero && !a_zero && !c_zero)) begin
+                            sign_a     <= ps ^ cur_neg_all;
                             exp_a      <= pe;
                             acc_a      <= {2'b00, pm};
                             acc_sticky <= 1'b0;
@@ -840,7 +845,14 @@ module ppc603e_fpu
                             sign_b <= sb ^ cur_is_sub ^ cur_neg_all;
                             exp_b  <= b_zero ? -14'sd4096 : eb;
                             acc_b  <= b_zero ? 112'd0 : {2'b00, mb, 57'd0};
-                            state  <= ST_ALIGN;
+                            // If both terms add with the same exponent,
+                            // their order cannot affect the magnitude.
+                            if (!a_zero && !c_zero && pe == eb &&
+                                ps == (sb ^ cur_is_sub)) begin
+                                acc_sticky <= 1'b0;
+                                al_sub     <= 1'b0;
+                                state      <= ST_ADD;
+                            end else state <= ST_ALIGN;
                         end
                     end
                 end
@@ -888,17 +900,17 @@ module ppc603e_fpu
                         exp_b  <= exp_a;
                         sign_b <= sign_a;
                         // The fused product has at least four trailing
-                        // zero bits and the addend has 57. Fold alignment
-                        // by one bit into operand selection without loss.
-                        acc_a  <= diff[0] ? {1'b0, acc_b[111:1]} : acc_b;
-                        sh_rem <= {diff[13:1], 1'b0};
-                        state  <= (diff < 14'd2) ? ST_ADD : ST_SHIFT_R;
+                        // zero bits and the addend has 57. Fold up to
+                        // three shifts into ordering without losing bits.
+                        acc_a  <= acc_b >> diff[1:0];
+                        sh_rem <= {diff[13:2], 2'b00};
+                        state  <= (diff < 14'd4) ? ST_ADD : ST_SHIFT_R;
                     end else begin
                         logic [13:0] diff;
                         diff   = exp_b - exp_a;
-                        if (diff[0]) acc_a <= {1'b0, acc_a[111:1]};
-                        sh_rem <= {diff[13:1], 1'b0};
-                        state  <= (diff < 14'd2) ? ST_ADD : ST_SHIFT_R;
+                        acc_a  <= acc_a >> diff[1:0];
+                        sh_rem <= {diff[13:2], 2'b00};
+                        state  <= (diff < 14'd4) ? ST_ADD : ST_SHIFT_R;
                     end
                 end
 
