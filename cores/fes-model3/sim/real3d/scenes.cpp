@@ -247,6 +247,7 @@ void write_cull_node(RefRenderer& r, uint32_t addr, uint32_t child_ptr, uint32_t
 struct PolyCfg {
     bool is_quad = false;
     bool last = true;
+    unsigned shared = 0;
     bool smooth = false;
     bool fixed_shade = false;
     bool double_sided = false;
@@ -287,7 +288,7 @@ struct PolyCfg {
 };
 
 uint32_t write_poly(RefRenderer& r, uint32_t addr, const PolyCfg& p) {
-    uint32_t w0 = (uint32_t(p.spec_val & 0x3F) << 26) |
+    uint32_t w0 = (p.shared & 15u) | (uint32_t(p.spec_val & 0x3F) << 26) |
                   (p.spec_en ? 0x80u : 0u) |
                   (p.is_quad ? 0x40u : 0u);
     uint32_t w1 = pack_fnorm_safe(p.fnx) |
@@ -338,7 +339,7 @@ uint32_t write_poly(RefRenderer& r, uint32_t addr, const PolyCfg& p) {
     r.poly_ram[addr + 6] = w6;
     int nv = p.is_quad ? 4 : 3;
     uint32_t out = addr + 7;
-    for (int i = 0; i < nv; i++) {
+    for (int i = __builtin_popcount(p.shared); i < nv; i++) {
         uint8_t bx = p.fixed_shade ? p.v[i].fx_u8 : uint8_t(p.v[i].nx);
         r.poly_ram[out + 0] = pack_vcoord(p.v[i].x) | bx;
         r.poly_ram[out + 1] = pack_vcoord_n(p.v[i].y, p.v[i].ny);
@@ -359,6 +360,38 @@ void setup_basic_vp(RefRenderer& r, const VpCfg& vp, uint32_t child) {
 inline uint8_t pr(uint32_t p) { return uint8_t((p >> 24) & 0xFF); }
 inline uint8_t pg(uint32_t p) { return uint8_t((p >> 16) & 0xFF); }
 inline uint8_t pb(uint32_t p) { return uint8_t((p >> 8)  & 0xFF); }
+
+// Shared vertices can span shading modes. The last polygon reuses all
+// positions, including a fixed-shade vertex, for smooth lighting.
+void build_vertex_strip(RefRenderer& r) {
+    PolyCfg p;
+    p.is_quad = true; p.last = false; p.smooth = true; p.light_en = true;
+    p.r = 255; p.g = 128; p.b = 64;
+    p.v[0] = {-3, -1, -4, 0, 0,  127};
+    p.v[1] = {-1, -1, -4, 0, 0,  -80};
+    p.v[2] = {-1,  1, -4, 0, 0,   64};
+    p.v[3] = {-3,  1, -4, 0, 0,  127};
+    auto next = write_poly(r, 0x100, p);
+    p.shared = 0x6; p.smooth = false; p.fixed_shade = true; p.spec_en = true;
+    p.v[2] = { 2,  1, -4, 0, 0, -128, 255};
+    p.v[3] = { 2, -1, -4, 0, 0, -128,  32};
+    next = write_poly(r, next, p);
+    p.shared = 0xf; p.smooth = true; p.fixed_shade = false;
+    p.spec_en = false; p.last = true;
+    write_poly(r, next, p);
+    write_cull_node(r, 0x100, 0x01000100u);
+    VpCfg vp;
+    vp.sun_x = 0; vp.sun_y = 0; vp.sun_z = 1; vp.sun_int = 0.8f; vp.amb_int = 0.2f;
+    setup_basic_vp(r, vp, 0x100);
+}
+
+bool check_vertex_strip(const RefRenderer& r, std::string& msg) {
+    if (!r.get_resolved_pixel(110, 192) || pr(r.get_resolved_pixel(270, 192)) < 240) {
+        msg = "shared vertex strip or smooth lighting missing";
+        return false;
+    }
+    return true;
+}
 
 // --- Scene 1: flat_tri ---
 void build_flat_tri(RefRenderer& r) {
@@ -786,6 +819,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "trans_check",   false, false, build_trans_check,   check_trans_check },
         { "priority_los",  false, false, build_priority_los,  check_priority_los },
         { "perf_bench",    false, false, build_perf_bench,    check_perf_bench },
+        { "vertex_strip",  false, false, build_vertex_strip,  check_vertex_strip },
         { "frustum_clip",  false, false, build_frustum_clip,  check_frustum_clip },
     };
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Verilator testbench for r3d_fp32: 100,000 random + edge-case vectors per op.
-#include "Vr3d_fp32.h"
+#include "Vfp32_tb_top.h"
 #include "verilated.h"
 
 #include <cmath>
@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <vector>
 
 static uint32_t f2u(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 static float u2f(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
@@ -23,7 +24,7 @@ static float pf16_ref(uint16_t pf) {
     return u2f((a1 & 0x80000000u) | (exp << 23) | mant);
 }
 
-static uint32_t run_op(Vr3d_fp32* top, int op, uint32_t a, uint32_t b, uint32_t& cmp_out) {
+static uint32_t run_op(Vfp32_tb_top* top, int op, uint32_t a, uint32_t b, uint32_t& cmp_out) {
     top->op = op;
     top->a = a;
     top->b = b;
@@ -52,7 +53,7 @@ static int32_t ulp_diff(uint32_t a, uint32_t b) {
 
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
-    auto* top = new Vr3d_fp32;
+    auto* top = new Vfp32_tb_top;
     top->rst = 1; top->start = 0; top->op = 0; top->a = 0; top->b = 0;
     for (int i = 0; i < 3; i++) { top->clk = 0; top->eval(); top->clk = 1; top->eval(); }
     top->rst = 0;
@@ -103,6 +104,35 @@ int main(int argc, char** argv) {
             }
         }
         std::printf("  op=%d (%s): %d vectors, max_ulp=%d\n", op, op==0?"ADD":op==1?"SUB":"MUL", N, max_ulp);
+    }
+
+    // Send a new operand on every edge, including the FTZ boundaries,
+    // NaNs and signed zeros. Check latency as well as exact rounding.
+    {
+        std::vector<uint32_t> input = {
+            0, 0x80000000u, 1, 0x807fffffu, 0x007fffffu, 0x00800000u,
+            0x80800000u, 0x7f7fffffu, 0xff7fffffu, 0x7f800000u,
+            0xff800000u, 0x7fc00000u, 0x7f800001u, 0xffffffffu
+        };
+        std::mt19937 vectors(0x51a1u);
+        for (int i = 0; i < 8192; ++i) input.push_back(vectors());
+        std::vector<uint32_t> expected;
+        uint32_t flags;
+        for (auto v : input) expected.push_back(run_op(top, 3, v, 0, flags));
+        constexpr size_t latency = 7;
+        for (size_t i = 0; i < input.size() + latency - 1; ++i) {
+            top->a = i < input.size() ? input[i] : 0;
+            top->clk = 0; top->eval();
+            top->clk = 1; top->eval();
+            if (i + 1 < latency) continue;
+            const size_t j = i + 1 - latency;
+            if (top->reciprocal != expected[j]) {
+                if (++fails <= 10)
+                    std::fprintf(stderr, "RCP pipe a=%08x got=%08x scalar=%08x\n",
+                                 input[j], top->reciprocal, expected[j]);
+            }
+        }
+        std::printf("  RCP pipe: %zu back-to-back operands\n", input.size());
     }
 
     // 3: RCP (<= 2e-6 rel err)

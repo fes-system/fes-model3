@@ -31,7 +31,7 @@ The refill port holds `tc_mem_req` and the tile number `{page, y[9:4], x[10:4]}`
 
 ## Rendering and scanout
 
-At model entry the geometry engine loads the active affine matrix from the matrix stack. Three dot products transform each position, then each smooth normal. Every product and addition rounds independently in the scalar evaluation order. The Quartus build uses registered Agilex FP32 DSP operations. Other builds use the integer FP32 model in `r3d_fp32.sv`.
+At model entry the geometry engine loads the active affine matrix from the matrix stack. Position, texture scale and normal decoding overlap the reads of each polygon. The vertex buffer stores one field per RAM so a shared vertex takes one clock to copy. Three dot products transform the position and normal on successive clocks. The projection stage accepts one vertex per clock and uses a seven-stage reciprocal with the same two Newton iterations as the scalar ALU. Every product and addition rounds independently in the scalar evaluation order. The Quartus build uses registered Agilex FP32 DSP operations. Other builds use the integer FP32 model in `r3d_fp32.sv`.
 
 Frame completion publishes raw colour plus one checkerboard mark per pixel. The scanner can read the previous frame while rendering proceeds. A depth-only clear preserves colour and marks across viewport priorities. On DE25 the scan slot stays fixed until the next scan starts.
 
@@ -48,13 +48,13 @@ make test
 ```
 
 Targets:
-- `ref`: C++ golden software reference across 10 synthetic Step 1.0 scenes (`496×384 @ 57.52 Hz`).
+- `ref`: C++ golden software reference across 12 synthetic Step 1.0 scenes (`496×384 @ 57.52 Hz`).
 - `lint`: `verilator --lint-only -Wall` across all top modules (0 warnings).
-- `test-fp32`: 100k vectors per op (`ADD`/`SUB`/`MUL`/`ITOF` `max_ulp=0`).
+- `test-fp32`: 100k vectors per op (`ADD`/`SUB`/`MUL`/`ITOF` `max_ulp=0`), and back-to-back reciprocal results checked against the scalar unit.
 - `test-tex-upload`: 9 bit-exact upload cases across the full 8 MiB `tex_ram`.
-- `test-geom`: 10 synthetic scenes vs golden reference (`ClippedTriRef`).
+- `test-geom`: 12 synthetic scenes vs golden reference (`ClippedTriRef`), including a strip with shared vertices and changing shading modes.
 - `test-tex-sample`: 22 cases covering all 12 formats, wrapping, mip/micro, invert, contour, and dilation.
-- `test-top`: end-to-end `r3d_top` across all 10 scenes (`bad_px <= 0.5%`, `los=OK`).
+- `test-top`: end-to-end `r3d_top` across all 12 scenes (`bad_px <= 0.5%`, `los=OK`).
 
 Out-of-context Agilex 5 fit results live in
 [`cores/fes-model3/fit/real3d/RESULTS.md`](../../fit/real3d/RESULTS.md).

@@ -43,6 +43,19 @@ package r3d_float;
         end
     endfunction
 
+    function automatic logic [31:0] fp32_scale_exp(
+        input logic              sgn,
+        input logic [31:0]       x,
+        input logic signed [9:0] delta
+    );
+        logic signed [9:0] e;
+        e = {2'b00, x[30:23]} + delta;
+        if (x[30:23] == 8'd0)   fp32_scale_exp = {sgn, 31'd0};
+        else if (e >= 10'sd255) fp32_scale_exp = {sgn, 8'hFF, 23'd0};
+        else if (e <= 10'sd0)   fp32_scale_exp = {sgn, 31'd0};
+        else                    fp32_scale_exp = {sgn, e[7:0], x[22:0]};
+    endfunction
+
 endpackage
 
 // One independently rounded operation per clock. No fused MAC or
@@ -387,19 +400,6 @@ module r3d_fp32
     endfunction
 
 
-    function automatic logic [31:0] fp32_scale_exp(
-        input logic              sgn,
-        input logic [31:0]       x,
-        input logic signed [9:0] delta
-    );
-        logic signed [9:0] e;
-        e = {2'b00, x[30:23]} + delta;
-        if (x[30:23] == 8'd0)   fp32_scale_exp = {sgn, 31'd0};
-        else if (e >= 10'sd255) fp32_scale_exp = {sgn, 8'hFF, 23'd0};
-        else if (e <= 10'sd0)   fp32_scale_exp = {sgn, 31'd0};
-        else                    fp32_scale_exp = {sgn, e[7:0], x[22:0]};
-    endfunction
-
     // -------------------------------------------------------------------------
     // Stage-1 muxes for the registered ADD/SUB and MUL lanes
     // -------------------------------------------------------------------------
@@ -698,4 +698,53 @@ module r3d_fp32
         end
     end
 
+endmodule
+
+// Feed-forward form of FP32_RCP. A 256-entry seed and two rounded
+// Newton steps give the same result as the scalar ALU, including FTZ.
+// Seven clocks from a to q, one independent operand per clock.
+module r3d_rcp_pipe (
+    input  logic clk,
+    input  logic [31:0] a,
+    output logic [31:0] q
+);
+    import r3d_float::*;
+    `include "r3d_fp32_luts.svh"
+    logic [31:0] seed, estimate1, estimate2;
+    logic [31:0] norm [0:3];
+    logic [8:0] sign_exp [0:6];
+    logic [6:0] nan_q;
+    always_ff @(posedge clk) begin
+        seed <= rcp_seed_lut(a[22:15]);
+        norm[0] <= {1'b0, 8'd127, a[22:0]};
+        for (int i = 1; i < 4; ++i) norm[i] <= norm[i-1];
+        sign_exp[0] <= a[31:23];
+        for (int i = 1; i < 7; ++i) sign_exp[i] <= sign_exp[i-1];
+        nan_q <= {nan_q[5:0], fp32_is_nan(a)};
+    end
+    r3d_rcp_step first (.clk, .a(norm[0]), .x(seed), .q(estimate1));
+    r3d_rcp_step second (.clk, .a(norm[3]), .x(estimate1), .q(estimate2));
+    always_comb begin
+        case (sign_exp[6][7:0])
+            8'h00: q = {sign_exp[6][8], 8'hff, 23'd0};
+            8'hff: q = nan_q[6] ? 32'h7fc0_0000 : {sign_exp[6][8], 31'd0};
+            default: q = fp32_scale_exp(sign_exp[6][8], estimate2,
+                                        10'sd127 - {2'b0, sign_exp[6][7:0]});
+        endcase
+    end
+endmodule
+
+module r3d_rcp_step (
+    input  logic clk,
+    input  logic [31:0] a, x,
+    output logic [31:0] q
+);
+    logic [31:0] ax, corr, x1, x2;
+    always_ff @(posedge clk) begin
+        x1 <= x;
+        x2 <= x1;
+    end
+    r3d_fp32_lane #(.MUL(1)) mul (.clk, .a, .b(x), .q(ax));
+    r3d_fp32_lane sub (.clk, .a(32'h4000_0000), .b({~ax[31], ax[30:0]}), .q(corr));
+    r3d_fp32_lane #(.MUL(1)) refine (.clk, .a(x2), .b(corr), .q);
 endmodule
