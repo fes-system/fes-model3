@@ -631,6 +631,8 @@ module ppc603e
         .cpu_vaddr (i_req_vaddr),
         .cpu_paddr (i_req_addr),
         .cpu_wimg  (i_wimg_r),
+        .next_index(ex_br_redir ? br_target[11:2] : fetch_pc[11:2]),
+        .discard   (ex_br_redir),
         .cpu_ack   (ic_cpu_ack),
         .cpu_rdata (ic_cpu_rdata),
         .icbi_req  (icbi_req),
@@ -1454,6 +1456,16 @@ module ppc603e
                     i_kill        <= 1'b1;
                     redir_pending <= 1'b1;
                     redir_pc      <= ex_redir_pc[31:2];
+                end else if (ex_br_redir && msr[MSR_IR] && imtlb_valid &&
+                             imtlb_vpage == br_target[31:12]) begin
+                    // Same virtual page, same translation and attributes.
+                    i_active      <= 1'b1;
+                    i_kill        <= 1'b0;
+                    i_req_addr    <= {imtlb_ppage, br_target[11:2]};
+                    i_req_vaddr   <= br_target[31:2];
+                    i_wimg_r      <= imtlb_wimg;
+                    fetch_pc      <= br_target[31:2] + 30'd1;
+                    redir_pending <= 1'b0;
                 end else if (!(ex_rfi_redir ? srr1[MSR_IR] :
                                ((ex_sync_redir && id_ex_dec.sys_op == SYS_MTMSR) ? ex_rs_fwd[MSR_IR] : msr[MSR_IR]))) begin
                     // Real mode (including rfi/mtmsr keeping IR=0): issue immediately (zero extra cycles).

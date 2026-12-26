@@ -212,8 +212,8 @@ int main(int argc, char** argv) {
         tb.top.beacon_frame = 1;
     }
     tb.top.dbg_render_busy = 0;
-    auto lsu = tb.read_reg(kRegBase + 0x9C);
-    auto fpu = tb.read_reg(kRegBase + 0xA0);
+    auto lsu = tb.read_reg(kRegBase + 0xE0);
+    auto fpu = tb.read_reg(kRegBase + 0xE4);
     tb.check("lsu_stall", lsu == 3, lsu, 3);
     tb.check("fpu_stall", fpu == 1, fpu, 1);
     uint32_t raster = tb.read_reg(kRegBase + 0x78);

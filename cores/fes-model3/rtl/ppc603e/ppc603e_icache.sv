@@ -24,6 +24,8 @@ module ppc603e_icache (
     input  logic [31:2] cpu_vaddr,
     input  logic [31:2] cpu_paddr,
     input  logic [3:0]  cpu_wimg,
+    input  logic [11:2] next_index,    // speculative virtual address, RAM only
+    input  logic        discard,       // branch kills the current fetch
     output logic        cpu_ack,
     output logic [31:0] cpu_rdata,
 
@@ -73,7 +75,8 @@ module ppc603e_icache (
     logic        ram_re, meta_re, meta_we;
     logic [19:0] tag_q  [0:3];
     logic [31:0] data_q [0:3];
-    logic [6:0]  meta_q, meta_wdata;
+    logic [6:0]  meta_q, meta_ram, meta_wdata, meta_bypass;
+    logic        use_bypass;
     logic [3:0]  tag_we, data_we;
 
     genvar w;
@@ -108,11 +111,12 @@ module ppc603e_icache (
         .wdata (meta_wdata),
         .re    (meta_re),
         .raddr (meta_raddr),
-        .rdata (meta_q)
+        .rdata (meta_ram)
     );
 
     logic [3:0] valid_q;
     logic [2:0] plru_q;
+    assign meta_q = use_bypass ? meta_bypass : meta_ram;
     assign valid_q = meta_q[6:3];
     assign plru_q  = meta_q[2:0];
 
@@ -143,22 +147,20 @@ module ppc603e_icache (
     logic bypass_now;
     assign bypass_now = (state == ST_IDLE) && !icbi_req && (!ice || cpu_i_eff);
 
-    // A hit also reads the following word of this line. Remember its
-    // resolved way and exact address until a lookup, invalidate or bypass
-    // reuses the RAM ports. No speculative access leaves the cache.
-    logic next_valid;
-    logic [1:0] next_way;
-    wire match_next = next_valid && cpu_paddr[31:12] == req_ptag &&
-                      cpu_vaddr[11:2] == {req_set, req_word};
-    wire [2:0] seq_word = req_word + 3'd1;
+    // A hit can look up the next sequential word, including across
+    // lines, or the branch target. A hint never issues a bus cycle or
+    // updates PLRU. Only an actual cacheable fetch with a matching
+    // physical tag can consume the read.
+    logic next_valid, peek;
+    wire match_next = next_valid && cpu_vaddr[11:2] == {req_set, req_word};
+    wire [19:0] lookup_ptag = state == ST_IDLE ? cpu_paddr[31:12] : req_ptag;
 
-    // Hit detection (valid in ST_TAG and ST_ICBI_TAG)
     logic [3:0] hit_vec;
     logic       any_hit;
     logic [1:0] hit_way;
     always_comb begin
         for (int i = 0; i < 4; i++)
-            hit_vec[i] = valid_q[i] && (tag_q[i] == req_ptag);
+            hit_vec[i] = valid_q[i] && (tag_q[i] == lookup_ptag);
         any_hit = |hit_vec;
         hit_way = hit_vec[0] ? 2'd0 :
                   hit_vec[1] ? 2'd1 :
@@ -175,6 +177,7 @@ module ppc603e_icache (
 
     // Combinational RAM/bus control
     always_comb begin
+        peek       = 1'b0;
         ram_re     = 1'b0;
         meta_re    = 1'b0;
         tag_raddr  = cpu_vaddr[11:5];
@@ -202,13 +205,17 @@ module ppc603e_icache (
                 meta_re    = 1'b1;
                 tag_raddr  = icbi_vidx;
                 meta_raddr = icbi_vidx;
-            end else if (!flash_inv && !bypass_now && cpu_req) begin
-                if (match_next) begin
+            end else if (!flash_inv && !bypass_now) begin
+                if (discard) begin
+                    cpu_ack = cpu_req;
+                    peek    = 1'b1;
+                end else if (cpu_req && match_next && any_hit) begin
                     cpu_ack    = 1'b1;
-                    cpu_rdata  = data_q[next_way];
-                    ram_re     = !(&req_word);
-                    data_raddr = {req_set, seq_word};
-                end else begin
+                    cpu_rdata  = data_q[hit_way];
+                    meta_we    = 1'b1;
+                    meta_wdata = {valid_q, next_plru(plru_q, hit_way)};
+                    peek       = 1'b1;
+                end else if (cpu_req) begin
                     ram_re     = 1'b1;
                     meta_re    = 1'b1;
                 end
@@ -220,11 +227,13 @@ module ppc603e_icache (
                 cpu_rdata = mem_rdata;
             end
         end else if (state == ST_TAG) begin
-            if (any_hit && !op_aborted && !flash_inv) begin
+            if (discard && !op_aborted && !flash_inv) begin
+                cpu_ack    = 1'b1;
+                peek       = !icbi_req;
+            end else if (any_hit && !op_aborted && !flash_inv) begin
                 cpu_ack    = 1'b1;
                 cpu_rdata  = data_q[hit_way];
-                ram_re     = !(&req_word);
-                data_raddr = {req_set, seq_word};
+                peek       = !icbi_req;
                 meta_we    = 1'b1;
                 meta_wdata = {valid_q, next_plru(plru_q, hit_way)};
             end
@@ -251,13 +260,30 @@ module ppc603e_icache (
                 meta_wdata = {valid_icbi_next, plru_q};
             end
         end
+
+        if (peek) begin
+            ram_re     = 1'b1;
+            data_raddr = next_index;
+            tag_raddr  = next_index[11:5];
+            meta_raddr = next_index[11:5];
+            meta_re    = !meta_we || next_index[11:5] != req_set;
+        end
+    end
+
+    // When the next word maps to the set just updated, forward its
+    // metadata instead of asking the M20K to read and write that set.
+    always_ff @(posedge clk) begin
+        if (rst || meta_re) use_bypass <= 1'b0;
+        else if (peek) begin
+            meta_bypass <= meta_wdata;
+            use_bypass <= 1'b1;
+        end
     end
 
     always_ff @(posedge clk) begin
         if (rst) begin
             state      <= ST_IDLE;
             next_valid <= 1'b0;
-            next_way   <= 2'd0;
             req_set    <= 7'd0;
             req_word   <= 3'd0;
             req_ptag   <= 20'd0;
@@ -283,6 +309,12 @@ module ppc603e_icache (
                     op_aborted <= 1'b1;
             end
 
+            if (peek) begin
+                req_set    <= next_index[11:5];
+                req_word   <= next_index[4:2];
+                next_valid <= 1'b1;
+            end
+
             unique case (state)
                 ST_IDLE: begin
                     op_aborted <= 1'b0;
@@ -296,12 +328,8 @@ module ppc603e_icache (
                         req_ptag <= icbi_ptag;
                         state    <= ST_ICBI_TAG;
                     end else if (!flash_inv && !bypass_now && cpu_req) begin
-                        if (match_next) begin
-                            // No intervening access to the set: touching the
-                            // same way again leaves the tree PLRU unchanged.
-                            stat_hit   <= 1'b1;
-                            next_valid <= !(&req_word);
-                            req_word   <= seq_word;
+                        if (peek) begin
+                            stat_hit <= !discard;
                         end else begin
                             next_valid <= 1'b0;
                             req_set    <= cpu_vaddr[11:5];
@@ -313,11 +341,8 @@ module ppc603e_icache (
                 end
 
                 ST_TAG: begin
-                    if (any_hit && !op_aborted && !flash_inv) begin
-                        stat_hit   <= 1'b1;
-                        next_valid <= !(&req_word) && !icbi_req;
-                        next_way   <= hit_way;
-                        req_word   <= seq_word;
+                    if ((any_hit || discard) && !op_aborted && !flash_inv) begin
+                        stat_hit   <= !discard;
                         state      <= ST_IDLE;
                     end else begin
                         stat_miss <= 1'b1;

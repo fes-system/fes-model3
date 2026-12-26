@@ -80,8 +80,8 @@ constexpr uint32_t kRegDcMiss   = kRegBase + 0x8C;
 constexpr uint32_t kRegIBus     = kRegBase + 0x90;
 constexpr uint32_t kRegDBus     = kRegBase + 0x94;
 constexpr uint32_t kRegR3dClock = kRegBase + 0x98;
-constexpr uint32_t kRegLsuStall = kRegBase + 0x9C;
-constexpr uint32_t kRegFpuStall = kRegBase + 0xA0;
+constexpr uint32_t kRegLsuStall = kRegBase + 0xE0;
+constexpr uint32_t kRegFpuStall = kRegBase + 0xE4;
 
 constexpr uint32_t kCmdRun      = 0x52554E21u; // "RUN!"
 constexpr uint32_t kCmdStop     = 0x53544F50u; // "STOP"

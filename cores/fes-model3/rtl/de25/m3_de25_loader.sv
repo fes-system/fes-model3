@@ -42,7 +42,8 @@
 //     0x7C (R)  : {Tilegen draw requests, VBlank entries}, modulo 65536
 //     0x80..8C  : PPC instruction hits/misses, data hits/misses
 //     0x90..98  : I/D bus request clocks, Real3D frame-busy clocks
-//     0x9C..A0  : EX stall clocks with a load/store or FP instruction
+//     0xE0 (R)  : LSU_WAIT     = clocks stalled in EX for memory operations
+//     0xE4 (R)  : FPU_WAIT     = clocks stalled in EX or ID waiting for FP
 
 module m3_de25_loader #(
     parameter int CLEAR_MAIN_BEATS = 262144,  // 8 MiB @ 32 B/beat (0x0000_0000..0x007F_FFFF)
@@ -450,8 +451,8 @@ module m3_de25_loader #(
                         8'h90: host_readdata <= ibus_count;
                         8'h94: host_readdata <= dbus_count;
                         8'h98: host_readdata <= render_busy_count;
-                        8'h9C: host_readdata <= lsu_wait_count;
-                        8'hA0: host_readdata <= fpu_wait_count;
+                        8'hE0: host_readdata <= lsu_wait_count;
+                        8'hE4: host_readdata <= fpu_wait_count;
                         default: host_readdata <= 32'h0000_0000;
                     endcase
                 end else if (mem_blocked_wr) begin
