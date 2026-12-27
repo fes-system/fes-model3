@@ -280,6 +280,85 @@ int main() {
     d.mem_ack = d.cpu_req = d.cpu_wimg = 0;
     tick();
     check(!d.store_pending && !d.mem_req, "repeated store");
+    // Present one posted store per cycle. The first pair shares a set,
+    // the next pair changes sets. Hold both outstanding payloads through
+    // stalls, then verify every byte in both lines through the probe port.
+    constexpr uint32_t first = 0x1840, second = 0x1a80;
+    fill(first, data);
+    fill(second, data + 4);
+    auto address = [](unsigned i) { return (i & 4 ? second : first) + 8 * (i & 3); };
+    uint64_t expected[8];
+    for (unsigned j = 0; j < 8; ++j) expected[j] = data + j;
+    unsigned push = 0, pop = 0;
+    auto payload = [](unsigned i) { return uint64_t(i + 1) * 0x2908802409ab3117ULL; };
+    auto mask = [](unsigned i) { return 1 + (i * 181) % 255; };
+    auto slot = [](unsigned i) { return i < 16 ? i & 7 : ((i * 0x7355aaffu) >> 20) & 7; };
+    constexpr unsigned count = 1024;
+    for (unsigned clock = 0; clock < 4096 && pop != count; ++clock) {
+        d.mem_ack = push > pop && (clock < 16 || (clock % 7) >= 3);
+        if (push < count) {
+            request(address(slot(push)), true);
+            d.cpu_wdata = payload(push);
+            d.cpu_be = mask(push);
+        } else {
+            d.cpu_req = d.post_ok = d.cpu_we = 0;
+        }
+        d.eval();
+        check(bool(d.store_pending) == (pop < push), "post count mismatch");
+        if (pop < push) {
+            check(d.mem_req && d.mem_we && d.mem_addr == address(slot(pop)) >> 3 &&
+                  d.mem_be == mask(pop) && d.mem_wdata == payload(pop), "post order");
+        }
+        if (clock < 16) check(d.cpu_ack, "gap between adjacent stores");
+        if (d.mem_ack) ++pop;
+        if (d.cpu_ack) {
+            check(push < count && push < pop + 2, "accepted past capacity");
+            for (unsigned j = 0; j < 8; ++j) {
+                if ((mask(push) >> j) & 1) {
+                    const uint64_t byte = 0xffULL << (8 * j);
+                    auto &v = expected[slot(push)];
+                    v = (v & ~byte) | (payload(push) & byte);
+                }
+            }
+            ++push;
+        }
+        tick();
+    }
+    check(push == count && pop == count, "posted stores did not drain");
+    d.mem_ack = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        probe(address(i));
+        request(address(i));
+        check(d.cpu_ack && d.cpu_rdata == expected[i], "stale byte after posted stores");
+        tick();
+    }
+    d.cpu_req = 0;
+    tick();
+
+    // Invalidate the previous set on the edge that accepts an unrelated
+    // post. The old snoop cannot suppress the new hit's byte update.
+    request(first, true);
+    check(d.cpu_ack, "first post before snoop");
+    tick();
+    d.mem_ack = d.snoop_inv_en = 1;
+    d.snoop_inv_set = (first >> 5) & 127;
+    request(second, true);
+    check(d.cpu_ack && d.mem_req && d.mem_addr == first >> 3, "handoff under snoop");
+    tick();
+    d.cpu_req = d.post_ok = d.cpu_we = d.snoop_inv_en = 0;
+    d.eval();
+    check(d.mem_req && d.mem_addr == second >> 3, "missing post after snoop");
+    tick();
+    d.mem_ack = 0;
+    probe(second);
+    request(second);
+    constexpr uint64_t ends = 0xff000000000000ffULL;
+    check(d.cpu_ack && d.cpu_rdata == ((expected[4] & ~ends) | (word & ends)),
+          "snoop cancelled another set's post");
+    tick();
+    d.cpu_req = 0;
+    tick();
+
     // A coherent dcbz still writes all four zero beats. A flush
     // invalidates the clean line without writing the data again.
     request(b);

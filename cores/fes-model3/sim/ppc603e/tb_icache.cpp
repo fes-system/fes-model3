@@ -16,6 +16,7 @@ int main() {
     Vppc603e_icache dut;
     dut.rst = dut.ice = 1;
     dut.ilock = dut.flash_inv = dut.ci_en = dut.cpu_req = dut.mem_ack = dut.icbi_req = 0;
+    dut.train = dut.train_pc = dut.train_value = 0;
     dut.discard = 0;
     dut.next_index = 0;
     dut.cpu_wimg = 0;
@@ -57,7 +58,7 @@ int main() {
             }
             const bool ack = dut.cpu_ack;
             if (ack && hint >= 0)
-                check((dut.branch_hint & 0x80 ? dut.branch_hint : 0) == hint,
+                check((dut.branch_hint & 0x100 ? dut.branch_hint : 0) == hint,
                       "wrong local branch prediction", pa);
             if (ack) check(dut.cpu_rdata == (pa ^ revision), "stale or wrong word", pa);
             tick();
@@ -151,15 +152,35 @@ int main() {
         fetch(pa, 8, 0, 0, 0);
         fetch(pa, 0, 2, 0, hint);
     };
-    branch(0x41010, 0x4082fff4, 0x81);  // bne -12
+    branch(0x41010, 0x4082fff4, 0x101);  // bne -12
     fetch(0x41004, 0, 1);
-    branch(0x41024, 0x48000009, 0x8b);  // bl +8
+    branch(0x41024, 0x48000009, 0x10b);  // bl +8
     branch(0x41044, 0x4800000a, 0);     // absolute
     branch(0x41064, 0x40820008, 0);     // forward conditional
-    branch(0x41084, 0x4bfffffc, 0xa0);  // b -4
-    branch(0x410a4, 0x48000200, 0);     // same index in the next block
-    branch(0x411fc, 0x48000004, 0);     // overflow
-    branch(0x41200, 0x4082fffc, 0);     // underflow
+    branch(0x41084, 0x4bfffffc, 0x120);  // b -4
+    branch(0x410a4, 0x48000200, 0x1a9); // second half of block
+    branch(0x411fc, 0x48000004, 0x180); // cross a 512 B boundary
+    branch(0x41200, 0x4082fffc, 0x17f);
+    branch(0x413fc, 0x48000004, 0);     // overflow
+    branch(0x41400, 0x4082fffc, 0);     // underflow
+    branch(0x417c0, 0x4800003c, 0);     // target is the final word
+    branch(0x41820, 0x40820400, 0);     // forward outside the block
+    idle(4096);
+    branch(0x42020, 0x40820008, 0);
+    dut.train = 1;
+    dut.train_pc = 0x20 >> 2;
+    dut.train_value = 2;
+    fetch(0x42020, 0, 2, 0, 0x10a);  // train and read together
+    dut.train = 0;
+    fetch(0x42028, 0, 1);
+    fetch(0x42020, 0, 2, 0, 0x10a);  // retained
+    branch(0x42420, 0x4082fffc, 0x107);
+    dut.train = 1;
+    dut.train_pc = 0x420 >> 2;
+    dut.train_value = 3;
+    fetch(0x42420, 0, 2, 0, 0);
+    dut.train = 0;
+    fetch(0x42424, 0, 1);            // predicted fall-through
     branch(0x10004010, 0x4082fff4, 0); // outside RAM and CROM
     std::puts("PASS: icache latency, refill, branch, aliases, invalidation, inhibition and lock");
 }
