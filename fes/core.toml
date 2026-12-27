@@ -2,7 +2,7 @@
 version = 1
 family = "model3"
 cores = ["fes.model3"]
-fes_ref = "b34aa73e79bfabdc3e18f10a900860e1ce4596f8"
+fes_ref = "4b237d847f36029bdff2bbaad00508ae790832db"
 
 [de25]
 producer = "boards/de25nano/producers/build_model3_package.py"

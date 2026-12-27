@@ -224,7 +224,6 @@ def _build_sidecar_sv(lpddr_map: dict[str, str]) -> str:
         "    wire        m3_fabric_reset_n, m3_cal_reset_n;",
         '    (* async_reg = "true", altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)',
         "    reg [1:0] m3_cal_done_sync = 2'b00;",
-        '    (* async_reg = "true", altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)',
         "    reg [1:0] m3_emif_ok_sync  = 2'b00;",
         "",
         "    always @(posedge machine_clk) begin",
@@ -233,20 +232,16 @@ def _build_sidecar_sv(lpddr_map: dict[str, str]) -> str:
         "    end",
         "    assign m3_memory_ready = m3_cal_done_sync[1] & m3_emif_ok_sync[1];",
         "",
-        "    // Synchronous active-low reset pipes (avoids extra async reset chains in RDC-50003)",
-        "    reg [2:0] m3_rst_pipe = 3'b000;",
-        "    reg [2:0] m3_cal_pipe = 3'b000;",
+        "    // 2-FF active-low reset synchronizers (avoids extra async reset chains in RDC-50003)",
         "    wire m3_por_n = !fabric_reset_requested && machine_pll_locked;",
-        "    always @(posedge machine_clk) begin",
-        "        if (!m3_por_n) m3_rst_pipe <= 3'b000;",
-        "        else           m3_rst_pipe <= {m3_rst_pipe[1:0], 1'b1};",
-        "    end",
-        "    always @(posedge CLOCK0_50) begin",
-        "        if (!m3_por_n) m3_cal_pipe <= 3'b000;",
-        "        else           m3_cal_pipe <= {m3_cal_pipe[1:0], 1'b1};",
-        "    end",
-        "    assign m3_fabric_reset_n = m3_rst_pipe[2];",
-        "    assign m3_cal_reset_n    = m3_cal_pipe[2];",
+        '    (* async_reg = "true", altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)',
+        "    reg [1:0] m3_rst_sync = 2'b00;",
+        '    (* async_reg = "true", altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)',
+        "    reg [1:0] m3_cal_sync = 2'b00;",
+        "    always @(posedge machine_clk) m3_rst_sync <= {m3_rst_sync[0], m3_por_n};",
+        "    always @(posedge CLOCK0_50)   m3_cal_sync <= {m3_cal_sync[0], m3_por_n};",
+        "    assign m3_fabric_reset_n = m3_rst_sync[1];",
+        "    assign m3_cal_reset_n    = m3_cal_sync[1];",
         "",
         "    wire [29:0] m3_axi_awaddr, m3_axi_araddr;",
         "    wire [27:0] m3_awaddr28, m3_araddr28;",
@@ -449,8 +444,8 @@ def _build_sidecar_sv(lpddr_map: dict[str, str]) -> str:
         "        .cap_frame_count    (m3_cap_frame_count),",
         "        .cap_dropped_any    (m3_cap_dropped_any),",
         "        .checkstop          (m3_checkstop),",
-        "        .audio_left         (m3_audio_left),",
-        "        .audio_right        (m3_audio_right)",
+        "        .audio_left         (standard_audio_left),",
+        "        .audio_right        (standard_audio_right)",
         "    );",
         "",
     ])
@@ -676,7 +671,7 @@ def _prepare(spec, vendor_archive, output, revision, model, *, package_build_id,
         ".h2f_reset_reset                           (hps_reset),",
     )
     pre_soc = """wire [15:0]  standard_audio_sample;
-wire signed [15:0] m3_audio_left, m3_audio_right;
+wire signed [15:0] standard_audio_left, standard_audio_right;
 wire         standard_exec_reset;
 wire         machine_clk, machine_audio_clk, machine_pll_locked;
 wire         m3_cap_rst, m3_cap_write, m3_cap_waitrequest;
@@ -695,18 +690,14 @@ wire         m3_ldr_readdatavalid, m3_ldr_writeresponsevalid;
 wire [1:0]   m3_ldr_response;
 
 machine_pll fes_machine_pll (
-    .refclk(CLOCK1_50), .rst(!top_reset_n),
-    .outclk_0(machine_clk), .outclk_1(machine_audio_clk),
-    .locked(machine_pll_locked)
-);
+    .refclk(CLOCK1_50), .rst(!top_reset_n), .outclk_0(machine_clk), .outclk_1(machine_audio_clk),
+    .locked(machine_pll_locked) );
 fes_de25_machine_audio fes_audio_inst (
-    .source_clk(machine_clk), .audio_clk(machine_audio_clk),
-    .locked(machine_pll_locked), .hold(standard_exec_reset),
-    .fault(scanout_clock_fault),
-    .left_sample(m3_audio_left), .right_sample(m3_audio_right),
+    .source_clk(machine_clk), .audio_clk(machine_audio_clk), .locked(machine_pll_locked),
+    .hold(standard_exec_reset), .fault(scanout_clock_fault),
+    .left_sample(standard_audio_left), .right_sample(standard_audio_right),
     .HDMI_MCLK(HDMI_MCLK), .HDMI_SCLK(HDMI_SCLK),
-    .HDMI_LRCLK(HDMI_LRCLK), .HDMI_I2S(HDMI_I2S)
-);
+    .HDMI_LRCLK(HDMI_LRCLK), .HDMI_I2S(HDMI_I2S) );
 qsys_top soc_inst (
     .fes_scanout_audio_sample            (standard_audio_sample),
     .fes_scanout_audio_reset             (standard_exec_reset),

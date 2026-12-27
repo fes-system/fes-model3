@@ -201,6 +201,11 @@ BASES = (
         "Platform Designer mm_ccb clock-crossing FIFOs for fes_win_cdc.",
     ),
     advisory(
+        "FLP-10000", "window-port0-fifo", 3,
+        nodes(re.escape("soc_inst|subsys_periph|fes_scanout|fes_scanout|window|port0|") + r"[^ ]+"),
+        "Shared FES fes_de25_hps_window_capture port0 command/data FIFO M20K blocks.",
+    ),
+    advisory(
         "FLP-10000", "model3-m20k-utilization", 3,
         nodes(M3_PREFIX + r"[^ ]+"),
         "Model 3 M20K RAM blocks sized for architectural widths or single-cycle access.",
@@ -212,7 +217,7 @@ BASES = (
     ),
     advisory(
         "TMC-20602", "model3-endpoint-tension", 0,
-        r"(?:" + M3_PREFIX + r"|" + re.escape("soc_inst|") + r").+",
+        r"(?:" + M3_PREFIX + r"|" + re.escape("soc_inst|") + r"|m3_[a-z0-9_]+(?:\[\d+\])?).*",
         "Placement endpoint tension advisory; timing is closed across all 4 STA corners.",
     ),
     advisory(
