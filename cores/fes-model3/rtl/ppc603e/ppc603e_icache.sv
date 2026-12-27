@@ -286,6 +286,16 @@ module ppc603e_icache (
         end else if (state == ST_FILL) begin
             mem_req  = 1'b1;
             mem_addr = {req_ptag, req_set, fill_beat};
+            // Return the demand word on arrival. A new fetch can also
+            // consume its own beat from this line when its translation
+            // matches. Never reuse a killed, inhibited or invalidated
+            // line for a successor. Finish all eight beats regardless.
+            if (mem_ack && cpu_req && (fill_beat == req_word ||
+                (fill_beat > req_word && ice && !cpu_i_eff && !icbi_req &&
+                 !flash_inv && !op_aborted && cpu_paddr == mem_addr))) begin
+                cpu_ack   = 1'b1;
+                cpu_rdata = mem_rdata;
+            end
             if (mem_ack && !op_aborted && !flash_inv) begin
                 data_we[fill_way] = 1'b1;
                 if (fill_beat == 3'd7) begin
@@ -413,10 +423,9 @@ module ppc603e_icache (
 
                 ST_FILL: begin
                     if (mem_ack) begin
-                        if (fill_beat == req_word)
-                            resp_data <= mem_rdata;
+                        stat_hit <= cpu_ack && fill_beat != req_word && !discard;
                         if (fill_beat == 3'd7)
-                            state <= ST_RESP;
+                            state <= ST_IDLE;
                         else
                             fill_beat <= fill_beat + 3'd1;
                     end

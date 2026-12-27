@@ -71,18 +71,18 @@ int main() {
             d.mem_ack = 1;
             d.mem_rdata = value + n;
             d.eval();
-            check(bool(d.cpu_ack) == (n == beat), "wrong critical beat ack");
-            if (n == beat) check(d.cpu_rdata == value + beat, "bad critical word");
+            bool match = n == beat || (follow && n == (beat ^ 1));
+            check(bool(d.cpu_ack) == match, "wrong streaming beat ack");
+            if (match) check(d.cpu_rdata == value + n, "bad streaming word");
             tick();
             d.mem_ack = d.snoop_inv_en = 0;
-            if (n == beat) {
-                d.cpu_req = 0;
-                if (follow) request(addr ^ 8);
-            }
+            if (match) d.cpu_req = 0;
+            if (n == beat && follow) request(addr ^ 8);
         }
         d.eval();
         check(!d.mem_req && !d.cpu_ack, "repeated critical word");
         if (follow) {
+            request(addr ^ 8);  // revisit the now-installed line
             tick();
             check(d.cpu_ack && d.cpu_rdata == value + (beat ^ 1), "lost following load");
             tick();
@@ -112,6 +112,24 @@ int main() {
     // A snoop received after the early response must defeat insertion.
     fill(0x1560, word, false, true);
     fill(0x1560, data, true);
+
+    // A conflicting snoop during the response to a second load
+    // must block the stream and cause a new demand fill.
+    request(0x1C00);
+    for (int i = 0; i < 10 && !d.mem_req; ++i) tick();
+    for (unsigned w = 0; w < 4; ++w) {
+        d.mem_ack = 1;
+        d.mem_rdata = word + w;
+        d.snoop_inv_en = w == 1;
+        d.snoop_inv_set = (0x1C00 >> 5) & 127;
+        d.eval();
+        check(d.mem_req && d.mem_addr == (0x1C00 >> 3) + w && bool(d.cpu_ack) == !w,
+              "early load ignored DMA snoop");
+        tick();
+        if (!w) request(0x1C08);
+    }
+    d.mem_ack = d.snoop_inv_en = 0;
+    fill(0x1C08, data, true);
 
     // An immediately following load has no free probe cycle. Retry the
     // lookup alongside the post, checking both the updated word and an

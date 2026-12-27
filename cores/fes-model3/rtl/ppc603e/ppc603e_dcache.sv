@@ -280,8 +280,6 @@ module ppc603e_dcache #(
     logic bypass_write;
     logic [1:0] prior_way;
     logic [63:0] prior_word;
-    wire [63:0] cache_word = bypass_write && hit_way == prior_way ?
-                             prior_word : data_q[hit_way];
     wire following_post = state == ST_TAG && store_pending && cpu_req && post &&
                           !op_aborted && !flash_inv && !snoop_due && !cpu_i_eff && dce &&
                           (!older || mem_ack);
@@ -379,7 +377,8 @@ module ppc603e_dcache #(
                         if (req_we) begin
                             data_we[hit_way] = 1'b1;
                             data_waddr       = {req_set, req_beat};
-                            data_wdata       = merge_be(cache_word, req_wdata, req_be);
+                            data_wdata       = merge_be(bypass_write && hit_way == prior_way ?
+                                                        prior_word : data_q[hit_way], req_wdata, req_be);
                         end
                     end else if ((req_cmo == CMO_DCBF && any_hit && !dirty_q[hit_way]) ||
                                  (req_cmo == CMO_DCBI && any_hit)) begin
@@ -416,9 +415,12 @@ module ppc603e_dcache #(
                 mem_addr = {req_ptag, req_set, fill_beat};
                 mem_be   = 8'hFF;
                 // Forced write-through never allocates a store miss.
-                // Return the critical read beat once, then drain the
-                // rest in ST_FILL before accepting a new operation.
-                if (COHERENT_WT) cpu_ack = mem_ack && fill_beat == req_beat;
+                // The first beat belongs to the demand load. A later
+                // load may consume its own beat as it arrives, provided
+                // the translation matches and no invalidation intervenes.
+                if (COHERENT_WT) cpu_ack = mem_ack && (fill_beat == req_beat ||
+                    (cpu_req && !cpu_we && cpu_cmo == CMO_NONE && dce && !cpu_i_eff &&
+                     !op_aborted && !flash_inv && !snoop_due && cpu_paddr == mem_addr));
                 if (mem_ack && !op_aborted && !flash_inv) begin
                     data_we[fill_way] = 1'b1;
                     data_waddr        = {req_set, fill_beat};
@@ -498,7 +500,8 @@ module ppc603e_dcache #(
                        cpu_wdata;
     wire read_bus = state == ST_BYPASS || bypass_now || (COHERENT_WT && state == ST_FILL);
     assign cpu_rdata = read_bus ? mem_rdata :
-                       (COHERENT_WT || state == ST_TAG || state == ST_IDLE) ? cache_word : resp_data;
+                       (state == ST_IDLE && bypass_write && hit_way == prior_way) ? prior_word :
+                       (COHERENT_WT || state == ST_TAG || state == ST_IDLE) ? data_q[hit_way] : resp_data;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -668,6 +671,7 @@ module ppc603e_dcache #(
 
                 ST_FILL: begin
                     if (mem_ack) begin
+                        if (COHERENT_WT) stat_hit <= cpu_ack && fill_beat != req_beat;
                         if (!COHERENT_WT && !req_we && fill_beat == req_beat)
                             resp_data <= mem_rdata;
                         if (fill_last)

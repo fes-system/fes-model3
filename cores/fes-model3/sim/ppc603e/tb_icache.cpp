@@ -65,8 +65,23 @@ int main() {
             hits += dut.stat_hit;
             if (ack) {
                 check(!clocks || c == clocks, "wrong hit latency", pa);
-                check(n == reads && hits == (reads == 0), "wrong access count", pa);
                 dut.cpu_req = dut.mem_ack = 0;
+                if (reads == 8) {
+                    check(n == int(1 + ((pa >> 2) & 7)), "late or early critical word", pa);
+                    while (n < 8) {
+                        dut.eval();
+                        uint32_t m = (pa & ~31u) + 4 * n;
+                        check(dut.mem_req && dut.mem_addr == (m >> 2), "missing tail", pa);
+                        dut.mem_ack = 1;
+                        dut.mem_rdata = m ^ revision;
+                        dut.eval();
+                        check(!dut.cpu_ack, "unsolicited tail response", pa);
+                        tick();
+                        dut.mem_ack = 0;
+                        ++n;
+                    }
+                }
+                check(n == reads && hits == (reads == 0), "wrong access count", pa);
                 return;
             }
         }
@@ -145,6 +160,53 @@ int main() {
     fetch(alias, 1);
     dut.ilock = 0;
     fetch(alias, 8);
+    // A translated successor can retire on each matching beat.
+    // Divert to a physical alias, an inhibited fetch or an invalidated
+    // line, and ensure the rest of the old line cannot leak through.
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        uint32_t base = addr + 0x100 + mode * 32;
+        dut.cpu_req = 1;
+        dut.cpu_paddr = dut.cpu_vaddr = (base + 4) >> 2;
+        dut.mem_ack = 0;
+        dut.eval();
+        for (int i = 0; i < 10 && !dut.mem_req; ++i) tick();
+        for (unsigned w = 0; w < 8; ++w) {
+            uint32_t ma = (base >> 2) + w;
+            if (w >= 2 && (w < 4 || mode == 0))
+                dut.cpu_paddr = dut.cpu_vaddr = ma;
+            if (w == 4 && mode) {
+                if (mode == 1) { dut.cpu_vaddr = ma; dut.cpu_paddr = ma + 1024; }
+                else {
+                    dut.cpu_paddr = dut.cpu_vaddr = ma;
+                    dut.cpu_wimg = mode == 2 ? 4 : 0;
+                    dut.flash_inv = mode == 3;
+                }
+            }
+            dut.mem_ack = 0;
+            dut.eval();
+            check(!dut.cpu_ack && dut.mem_req && dut.mem_addr == ma, "tail while stalled", base);
+            tick();
+            dut.flash_inv = 0;
+            dut.mem_ack = 1;
+            dut.mem_rdata = (ma << 2) ^ revision;
+            dut.eval();
+            bool match = w && (w < 4 || !mode);
+            check(bool(dut.cpu_ack) == match && (!match || dut.cpu_rdata == dut.mem_rdata),
+                  "wrong instruction from streaming refill", base);
+            tick();
+        }
+        dut.mem_ack = 0;
+        dut.cpu_wimg = 0;
+        if (mode == 1) fetch(base + 16 + 4096, 8);
+        if (mode == 2) {
+            dut.cpu_wimg = 4;
+            fetch(base + 16, 1);
+            dut.cpu_wimg = 0;
+        }
+        if (mode == 3) fetch(base + 16, 8);
+        dut.cpu_req = 0;
+        idle(1);
+    }
     // Fill each line with a chosen instruction at pa, then revisit
     // it and inspect the hint. Only a hit may redirect the next probe.
     auto branch = [&](uint32_t pa, uint32_t inst, int hint) {
