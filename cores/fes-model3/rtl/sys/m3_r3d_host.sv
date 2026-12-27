@@ -154,6 +154,7 @@ module m3_r3d_host (
     wire q_pop          = (state == ST_Q_RD);
     wire upd_draining   = (state == ST_UPD_DRAIN_META) || (state == ST_UPD_DRAIN_DATA) ||
                           (state == ST_UPD_DRAIN_WR);
+    wire upd_logging = state == ST_UPD_LOG_META || state == ST_UPD_LOG_DATA;
     wire upd_buf_active = r3d_frame_busy || r3d_frame_start ||
                           (pp_flipped && (cfg_pp_upd_size > cfg_pp_size));
 
@@ -242,7 +243,8 @@ module m3_r3d_host (
                 next_tg_seen  = tg_draw_frame_seen;
                 next_pp_flip  = pp_flipped;
                 r3d_idle_now  = !r3d_frame_busy && !txup_busy && !r3d_frame_start && !txup_start &&
-                                !flush_pend && !render_pend && !upd_draining && (upd_wr_ptr == 19'd0);
+                                !flush_pend && !render_pend && !upd_draining && !upd_logging &&
+                                (upd_wr_ptr == 19'd0);
 
                 if (cmd_flush_pulse)     next_cmd_seen = 1'b1;
                 if (tg_draw_frame_pulse) next_tg_seen  = 1'b1;
@@ -256,7 +258,7 @@ module m3_r3d_host (
                     end
                 end else if (tg_vbl) begin
                     next_pp_flip = 1'b0;
-                    if (upd_wr_ptr != 19'd0) upd_drain_force <= 1'b1;
+                    if (upd_logging || upd_wr_ptr != 19'd0) upd_drain_force <= 1'b1;
                     if (next_cmd_seen) flush_pend <= 1'b1;
                     if (next_cmd_seen && next_tg_seen) begin
                         render_pend   <= 1'b1;
@@ -302,9 +304,18 @@ module m3_r3d_host (
                                  (upd_drain_force || !pp_flipped ||
                                   (upd_bus_req && !upd_bus_ack &&
                                    (!upd_bus_we || upd_wr_ptr >= 19'd262140)))) begin
-                        upd_rd_ptr <= 19'd0;
-                        state      <= ST_UPD_DRAIN_META;
-                    // 3. Service PPC accesses to cull_hi (region 1) / poly_ram (region 2)
+                        // Fetch the first pair immediately. Only this FSM
+                        // writes the log, so the end pointer is now stable.
+                        upd_rd_ptr      <= 19'd0;
+                        fifo_mem_req    <= 1'b1;
+                        fifo_mem_we     <= 1'b0;
+                        fifo_mem_region <= 3'd5;
+                        fifo_mem_addr   <= 23'd0;
+                        fifo_mem_be     <= 4'hF;
+                        state           <= ST_UPD_DRAIN_META;
+                    // 3. Stage cull_hi and poly_ram stores. The payload is
+                    // private after acceptance. Hold off every subsequent
+                    // access and frame start until the store completes.
                     end else if (upd_bus_req && !upd_bus_ack) begin
                         if (upd_bus_we) begin
                             if (upd_buf_active || (upd_wr_ptr != 19'd0)) begin
@@ -316,6 +327,7 @@ module m3_r3d_host (
                                     fifo_mem_be     <= 4'hF;
                                     fifo_mem_wdata  <= {6'd0, upd_bus_be, upd_bus_region, upd_bus_addr};
                                     upd_data_lat    <= upd_bus_wdata;
+                                    upd_bus_ack     <= 1'b1;
                                     state           <= ST_UPD_LOG_META;
                                 end
                                 // else: buffer full while busy -> stall until idle drain
@@ -325,6 +337,7 @@ module m3_r3d_host (
                                 fifo_mem_region <= {1'b0, upd_bus_region};
                                 fifo_mem_addr   <= {3'd0, upd_bus_addr};
                                 fifo_mem_be     <= upd_bus_be;
+                                upd_bus_ack     <= 1'b1;
                                 fifo_mem_wdata  <= upd_bus_wdata;
                                 state           <= ST_UPD_DIRECT;
                             end
@@ -363,7 +376,7 @@ module m3_r3d_host (
                         fifo_mem_req <= 1'b0;
                         fifo_mem_we  <= 1'b0;
                         if (!fifo_mem_we) upd_bus_rdata <= fifo_mem_rdata;
-                        upd_bus_ack  <= 1'b1;
+                        upd_bus_ack  <= !fifo_mem_we;
                         state        <= ST_IDLE;
                     end
                 end
@@ -385,26 +398,12 @@ module m3_r3d_host (
                         fifo_mem_req <= 1'b0;
                         fifo_mem_we  <= 1'b0;
                         upd_wr_ptr   <= upd_wr_ptr + 19'd1;
-                        upd_bus_ack  <= 1'b1;
                         state        <= ST_IDLE;
                     end
                 end
 
                 ST_UPD_DRAIN_META: begin
-                    if (!fifo_mem_req) begin
-                        if (upd_rd_ptr < upd_wr_ptr) begin
-                            fifo_mem_req    <= 1'b1;
-                            fifo_mem_we     <= 1'b0;
-                            fifo_mem_region <= 3'd5;
-                            fifo_mem_addr   <= {4'd0, upd_rd_ptr[17:0], 1'b0};
-                            fifo_mem_be     <= 4'hF;
-                        end else begin
-                            upd_wr_ptr      <= 19'd0;
-                            upd_rd_ptr      <= 19'd0;
-                            upd_drain_force <= 1'b0;
-                            state           <= ST_IDLE;
-                        end
-                    end else if (fifo_mem_ack) begin
+                    if (fifo_mem_ack) begin
                         upd_meta_lat    <= fifo_mem_rdata;
                         fifo_mem_req    <= 1'b1;
                         fifo_mem_we     <= 1'b0;
@@ -429,10 +428,22 @@ module m3_r3d_host (
 
                 ST_UPD_DRAIN_WR: begin
                     if (fifo_mem_ack) begin
-                        fifo_mem_req <= 1'b0;
-                        fifo_mem_we  <= 1'b0;
-                        upd_rd_ptr   <= upd_rd_ptr + 19'd1;
-                        state        <= ST_UPD_DRAIN_META;
+                        logic [18:0] next_ptr;
+                        next_ptr = upd_rd_ptr + 19'd1;
+                        fifo_mem_we <= 1'b0;
+                        if (next_ptr < upd_wr_ptr) begin
+                            upd_rd_ptr      <= next_ptr;
+                            fifo_mem_region <= 3'd5;
+                            fifo_mem_addr   <= {4'd0, next_ptr[17:0], 1'b0};
+                            fifo_mem_be     <= 4'hF;
+                            state           <= ST_UPD_DRAIN_META;
+                        end else begin
+                            fifo_mem_req    <= 1'b0;
+                            upd_wr_ptr      <= 19'd0;
+                            upd_rd_ptr      <= 19'd0;
+                            upd_drain_force <= 1'b0;
+                            state           <= ST_IDLE;
+                        end
                     end
                 end
 

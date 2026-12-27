@@ -639,7 +639,8 @@ module m3_bankb_axi (
             geo_data[{rd_beat[13:9], rd_fill_cnt}] <= axi_rdata;
         if (geo_commit)
             geo_tag[rd_beat[13:9]] <= rd_beat[27:14];
-        if (rst || guest_rst || !memory_ready || req_r3d_wr || (ldr_req && ldr_we))
+        if (rst || guest_rst || !memory_ready || (ldr_req && ldr_we) ||
+            (req_r3d_wr && geo_beat == r3d_byte_addr[27:5]))
             geo_buffered <= 1'b0;
         else if (geo_re)
             geo_buffered <= 1'b1;
@@ -1609,7 +1610,9 @@ module m3_bankb_axi (
                                 sys_mem_ack <= 1'b1;
                             end
                             3'd1: begin
-                                geo_valid[geo_set] <= 1'b0;
+                                // A store to another physical line may map to the
+                                // update log's set. Keep the matching data hot.
+                                if (r3d_rd_hit) geo_valid[geo_set] <= 1'b0;
                                 geo_ack_q <= 1'b1;
                             end
                             3'd2: begin

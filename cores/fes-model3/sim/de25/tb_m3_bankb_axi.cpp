@@ -883,6 +883,34 @@ int main(int argc, char** argv) {
         tick();
     }
     chk("r3d_read_after_stall", geo_ok && !top->axi_fault, top->r3d_mem_rdata);
+    // The update log and polygon RAM can alias a geometry cache set.
+    // A write to the log must preserve both the current 32-byte beat
+    // and the other 15 beats of the resident physical line.
+    const auto geo_region = top->r3d_mem_region;
+    top->r3d_mem_region = 5;
+    top->r3d_mem_addr = 0xFF;
+    top->r3d_mem_req = top->r3d_mem_we = 1;
+    top->r3d_mem_be = 15;
+    top->r3d_mem_wdata = 0x7BAD0000;
+    top->eval();
+    for (int i = 0; i < 64 && !top->r3d_mem_ack; ++i) tick();
+    bool alias_ok = top->r3d_mem_ack;
+    top->r3d_mem_req = top->r3d_mem_we = 0;
+    tick();
+    top->r3d_mem_region = geo_region;
+    top->r3d_mem_req = 1;
+    top->r3d_mem_addr = 0xFE;
+    top->eval();
+    alias_ok &= top->r3d_mem_ack && top->r3d_mem_rdata == 0x707E;
+    tick();
+    top->r3d_mem_addr = 0x88;
+    top->eval();
+    tick();
+    alias_ok &= top->r3d_mem_ack && top->r3d_mem_rdata == 0x7008 && !top->axi_arvalid;
+    top->r3d_mem_req = 0;
+    tick();
+    chk("log_preserves_aliasing_geo_line", alias_ok, top->r3d_mem_rdata);
+
     top->r3d_mem_addr = 0x88;
     top->r3d_mem_req = 1;
     top->r3d_mem_we = 1;
