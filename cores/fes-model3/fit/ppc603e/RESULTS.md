@@ -5,7 +5,9 @@ Quartus: `Version 26.3.0 Build 114 10/14/2026 SC Pro Edition`
 (`bin/quartus_sh` sha256 `06c1bd805bc078d9636015c472e09a054160c405f3f06b7c555e7a4b6f7d3f14`,
 `linux64/quartus_sh` sha256 `5bafd5c88c17a0ac82d950a23ac688b7ddbea7300676a48c02b9924139e0f636`).
 
-Gates: `u_cpu` ≤ **9,000 ALMs**; all published corners pass at **66.67 MHz** (target **100 MHz**).
+Gates: Phase 1–4 `u_cpu` ≤ **9,000 ALMs** at **66.67 MHz** (target **100 MHz**);
+Step 1.5 synchronous `3:2` `ppc_clk : machine_clk` target is **150.0 MHz**
+across all four published Agilex 5 corners.
 
 | Phase | Head SHA | Clock (MHz) | `u_cpu` ALMs | `u_cpu` Regs | `u_cpu` M20K | `u_cpu` DSP | Top ALMs | Worst Setup (ns) | Worst Hold (ns) | Worst Pulse (ns) | Min Rest. Fmax (MHz) | Status |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -18,6 +20,7 @@ Gates: `u_cpu` ≤ **9,000 ALMs**; all published corners pass at **66.67 MHz** (
 | Phase 4 (caches, M20K meta) | `70b4a07` | 100.0 | **8,592.5** | 7,158 | 43 | 3 | 8,806.7 | +0.889 | +0.005 | +4.468 | 109.76 | **PASS** |
 | Phase 4 (Codex R1 P2 fixes) | `856f39f` | 100.0 | **8,616.1** | 7,159 | 43 | 3 | 8,833.4 | +0.700 | +0.004 | +4.468 | 107.53 | **PASS** |
 | Phase 4 (Codex R2 P2 fix — final) | `4b6ec11` | 100.0 | **8,617.0** | 7,162 | 43 | 3 | 8,833.9 | +1.156 | +0.009 | +4.468 | 113.07 | **PASS** |
+| Step 1.5 PVR + 150 MHz Fmax (pass 10) | `fc8402e` | 150.0 | **9,704.6** | 15,273 | 45 | 6 | 9,919.0 | +0.002 | +0.000 | +2.700 | 150.04 | **PASS** |
 
 ## Phase 2 (FPU, unoptimised) per-entity breakdown
 
@@ -188,6 +191,45 @@ dedicated logic registers in `u_cpu` and `6,256` at top).
 - `u_rf`: **38.9 ALMs** (`47` ALUTs, `67` dedicated regs, `3` M20K).
 - `u_except`: **4.7 ALMs** (`7` ALUTs).
 - `u_fpr`: **0.0 ALMs** (`6` M20K).
+
+## Step 1.5 PVR + 150.0 MHz Fmax closure (`fc8402e`, pass 10)
+
+Added runtime `step15` `PVR` selection (`32'h0006_0103` when `step15=1`,
+`32'h0007_1202` when `step15=0`) and pipelined critical paths across the
+integer pipeline, FPU, LSU, caches, and SPR segment register bank to close
+**150.0 MHz** across all four Agilex 5 corners (`+46.73 MHz` / `+45.2%` over
+the `103.31 MHz` pre-pass baseline at `7bd99317`, `9,603.9` ALMs, `45` M20K,
+`6` DSP). Clean out-of-context fit (`dirty: false`, `diagnostic: false`,
+`clock_coverage_ok: true`) on `powerboat` against full commit
+`fc8402eb74dc8569ca3bdb614fc347f3acde5cef` (`9,704.6` `u_cpu` ALMs,
+`14,987` ALUTs, `15,273` dedicated regs, `45/358` M20K = `345,792` bits,
+`6/188` DSP; top `9,919` ALMs, `15,608` regs):
+
+| Corner | Fmax (MHz) | Restricted Fmax (MHz) | Setup (ns) | Hold (ns) | Min Pulse (ns) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Slow fix4 100C Model | 168.72 | 168.72 | +0.740 | +0.002 | +2.724 |
+| Slow fix4 0C Model | 150.13 | 150.13 | +0.006 | +0.059 | +2.700 |
+| Slow fix4a 0C Model | 150.04 | 150.04 | +0.002 | +0.012 | +2.700 |
+| Fast fix4 0C Model | 261.57 | 261.57 | +2.844 | +0.000 | +2.933 |
+
+Per-entity breakdown (`ooc-pass10-150m/reports/fes_ppc603e_ooc.fit.rpt`):
+
+- `u_fpu`: **2,607.0 ALMs** (`2,415.2` self, `4,470` ALUTs, `3,245` regs; `u_div` `139.7`, `u_mul` `41.2`, `u_rsqrte` `11.0`, `4` DSP).
+- `u_cpu` self: **2,367.0 ALMs** (`3,707` ALUTs, `4,658` regs).
+- `u_lsu`: **1,381.3 ALMs** (`1,341.9` self, `2,197` ALUTs, `2,753` regs; `u_dbat` `39.5`).
+- `u_spr`: **844.2 ALMs** (`780.4` self, `842` ALUTs, `2,293` regs; 3-port segment MLABs `43.8`, `readback_rtl_0` `20.0`).
+- `u_dcache`: **690.0 ALMs** (`857` ALUTs, `712` regs, `13` M20K).
+- `u_icache`: **493.2 ALMs** (`491.7` self, `744` ALUTs, `284` regs, `15` M20K).
+- `u_alu`: **272.2 ALMs** (`416` ALUTs, `51` regs).
+- `u_decode`: **233.0 ALMs** (`404` ALUTs, `44` regs).
+- `u_muldiv`: **218.9 ALMs** (`441` ALUTs, `355` regs, `2` DSP).
+- `u_rot`: **192.5 ALMs** (`282` ALUTs, `31` regs).
+- `u_itlb`: **145.4 ALMs** (`241` ALUTs, `290` regs, `4` M20K).
+- `u_dtlb`: **111.7 ALMs** (`173` ALUTs, `270` regs, `4` M20K).
+- `u_ibat`: **60.1 ALMs** (`84` ALUTs, `15` regs).
+- `u_rf`: **36.8 ALMs** (`46` ALUTs, `145` regs, `3` M20K).
+- `u_fpr`: **35.0 ALMs** (`48` ALUTs, `92` regs, `6` M20K).
+- `u_except`: **16.4 ALMs** (`35` ALUTs, `35` regs).
 
 ## Baseline vs Yosys estimate
 

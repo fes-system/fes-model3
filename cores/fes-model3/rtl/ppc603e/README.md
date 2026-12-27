@@ -6,18 +6,22 @@ no RTL or microcode from another core.
 Includes the integer pipeline, IEEE-754 double-precision FPU, 603e MMU (BATs +
 64-entry 2-way software-loaded ITLB/DTLB), 16 KiB 4-way VIPT instruction and
 data caches, and the MPC603EUM Table 4-1 exception model. It has passed full
-simulation on Verilator 5.032 and 5.054 and closed an out-of-context Quartus
-Pro 26.3 fit on Agilex 5 (`A5EB013BB23BE4SCS`). It has not yet been integrated
-into a full system or run on hardware.
+simulation on Verilator 5.032 and 5.054, is integrated into `model3_sys` and
+running Step 1.0 titles on DE25 hardware, and closed a **150.0 MHz**
+out-of-context Quartus Pro 26.3 fit across all four Agilex 5 corners
+(`A5EB013BB23BE4SCS`).
 
 ## Using it
 
 `ppc603e.sv` is the top level.
 
 - **Parameters.**
-  - `PVR_VAL` sets the read-only Processor Version Register (default
-    `32'h0007_1202`, the MPC603r / "Goldeneye" 2.1 PVR that Supermodel supplies
-    for Model 3 Step 1.0; MPC603e / "Stretch" 1.3 is `32'h0006_0103`).
+  - `PVR_VAL` sets the read-only Processor Version Register when `step15=0`
+    (default `32'h0007_1202`, the MPC603r / "Goldeneye" 2.1 PVR that Supermodel
+    supplies for Model 3 Step 1.0).
+  - `STEP15_PVR_VAL` sets the read-only PVR when `step15=1` (default
+    `32'h0006_0103`, the MPC603e / "Stretch" 1.3 PVR for Model 3 Step 1.5).
+  - `step15` input port selects `STEP15_PVR_VAL` (`1`) or `PVR_VAL` (`0`).
   - `CI_EN`, `CI_BASE`, `CI_MASK` (default `0`, `0`, `0`) define an optional
     physical address window forced cache-inhibited (`(pa & CI_MASK) == CI_BASE`
     when `CI_EN=1`), bypassing both caches and raising alignment (`0x0600`) on
@@ -43,8 +47,11 @@ into a full system or run on hardware.
   instructions). `dbg_ic_hit`, `dbg_ic_miss`, `dbg_dc_hit`, and `dbg_dc_miss`
   pulse for one cycle on each cache lookup outcome.
 
-Target clock is **100 MHz** on Agilex 5 (hard gate **66.67 MHz**; Model 3
-Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
+Out-of-context timing is closed at **150.0 MHz** across all four Agilex 5
+corners in Quartus Pro 26.3 (supporting synchronous `3:2` `ppc_clk : machine_clk`
+operation at `150/100 MHz` for Model 3 Step 1.5 alongside `100 MHz` Step 1.0
+operation; original Phase 1–4 hard gate was `66.67 MHz`). This is not a
+cycle-exact 603e.
 
 ## How it works
 
@@ -66,7 +73,7 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
 | `ppc603e_mmu.sv` | 4-entry BAT matcher, `ppc603e_tlb` (64-entry 2-way M20K), primary/secondary PTEG hash |
 | `ppc603e_icache.sv` | 16 KiB 4-way VIPT I-cache (`u_meta` M20K for valid+PLRU, 128-cycle clear loop, `ICFI`/`ILOCK`/`icbi`) |
 | `ppc603e_dcache.sv` | 16 KiB 4-way VIPT D-cache (WB/WT, `u_meta` M20K for valid+dirty+PLRU, 128-cycle clear loop, `DCFI`/`DLOCK`/`dcbf`/`dcbst`/`dcbi`/`dcbz`) |
-| `ppc603e_lsu.sv` | 64-bit big-endian LSU, shared 64-bit byte rotator, misaligned splitting, `lmw`/`stmw`, `lsw*`/`stsw*`, `lwarx`/`stwcx.`, `eciwx`/`ecowx`, cache ops, DBAT + DTLB |
+| `ppc603e_lsu.sv` | 64-bit big-endian LSU, split load/store 64-bit byte rotators, staged first-beat DBAT (`bat_pa_q`/`bat_wimg_q`), misaligned splitting, `lmw`/`stmw`, `lsw*`/`stsw*`, `lwarx`/`stwcx.`, `eciwx`/`ecowx`, cache ops, DBAT + DTLB |
 | `ppc603e_spr.sv` | MSR, CR, XER, LR, CTR, SPRG0–3, SRR0/1, DAR, DSISR, DEC, TBL/TBU, PVR, HID0/1, IABR, EAR, DMISS/DCMP/IMISS/ICMP/HASH1/HASH2/RPA, BAT/SDR1/SR storage, `icfi_pulse`/`dcfi_pulse` |
 | `ppc603e_except.sv` | Exception priority, `MSR[IP]` vector base, `SRR0`/`SRR1`/`MSR` update, `MSR[TGPR]` entry/exit |
 | `ppc603e.sv` | 5-stage in-order pipeline (IF, ID, EX, MEM, WB) with full forwarding, 1-entry `imtlb`, `MSR[POW]` halt, `checkstop` |
@@ -90,8 +97,12 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   and `mfspr`/`mtspr` other than XER/LR/CTR) drain the pipeline before running.
   A plain scalar transfer can leave EX while it waits for memory. MEM
   keeps its PC and instruction until the last reply or a fault. An
-  independent successor can execute on that last reply. A load result
-  is available on the following cycle through the LSU bypass.
+  independent non-branch successor can execute on that last reply.
+  Branches wait for `mem_ahead` to clear so D-cache acks never feed
+  branch redirects. Integer trap instructions (`tw`/`twi`) evaluate
+  their 32-bit compare in a second registered cycle (`trap_eval_valid`)
+  so traps stay off the register-file to exception/redirect paths.
+  A load result is available on the following cycle through the LSU bypass.
   Stores and floating loads with update carry the effective address
   in the pipeline GPR destination. Integer loads with update stay in EX
   to write the load and address separately. Reservations, string
@@ -117,13 +128,16 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   normalization shift, the 24-bit significand and the rounding bits.
   Double results use all 56 quotient bits.
   Normal adds, normalized subnormals and fused products share the
-  magnitude comparator and aligner. The arithmetic unit aligns the
-  first seven positions while selecting the larger magnitude. It records any discarded product bits for rounding.
-  Common single-precision products and sums round on their final arithmetic
-  edge. After cancellation the normalizer can shift a single-precision
-  result by 4, 8 or 12 bits and round on the same edge once the leading
-  bit reaches the rounding window. Underflow and overflow still use the
-  full normalizer.
+  magnitude comparator and aligner. An `ST_ISSUE` capture stage latches
+  all FPU inputs before arithmetic so `fpu_start` only advances the FSM.
+  The arithmetic unit aligns the first seven positions while selecting
+  the larger magnitude. It records any discarded product bits for rounding.
+  Single-precision products and sums use a registered `ST_ROUND` stage
+  for rounding (removing combinational completion shortcuts), and `lfs`
+  uses a logarithmic `{16/8, 4, 0..3}` subnormal normalizer. After
+  cancellation the normalizer can shift a single-precision result by 4,
+  8 or 12 bits and round on the same edge once the leading bit reaches
+  the rounding window. Underflow and overflow still use the full normalizer.
 - **MMU.** Separate 4-entry IBAT/DBAT arrays and 64-entry (32 sets × 2 ways)
   software-loaded ITLB/DTLB in M20K, plus a 1-entry instruction micro-TLB.
   The LSU reads the DTLB set on issue and checks the result alongside
@@ -144,9 +158,11 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   write-allocate) and `I` (cache-inhibited), and `CI_*`. Implements real
   `dcbf`, `dcbst`, `dcbi` (privileged, discards without WB), `icbi`, and
   `dcbz` (raises `0x0600` when `DCE=0`, `DLOCK=1`, `W=1`, `I=1`, or `CI_*` hits).
-  A normal hit returns at tag lookup. Instruction hits also read the
-  next sequential word or a predicted branch target, including across
-  cache lines. A matching physical tag and page offset let the next
+  A normal hit returns at tag lookup. Per-way branch hints, peek indices,
+  and direction-table indices/write-hazard checks are precomputed in
+  parallel with tag comparison and muxed directly by `hit_vec`. Instruction
+  hits also read the next sequential word or a predicted branch target,
+  including across cache lines. A matching physical tag and page offset let the next
   fetch complete in one clock. A request to a different word, a bypass
   or invalidation discards that prediction.
   In coherent write-through mode, the Model 3 core can post two cacheable
@@ -182,12 +198,15 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   aliases, line boundaries, invalidation and store ordering.
 - **Register readback.** BATs, SPRGs, HID1, SDR1, EAR, RPA and IABR
   retain the full value written by `mtspr` in a shared readback array.
-  The segment registers have separate instruction and data read ports.
-  Serializing `mfsr` and `mfsrin` instructions and TLB miss handling
-  share the data port with the LSU. Writes forward for a cycle while the
-  memory updates. Valid bits hide stale entries after reset. The `tb-spr`
-  target checks reset and readback for all 25 SPRs, direct and indexed
-  reads of all 16 segment registers, and the time base aliases.
+  The segment registers have three independent MLAB read ports:
+  instruction fetch (`sr_instr`), LSU translation (`sr_lsu`), and
+  serializing `mfsr`/`mfsrin`/TLB-miss handling (`sr_data`), keeping
+  register-file forwarding off the DTLB VSID comparator. Writes forward
+  for a cycle while the memory updates. Valid bits hide stale entries
+  after reset. The `tb-spr` target checks reset and readback for all 25
+  SPRs, `step15` `PVR` selection (`32'h0007_1202` vs `32'h0006_0103`),
+  direct and indexed reads of all 16 segment registers, and the time
+  base aliases.
 - **Exceptions.** Full MPC603EUM Table 4-1 set: system reset (`0x0100`),
   machine check (`0x0200`, or `checkstop` when `MSR[ME]=0`), DSI (`0x0300`),
   ISI (`0x0400`), external interrupt (`0x0500`), alignment (`0x0600`), program
