@@ -112,6 +112,16 @@ module ppc603e_lsu
     state_t      state;
     state_t      xlate_ret;
     lsu_op_t     cur_op;
+    always_comb begin
+        unique case (cur_op)
+            LSU_LMW, LSU_STMW:                       xlate_ret = ST_MULT;
+            LSU_LSWI, LSU_LSWX:                      xlate_ret = ST_STR_RD;
+            LSU_STSWI, LSU_STSWX:                    xlate_ret = ST_STR_WR;
+            LSU_DCBZ:                                xlate_ret = ST_DCBZ;
+            LSU_DCBF, LSU_DCBST, LSU_DCBI, LSU_ICBI: xlate_ret = ST_CMO;
+            default:                                 xlate_ret = ST_REQ;
+        endcase
+    end
     logic [31:0] cur_ea;
     logic [31:0] cur_pa;
     logic [3:0]  d_wimg_r;
@@ -505,7 +515,6 @@ module ppc603e_lsu
     always_ff @(posedge clk) begin
         if (rst) begin
             state        <= ST_IDLE;
-            xlate_ret    <= ST_REQ;
             cur_op       <= LSU_LOAD;
             cur_ea       <= 32'd0;
             cur_pa           <= 32'd0;
@@ -602,7 +611,6 @@ module ppc603e_lsu
                             align_dsisr <= align_dsisr_from_inst(inst);
                             done        <= 1'b1;
                         end else if (dr_en) begin
-                            xlate_ret <= ST_REQ;
                             state     <= ST_XLATE;
                         end else begin
                             state <= ST_REQ;
@@ -615,7 +623,6 @@ module ppc603e_lsu
                             align_dsisr <= align_dsisr_from_inst(inst);
                             done        <= 1'b1;
                         end else if (dr_en) begin
-                            xlate_ret <= ST_REQ;
                             state     <= ST_XLATE;
                         end else begin
                             res_valid <= 1'b1;
@@ -632,7 +639,6 @@ module ppc603e_lsu
                             done        <= 1'b1;
                         end else if (dr_en) begin
                             // Translate first so DSI fires before checking reservation (p178).
-                            xlate_ret <= ST_REQ;
                             state     <= ST_XLATE;
                         end else if (res_valid && res_addr == ea[31:2]) begin
                             res_valid <= 1'b0;
@@ -650,7 +656,6 @@ module ppc603e_lsu
                             align_dsisr <= align_dsisr_from_inst(inst);
                             done        <= 1'b1;
                         end else if (dr_en) begin
-                            xlate_ret <= ST_MULT;
                             state     <= ST_XLATE;
                         end else begin
                             state <= ST_MULT;
@@ -659,7 +664,6 @@ module ppc603e_lsu
                     LSU_LSWI, LSU_STSWI: begin
                         byte_total <= (nb_field == 5'd0) ? 7'd32 : {2'd0, nb_field};
                         if (dr_en) begin
-                            xlate_ret <= (op == LSU_LSWI) ? ST_STR_RD : ST_STR_WR;
                             state     <= ST_XLATE;
                         end else begin
                             state <= (op == LSU_LSWI) ? ST_STR_RD : ST_STR_WR;
@@ -671,7 +675,6 @@ module ppc603e_lsu
                         end else begin
                             byte_total <= xer_cnt;
                             if (dr_en) begin
-                                xlate_ret <= (op == LSU_LSWX) ? ST_STR_RD : ST_STR_WR;
                                 state     <= ST_XLATE;
                             end else begin
                                 state <= (op == LSU_LSWX) ? ST_STR_RD : ST_STR_WR;
@@ -680,7 +683,6 @@ module ppc603e_lsu
                     end
                     LSU_DCBZ: begin
                         if (dr_en) begin
-                            xlate_ret <= ST_DCBZ;
                             state     <= ST_XLATE;
                         end else begin
                             state <= ST_DCBZ;
@@ -688,7 +690,6 @@ module ppc603e_lsu
                     end
                     LSU_DCBF, LSU_DCBST, LSU_DCBI, LSU_ICBI: begin
                         if (dr_en) begin
-                            xlate_ret <= ST_CMO;
                             state     <= ST_XLATE;
                         end else begin
                             state <= ST_CMO;
@@ -812,7 +813,6 @@ module ppc603e_lsu
                                 split_second <= 1'b1;
                                 if (dr_en && (next_ea[31:12] != cur_ea[31:12])) begin
                                     rexlating <= 1'b1;
-                                    xlate_ret <= ST_REQ;
                                     state     <= ST_XLATE;
                                 end else begin
                                     cur_pa <= {cur_pa[31:3] + 29'd1, 3'b000};
@@ -856,7 +856,6 @@ module ppc603e_lsu
                             cur_ea  <= next_ea;
                             if (dr_en && (next_ea[31:12] != cur_ea[31:12])) begin
                                 rexlating <= 1'b1;
-                                xlate_ret <= ST_MULT;
                                 state     <= ST_XLATE;
                             end else begin
                                 cur_pa <= cur_pa + 32'd4;
@@ -897,7 +896,6 @@ module ppc603e_lsu
                             cur_ea   <= next_ea;
                             if (dr_en && (next_ea[31:12] != cur_ea[31:12])) begin
                                 rexlating <= 1'b1;
-                                xlate_ret <= ST_STR_RD;
                                 state     <= ST_XLATE;
                             end else begin
                                 cur_pa <= cur_pa + 32'd1;
@@ -920,7 +918,6 @@ module ppc603e_lsu
                             cur_ea   <= next_ea;
                             if (dr_en && (next_ea[31:12] != cur_ea[31:12])) begin
                                 rexlating <= 1'b1;
-                                xlate_ret <= ST_STR_WR;
                                 state     <= ST_XLATE;
                             end else begin
                                 cur_pa <= cur_pa + 32'd1;

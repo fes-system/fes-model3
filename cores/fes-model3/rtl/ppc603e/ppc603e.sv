@@ -353,11 +353,12 @@ module ppc603e
     assign fpr_waddr = lsu_fp_rf_we ? lsu_fp_rf_waddr : fp_dest;
     assign fpr_wdata = lsu_fp_rf_we ? lsu_fp_rf_wdata : fpu_fpr_res;
 
-    // stf*/stfiwx encode frS in inst[25:21] (id_dec.rs); FP ops read frA/frB/frC.
-    // Issue reads only for instructions that use the FPR file.
-    wire [4:0] id_frc = id_dec.unit == UNIT_LSU ? id_dec.rs : id_dec.frc;
+    // FP ops reading frC are primary opcodes 59 (111011) and 63 (111111), both
+    // having inst[31] && inst[29]; FP stores (31 = 011111, 52..55 = 1101xx)
+    // have !(inst[31] && inst[29]) and encode frS in inst[25:21].
+    wire [4:0] id_frc = (if_id_inst[31] && if_id_inst[29]) ? if_id_inst[10:6] : if_id_inst[25:21];
     logic fpr_re;
-    assign fpr_re = !ex_redirect && if_id_valid && !id_stall && id_dec.rd_fpr;
+    assign fpr_re = !ex_redirect && if_id_valid && !id_stall;
 
     ppc603e_fpr u_fpr (
         .clk     (clk),
@@ -569,15 +570,17 @@ module ppc603e
     );
 
     always_ff @(posedge clk) begin
+        if (!trap_eval_valid) begin
+            trap_op_a_q <= ex_op_a;
+            trap_op_b_q <= ex_op_b;
+            trap_to_q   <= id_ex_dec.bo;
+        end
         if (rst || ex_redirect || !ex_stall) begin
             trap_eval_valid <= 1'b0;
         end else if (is_alu_trap && !trap_eval_valid && !wait_mem && !mem_fault &&
                      !checkstop_r && !checkstop_enter && !(power_halt && !async_irq_ok) &&
                      !(at_exc_boundary && (async_irq_any || trace_pending)) && !iabr_hit) begin
             trap_eval_valid <= 1'b1;
-            trap_op_a_q     <= ex_op_a;
-            trap_op_b_q     <= ex_op_b;
-            trap_to_q       <= id_ex_dec.bo;
         end
     end
 
@@ -1145,10 +1148,9 @@ module ppc603e
                      // FPR file or its same-cycle write bypass before EX.
                      !(mem_ahead && id_ex_dec.lsu_op == LSU_FLOAD && id_dec.rd_fpr) &&
                      if_id_valid && !if_id_fault && !id_dec.is_serial && mem_independent &&
-                     (id_dec.unit == UNIT_ALU || id_dec.unit == UNIT_BR ||
-                      id_dec.unit == UNIT_CR || id_dec.unit == UNIT_MUL ||
-                      id_dec.unit == UNIT_DIV || successor_mem ||
-                      next_fp);
+                     (id_dec.unit == UNIT_ALU || id_dec.unit == UNIT_CR ||
+                      id_dec.unit == UNIT_MUL || id_dec.unit == UNIT_DIV ||
+                      successor_mem || next_fp);
     always_ff @(posedge clk) begin
         if (rst || ex_take_exc) mem_ahead <= 1'b0;
         else if (mem_issue) mem_ahead <= 1'b1;
@@ -1195,7 +1197,7 @@ module ppc603e
     // prediction state with the instruction through stalls and buffering.
     // Decouple UNIT_BR from ex_take_exc/ex_stall so unrelated unit cones
     // do not feed branch redirects or I-cache predictions.
-    wire br_blocked = wait_mem || mem_fault || checkstop_r || checkstop_enter ||
+    wire br_blocked = mem_ahead || checkstop_r || checkstop_enter ||
                       (power_halt && !async_irq_ok) ||
                       trace_pending || iabr_hit ||
                       (at_exc_boundary && async_irq_any);
@@ -1544,12 +1546,6 @@ module ppc603e
             id_ex_fault_code <= 2'd0;
             id_ex_fault_key  <= 1'b0;
             id_ex_fault_way  <= 1'b0;
-            id_ex_ra_val  <= 32'd0;
-            id_ex_rb_val  <= 32'd0;
-            id_ex_rs_val  <= 32'd0;
-            id_ex_ra_val  <= 32'd0;
-            id_ex_rb_val  <= 32'd0;
-            id_ex_rs_val  <= 32'd0;
             ex_hold_valid <= 1'b0;
             fpscr         <= 32'd0;
             ex_mem        <= '0;
@@ -1673,12 +1669,9 @@ module ppc603e
                     id_ex_fault <= 1'b0;
                 end
             end else if (id_ex_valid) begin
-                // Refresh operand registers while EX waits (e.g. LSU drain) so values
+                // Hold operand registers while EX waits (e.g. LSU drain) so values
                 // retiring out of ex_mem/mem_wb are not lost.
                 ex_hold_valid <= 1'b1;
-                id_ex_ra_val  <= ex_ra_fwd;
-                id_ex_rb_val  <= ex_rb_fwd;
-                id_ex_rs_val  <= ex_rs_fwd;
             end
 
             if (imtlb_inv)
@@ -1910,6 +1903,14 @@ module ppc603e
                 end
             end
             end
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (ex_stall) begin
+            id_ex_ra_val <= ex_ra_fwd;
+            id_ex_rb_val <= ex_rb_fwd;
+            id_ex_rs_val <= ex_rs_fwd;
         end
     end
 
