@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// End-to-end Verilator verification of r3d_top across all 10 synthetic Step 1.0
+// End-to-end Verilator verification of r3d_top across all synthetic Step 1.0
 // scenes against r3d_ref (resolved RGBA8 framebuffer + LOS[0..3]).
 #include "Vr3d_top.h"
 #include "verilated.h"
@@ -289,6 +289,7 @@ int main(int argc, char** argv) {
         }
         bool ok = (bad_pct <= 0.5) && los_ok;
         if (sc.name == "sample_grid" && bad_px != 0) ok = false;
+        if (sc.name == "spot_grid" && max_diff != 0) ok = false;
         if (!stall_depth && sc.name == "perf_bench" && cycles > 1738400) {
             std::fprintf(stderr, "synthetic scene exceeded one 4100 x 424 clock frame\n");
             ok = false;
@@ -405,13 +406,20 @@ int main(int argc, char** argv) {
     {
         auto f2b = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; };
         ref.reset_memory();
-        scenes[6].build(ref); // fog_layers: red quads at z=-3/-10, fog rgb=(0,0.5,1.0)
+        const auto fog = std::find_if(scenes.begin(), scenes.end(), [](const auto& sc) {
+            return sc.name == "fog_layers";
+        });
+        if (fog == scenes.end()) {
+            std::fprintf(stderr, "Missing fog_layers input for fog_sat\n");
+            return 1;
+        }
+        fog->build(ref); // red quads at z=-3/-10, fog rgb=(0,0.5,1.0)
         ref.cull_hi[0x23] = f2b(20.0f); // (-view_z)*20 = 200.0 -> saturates q12_conv_res to +524287
         ref.cull_hi[0x25] = (ref.cull_hi[0x25] & 0xFFFF0000u) | 255u; // fog_start = +1.0 (+4096)
 
-        ref.render_frame(scenes[6].sun_clamp, false);
+        ref.render_frame(fog->sun_clamp, false);
         fb.reset();
-        top->sun_clamp = scenes[6].sun_clamp ? 1 : 0;
+        top->sun_clamp = fog->sun_clamp ? 1 : 0;
         top->frame_start = 1;
         top->clk = 0; top->eval();
         top->clk = 1; top->eval();

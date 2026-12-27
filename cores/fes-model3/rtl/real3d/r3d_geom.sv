@@ -64,11 +64,9 @@ module r3d_geom
     localparam logic [31:0] F32_INV4M   = 32'h3480_0000; // 1/4194304
     localparam logic [31:0] F32_INV255  = 32'h3b80_8081; // 1/255
     localparam logic [31:0] F32_INV16   = 32'h3d80_0000; // 1/16
-    localparam logic [31:0] F32_INV8    = 32'h3e00_0000; // 1/8
     localparam logic [31:0] F32_INV4    = 32'h3e80_0000; // 1/4
     localparam logic [31:0] F32_INV32   = 32'h3d00_0000; // 1/32
     localparam logic [31:0] F32_31_32   = 32'h3f78_0000; // 31/32
-    localparam logic [31:0] F32_2047    = 32'h44ff_e000; // 2047.0
     localparam logic [31:0] F32_TWO     = 32'h4000_0000;
     localparam logic [31:0] F32_BIG     = 32'h7f00_0000;
 
@@ -339,7 +337,22 @@ module r3d_geom
         end
     end
 
-    logic [31:0] vp_raw [0:1];
+    // round(2047 / max(1, size)) >= k iff size <= floor(4094 / (2k-1)).
+    // A nonzero displacement is at least 1/8, so all scales >= 8 are
+    // equivalent. The thresholds also cover zero and unbounded radii.
+    function automatic logic [3:0] spot_scale(input logic [15:0] raw);
+        if      (raw <= 16'd272)  spot_scale = 4'd8;
+        else if (raw <= 16'd314)  spot_scale = 4'd7;
+        else if (raw <= 16'd372)  spot_scale = 4'd6;
+        else if (raw <= 16'd454)  spot_scale = 4'd5;
+        else if (raw <= 16'd584)  spot_scale = 4'd4;
+        else if (raw <= 16'd818)  spot_scale = 4'd3;
+        else if (raw <= 16'd1364) spot_scale = 4'd2;
+        else if (raw <= 16'd4094) spot_scale = 4'd1;
+        else                      spot_scale = 4'd0;
+    endfunction
+    wire [3:0] vp_scale = spot_scale(mem_rdata[31:16]);
+
     logic [23:0] cur_vp_addr, cur_node_addr, cur_plist_addr;
     logic [11:0] cur_plist_idx;
     logic        node_body_resume;
@@ -1055,10 +1068,12 @@ module r3d_geom
                             vp_cfg.los_y <= (mem_rdata[31:16] + 16'd8) >> 4;
                         end
                         6'h1D: begin
-                            vp_raw[0] <= mem_rdata;
+                            vp_cfg.spot_y8 <= 16'd3072 - mem_rdata[15:0];
+                            vp_cfg.spot_ry <= vp_scale;
                         end
                         6'h1E: begin
-                            vp_raw[1] <= mem_rdata;
+                            vp_cfg.spot_x8 <= mem_rdata[15:0];
+                            vp_cfg.spot_rx <= vp_scale;
                         end
                         6'h1F: vp_cfg.spot_extent <= mem_rdata;
                         6'h20: begin
@@ -1161,63 +1176,16 @@ module r3d_geom
                 end
 
                 ST_VP_SPOT: begin
-                    case (sub_step)
-                        6'd0: begin
-                            // spot_start = 1 / vp_raw_start
-                            if (vp_cfg.spot_start == 32'd0) begin vp_cfg.spot_start <= F32_BIG; sub_step <= 6'd2; end
-                            else begin sub_step <= 6'd1; call_fpu(FP32_RCP, vp_cfg.spot_start, 32'd0, ST_VP_SPOT); end
-                        end
-                        6'd1: begin vp_cfg.spot_start <= fpu_res; sub_step <= 6'd2; end
-                        6'd2: begin
-                            // spot_cx = s16(vp_raw[1][15:0]) / 8
-                            sub_step <= 6'd3;
-                            call_fpu(FP32_ITOF, {{16{vp_raw[1][15]}}, vp_raw[1][15:0]}, 32'd0, ST_VP_SPOT);
-                        end
-                        6'd3: begin sub_step <= 6'd4; call_fpu(FP32_MUL, fpu_res, F32_INV8, ST_VP_SPOT); end
-                        6'd4: begin
-                            vp_cfg.spot_cx <= fpu_res;
-                            sub_step <= 6'd5;
-                            call_fpu(FP32_ITOF, {{16{vp_raw[0][15]}}, vp_raw[0][15:0]}, 32'd0, ST_VP_SPOT);
-                        end
-                        6'd5: begin sub_step <= 6'd6; call_fpu(FP32_MUL, fpu_res, F32_INV8, ST_VP_SPOT); end
-                        6'd6: begin sub_step <= 6'd7; call_fpu(FP32_SUB, 32'h43c0_0000, fpu_res, ST_VP_SPOT); end // 384 - y
-                        6'd7: begin
-                            vp_cfg.spot_cy <= fpu_res;
-                            sub_step <= 6'd8;
-                            call_fpu(FP32_ITOF, {16'd0, (vp_raw[1][31:16] == 16'd0) ? 16'd1 : vp_raw[1][31:16]}, 32'd0, ST_VP_SPOT);
-                        end
-                        6'd8: begin sub_step <= 6'd9; call_fpu(FP32_RCP, fpu_res, 32'd0, ST_VP_SPOT); end
-                        6'd9: begin sub_step <= 6'd10; call_fpu(FP32_MUL, fpu_res, F32_2047, ST_VP_SPOT); end
-                        6'd10: begin sub_step <= 6'd11; call_fpu(FP32_ADD, fpu_res, F32_HALF, ST_VP_SPOT); end
-                        6'd11: begin sub_step <= 6'd12; call_fpu(FP32_FTOI, fpu_res, 32'd0, ST_VP_SPOT); end
-                        6'd12: begin sub_step <= 6'd13; call_fpu(FP32_ITOF, fpu_res, 32'd0, ST_VP_SPOT); end
-                        6'd13: begin
-                            vp_cfg.spot_rx_inv <= fpu_res;
-                            sub_step <= 6'd14;
-                            call_fpu(FP32_ITOF, {16'd0, (vp_raw[0][31:16] == 16'd0) ? 16'd1 : vp_raw[0][31:16]}, 32'd0, ST_VP_SPOT);
-                        end
-                        6'd14: begin sub_step <= 6'd15; call_fpu(FP32_RCP, fpu_res, 32'd0, ST_VP_SPOT); end
-                        6'd15: begin sub_step <= 6'd16; call_fpu(FP32_MUL, fpu_res, F32_2047, ST_VP_SPOT); end
-                        6'd16: begin sub_step <= 6'd17; call_fpu(FP32_ADD, fpu_res, F32_HALF, ST_VP_SPOT); end
-                        6'd17: begin sub_step <= 6'd18; call_fpu(FP32_FTOI, fpu_res, 32'd0, ST_VP_SPOT); end
-                        6'd18: begin sub_step <= 6'd19; call_fpu(FP32_ITOF, fpu_res, 32'd0, ST_VP_SPOT); end
-                        6'd19: begin
-                            vp_cfg.spot_ry_inv <= fpu_res;
-                            vp_valid <= 1'b1;
-                            if (vp_disabled) begin
-                                state <= ST_VP_NEXT;
-                            end else begin
-                                step     <= 6'd0;
-                                sub_step <= 6'd0;
-                                state    <= ST_VP_MAT_INIT;
-                            end
-                        end
-                        default: begin
-                            step     <= 6'd0;
-                            sub_step <= 6'd0;
-                            state    <= ST_VP_MAT_INIT;
-                        end
-                    endcase
+                    if (sub_step == 0 && vp_cfg.spot_start != F32_ZERO) begin
+                        sub_step <= 6'd1;
+                        call_fpu(FP32_RCP, vp_cfg.spot_start, 32'd0, ST_VP_SPOT);
+                    end else begin
+                        vp_cfg.spot_start <= sub_step == 0 ? F32_BIG : fpu_res;
+                        vp_valid <= 1'b1;
+                        step <= 6'd0;
+                        sub_step <= 6'd0;
+                        state <= vp_disabled ? ST_VP_NEXT : ST_VP_MAT_INIT;
+                    end
                 end
 
                 ST_VP_MAT_INIT: begin

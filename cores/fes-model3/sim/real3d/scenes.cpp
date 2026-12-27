@@ -663,6 +663,88 @@ bool check_lighting_spec(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// Exercise both sides of each half-pixel support threshold. Each
+// viewport draws a separate white square with only a red spotlight.
+// Even a single missed centre must fail the full-frame comparison.
+constexpr int spot_count = 40;
+
+void build_spot_grid(RefRenderer& r) {
+    write_base_matrix(r, 0x1000, 0);
+    for (int i = 0; i < spot_count; ++i) {
+        const int x = 20 + 30 * (i % 8), y = 24 + 48 * (i / 8);
+        PolyCfg p;
+        p.is_quad = p.light_en = true;
+        auto pos = [](int v) { return (v - 128.f) / 16.f; };
+        p.v[0] = {pos(x - 8), pos(y - 8), -8};
+        p.v[1] = {pos(x + 8), pos(y - 8), -8};
+        p.v[2] = {pos(x + 8), pos(y + 8), -8};
+        p.v[3] = {pos(x - 8), pos(y + 8), -8};
+        write_poly(r, 0x100 + i * 0x40, p);
+        write_cull_node(r, 0x100 + i * 0x10, 0x01000100u + i * 0x40);
+
+        VpCfg v;
+        v.w = v.h = 256;
+        v.y = SCREEN_H - v.h;
+        v.b = -1; v.t = 1;
+        v.sun_int = v.amb_int = 0;
+        v.spot_col = 4;
+        v.spot_start = 1; v.spot_extent = 16;
+        const int col = i % 8;
+        v.spot_x = x + 0.5f;
+        v.spot_y = SCREEN_H - (y + 0.5f);
+        v.spot_sx = v.spot_sy = 0;
+        if (i < 16) {
+            // Centre on one axis, step the other around the nearest sample.
+            const int scale[] = {2, 3, 4, 8, 2047, 8, 4, 3};
+            const int size = 2047 / (scale[col] - i / 8);
+            if (i % 2) {
+                v.spot_y = SCREEN_H - (y + col / 8.f);
+                v.spot_sy = size;
+            } else {
+                v.spot_x = x + col / 8.f;
+                v.spot_sx = size;
+            }
+        } else if (i < 24) {
+            // Unbounded axes, signed extremes, and nonzero terms on both axes.
+            switch (col) {
+                case 0: v.spot_x = -4096; v.spot_y = 4095.875f;
+                        v.spot_sx = 65535; v.spot_sy = 4095; break;
+                case 1: v.spot_y = -4096; v.spot_sy = 65535; break;
+                case 2: v.spot_x = -4096; v.spot_sx = 4094; break;
+                case 3: v.spot_y = -4096; v.spot_sy = 4094; break;
+                case 4: v.spot_x -= 0.5f; v.spot_y += 0.5f;
+                        v.spot_sx = v.spot_sy = 2047; break;
+                case 5: v.spot_x -= 0.25f; v.spot_y -= 0.125f;
+                        v.spot_sx = 682; v.spot_sy = 341; break;
+                case 6: v.spot_x += 0.375f; v.spot_y += 0.375f;
+                        v.spot_sx = 1023; v.spot_sy = 2047; break;
+                case 7: v.spot_x = 4095.875f; v.spot_sx = 2047; break;
+            }
+        } else {
+            // Raw sizes either side of every transition in the capped scale.
+            const int edge[] = {272, 314, 372, 454, 584, 818, 1364, 4094};
+            v.spot_x -= 0.125f;
+            v.spot_sx = edge[col] + (i >= 32);
+        }
+        v.child = 0x100 + i * 0x10;
+        if (i + 1 < spot_count) v.next = 0x800000u + (i + 1) * 0x40;
+        write_viewport(r, i * 0x40, v);
+    }
+}
+
+bool check_spot_grid(const RefRenderer& r, std::string& msg) {
+    for (int i = 0; i < spot_count; ++i) {
+        const int x = 20 + 30 * (i % 8), y = 24 + 48 * (i / 8);
+        uint32_t c = r.get_resolved_pixel(x, SCREEN_H - 1 - y);
+        const bool lit = i == 4 || (i >= 8 && i <= 17) || i == 20 || i == 22 || i >= 25;
+        if (!c || (pr(c) > 0) != lit || pg(c) || pb(c)) {
+            msg = "unexpected spotlight at sample " + std::to_string(i);
+            return false;
+        }
+    }
+    return true;
+}
+
 // --- Scene 7: fog_layers ---
 void build_fog_layers(RefRenderer& r) {
     PolyCfg near_q;
@@ -794,6 +876,12 @@ void build_perf_bench(RefRenderer& r) {
     }
     write_cull_node(r, 0x100, 0x01000100u);
     VpCfg vp; vp.sun_x = 0.3f; vp.sun_y = 0.4f; vp.sun_z = 0.86f; vp.sun_int = 0.8f; vp.amb_int = 0.2f;
+    // A nonzero red light centred between samples with inverse
+    // radius 2047 cannot affect a pixel. Keep the same colour and
+    // frame-time gates with the viewport light switched on.
+    vp.spot_col = 4;
+    vp.spot_sx = vp.spot_sy = 0;
+    vp.spot_start = 1; vp.spot_extent = 16;
     setup_basic_vp(r, vp, 0x100);
 }
 bool check_perf_bench(const RefRenderer& r, std::string& msg) {
@@ -898,6 +986,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "tex_formats",   false, false, build_tex_formats,   check_tex_formats },
         { "mip_micro",     false, false, build_mip_micro,     check_mip_micro },
         { "lighting_spec", false, false, build_lighting_spec, check_lighting_spec },
+        { "spot_grid", false, false, build_spot_grid, check_spot_grid },
         { "fog_layers",    false, false, build_fog_layers,    check_fog_layers },
         { "trans_check",   false, false, build_trans_check,   check_trans_check },
         { "priority_los",  false, false, build_priority_los,  check_priority_los },

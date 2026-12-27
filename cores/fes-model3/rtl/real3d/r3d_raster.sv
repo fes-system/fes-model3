@@ -364,7 +364,9 @@ module r3d_raster
     logic signed [19:0] sp_lobe_q, fog_a_q, spec_q, sh_raw_q;
     logic signed [19:0] col_r_q, col_g_q, col_b_q, col_a_q;
     logic signed [19:0] lr_q, lg_q, lb_q;
-    logic [31:0] sp_ell, sp_en, acc, reg_a;
+    logic [31:0] sp_ell, reg_a;
+    logic [6:0] spot_weight;
+    logic sample_spot;
     logic [1:0]  los_pri_r;
 
     // Fog rect scratch (8-bit integer only)
@@ -672,6 +674,7 @@ module r3d_raster
         logic [31:0] depth;
         logic signed [13:0] shade;
         logic [31:0] vz;
+        logic [6:0] sx, sy;
     } shade_t;
     logic drawing, walking;
     // Use the unused depth in the existing M20Ks to absorb
@@ -785,7 +788,40 @@ module r3d_raster
         fog_channel = q12_to_u8(blended);
     endfunction
     wire take_sample = (state == ST_TRI_PX || finish_colour) && sample_pending;
-    wire special_light = tri_r.lighting && (tri_r.specular || tri_spot_en);
+    // A pixel centre and the light centre are both exact multiples
+    // of 1/8. With integral inverse radii every nonzero ellipse weight
+    // is an exact multiple of 1/64. Clamp a term at 64 as it already
+    // puts the sample on or outside the ellipse.
+    function automatic logic [6:0] axis_sq(input logic [9:0] pos,
+            input logic [15:0] centre, input logic [3:0] scale);
+        logic [15:0] dx;
+        logic [3:0] mag;
+        logic [7:0] p;
+        dx = {3'b0, pos, 3'b100} - centre;
+        // A 16-bit difference cannot wrap into [-8,7] for either
+        // signed centre and any point in the 496 by 384 raster.
+        mag = !(|dx[15:3]) ? dx[3:0] : &dx[15:3] ? -dx[3:0] : 4'd8;
+        p = mag * scale;
+        case (p)
+            0: axis_sq = 7'd0;
+            1: axis_sq = 7'd1;
+            2: axis_sq = 7'd4;
+            3: axis_sq = 7'd9;
+            4: axis_sq = 7'd16;
+            5: axis_sq = 7'd25;
+            6: axis_sq = 7'd36;
+            7: axis_sq = 7'd49;
+            default: axis_sq = 7'd64;
+        endcase
+    endfunction
+    wire [6:0] axis_x = axis_sq(head.x, vp.spot_x8, vp.spot_rx);
+    wire [6:0] axis_y = axis_sq(head.y, vp.spot_y8, vp.spot_ry);
+    wire [7:0] radius_sq = {1'b0, sample_meta.sx} + {1'b0, sample_meta.sy};
+    wire inside_spot = radius_sq < 8'd64;
+    // Preserve the full depth path for exceptional exponents, where
+    // a reciprocal may flush to zero or the lobe may be non-finite.
+    wire use_spot = tri_spot_en && (inside_spot || vp.spot_extent[30:23] >= 8'd252);
+    wire special_light = tri_r.lighting && (tri_r.specular || sample_spot);
     // mul_fog samples vz at take_sample. Capture the result once,
     // even if the previous output holds COMB1 for several cycles.
     logic sampled;
@@ -796,7 +832,7 @@ module r3d_raster
     wire response = tri_r.textured ? ts_resp_valid : dispatch;
 
     r3d_sdpram #(.WIDTH($bits(shade_t)), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_shade (
-        .clk, .we(dispatch), .waddr(sent), .wdata({head.x, head.y, head.depth, head.shade, head.vz}),
+        .clk, .we(dispatch), .waddr(sent), .wdata({head.x, head.y, head.depth, head.shade, head.vz, axis_x, axis_y}),
         .re(next_sample), .raddr(shaded), .rdata(sample_meta));
     r3d_sdpram #(.WIDTH(33), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_colours (
         .clk, .we(response), .waddr(received), .wdata({ts_out_discard, ts_out_r, ts_out_g, ts_out_b, ts_out_a}),
@@ -1419,7 +1455,7 @@ module r3d_raster
                     end else begin
                         if (tri_r.lighting && tri_r.specular) spec_q <= mq0_res;
                         if (tri_fog_en) state <= ST_PX_LIGHT;
-                        else if (tri_r.lighting && tri_spot_en) state <= ST_PX_SPOT;
+                        else if (tri_r.lighting && sample_spot) state <= ST_PX_SPOT;
                         else state <= ST_PX_COMB1;
                     end
                 end
@@ -1431,59 +1467,47 @@ module r3d_raster
                         spec_cnt <= spec_cnt - 3'd1;
                     end else begin
                         if (spec_cnt == 1) spec_q <= mq1_res;
-                        state <= (tri_r.lighting && tri_spot_en) ? ST_PX_SPOT : ST_PX_COMB1;
+                        state <= (tri_r.lighting && sample_spot) ? ST_PX_SPOT : ST_PX_COMB1;
                     end
                 end
 
-                // Rare spotlight fallback (runs on shared u_fpu only when spot_en == 1)
+                // Apply the original FP32 depth attenuation to the exact ellipse weight.
                 ST_PX_SPOT: begin
                     case (step)
-                        6'd2:  begin step <= 6'd3;  call_fpu(FP32_ITOF, {22'd0, px_x}, 32'd0, ST_PX_SPOT); end
-                        6'd3:  begin step <= 6'd4;  call_fpu(FP32_ADD, fpu_res, F32_HALF, ST_PX_SPOT); end
-                        6'd4:  begin step <= 6'd5;  call_fpu(FP32_SUB, fpu_res, vp.spot_cx, ST_PX_SPOT); end
-                        6'd5:  begin step <= 6'd6;  call_fpu(FP32_MUL, fpu_res, vp.spot_rx_inv, ST_PX_SPOT); end
-                        6'd6:  begin step <= 6'd7;  call_fpu(FP32_MUL, fpu_res, fpu_res, ST_PX_SPOT); end
-                        6'd7:  begin acc <= fpu_res; step <= 6'd8; call_fpu(FP32_ITOF, {22'd0, px_y}, 32'd0, ST_PX_SPOT); end
-                        6'd8:  begin step <= 6'd9;  call_fpu(FP32_ADD, fpu_res, F32_HALF, ST_PX_SPOT); end
-                        6'd9:  begin step <= 6'd10; call_fpu(FP32_SUB, fpu_res, vp.spot_cy, ST_PX_SPOT); end
-                        6'd10: begin step <= 6'd11; call_fpu(FP32_MUL, fpu_res, vp.spot_ry_inv, ST_PX_SPOT); end
-                        6'd11: begin step <= 6'd12; call_fpu(FP32_MUL, fpu_res, fpu_res, ST_PX_SPOT); end
-                        6'd12: begin step <= 6'd13; call_fpu(FP32_ADD, acc, fpu_res, ST_PX_SPOT); end
-                        6'd13: begin step <= 6'd14; call_fpu(FP32_SUB, F32_ONE, fpu_res, ST_PX_SPOT); end
-                        6'd14: begin
-                            sp_ell <= fpu_res[31] ? F32_ZERO : fpu_res;
-                            step <= 6'd15; call_fpu(FP32_CMP, {~px_vz_f[31], px_vz_f[30:0]}, vp.spot_start, ST_PX_SPOT);
+                        6'd2: begin
+                            step <= 6'd3;
+                            call_fpu(FP32_ITOF, {25'd0, spot_weight}, 32'd0, ST_PX_SPOT);
                         end
-                        6'd15: begin
-                            sp_en <= fpu_cmp[0] ? F32_ZERO : F32_ONE;
+                        6'd3: begin
+                            step <= 6'd4;
+                            call_fpu(FP32_MUL, fpu_res, 32'h3c80_0000, ST_PX_SPOT); // 1/64
+                        end
+                        6'd4: begin
+                            sp_ell <= fpu_res;
+                            step <= 6'd5; call_fpu(FP32_CMP, {~px_vz_f[31], px_vz_f[30:0]}, vp.spot_start, ST_PX_SPOT);
+                        end
+                        6'd5: begin
                             if (vp.spot_extent[30:23] == 8'd0 || fpu_cmp[0]) begin
                                 sp_lobe_q <= 20'sd0;
                                 state     <= ST_PX_COMB1;
                             end else begin
-                                step <= 6'd16; call_fpu(FP32_ADD, vp.spot_start, {1'b0, vp.spot_extent[30:0]}, ST_PX_SPOT);
+                                step <= 6'd6; call_fpu(FP32_ADD, vp.spot_start, {1'b0, vp.spot_extent[30:0]}, ST_PX_SPOT);
                             end
                         end
-                        6'd16: begin step <= 6'd17; call_fpu(FP32_ADD, fpu_res, px_vz_f, ST_PX_SPOT); end
-                        6'd17: begin
+                        6'd6: begin step <= 6'd7; call_fpu(FP32_ADD, fpu_res, px_vz_f, ST_PX_SPOT); end
+                        6'd7: begin
                             reg_a <= fpu_res[31] ? fpu_res : F32_ZERO;
-                            step <= 6'd18; call_fpu(FP32_ADD, F32_ONE, {1'b0, vp.spot_extent[30:0]}, ST_PX_SPOT);
+                            step <= 6'd8; call_fpu(FP32_ADD, F32_ONE, {1'b0, vp.spot_extent[30:0]}, ST_PX_SPOT);
                         end
-                        6'd18: begin step <= 6'd19; call_fpu(FP32_RCP, fpu_res, 32'd0, ST_PX_SPOT); end
-                        6'd19: begin step <= 6'd20; call_fpu(FP32_MUL, reg_a, fpu_res, ST_PX_SPOT); end
-                        6'd20: begin step <= 6'd21; call_fpu(FP32_SUB, fpu_res, F32_ONE, ST_PX_SPOT); end
-                        6'd21: begin step <= 6'd22; call_fpu(FP32_MUL, fpu_res, fpu_res, ST_PX_SPOT); end
-                        6'd22: begin step <= 6'd23; call_fpu(FP32_RCP, fpu_res, 32'd0, ST_PX_SPOT); end
-                        6'd23: begin
-                            if (sp_en != F32_ZERO) begin
-                                step <= 6'd24; call_fpu(FP32_MUL, fpu_res, sp_ell, ST_PX_SPOT);
-                            end else begin
-                                sp_lobe_q <= 20'sd0;
-                                state     <= ST_PX_COMB1;
-                            end
-                        end
-                        6'd24: begin
+                        6'd8: begin step <= 6'd9; call_fpu(FP32_RCP, fpu_res, 32'd0, ST_PX_SPOT); end
+                        6'd9: begin step <= 6'd10; call_fpu(FP32_MUL, reg_a, fpu_res, ST_PX_SPOT); end
+                        6'd10: begin step <= 6'd11; call_fpu(FP32_SUB, fpu_res, F32_ONE, ST_PX_SPOT); end
+                        6'd11: begin step <= 6'd12; call_fpu(FP32_MUL, fpu_res, fpu_res, ST_PX_SPOT); end
+                        6'd12: begin step <= 6'd13; call_fpu(FP32_RCP, fpu_res, 32'd0, ST_PX_SPOT); end
+                        6'd13: begin step <= 6'd14; call_fpu(FP32_MUL, fpu_res, sp_ell, ST_PX_SPOT); end
+                        6'd14: begin
                             conv_f_r    <= fpu_res;
-                            step        <= 6'd25;
+                            step        <= 6'd15;
                         end
                         default: begin
                             sp_lobe_q <= q12_conv_res;
@@ -1629,7 +1653,9 @@ module r3d_raster
                     sp_lobe_q <= 0;
                     fog_a_q <= 0;
                     spec_q <= 0;
-                    if (special_light)
+                    sample_spot <= use_spot;
+                    spot_weight <= inside_spot ? 7'd64 - radius_sq[6:0] : 7'd0;
+                    if (tri_r.lighting && (tri_r.specular || use_spot))
                         state <= ST_PX_SHADE;
                     else state <= ST_PX_COMB1;
                 end

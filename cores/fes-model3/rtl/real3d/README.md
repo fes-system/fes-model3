@@ -33,6 +33,8 @@ The refill port holds `tc_mem_req` and the tile number `{page, y[9:4], x[10:4]}`
 
 ## Rendering and scanout
 
+The spotlight centre is specified in eighths of a pixel. Viewport setup rounds the inverse radius to an integer, capped at eight because even the smallest nonzero offset then reaches the edge. For each passing sample the rasterizer squares the scaled X and Y offsets in eighths, saturating each square at 64. If their sum is below 64, the ellipse weight is exactly (64 − sum) / 64. This is the same result as the FP32 calculation. Outside the ellipse the diffuse spotlight contributes zero and the rasterizer can skip its depth calculation. Samples inside and exceptional extents retain the FP32 depth attenuation. Specular light and spot fog colour remain independent.
+
 The geometry engine queues up to 512 triangles in block RAM. The first triangle of a new viewport marks a FIFO position. Geometry keeps the viewport registers stable while it queues that viewport’s triangles. Only the next viewport load waits. At the marker the rasterizer drains the previous triangle and loads the new registers before receiving the marked triangle. The FIFO stores only triangle data.
 
 At model entry the geometry engine loads the active affine matrix from the matrix stack. Position, texture scale and normal decoding overlap the reads of each polygon. The vertex buffer stores one field per RAM so a shared vertex takes one clock to copy. Three dot products transform the position and normal on successive clocks. The projection stage accepts one vertex per clock and uses a seven-stage reciprocal with the same two Newton iterations as the scalar ALU. Every product and addition rounds independently in the scalar evaluation order. The Quartus build uses registered Agilex FP32 DSP operations. Other builds use the integer FP32 model in `r3d_fp32.sv`.
@@ -67,9 +69,9 @@ Targets:
 - `test-fp32`: 100k vectors per op (`ADD`/`SUB`/`MUL`/`ITOF` `max_ulp=0`), and back-to-back reciprocal results checked against the scalar unit.
 - `test-blk-to-f32` checks continuous conversions, sign, rounding, saturation and underflow against the host integer-to-float conversion.
 - `test-tex-upload`: 9 bit-exact upload cases across the full 8 MiB `tex_ram`.
-- `test-geom`: 14 synthetic scenes vs golden reference (`ClippedTriRef`), including a strip with shared vertices and changing shading modes and two viewports at the same priority.
+- `test-geom`: 15 synthetic scenes vs golden reference (`ClippedTriRef`), including a strip with shared vertices and changing shading modes and two viewports at the same priority.
 - `test-tex-sample`: 92 individual cases and two ordered streams of 736 and 960 samples covering all 12 formats, wrapping, mip/micro, invert, contour, and dilation.
-- `test-top`: end-to-end `r3d_top` across all 16 scenes (`bad_px <= 0.5%`, `los=OK`). The synthetic `perf_bench` must fit in 1,738,400 clocks with immediate memory responses. Set `R3D_STALL_DEPTH=1` for independent depth-read and framebuffer-write delays.
+- `test-top`: end-to-end `r3d_top` across all 17 scenes (`bad_px <= 0.5%`, `los=OK`). The `sample_grid` scene requires zero pixels outside the per-channel tolerance. The `spot_grid` scene checks exact RGBA values across 40 viewports covering centre offsets, radius thresholds and signed extremes. The synthetic `perf_bench` includes a spotlight strictly between samples and must fit in 1,738,400 clocks with immediate memory responses. Set `R3D_STALL_DEPTH=1` for independent depth-read and framebuffer-write delays.
 
 Out-of-context Agilex 5 fit results live in
 [`cores/fes-model3/fit/real3d/RESULTS.md`](../../fit/real3d/RESULTS.md).
