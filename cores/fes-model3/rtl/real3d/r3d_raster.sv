@@ -328,11 +328,7 @@ module r3d_raster
     wire [31:0] edge_fp;
     r3d_blk_to_f32 edge_cvt (.clk, .b({{8{edge_input[31]}}, edge_input}), .e_max(10'd155), .q(edge_fp));
     logic signed [31:0] sx_q[0:2], sy_q[0:2];
-    // A pixel step is an integer multiple of 256. The low eight
-    // bits of each edge determinant stay fixed, including on wrap.
-    // Fold nonzero fractions into the top-left test: a zero upper
-    // part with a nonzero fraction is strictly inside.
-    logic signed [39:8] e_row[0:2], e_cur[0:2], e_dx[0:2], e_dy[0:2];
+    logic signed [39:0] e_row[0:2], e_cur[0:2], e_dx[0:2], e_dy[0:2];
     logic signed [39:0] blk_row[0:6], blk_cur[0:6], blk_dx[0:6], blk_dy[0:6];
     logic [9:0]  blk_exp[0:6];
     logic signed [23:0] sm_a0, sm_b0, sm_a1, sm_b1;
@@ -893,7 +889,7 @@ module r3d_raster
     wire skip_eight = (|before_span) && (cur_x + 10'd8 <= max_x);
     wire adv_x_lt = (cur_x < max_x) && !(|past_span);
     wire adv_y_lt = (cur_y < max_y);
-    wire signed [39:8] e_next[0:2];
+    wire signed [39:0] e_next[0:2];
     wire signed [39:0] blk_next[0:6];
     // U, V, LOD, shade and view Z do not determine coverage. Delay
     // their stepping by one clock to select dx, dy or dx*8 in RAM.
@@ -918,7 +914,7 @@ module r3d_raster
     end
     generate
         for (genvar ej = 0; ej < 3; ej++) begin : g_e_add
-            wire signed [39:8] step_x = skip_eight ? e_dx[ej] <<< 3 : e_dx[ej];
+            wire signed [39:0] step_x = skip_eight ? e_dx[ej] <<< 3 : e_dx[ej];
             assign e_next[ej] = (adv_x_lt ? e_cur[ej] : e_row[ej]) + (adv_x_lt ? step_x : e_dy[ej]);
         end
         for (genvar bk = 0; bk < 7; bk++) begin : g_blk_add
@@ -983,7 +979,7 @@ module r3d_raster
             end
             for (int i = 0; i < 3; i++) begin
                 sx_q[i] <= 32'sd0; sy_q[i] <= 32'sd0;
-                e_row[i] <= '0; e_cur[i] <= '0; e_dx[i] <= '0; e_dy[i] <= '0;
+                e_row[i] <= 40'sd0; e_cur[i] <= 40'sd0; e_dx[i] <= 40'sd0; e_dy[i] <= 40'sd0;
                 tl[i] <= 1'b0;
             end
             min_x <= 10'd0; max_x <= 10'd0; min_y <= 10'd0; max_y <= 10'd0;
@@ -1300,9 +1296,9 @@ module r3d_raster
                         max_x <= prep_max_x; max_y <= prep_max_y;
                         cur_x <= prep_min_x; cur_y <= prep_min_y;
                         for (int j = 0; j < 3; ++j) begin
-                            e_row[j] <= prep_e_row[j][39:8]; e_cur[j] <= prep_e_row[j][39:8];
-                            e_dx[j] <= prep_e_dx[j][39:8]; e_dy[j] <= prep_e_dy[j][39:8];
-                            tl[j] <= prep_tl[j] || (|prep_e_row[j][7:0]);
+                            e_row[j] <= prep_e_row[j]; e_cur[j] <= prep_e_row[j];
+                            e_dx[j] <= prep_e_dx[j]; e_dy[j] <= prep_e_dy[j];
+                            tl[j] <= prep_tl[j];
                         end
                         step <= 6'd24;
                         state <= ST_TRI_SETUP;
