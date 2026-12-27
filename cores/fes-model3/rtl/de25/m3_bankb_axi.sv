@@ -338,6 +338,13 @@ module m3_bankb_axi (
     logic         sys_buf_v, fbc_buf_v;
     logic [27:5]  sys_buf_tag, fbc_buf_tag;
     logic [255:0] sys_buf_data, fbc_buf_data;
+    // Register the selected lane with the response. A hit keeps the
+    // stored beat and a miss replaces it on the acknowledgement edge.
+    // These two clients each have one data selector across all sources.
+    logic [1:0] sys_return_lane;
+    logic [2:0] col_return_lane;
+    assign sys_mem_rdata = ext_sys64(sys_buf_data, sys_return_lane);
+    assign fb_rd_rgba = ext_w32(fbc_buf_data, col_return_lane);
 
     // The full line stays stable from the registered read acknowledgement
     // until the next system read. No other client overwrites sys_buf_data.
@@ -1342,7 +1349,7 @@ module m3_bankb_axi (
             axi_arlen         <= 8'd0;
             axi_arvalid       <= 1'b0;
             axi_rready        <= 1'b0;
-            sys_mem_rdata     <= 64'd0;
+            sys_return_lane   <= 2'd0;
             geo_error         <= 1'b0;
             tc_mem_row        <= 4'd0;
             tc_mem_rdata      <= 256'd0;
@@ -1350,7 +1357,7 @@ module m3_bankb_axi (
             anticipating      <= 1'b0;
             cancelled         <= 1'b0;
             verify_limit      <= '0;
-            fb_rd_rgba        <= 32'd0;
+            col_return_lane   <= 3'd0;
             held_depth       <= 32'd0;
             held_stencil     <= 8'd0;
             fb_scan_rgba      <= 32'd0;
@@ -1427,14 +1434,14 @@ module m3_bankb_axi (
             // Buffer hits use no AR bandwidth and can run beside a burst.
             if (req_sys_rd && sys_rd_hit && !sys_outstanding && !guest_rst && memory_ready &&
                 !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight) begin
-                sys_mem_rdata <= ext_sys64(sys_buf_data, sys_byte_addr[4:3]);
+                sys_return_lane <= sys_byte_addr[4:3];
                 sys_mem_ack   <= 1'b1;
             end
             if (pf_can_read && pf_hit) begin
                 sys_buf_v     <= 1'b1;
                 sys_buf_tag   <= sys_byte_addr[27:5];
                 sys_buf_data  <= fbs_buf_q;
-                sys_mem_rdata <= ext_sys64(fbs_buf_q, sys_byte_addr[4:3]);
+                sys_return_lane <= sys_byte_addr[4:3];
                 sys_mem_ack   <= 1'b1;
             end
             if (geo_re) geo_ack_q <= 1'b1;
@@ -2178,7 +2185,7 @@ module m3_bankb_axi (
                                 sys_buf_v     <= axi_rresp == 2'b00 && axi_rlast == (sys_left == 0);
                                 sys_buf_tag   <= rd_beat;
                                 sys_buf_data  <= axi_rdata;
-                                sys_mem_rdata <= ext_sys64(axi_rdata, rd_sub[1:0]);
+                                sys_return_lane <= rd_sub[1:0];
                                 sys_mem_ack   <= 1'b1;
                             end
                             RCL_TGV: begin
@@ -2323,7 +2330,7 @@ module m3_bankb_axi (
                     logic [27:0] ca;
                     ca = {6'b0001_11, work_slot, rd_fb_addr_r, 2'b00};
                     if (fbc_buf_v && (fbc_buf_tag == ca[27:5])) begin
-                        fb_rd_rgba    <= ext_w32(fbc_buf_data, ca[4:2]);
+                        col_return_lane <= ca[4:2];
                         held_depth   <= fbrd_depth_r;
                         held_stencil <= fbrd_stencil_r;
                         slow_ack     <= 1'b1;
@@ -2353,7 +2360,7 @@ module m3_bankb_axi (
                         fbc_buf_v     <= 1'b1;
                         fbc_buf_tag   <= rd_beat;
                         fbc_buf_data  <= axi_rdata;
-                        fb_rd_rgba    <= ext_w32(axi_rdata, rd_sub[2:0]);
+                        col_return_lane <= rd_sub[2:0];
                         held_depth   <= fbrd_depth_r;
                         held_stencil <= fbrd_stencil_r;
                         slow_ack     <= 1'b1;
