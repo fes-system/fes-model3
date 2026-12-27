@@ -241,7 +241,7 @@ module m3_bus (
     // system transfer. Bank B holds its line until the next read. The
     // fixed CROM region is immutable while running and is never the
     // target of a system store. Reset selects region zero.
-    logic i_ack_q;
+    logic i_ack_q, d_ack_q;
     // A reply belongs to exactly one registered grant. Assemble MMIO
     // words directly in the memory return register and select the
     // addressed half for both 32-bit clients. A concurrent fixed-ROM
@@ -318,7 +318,7 @@ module m3_bus (
         arb_sel   = 2'd0;
         // Mask masters whose registered ack is asserted this cycle so ST_IDLE
         // never re-accepts a request the master is about to retire.
-        reqv      = {scsi_dma_req && !scsi_dma_ack, i_req && !i_ack, d_req && !d_ack};
+        reqv      = {scsi_dma_req && !scsi_dma_ack, i_req && !i_ack, d_req && !d_ack_q};
         for (int k = 0; k < 3; k++) begin
             logic [1:0] cand;
             int idx;
@@ -332,15 +332,22 @@ module m3_bus (
     end
 
     // A data store hands off its complete payload to this bus on the
-    // grant. The caller has already seen d_ack, so its next request can
+    // grant. The main RAM writer has seen d_ack, so its next request can
     // arbitrate on the edge that retires the held write. Reads, line
     // refills and DMA return a registered ack and must first release it.
     wire retire_store = state == ST_SYS_MEM && owner == 2'd0 && sys_mem_we && sys_mem_ack;
 
+    // Release a main RAM store on its grant edge, as soon as the
+    // bus takes ownership of all enabled bytes. No other request
+    // can overtake it. Keep the registered response for other ports.
+    wire fast_store = !rst && (state == ST_IDLE || retire_store) &&
+                      arb_valid && arb_sel == 2'd0 && d_we && d_addr[31:23] == 9'd0;
+    assign d_ack = d_ack_q || fast_store;
+
     // Advance helper logic via local variables in always_ff
     task automatic reply_owner(input logic [1:0] grant);
         case (grant)
-            2'd0: d_ack        <= 1'b1;
+            2'd0: d_ack_q        <= 1'b1;
             2'd1: i_ack_q      <= 1'b1;
             default: scsi_dma_ack <= 1'b1;
         endcase
@@ -382,7 +389,7 @@ module m3_bus (
             beat1_todo         <= 1'b0;
             byte_idx           <= 2'd0;
             byte_rdata_buf     <= 32'd0;
-            d_ack              <= 1'b0;
+            d_ack_q              <= 1'b0;
             d_rdata            <= 64'd0;
             i_ack_q            <= 1'b0;
             lower_word         <= 1'b0;
@@ -431,7 +438,7 @@ module m3_bus (
             sys_reg_wdata      <= 8'd0;
         end else begin
             // Default 1-cycle strobes/acks
-            d_ack           <= 1'b0;
+            d_ack_q           <= 1'b0;
             i_ack_q         <= 1'b0;
             scsi_dma_ack    <= 1'b0;
             r3d_cmd_flush   <= 1'b0;
@@ -494,14 +501,14 @@ module m3_bus (
                     if (is_sm) begin
                         if (swe && sro) begin
                             // Silently ignore writes to CROM
-                            if (arb_sel == 2'd0) d_ack <= 1'b1;
+                            if (arb_sel == 2'd0) d_ack_q <= 1'b1;
                             else if (arb_sel == 2'd2) scsi_dma_ack <= 1'b1;
                         end else begin
                             // The bus owns the RAM write from this edge
                             // until memory acknowledges it. No read, DMA
                             // or MMIO access can pass it. Release only the
                             // CPU store, retaining the registered payload.
-                            if (arb_sel == 2'd0 && swe) d_ack <= 1'b1;
+                            if (arb_sel == 2'd0 && swe && sreg != 0) d_ack_q <= 1'b1;
                             sys_mem_req    <= 1'b1;
                             sys_mem_region <= sreg;
                             // Bank B can prefetch the remaining lines of a
@@ -559,7 +566,7 @@ module m3_bus (
                         stream_word <= stream_word + 3'd1;
                         if (stream_word == 3'd7) state <= ST_IDLE;
                     end else begin
-                        d_ack       <= 1'b1;
+                        d_ack_q       <= 1'b1;
                         stream_word <= stream_word + 3'd2;
                         if (stream_word[2:1] == tx_daddr[4:3] - 2'd1) state <= ST_IDLE;
                     end

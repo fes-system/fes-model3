@@ -58,7 +58,7 @@ int main(int argc, char** argv) {
     top->fb_clr_req = 0; top->fb_clr_is_fb = 0;
     top->fb_clr_width = 496; top->fb_clr_rgba = 0;
     top->fb_frame_start = 0; top->fb_frame_done = 0; top->fb_scan_sof = 0;
-    top->fb_scan_req = 0; top->fb_scan_addr = 0;
+    top->fb_scan_req = 0; top->fb_scan_addr = 0; top->fb_scan_eof = 0;
     top->tg_vram_req = 0; top->tg_vram_we = 0; top->tg_vram_addr = 0; top->tg_vram_be = 0; top->tg_vram_wdata = 0;
     top->tg_pal_req = 0; top->tg_pal_we = 0; top->tg_pal_addr = 0; top->tg_pal_be = 0; top->tg_pal_wdata = 0;
     top->snd_mem_req = 0; top->snd_mem_we = 0; top->snd_mem_region = 0; top->snd_mem_addr = 0;
@@ -78,7 +78,13 @@ int main(int argc, char** argv) {
     std::vector<SnoopEv> snoops;
     bool b_fast = false; // true: 1-cycle B latency
 
+    bool scan_fresh = false, sys_write = false;
+    uint32_t draw_base = 0, scan_base = 0;
     auto tick = [&]() {
+        // A writable system word completes on FIFO admission.
+        top->eval();
+        sys_write = top->sys_mem_req && top->sys_mem_we && top->sys_mem_ack;
+        scan_fresh = top->fb_scan_fresh;
         bool aw_hs = top->axi_awvalid && top->axi_awready;
         uint32_t aw_a = top->axi_awaddr;
         uint32_t aw_l = top->axi_awlen;
@@ -91,6 +97,8 @@ int main(int argc, char** argv) {
 
         if (b_hs && !b_q.empty()) b_q.pop_front();
         if (aw_hs) {
+            if (aw_l == 15 && aw_a >= 0x01C00000 && aw_a < 0x01F00000 && !(aw_a & 0xFFFFF))
+                draw_base = aw_a;
             aw_q.push_back({aw_a, aw_l});
             if (aw_l == 15u) {
                 if (aw_a >= 0x01C00000u && aw_a < 0x02000000u) fb_clr_bursts++;
@@ -254,7 +262,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 100000 && !top->fb_clr_ack; ++i) {
             top->axi_awready = i % 19 > 6;
             top->axi_wready = i % 7 != 2;
-            if (i >= 100 && !top->sys_mem_ack && pushed < count) {
+            if (i >= 100 && pushed < count) {
                 top->sys_mem_req = 1;
                 top->sys_mem_addr = pushed * 4;
                 top->sys_mem_wdata = uint64_t(pushed + 1);
@@ -282,7 +290,7 @@ int main(int argc, char** argv) {
                 }
             }
             tick();
-            if (top->sys_mem_ack) {
+            if (sys_write) {
                 ok &= top->sys_mem_req;
                 top->sys_mem_req = 0;
                 ++pushed;
@@ -939,8 +947,11 @@ int main(int argc, char** argv) {
     top->sys_mem_addr = 0x10A;
     top->sys_mem_be = 8;
     b_delay = 100;
-    for (unsigned i = 0; i < 20 && !top->sys_mem_ack; ++i) tick();
-    pf_ok &= top->sys_mem_ack;
+    for (unsigned i = 0; i < 20; ++i) {
+        tick();
+        if (sys_write) break;
+    }
+    pf_ok &= sys_write;
     top->sys_mem_req = top->sys_mem_we = 0;
     tick();
     // Miss on another block using the same index as 0x104.
@@ -996,7 +1007,7 @@ int main(int argc, char** argv) {
         tail_ok &= top->axi_rready;
         tick();
         const bool reply = i == 0 || i == 3 || i == 5 || i == 8 || i == 12 || i == 15;
-        tail_ok &= top->sys_mem_ack == reply && !top->axi_arvalid;
+        tail_ok &= (top->sys_mem_we ? sys_write : top->sys_mem_ack) == reply && !top->axi_arvalid;
         if (reply) {
             if (!top->sys_mem_we)
                 tail_ok &= cpu_beat() == ((top->sys_mem_addr - 0x500) >> 2) * 0x0101010101010101ull;
@@ -1041,7 +1052,7 @@ int main(int argc, char** argv) {
         }
         if (c >= 45 && c < 61) consecutive += top->axi_awvalid && top->axi_wvalid;
         tick();
-        if (top->sys_mem_ack && ++queued == 96) top->sys_mem_req = 0;
+        if (sys_write && ++queued == 96) top->sys_mem_req = 0;
         if (queued == 96 && top->axi_idle) break;
     }
     stream_ok &= queued == 96 && aw == queued && w == queued && top->axi_idle
@@ -1229,8 +1240,11 @@ int main(int argc, char** argv) {
     for (unsigned j : {0u, 3u}) {
         top->sys_mem_req = top->sys_mem_we = 1;
         top->sys_mem_addr = 0x228 + j;
-        for (int t = 0; t < 32 && !top->sys_mem_ack; ++t) tick();
-        fence_ok &= top->sys_mem_ack;
+        for (int t = 0; t < 32; ++t) {
+            tick();
+            if (sys_write) break;
+        }
+        fence_ok &= sys_write;
         top->sys_mem_req = top->sys_mem_we = 0;
         tick();
     }
@@ -1298,6 +1312,7 @@ int main(int argc, char** argv) {
         top->fb_scan_addr = pixel;
         for (int n = 0; n < 80 && !top->fb_scan_ack; ++n) {
             bool ar = top->axi_arvalid;
+            if (ar) scan_base = top->axi_araddr & 0xFFF00000;
             tick();
             if (!ar) continue;
             marks_ok &= top->axi_arlen == 15;
@@ -1396,6 +1411,95 @@ int main(int argc, char** argv) {
     scan(131075, false);
     scan(190463, false);
     chk("marks_follow_front_slot_and_clear", marks_ok && !top->axi_fault, marks_ok);
+
+    // The scan may give its slot back only after the compositor has
+    // consumed the final pixel. Use a distinct marked pixel per frame.
+    // Read through the external port so this checks marks and colours
+    // stay on the same scan slot while the third slot is redrawn.
+    auto finish_scan = [&] {
+        top->fb_scan_eof = 1;
+        tick();
+        top->fb_scan_eof = 0;
+    };
+    auto start_scan = [&](bool fresh, bool done = false) {
+        top->fb_scan_sof = 1;
+        top->fb_frame_done = done;
+        tick();
+        marks_ok &= scan_fresh == fresh;
+        top->fb_scan_sof = top->fb_frame_done = 0;
+        tick();
+        marks_ok &= !scan_fresh;
+    };
+    uint32_t bases[4] = {};
+    auto draw = [&](unsigned pixel) {
+        draw_base = 0;
+        begin();
+        put(pixel, true);
+        marks_ok &= draw_base != 0;
+        bases[pixel] = draw_base;
+    };
+    auto render = [&](unsigned pixel) {
+        draw(pixel);
+        present(false);
+    };
+    auto expect = [&](unsigned pixel) {
+        for (unsigned i = 0; i < 4; ++i) scan(i, i == pixel);
+        if (pixel < 4) marks_ok &= scan_base == bases[pixel];
+    };
+    finish_scan();
+    render(0);
+    render(1);
+    draw(2);
+    start_scan(true);
+    expect(0);
+    finish_scan();
+    start_scan(true);
+    expect(1);
+    present(false);
+    expect(1);
+    finish_scan();
+    start_scan(true);
+    expect(2);
+    finish_scan();
+    start_scan(false);
+    expect(2);
+    chk("scan_two_completions_in_order", marks_ok && !top->axi_fault, marks_ok);
+
+    // All slots occupied during a slow scan. Preserve that scan,
+    // keeping the newest completion for the next one.
+    render(0);
+    render(1);
+    expect(2);
+    finish_scan();
+    start_scan(true);
+    expect(1);
+    finish_scan();
+    // Overflow between scans. Keep the two newest, even when the
+    // latest completion coincides with the next scan.
+    render(1);
+    render(2);
+    draw(3);
+    start_scan(true, true);
+    expect(2);
+    finish_scan();
+    start_scan(true);
+    expect(3);
+    finish_scan();
+    start_scan(false);
+    expect(3);
+    finish_scan();
+    draw(2);
+    start_scan(true, true);
+    expect(2);
+    finish_scan();
+    render(0);
+    render(1);
+    top->guest_rst = 1;
+    tick();
+    top->guest_rst = 0;
+    start_scan(false);
+    expect(4);
+    chk("scan_overload_and_reset", marks_ok && !top->axi_fault, marks_ok);
 
     // From reset the scan owns slot 0 and the draw owns slot 1.
     // Prepare all of slot 2 with independent AW/W stalls. The next
