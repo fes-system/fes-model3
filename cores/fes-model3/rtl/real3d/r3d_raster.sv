@@ -364,7 +364,7 @@ module r3d_raster
     logic signed [19:0] sp_lobe_q, fog_a_q, spec_q, sh_raw_q;
     logic signed [19:0] col_r_q, col_g_q, col_b_q, col_a_q;
     logic signed [19:0] lr_q, lg_q, lb_q;
-    logic [31:0] sp_ell, reg_a;
+    logic [31:0] reg_a;
     logic [6:0] spot_weight;
     logic sample_spot;
     logic [1:0]  los_pri_r;
@@ -796,22 +796,37 @@ module r3d_raster
             input logic [15:0] centre, input logic [3:0] scale);
         logic [15:0] dx;
         logic [3:0] mag;
-        logic [7:0] p;
         dx = {3'b0, pos, 3'b100} - centre;
         // A 16-bit difference cannot wrap into [-8,7] for either
         // signed centre and any point in the 496 by 384 raster.
         mag = !(|dx[15:3]) ? dx[3:0] : &dx[15:3] ? -dx[3:0] : 4'd8;
-        p = mag * scale;
-        case (p)
-            0: axis_sq = 7'd0;
-            1: axis_sq = 7'd1;
-            2: axis_sq = 7'd4;
-            3: axis_sq = 7'd9;
-            4: axis_sq = 7'd16;
-            5: axis_sq = 7'd25;
-            6: axis_sq = 7'd36;
-            7: axis_sq = 7'd49;
-            default: axis_sq = 7'd64;
+        // A nonzero product below eight has only these factor pairs.
+        // Decode the square directly, without two pixel multipliers.
+        if (mag == 0 || scale == 0) axis_sq = 7'd0;
+        else case ({mag, scale})
+            8'h11:                      axis_sq = 7'd1;
+            8'h12, 8'h21:               axis_sq = 7'd4;
+            8'h13, 8'h31:               axis_sq = 7'd9;
+            8'h14, 8'h22, 8'h41:        axis_sq = 7'd16;
+            8'h15, 8'h51:               axis_sq = 7'd25;
+            8'h16, 8'h23, 8'h32, 8'h61: axis_sq = 7'd36;
+            8'h17, 8'h71:               axis_sq = 7'd49;
+            default:                    axis_sq = 7'd64;
+        endcase
+    endfunction
+
+    // The numerator is in [0,64]. The highest set bit fixes the
+    // biased exponent of weight / 64. Every fraction bit fits in FP32.
+    function automatic logic [31:0] spot_fraction(input logic [6:0] weight);
+        casez (weight)
+            7'b1??????: spot_fraction = F32_ONE;
+            7'b01?????: spot_fraction = {1'b0, 8'd126, weight[4:0], 18'd0};
+            7'b001????: spot_fraction = {1'b0, 8'd125, weight[3:0], 19'd0};
+            7'b0001???: spot_fraction = {1'b0, 8'd124, weight[2:0], 20'd0};
+            7'b00001??: spot_fraction = {1'b0, 8'd123, weight[1:0], 21'd0};
+            7'b000001?: spot_fraction = {1'b0, 8'd122, weight[0],   22'd0};
+            7'b0000001: spot_fraction = {1'b0, 8'd121, 23'd0};
+            default:    spot_fraction = F32_ZERO;
         endcase
     endfunction
     wire [6:0] axis_x = axis_sq(head.x, vp.spot_x8, vp.spot_rx);
@@ -1475,39 +1490,30 @@ module r3d_raster
                 ST_PX_SPOT: begin
                     case (step)
                         6'd2: begin
-                            step <= 6'd3;
-                            call_fpu(FP32_ITOF, {25'd0, spot_weight}, 32'd0, ST_PX_SPOT);
+                            step <= 6'd3; call_fpu(FP32_CMP, {~px_vz_f[31], px_vz_f[30:0]}, vp.spot_start, ST_PX_SPOT);
                         end
                         6'd3: begin
-                            step <= 6'd4;
-                            call_fpu(FP32_MUL, fpu_res, 32'h3c80_0000, ST_PX_SPOT); // 1/64
-                        end
-                        6'd4: begin
-                            sp_ell <= fpu_res;
-                            step <= 6'd5; call_fpu(FP32_CMP, {~px_vz_f[31], px_vz_f[30:0]}, vp.spot_start, ST_PX_SPOT);
-                        end
-                        6'd5: begin
                             if (vp.spot_extent[30:23] == 8'd0 || fpu_cmp[0]) begin
                                 sp_lobe_q <= 20'sd0;
                                 state     <= ST_PX_COMB1;
                             end else begin
-                                step <= 6'd6; call_fpu(FP32_ADD, vp.spot_start, {1'b0, vp.spot_extent[30:0]}, ST_PX_SPOT);
+                                step <= 6'd4; call_fpu(FP32_ADD, vp.spot_start, {1'b0, vp.spot_extent[30:0]}, ST_PX_SPOT);
                             end
                         end
-                        6'd6: begin step <= 6'd7; call_fpu(FP32_ADD, fpu_res, px_vz_f, ST_PX_SPOT); end
-                        6'd7: begin
+                        6'd4: begin step <= 6'd5; call_fpu(FP32_ADD, fpu_res, px_vz_f, ST_PX_SPOT); end
+                        6'd5: begin
                             reg_a <= fpu_res[31] ? fpu_res : F32_ZERO;
-                            step <= 6'd8; call_fpu(FP32_ADD, F32_ONE, {1'b0, vp.spot_extent[30:0]}, ST_PX_SPOT);
+                            step <= 6'd6; call_fpu(FP32_ADD, F32_ONE, {1'b0, vp.spot_extent[30:0]}, ST_PX_SPOT);
                         end
-                        6'd8: begin step <= 6'd9; call_fpu(FP32_RCP, fpu_res, 32'd0, ST_PX_SPOT); end
-                        6'd9: begin step <= 6'd10; call_fpu(FP32_MUL, reg_a, fpu_res, ST_PX_SPOT); end
-                        6'd10: begin step <= 6'd11; call_fpu(FP32_SUB, fpu_res, F32_ONE, ST_PX_SPOT); end
-                        6'd11: begin step <= 6'd12; call_fpu(FP32_MUL, fpu_res, fpu_res, ST_PX_SPOT); end
-                        6'd12: begin step <= 6'd13; call_fpu(FP32_RCP, fpu_res, 32'd0, ST_PX_SPOT); end
-                        6'd13: begin step <= 6'd14; call_fpu(FP32_MUL, fpu_res, sp_ell, ST_PX_SPOT); end
-                        6'd14: begin
+                        6'd6: begin step <= 6'd7; call_fpu(FP32_RCP, fpu_res, 32'd0, ST_PX_SPOT); end
+                        6'd7: begin step <= 6'd8; call_fpu(FP32_MUL, reg_a, fpu_res, ST_PX_SPOT); end
+                        6'd8: begin step <= 6'd9; call_fpu(FP32_SUB, fpu_res, F32_ONE, ST_PX_SPOT); end
+                        6'd9: begin step <= 6'd10; call_fpu(FP32_MUL, fpu_res, fpu_res, ST_PX_SPOT); end
+                        6'd10: begin step <= 6'd11; call_fpu(FP32_RCP, fpu_res, 32'd0, ST_PX_SPOT); end
+                        6'd11: begin step <= 6'd12; call_fpu(FP32_MUL, fpu_res, spot_fraction(spot_weight), ST_PX_SPOT); end
+                        6'd12: begin
                             conv_f_r    <= fpu_res;
-                            step        <= 6'd15;
+                            step        <= 6'd13;
                         end
                         default: begin
                             sp_lobe_q <= q12_conv_res;
