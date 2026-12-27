@@ -7,7 +7,7 @@
 //     (matching Supermodel SCSPDSP.cpp:221).
 //   - dsp_start is latched into dsp_start_pend[1:0] so it is never dropped during
 //     ST_CPU_RMW or ST_SCAN.
-//   - 3-cycle instruction pipeline (ST_FETCH -> ST_EXEC1 -> ST_EXEC2).
+//   - Read the next instruction during EXEC1 and its operands during EXEC2.
 
 module m3_scsp_dsp
     import m3_scsp_pkg::*;
@@ -208,6 +208,8 @@ module m3_scsp_dsp
 
     // Hoisted combinational signals
     logic [63:0]        fetch_mpro_c;
+    logic               next_nop, fetch_nop;
+    wire [7:0] next_step = step_idx + 8'd1;
     logic [15:0]        mpro_sel_q;
     logic [15:0]        cpu_old_w;
     logic [15:0]        cpu_merged_w;
@@ -231,7 +233,8 @@ module m3_scsp_dsp
         pending_launch_chip = dsp_start_pend[0] ? 2'd1 : (dsp_start_pend[1] ? 2'd2 : 2'd0);
         can_launch_dsp      = (state == ST_IDLE) && !mixs_acc_pend && (pending_launch_chip != 2'd0);
 
-        fetch_mpro_c = (step_idx >= last_step[cur_chip]) ? 64'd0 : {mpro_rq0, mpro_rq1, mpro_rq2, mpro_rq3};
+        fetch_nop = (state == ST_FETCH) ? (step_idx >= last_step[cur_chip]) : next_nop;
+        fetch_mpro_c = fetch_nop ? 64'd0 : {mpro_rq0, mpro_rq1, mpro_rq2, mpro_rq3};
 
         unique case (cpu_addr_l[2:1])
             2'd0:    mpro_sel_q = mpro_rq0;
@@ -309,8 +312,9 @@ module m3_scsp_dsp
             end
         end else if (state == ST_SCAN) begin
             mpro_raddr = {scan_chip, scan_step[6:0]};
-        end else if (state == ST_EXEC2 || state == ST_MEM_WAIT) begin
-            mpro_raddr = {cur_chip, 7'(step_idx[6:0] + 7'd1)};
+        end else if (state == ST_EXEC1 || state == ST_EXEC2 || state == ST_MEM_WAIT) begin
+            // Hold the lookahead address across a delayed memory reply.
+            mpro_raddr = {cur_chip, next_step[6:0]};
         end
     end
 
@@ -523,11 +527,12 @@ module m3_scsp_dsp
                 ST_FETCH: begin
                     // mpro_rq0..3 valid now; combinational mux drives TEMP/COEF/MADRS/MEMS/MIXS raddr
                     cur_mpro    <= fetch_mpro_c;
-                    exec_is_nop <= (step_idx >= last_step[cur_chip]);
+                    exec_is_nop <= fetch_nop;
                     state       <= ST_EXEC1;
                 end
 
                 ST_EXEC1: begin
+                    next_nop <= next_step >= last_step[cur_chip];
                     // All 5 operand RAM Q outputs valid now; compute & commit Y/FRC/EFREG/TEMP
                     exec_inputs        <= eff_inp_c;
                     inputs_r[cur_chip] <= eff_inp_c;
@@ -540,60 +545,33 @@ module m3_scsp_dsp
                     state <= ST_EXEC2;
                 end
 
-                ST_EXEC2: begin
-                    // Commit ACC (26-bit wrapped); u_mems write happens via write mux on iwt
-                    acc[cur_chip] <= {exec_prod[36], exec_prod[36:12]} + exec_b;
-
-                    if (read_pend[cur_chip] != 2'd0) begin
-                        mem_req   <= 1'b1;
-                        mem_we    <= 1'b0;
-                        mem_chip  <= cur_chip;
-                        mem_addr  <= rwaddr[cur_chip];
-                        mem_wdata <= 16'd0;
-                        state     <= ST_MEM_WAIT;
-                    end else if (write_pend[cur_chip]) begin
-                        mem_req   <= 1'b1;
-                        mem_we    <= 1'b1;
-                        mem_chip  <= cur_chip;
-                        mem_addr  <= rwaddr[cur_chip];
-                        mem_wdata <= writeval[cur_chip];
-                        state     <= ST_MEM_WAIT;
-                    end else begin
-                        // No memory wait: fold ST_NEXT right into ST_EXEC2 (3 cyc/step!)
-                        rwaddr[cur_chip] <= rw_final_addr;
-                        if (!exec_is_nop) begin
-                            if (mrd) read_pend[cur_chip] <= nofl ? 2'd2 : 2'd1;
-                            if (mwt) begin
-                                write_pend[cur_chip] <= 1'b1;
-                                writeval[cur_chip]   <= nofl ? exec_shifted[23:8] : scsp_dsp_pack(exec_shifted);
-                            end
-                            if (adrl)
-                                adrs_reg[cur_chip] <= (shf == 2'd3) ? exec_shifted[23:12]
-                                                                    : {{4{exec_inputs[23]}}, exec_inputs[23:16]};
+                ST_EXEC2, ST_MEM_WAIT: begin
+                    // Commit the ALU and IWT exactly once. The request here
+                    // belongs to the previous step, even if this one is a NOP.
+                    if (state == ST_EXEC2) begin
+                        acc[cur_chip] <= {exec_prod[36], exec_prod[36:12]} + exec_b;
+                        if (read_pend[cur_chip] != 0 || write_pend[cur_chip]) begin
+                            mem_req   <= 1'b1;
+                            mem_we    <= read_pend[cur_chip] == 0;
+                            mem_chip  <= cur_chip;
+                            mem_addr  <= rwaddr[cur_chip];
+                            mem_wdata <= read_pend[cur_chip] == 0 ? writeval[cur_chip] : 16'd0;
+                            state     <= ST_MEM_WAIT;
                         end
-                        if (step_idx + 8'd1 >= end_step) begin
-                            dec_r[cur_chip] <= dec_r[cur_chip] - 16'd1;
-                            clr_idx         <= 4'd0;
-                            state           <= ST_CLR_MIXS;
-                        end else begin
-                            step_idx <= step_idx + 8'd1;
-                            state    <= ST_FETCH;
-                        end
-                    end
-                end
-
-                ST_MEM_WAIT: begin
-                    if (mem_ack) begin
+                    end else if (mem_ack) begin
                         mem_req <= 1'b0;
-                        if (read_pend[cur_chip] != 2'd0) begin
-                            memval[cur_chip]    <= (read_pend[cur_chip] == 2'd2)
-                                                   ? $signed({mem_rdata, 8'd0})
-                                                   : scsp_dsp_unpack(mem_rdata);
+                        if (read_pend[cur_chip] != 0) begin
+                            memval[cur_chip] <= (read_pend[cur_chip] == 2'd2)
+                                                ? $signed({mem_rdata, 8'd0})
+                                                : scsp_dsp_unpack(mem_rdata);
                             read_pend[cur_chip] <= 2'd0;
                         end else begin
                             write_pend[cur_chip] <= 1'b0;
                         end
-                        // Fold ST_NEXT update directly into mem ack cycle
+                    end
+
+                    if (state == ST_MEM_WAIT ? mem_ack :
+                        (read_pend[cur_chip] == 0 && !write_pend[cur_chip])) begin
                         rwaddr[cur_chip] <= rw_final_addr;
                         if (!exec_is_nop) begin
                             if (mrd) read_pend[cur_chip] <= nofl ? 2'd2 : 2'd1;
@@ -605,13 +583,23 @@ module m3_scsp_dsp
                                 adrs_reg[cur_chip] <= (shf == 2'd3) ? exec_shifted[23:12]
                                                                     : {{4{exec_inputs[23]}}, exec_inputs[23:16]};
                         end
-                        if (step_idx + 8'd1 >= end_step) begin
+                        if (next_step >= end_step) begin
                             dec_r[cur_chip] <= dec_r[cur_chip] - 16'd1;
                             clr_idx         <= 4'd0;
                             state           <= ST_CLR_MIXS;
                         end else begin
-                            step_idx <= step_idx + 8'd1;
-                            state    <= ST_FETCH;
+                            step_idx <= next_step;
+                            // IWT writes MEMS on the EXEC2 edge. Re-read
+                            // operands one clock later so a mixed-port
+                            // collision cannot affect the following step.
+                            // MEM_WAIT already provided the extra clock.
+                            if (state == ST_EXEC2 && iwt) begin
+                                state <= ST_FETCH;
+                            end else begin
+                                cur_mpro    <= fetch_mpro_c;
+                                exec_is_nop <= fetch_nop;
+                                state       <= ST_EXEC1;
+                            end
                         end
                     end
                 end
