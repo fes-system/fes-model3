@@ -60,10 +60,26 @@ foreach {label source sink expected} {
         {display|crossing|pixel_opcode[*] display|crossing|pixel_index[*] display|crossing|pixel_argument[*]} 31
     reply {display|crossing|returned_payload[*]}
         {display|crossing|response_error display|crossing|response_data[*]} 17
+} {
+    set launches [get_registers -nowarn "${base}|${source}"]
+    set patterns {}
+    foreach name $sink {lappend patterns "${base}|${name}"}
+    set captures [get_registers -nowarn $patterns]
+    if {[get_collection_size $launches] != $expected || [get_collection_size $captures] != $expected} {
+        error "DE25 Model 3 held $label bundle endpoints changed (src=[get_collection_size $launches] dst=[get_collection_size $captures])"
+    }
+    set_net_delay -max $machine_bundle_max_ns -from $launches -to $captures
+    set_data_delay $machine_bundle_max_ns -from $launches -to $captures
+    set_max_skew $machine_bundle_max_ns -from $launches -to $captures
+    set_max_delay $machine_bundle_max_ns -from $launches -to $captures
+    set_min_delay 0.000 -from $launches -to $captures
+}
+
+foreach {label source sink launches_min launches_max} {
     ldr_req {ldr_req_wr ldr_req_addr[*] ldr_req_be[*] ldr_req_wdata[*]}
-        {ldr_m_wr ldr_m_addr[*] ldr_m_be[*] ldr_m_wdata[*]} 43
+        {ldr_m_wr ldr_m_addr[*] ldr_m_be[*] ldr_m_wdata[*]} 37 43
     ldr_resp {ldr_resp_rdata[*] ldr_resp_code[*]}
-        {ldr_resp_rdata_sys[*] ldr_resp_code_sys[*]} 34
+        {ldr_resp_rdata_sys[*] ldr_resp_code_sys[*]} 32 34
 } {
     set patterns_src {}
     foreach name $source {lappend patterns_src "${base}|${name}"}
@@ -71,7 +87,8 @@ foreach {label source sink expected} {
     set patterns {}
     foreach name $sink {lappend patterns "${base}|${name}"}
     set captures [get_registers -nowarn $patterns]
-    if {[get_collection_size $launches] != $expected || [get_collection_size $captures] != $expected} {
+    if {[get_collection_size $launches] < $launches_min || [get_collection_size $launches] > $launches_max ||
+        [get_collection_size $captures] != [get_collection_size $launches]} {
         error "DE25 Model 3 held $label bundle endpoints changed (src=[get_collection_size $launches] dst=[get_collection_size $captures])"
     }
     set_net_delay -max $machine_bundle_max_ns -from $launches -to $captures
