@@ -2008,6 +2008,196 @@ int main(int argc, char** argv) {
     }
     top->tc_mem_addr = 0x3fff;
 
+    // Hold a texture burst at the head while the CPU and a sample
+    // miss exchange places behind it. Stall the third AR through two
+    // RLASTs. Cancel at guest reset or loss of memory readiness.
+    for (unsigned mode = 0; mode < 12; ++mode) {
+        const bool audio_first = mode & 1, late = mode & 2, cancel = mode >= 4;
+        const unsigned cpu = 0x62000 + mode * 32, sample = 0x07054000 + mode * 32;
+        top->tc_mem_req = 1;
+        top->axi_arready = 0;
+        accept_tile();
+        top->sys_mem_region = 0;
+        top->sys_mem_addr = cpu / 8 + 3;
+        top->snd_mem_region = 3;
+        top->snd_mem_addr = (sample - 0x07000000) / 2 + 13;
+        top->sys_mem_req = !audio_first;
+        top->snd_mem_req = audio_first;
+        bool ok = true;
+        auto address = [&](unsigned addr) {
+            for (int j = 0; j < 32 && !top->axi_arvalid; ++j) tick();
+            ok &= top->axi_arvalid && top->axi_araddr == addr && !top->axi_arlen;
+            ok &= !top->snd_mem_ack && !top->sys_mem_ack;
+        };
+        address(audio_first ? sample : cpu);
+        top->axi_arready = 1;
+        tick();
+        top->axi_arready = 0;
+        top->sys_mem_req = top->snd_mem_req = 1;
+        address(audio_first ? cpu : sample);
+        top->axi_arready = !late;
+        tick();
+        if (cancel) {
+            top->guest_rst = mode < 8;
+            top->memory_ready = mode < 8;
+            top->tc_mem_req = top->sys_mem_req = top->snd_mem_req = 0;
+            tick();
+            top->guest_rst = 0;
+            top->memory_ready = 1;
+        }
+        auto check_tail = [&] {
+            ok &= !top->axi_idle && bool(top->axi_arvalid) == late;
+            if (late) ok &= top->axi_araddr == (audio_first ? cpu : sample) && !top->axi_arlen;
+        };
+        for (unsigned row = 0; row < 16; ++row) {
+            send_row(row, row == 15, false);
+            check_tail();
+            ok &= bool(top->tc_mem_ack) == !cancel && !top->sys_mem_ack && !top->snd_mem_ack;
+        }
+        top->tc_mem_req = 0;
+        for (unsigned pos = 0; pos < 2; ++pos) {
+            const bool audio = pos == 0 ? audio_first : !audio_first;
+            top->axi_rvalid = !(pos == 1 && late);
+            top->axi_rlast = 1;
+            top->axi_rdata[6] = audio ? 0xaced0000 : 0x1b1a1918;
+            top->axi_rdata[7] = 0x1f1e1d1c;
+            tick();
+            if (pos == 0) check_tail();
+            if (pos == 1 && late) {
+                check_tail();
+                ok &= !top->axi_rready;
+                top->axi_arready = 1;
+                tick();
+                top->axi_rvalid = 1;
+            }
+            ok &= top->axi_rready && !top->tc_mem_ack;
+            tick();
+            ok &= bool(top->snd_mem_ack) == (audio && !cancel) &&
+                  bool(top->sys_mem_ack) == (!audio && !cancel);
+            if (top->snd_mem_ack) ok &= top->snd_mem_rdata == 0xaced;
+            if (top->sys_mem_ack) ok &= cpu_beat() == 0x18191a1b1c1d1e1full;
+            if (audio) top->snd_mem_req = 0;
+            else top->sys_mem_req = 0;
+            top->axi_rvalid = 0;
+        }
+        for (int j = 0; j < 20; ++j) {
+            tick();
+            ok &= !top->axi_arvalid && !top->sys_mem_ack && !top->snd_mem_ack;
+        }
+        top->axi_arready = 0;
+        chk("three_ordered_reads", tex_ok && ok && !top->axi_fault && top->axi_idle, mode);
+    }
+
+    // Saturate all eight read ports. Return one address-dependent
+    // pattern under independent stalls on AR and R. Each port holds
+    // a request through its ack and immediately asks for another.
+    {
+        constexpr unsigned count = 128;
+        unsigned cpu = 0, geo = 0, tex = 0, row = 0, snd = 0;
+        unsigned scan = 0, depth = 0, pal = 0, tile = 0;
+        struct Reply { unsigned address, left, due; };
+        std::deque<Reply> returns;
+        auto word = [](uint32_t a) { return ((a ^ (a >> 16)) * 0x15413u) ^ 0x6325abcd; };
+        bool ok = true, stalled = false, three = false;
+        uint32_t ar = 0, len = 0, rng = 134022;
+        top->guest_rst = 1;
+        tick();
+        top->guest_rst = 0;
+        top->sys_mem_region = top->r3d_mem_region = 0;
+        top->snd_mem_region = 3;
+        top->r3d_mem_we = top->snd_mem_we = top->sys_mem_we = 0;
+        top->tg_vram_we = top->tg_pal_we = top->fb_rd_need_rgba = 0;
+        for (int j = 0; j < 1026; ++j) tick();
+        unsigned cycle = 0;
+        for (; cycle < 200000 && ok; ++cycle) {
+            const bool complete = cpu+geo+tex+snd+pal+tile+scan+depth == 8*count;
+            top->sys_mem_req = cpu < count;
+            top->sys_mem_addr = 0x10000 + 4*cpu + 3;
+            top->r3d_mem_req = geo < count;
+            top->r3d_mem_addr = 128*geo + 22;
+            top->tc_mem_req = tex < count;
+            top->tc_mem_addr = 350 + tex;
+            top->snd_mem_req = snd < count;
+            top->snd_mem_addr = 16*snd + (snd & 15);
+            top->tg_pal_req = pal < count;
+            top->tg_pal_addr = 8*pal + (pal & 7);
+            top->tg_vram_req = tile < count;
+            top->tg_vram_addr = 8*tile + (tile & 7);
+            top->fb_scan_req = scan < count;
+            top->fb_scan_addr = 128*scan + (scan & 127);
+            top->fb_rd_req = depth < count;
+            const unsigned pos = ((depth * 37) & 127);
+            top->fb_rd_addr = (8*(depth/31) + pos/16)*496 + 16*(depth%31) + pos%16;
+            rng = rng * 1664525u + 1013904223u;
+            top->axi_arready = (rng >> 29) >= 3;
+            if (!top->axi_rvalid && !returns.empty() && returns.front().due <= cycle && (rng & 0x700)) {
+                top->axi_rvalid = 1;
+                top->axi_rlast = returns.front().left == 1;
+                for (unsigned w = 0; w < 8; ++w)
+                    top->axi_rdata[w] = word(returns.front().address + 4*w);
+            }
+            top->eval();
+            if (stalled) ok &= top->axi_arvalid && ar == top->axi_araddr && len == top->axi_arlen;
+            ar = top->axi_araddr;
+            len = top->axi_arlen;
+            stalled = top->axi_arvalid && !top->axi_arready;
+            const bool receive = top->axi_rvalid && top->axi_rready;
+            if (top->axi_arvalid && top->axi_arready) {
+                returns.push_back({ar, len + 1, cycle + 16 + (rng >> 28)});
+                ok &= returns.size() <= 3;
+                three |= returns.size() == 3;
+            }
+            if (top->fb_rd_ack) {
+                const auto expected = word(0x01800000 + 512*depth + 4*pos);
+                ok &= depth < count && top->fb_rd_depth == (expected & 0x7fffffff) &&
+                      top->fb_rd_stencil == ((expected >> 24) & 0x80);
+                ++depth;
+            }
+            tick();
+            if (receive) {
+                top->axi_rvalid = 0;
+                returns.front().address += 32;
+                if (!--returns.front().left) returns.pop_front();
+            }
+            if (top->sys_mem_ack) {
+                const unsigned a = top->sys_mem_addr * 8;
+                ok &= cpu < count && cpu_beat() == __builtin_bswap64((uint64_t(word(a+4)) << 32) | word(a));
+                ++cpu;
+            }
+            if (top->r3d_mem_ack) {
+                ok &= geo < count && uint32_t(top->r3d_mem_rdata) == word(0x02000000 + top->r3d_mem_addr*4);
+                ++geo;
+            }
+            if (top->tc_mem_ack) {
+                ok &= tex < count && top->tc_mem_row == row;
+                for (unsigned i = 0; i < 8; ++i)
+                    ok &= top->tc_mem_rdata[i] == word(0x03000000 + 512*(350+tex) + 32*row + 4*i);
+                if (++row == 16) { row = 0; ++tex; }
+            }
+            if (top->snd_mem_ack) {
+                const unsigned a = top->snd_mem_addr;
+                ok &= snd < count && top->snd_mem_rdata == uint16_t(word(0x07000000 + 2*(a & ~1u)) >> (16*(a&1)));
+                ++snd;
+            }
+            if (top->tg_pal_ack) {
+                ok &= pal < count && top->tg_pal_rdata == word(0x01500000 + 4*top->tg_pal_addr);
+                ++pal;
+            }
+            if (top->tg_vram_ack) {
+                ok &= tile < count && top->tg_vram_rdata == word(0x01400000 + 4*top->tg_vram_addr);
+                ++tile;
+            }
+            if (top->fb_scan_ack) {
+                ok &= scan < count && top->fb_scan_rgba == word(0x01c00000 + 4*top->fb_scan_addr);
+                ++scan;
+            }
+            if (complete && returns.empty() && top->axi_idle) break;
+        }
+        chk("readers_under_contention", ok && three && cycle < 200000 && !top->axi_fault, cycle);
+        top->tc_mem_addr = 0x3fff;
+        top->axi_arready = 0;
+    }
+
     // Interrupted bursts must never qualify the row which commits the tag.
     top->tc_mem_req = 1;
     accept_tile();

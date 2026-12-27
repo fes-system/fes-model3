@@ -105,9 +105,20 @@ module ppc603e
     logic [31:0] if_buf_inst;
 
     // 1-entry instruction micro-TLB & ITLB translation FSM (IR=1 only)
-    logic        imtlb_valid;
+    logic        imtlb_valid, imtlb_bat;
     logic [31:12] imtlb_vpage, imtlb_ppage;
     logic [3:0]  imtlb_wimg;
+
+    // Every BAT comparison and protection check ignores the low
+    // 17 bits. Cache one such block even for larger BAT mappings.
+    // Page table translations still cover just their 4 KiB page.
+    function automatic logic translated(input logic [31:12] page);
+        translated = imtlb_valid && imtlb_vpage[31:17] == page[31:17] &&
+                     (imtlb_bat || imtlb_vpage[16:12] == page[16:12]);
+    endfunction
+    function automatic logic [31:2] fetch_pa(input logic [31:2] va);
+        fetch_pa = {imtlb_ppage[31:17], imtlb_bat ? va[16:12] : imtlb_ppage[16:12], va[11:2]};
+    endfunction
     logic [3:0]  i_wimg_r;
     logic        if_xlate_wait;
     logic        if_fault_hold;
@@ -120,7 +131,7 @@ module ppc603e
     // IF/ID
     logic        if_id_valid;
     logic        if_buf_pred, if_id_pred, id_ex_pred;
-    logic [8:0]  branch_hint;
+    logic [15:0] branch_hint;
     logic [1:0]  confidence, if_buf_dir, if_id_dir, id_ex_dir, train_dir;
     logic        train;
     logic [31:0] if_id_pc;
@@ -758,6 +769,12 @@ module ppc603e
     // -------------------------------------------------------------------------
     // Branch resolution in EX
     // -------------------------------------------------------------------------
+    // A cross-page branch can reuse the hit's translation only in
+    // real mode or inside the same instruction BAT block.
+    wire [4:0] jump_mask = branch_hint[14:10];
+    wire predict = branch_hint[15] && (!msr[MSR_IR] || jump_mask == 0 ||
+                   (imtlb_bat && translated(i_req_vaddr[31:12])));
+    wire [31:12] jump_page = {i_req_vaddr[31:17], i_req_vaddr[16:12] ^ jump_mask};
     logic        br_ctr_dec;
     logic [31:0] br_ctr_next;
     logic        br_ctr_ok, br_cond_ok, br_taken;
@@ -1410,6 +1427,7 @@ module ppc603e
             if_buf_pc     <= 32'd0;
             if_buf_inst   <= 32'd0;
             imtlb_valid   <= 1'b0;
+            imtlb_bat     <= 1'b0;
             imtlb_vpage   <= 20'd0;
             imtlb_ppage   <= 20'd0;
             imtlb_wimg    <= 4'b0001;
@@ -1587,12 +1605,11 @@ module ppc603e
                     i_kill        <= 1'b1;
                     redir_pending <= 1'b1;
                     redir_pc      <= ex_redir_pc[31:2];
-                end else if (ex_br_redir && msr[MSR_IR] && imtlb_valid &&
-                             imtlb_vpage == br_target[31:12]) begin
-                    // Same virtual page, same translation and attributes.
+                end else if (ex_br_redir && msr[MSR_IR] && translated(br_target[31:12])) begin
+                    // Same translation and memory attributes.
                     i_active      <= 1'b1;
                     i_kill        <= 1'b0;
-                    i_req_addr    <= {imtlb_ppage, br_target[11:2]};
+                    i_req_addr    <= fetch_pa(br_target[31:2]);
                     i_req_vaddr   <= br_target[31:2];
                     i_wimg_r      <= imtlb_wimg;
                     fetch_pc      <= br_target[31:2] + 30'd1;
@@ -1667,7 +1684,7 @@ module ppc603e
                             end
                         end else begin
                             logic can_issue_next;
-                            can_issue_next = !msr[MSR_IR] || (imtlb_valid && (imtlb_vpage == fetch_pc[31:12]));
+                            can_issue_next = !msr[MSR_IR] || translated(fetch_pc[31:12]);
                             if (id_can_take && !fed_id) begin
                                 if_id_valid <= 1'b1;
                                 if_id_pc    <= {i_req_vaddr, 2'b00};
@@ -1676,15 +1693,15 @@ module ppc603e
                                 if_id_fault <= 1'b0;
                                 // Issue the predicted target with the same
                                 // physical page and attributes as the hit.
-                                if (can_issue_next && branch_hint[8]) begin
+                                if (can_issue_next && predict) begin
                                     if_id_pred  <= 1'b1;
                                     i_active    <= 1'b1;
-                                    i_req_addr  <= {i_req_addr[31:10], branch_hint[7:0]};
-                                    i_req_vaddr <= {i_req_vaddr[31:10], branch_hint[7:0]};
-                                    fetch_pc    <= {i_req_vaddr[31:10], branch_hint[7:0] + 8'd1};
+                                    i_req_addr  <= {i_req_addr[31:17], i_req_addr[16:12] ^ jump_mask, branch_hint[9:0]};
+                                    i_req_vaddr <= {jump_page, branch_hint[9:0]};
+                                    fetch_pc    <= {jump_page, branch_hint[9:0] + 10'd1};
                                 end else if (can_issue_next) begin
                                     i_active    <= 1'b1;
-                                    i_req_addr  <= msr[MSR_IR] ? {imtlb_ppage, fetch_pc[11:2]} : fetch_pc;
+                                    i_req_addr  <= msr[MSR_IR] ? fetch_pa(fetch_pc) : fetch_pc;
                                     i_req_vaddr <= fetch_pc;
                                     i_wimg_r    <= msr[MSR_IR] ? imtlb_wimg : 4'b0001;
                                     fetch_pc    <= fetch_pc + 30'd1;
@@ -1695,12 +1712,12 @@ module ppc603e
                                 if_buf_valid <= 1'b1;
                                 if_buf_pc    <= {i_req_vaddr, 2'b00};
                                 if_buf_inst  <= ic_cpu_rdata;
-                                if_buf_pred  <= branch_hint[8];
+                                if_buf_pred  <= predict;
                                 if_buf_dir   <= confidence;
                                 // Keep the hint with a buffered branch and
                                 // fetch the target when the stall lifts.
-                                if (branch_hint[8])
-                                    fetch_pc <= {i_req_vaddr[31:10], branch_hint[7:0]};
+                                if (predict)
+                                    fetch_pc <= {jump_page, branch_hint[9:0]};
                                 i_active     <= 1'b0;
                             end
                         end
@@ -1736,6 +1753,7 @@ module ppc603e
                     end else begin
                         imtlb_valid <= 1'b1;
                         imtlb_vpage <= fetch_pc[31:12];
+                        imtlb_bat   <= 1'b0;
                         imtlb_ppage <= itlb_rpn;
                         imtlb_wimg  <= itlb_wimg;
                         i_active    <= 1'b1;
@@ -1757,10 +1775,10 @@ module ppc603e
                         i_req_vaddr <= fetch_pc;
                         i_wimg_r    <= 4'b0001;
                         fetch_pc    <= fetch_pc + 30'd1;
-                    end else if (imtlb_valid && (imtlb_vpage == fetch_pc[31:12])) begin
+                    end else if (translated(fetch_pc[31:12])) begin
                         i_active    <= 1'b1;
                         i_kill      <= 1'b0;
-                        i_req_addr  <= {imtlb_ppage, fetch_pc[11:2]};
+                        i_req_addr  <= fetch_pa(fetch_pc);
                         i_req_vaddr <= fetch_pc;
                         i_wimg_r    <= imtlb_wimg;
                         fetch_pc    <= fetch_pc + 30'd1;
@@ -1776,6 +1794,7 @@ module ppc603e
                         end else begin
                             imtlb_valid <= 1'b1;
                             imtlb_vpage <= fetch_pc[31:12];
+                            imtlb_bat   <= 1'b1;
                             imtlb_ppage <= ibat_pa[31:12];
                             imtlb_wimg  <= ibat_wimg;
                             i_active    <= 1'b1;
