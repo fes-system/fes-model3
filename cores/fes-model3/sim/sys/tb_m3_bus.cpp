@@ -33,6 +33,87 @@ int main(int argc, char** argv) {
     dut.sys_mem_ack = 0;
     tick(); tick();
     dut.rst = 0;
+    // A coherent D miss can start anywhere in the line. Vary the
+    // return delay, then keep every subsequent beat at one per cycle.
+    for (unsigned first = 0; first < 4; ++first) {
+        dut.d_req = dut.d_fill = 1;
+        dut.d_addr = 0x10 + first;
+        dut.d_we = 0;
+        dut.d_be = 0xff;
+        auto beat = [](unsigned n) { return 0x01000000fe000000ULL + 0x100000001ULL * n; };
+        for (unsigned n = 0; n < 4; ++n) {
+            dut.sys_mem_line[7 - n * 2] = beat(n) >> 32;
+            dut.sys_mem_line[6 - n * 2] = uint32_t(beat(n));
+        }
+        for (unsigned delay = 0; delay < 3 + first; ++delay) {
+            tick();
+            check(dut.sys_mem_req && dut.sys_mem_addr == 0x10 &&
+                  !dut.sys_mem_we && !dut.d_ack, "critical word not held");
+        }
+        dut.sys_mem_ack = 1;
+        dut.sys_mem_rdata = beat(0);
+        for (unsigned k = 0; k < 4; ++k) {
+            tick();
+            check(dut.d_ack && !dut.sys_mem_req && dut.d_rdata == beat((first + k) & 3),
+                  "wrong wrapped refill beat");
+            dut.sys_mem_ack = 0;
+            dut.d_addr = 0x10 + ((first + k + 1) & 3);
+        }
+        dut.d_req = dut.d_fill = 0;
+        tick();
+        check(!dut.d_ack && !dut.sys_mem_req, "repeated critical word");
+    }
+    dut.rst = 1; tick(); dut.rst = 0;
+    // With ICE disabled, fixed CROM fetches may reuse the last
+    // immutable line. Reads from another client displace that line.
+    constexpr uint32_t rom = 0xffe20040u;
+    auto read_rom = [&](uint32_t addr, unsigned region, unsigned offset) {
+        dut.i_req = 1;
+        dut.i_addr = addr >> 2;
+        dut.eval();
+        check(!dut.i_ack, "false ROM hit");
+        tick();
+        check(dut.sys_mem_req && !dut.sys_mem_we && dut.sys_mem_region == region &&
+              dut.sys_mem_addr == offset, "CROM mapping");
+        for (unsigned n = 0; n < 8; ++n)
+            dut.sys_mem_line[7-n] = (addr & ~31u) + n * 4;
+        dut.sys_mem_rdata = (uint64_t(addr & ~7u) << 32) | (addr | 4u);
+        dut.sys_mem_ack = 1;
+        tick();
+        check(dut.i_ack && dut.i_rdata == addr, "initial ROM fetch");
+        dut.sys_mem_ack = dut.i_req = 0;
+        tick();
+    };
+    read_rom(rom + 4, 1, (rom & 0x7fffff) >> 3);
+    for (unsigned n = 0; n < 24; ++n) {
+        unsigned addr = rom + 4 * (n * 5 % 8);
+        dut.i_req = 1; dut.i_addr = addr >> 2;
+        dut.eval();
+        check(dut.i_ack && dut.i_rdata == addr && !dut.sys_mem_req, "cold fetch reuse");
+        tick();
+    }
+    dut.i_fill = 1;
+    dut.eval();
+    check(!dut.i_ack, "ROM bypass took a line fill");
+    dut.i_fill = 0;
+    dut.d_req = 1; dut.d_addr = 0x200; dut.d_be = 0xff;
+    dut.eval();
+    check(dut.i_ack, "ROM reuse blocked by data request");
+    tick();
+    dut.i_req = 0;
+    check(dut.sys_mem_req && dut.sys_mem_region == 0 && dut.sys_mem_addr == 0x200,
+          "ROM reuse stole data grant");
+    dut.sys_mem_ack = 1; dut.sys_mem_rdata = 0;
+    tick();
+    dut.sys_mem_ack = dut.d_req = 0;
+    tick();
+    read_rom(rom, 1, (rom & 0x7fffff) >> 3);
+    read_rom(rom + 32, 1, ((rom + 32) & 0x7fffff) >> 3);
+    dut.crom_bank = 4;
+    read_rom(rom - 0x800000 + 32, 2, (4u<<20) | (((rom + 32) & 0x7fffff) >> 3));
+    dut.crom_bank = 5;
+    read_rom(rom - 0x800000 + 32, 2, (5u<<20) | (((rom + 32) & 0x7fffff) >> 3));
+    dut.rst = 1; tick(); dut.rst = 0;
     Transfer p[3], bus;
     unsigned rr = 0, owner = 0, delay = 0;
     unsigned accepts[3] = {}, ends[3] = {}, overlap[3] = {};

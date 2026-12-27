@@ -43,7 +43,7 @@ module ppc603e_dcache #(
 
     // External 64-bit big-endian data bus
     output logic        mem_req,
-    output logic        mem_fill, // complete 32-byte line in ascending address order
+    output logic        mem_fill, // 32-byte line, wrapping within the line
     output logic        mem_we,
     output logic [31:3] mem_addr,
     output logic [7:0]  mem_be,
@@ -84,6 +84,9 @@ module ppc603e_dcache #(
     logic [63:0] req_wdata;
     logic [1:0]  fill_way, wb_way;
     logic [1:0]  fill_beat, wb_beat;
+    // The coherent read stream starts with the requested beat. The
+    // conventional write-back path still starts at the line boundary.
+    wire fill_last = fill_beat == (COHERENT_WT ? req_beat - 2'd1 : 2'd3);
     logic [19:0] wb_tag;
     logic        wb_inv;
     logic [63:0] resp_data;
@@ -407,7 +410,7 @@ module ppc603e_dcache #(
                     data_wdata        = (!COHERENT_WT && req_we && fill_beat == req_beat)
                                       ? merge_be(mem_rdata, req_wdata, req_be)
                                       : mem_rdata;
-                    if (fill_beat == 2'd3) begin
+                    if (fill_last) begin
                         tag_we[fill_way] = 1'b1;
                         meta_we          = 1'b1;
                         meta_wdata       = {v_fill_next, d_fill_next, next_plru(plru_q, fill_way)};
@@ -613,7 +616,7 @@ module ppc603e_dcache #(
                                         state <= (wt_issue && (mem_ack || store_pending)) ? ST_IDLE : ST_BYPASS;
                                     end else begin
                                         fill_way  <= victim_way;
-                                        fill_beat <= 2'd0;
+                                        fill_beat <= COHERENT_WT ? req_beat : 2'd0;
                                         if (valid_q[victim_way] && dirty_q[victim_way]) begin
                                             wb_way   <= victim_way;
                                             wb_tag   <= tag_q[victim_way];
@@ -651,7 +654,7 @@ module ppc603e_dcache #(
                     if (mem_ack) begin
                         if (!COHERENT_WT && !req_we && fill_beat == req_beat)
                             resp_data <= mem_rdata;
-                        if (fill_beat == 2'd3)
+                        if (fill_last)
                             state <= COHERENT_WT ? ST_IDLE : ST_RESP;
                         else
                             fill_beat <= fill_beat + 2'd1;

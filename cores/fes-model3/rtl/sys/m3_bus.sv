@@ -235,6 +235,24 @@ module m3_bus (
 
     state_t      state;
     logic [2:0]  stream_word;
+
+    // In ST_IDLE the registered address describes the last completed
+    // system transfer. Bank B holds its line until the next read. The
+    // fixed CROM region is immutable while running and is never the
+    // target of a system store. Reset selects region zero.
+    logic i_ack_q;
+    logic [31:0] i_rdata_q;
+    wire fixed_match = !rst && state == ST_IDLE && i_req && !i_ack_q &&
+                       !i_fill && sys_mem_region == 2'd1 && (&i_addr[31:23]) &&
+                       sys_mem_addr[19:2] == i_addr[22:5];
+    wire [2:0] line_word = state == ST_IDLE ? i_addr[4:2] : stream_word;
+    wire [63:0] line_beat = sys_mem_line[{~line_word[2:1], 6'b0} +: 64];
+    wire [31:0] instruction = line_word[0] ? line_beat[31:0] : line_beat[63:32];
+
+    // A hit consumes no memory port. The arbiter masks acknowledged
+    // requests so data and DMA clients can still take this edge.
+    assign i_ack = i_ack_q || fixed_match;
+    assign i_rdata = fixed_match ? instruction : i_rdata_q;
     wt_src_t     wt_src;
     mm_src_t     mm_src;
     byte_tgt_t   byte_tgt;
@@ -305,8 +323,8 @@ module m3_bus (
             byte_rdata_buf     <= 32'd0;
             d_ack              <= 1'b0;
             d_rdata            <= 64'd0;
-            i_ack              <= 1'b0;
-            i_rdata            <= 32'd0;
+            i_ack_q            <= 1'b0;
+            i_rdata_q          <= 32'd0;
             scsi_dma_ack       <= 1'b0;
             scsi_dma_rdata     <= 32'd0;
             sys_mem_req        <= 1'b0;
@@ -375,7 +393,7 @@ module m3_bus (
         end else begin
             // Default 1-cycle strobes/acks
             d_ack           <= 1'b0;
-            i_ack           <= 1'b0;
+            i_ack_q         <= 1'b0;
             scsi_dma_ack    <= 1'b0;
             r3d_cmd_flush   <= 1'b0;
             r3d_tex_port_we <= 1'b0;
@@ -448,7 +466,12 @@ module m3_bus (
                             sys_mem_req    <= 1'b1;
                             sys_mem_we     <= swe;
                             sys_mem_region <= sreg;
-                            sys_mem_addr   <= sra;
+                            // Bank B can prefetch the remaining lines of a
+                            // burst only on a line-aligned read. Rotate the
+                            // 256-bit reply here, preserving that contract.
+                            sys_mem_addr   <= arb_sel == 2'd0 && d_fill && !swe ?
+                                              {sra[23:2], 2'd0} : sra;
+                            stream_word    <= {sa[4:3], 1'b0};
                             sys_mem_be     <= sbe;
                             sys_mem_wdata  <= sw;
                             state          <= ST_SYS_MEM;
@@ -456,7 +479,7 @@ module m3_bus (
                     end else if (sbe == 8'd0) begin
                         // Zero-byte access: ack immediately
                         if (arb_sel == 2'd0)      begin d_rdata <= 64'd0; d_ack <= 1'b1; end
-                        else if (arb_sel == 2'd1) begin i_rdata <= 32'd0; i_ack <= 1'b1; end
+                        else if (arb_sel == 2'd1) begin i_rdata_q <= 32'd0; i_ack_q <= 1'b1; end
                         else                      begin scsi_dma_rdata <= 32'd0; scsi_dma_ack <= 1'b1; end
                     end else begin
                         if (sbe[7:4] != 4'd0) begin
@@ -475,24 +498,25 @@ module m3_bus (
                         sys_mem_req <= 1'b0;
                         sys_mem_we  <= 1'b0;
                         if (owner == 2'd0) begin
-                            d_rdata <= sys_mem_rdata;
+                            d_rdata <= d_fill && !sys_mem_we ? line_beat : sys_mem_rdata;
                             d_ack   <= 1'b1;
                         end else if (owner == 2'd1) begin
-                            i_rdata <= tx_dbe[7] ? sys_mem_rdata[63:32] : sys_mem_rdata[31:0];
-                            i_ack   <= 1'b1;
+                            i_rdata_q <= tx_dbe[7] ? sys_mem_rdata[63:32] : sys_mem_rdata[31:0];
+                            i_ack_q   <= 1'b1;
                         end else begin
                             scsi_dma_rdata <= tx_dbe[7:4] != 4'd0 ? sys_mem_rdata[63:32] : sys_mem_rdata[31:0];
                             scsi_dma_ack   <= 1'b1;
                         end
                         // A cache fill holds its request even if invalidated
-                        // mid-transfer. Only word zero can start a stream.
+                        // mid-transfer. Instruction refills start at word
+                        // zero. The first D beat can be any word pair.
                         // MMIO, writebacks, DMA and scalar reads stay single.
                         if (owner == 2'd1 && i_fill && i_addr[4:2] == 3'd0) begin
                             state       <= ST_STREAM;
                             stream_word <= 3'd1;
-                        end else if (owner == 2'd0 && d_fill && !sys_mem_we && d_addr[4:3] == 2'd0) begin
+                        end else if (owner == 2'd0 && d_fill && !sys_mem_we) begin
                             state       <= ST_STREAM;
-                            stream_word <= 3'd2;
+                            stream_word <= {tx_daddr[4:3] + 2'd1, 1'b0};
                         end else begin
                             state <= ST_IDLE;
                         end
@@ -503,15 +527,15 @@ module m3_bus (
                 // already fetched Bank B beat supplies one word per clock.
                 ST_STREAM: begin
                     if (owner == 2'd1) begin
-                        i_ack       <= 1'b1;
-                        i_rdata     <= sys_mem_line[{~stream_word, 5'b0} +: 32];
+                        i_ack_q     <= 1'b1;
+                        i_rdata_q   <= instruction;
                         stream_word <= stream_word + 3'd1;
                         if (stream_word == 3'd7) state <= ST_IDLE;
                     end else begin
                         d_ack       <= 1'b1;
-                        d_rdata     <= sys_mem_line[{~stream_word[2:1], 6'b0} +: 64];
+                        d_rdata     <= line_beat;
                         stream_word <= stream_word + 3'd2;
-                        if (stream_word == 3'd6) state <= ST_IDLE;
+                        if (stream_word[2:1] == tx_daddr[4:3] - 2'd1) state <= ST_IDLE;
                     end
                 end
 
@@ -725,8 +749,8 @@ module m3_bus (
                                 d_rdata <= nd;
                                 d_ack   <= 1'b1;
                             end else if (owner == 2'd1) begin
-                                i_rdata <= beat_idx ? nd[31:0] : nd[63:32];
-                                i_ack   <= 1'b1;
+                                i_rdata_q <= beat_idx ? nd[31:0] : nd[63:32];
+                                i_ack_q   <= 1'b1;
                             end else begin
                                 scsi_dma_rdata <= beat_idx ? nd[31:0] : nd[63:32];
                                 scsi_dma_ack   <= 1'b1;
@@ -762,8 +786,8 @@ module m3_bus (
                             d_rdata <= nd;
                             d_ack   <= 1'b1;
                         end else if (owner == 2'd1) begin
-                            i_rdata <= beat_idx ? nd[31:0] : nd[63:32];
-                            i_ack   <= 1'b1;
+                            i_rdata_q <= beat_idx ? nd[31:0] : nd[63:32];
+                            i_ack_q   <= 1'b1;
                         end else begin
                             scsi_dma_rdata <= beat_idx ? nd[31:0] : nd[63:32];
                             scsi_dma_ack   <= 1'b1;
@@ -845,8 +869,8 @@ module m3_bus (
                                 d_rdata <= nd;
                                 d_ack   <= 1'b1;
                             end else if (owner == 2'd1) begin
-                                i_rdata <= beat_idx ? nd[31:0] : nd[63:32];
-                                i_ack   <= 1'b1;
+                                i_rdata_q <= beat_idx ? nd[31:0] : nd[63:32];
+                                i_ack_q   <= 1'b1;
                             end else begin
                                 scsi_dma_rdata <= beat_idx ? nd[31:0] : nd[63:32];
                                 scsi_dma_ack   <= 1'b1;
@@ -892,7 +916,7 @@ module m3_bus (
                             state      <= ST_BEAT_DIS;
                         end else begin
                             if (owner == 2'd0) begin d_rdata <= nd; d_ack <= 1'b1; end
-                            else if (owner == 2'd1) begin i_rdata <= beat_idx ? nd[31:0] : nd[63:32]; i_ack <= 1'b1; end
+                            else if (owner == 2'd1) begin i_rdata_q <= beat_idx ? nd[31:0] : nd[63:32]; i_ack_q <= 1'b1; end
                             else begin scsi_dma_rdata <= beat_idx ? nd[31:0] : nd[63:32]; scsi_dma_ack <= 1'b1; end
                             state <= ST_IDLE;
                         end
@@ -921,7 +945,7 @@ module m3_bus (
                             state      <= ST_BEAT_DIS;
                         end else begin
                             if (owner == 2'd0) begin d_rdata <= nd; d_ack <= 1'b1; end
-                            else if (owner == 2'd1) begin i_rdata <= beat_idx ? nd[31:0] : nd[63:32]; i_ack <= 1'b1; end
+                            else if (owner == 2'd1) begin i_rdata_q <= beat_idx ? nd[31:0] : nd[63:32]; i_ack_q <= 1'b1; end
                             else begin scsi_dma_rdata <= beat_idx ? nd[31:0] : nd[63:32]; scsi_dma_ack <= 1'b1; end
                             state <= ST_IDLE;
                         end

@@ -55,7 +55,8 @@ int main() {
             check(!d.cpu_ack, "early ack without fill data");
             tick();
         }
-        for (unsigned n = 0; n < 4; ++n) {
+        for (unsigned step = 0; step < 4; ++step) {
+            const unsigned n = (step + beat) & 3;
             d.mem_ack = 0;
             d.eval();
             for (int gap = 0; gap < 3; ++gap) {
@@ -65,7 +66,7 @@ int main() {
                 tick();
             }
             d.snoop_inv_set = (addr >> 5) & 127;
-            d.snoop_inv_en = snoop && n == 2;
+            d.snoop_inv_en = snoop && step == 2;
             d.mem_ack = 1;
             d.mem_rdata = value + n;
             d.eval();
