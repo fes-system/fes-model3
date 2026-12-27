@@ -34,9 +34,15 @@ STEREO_AUDIO = True
 MACHINE_HZ = 100_000_000
 PLL_IP = BOARD + "pcxt/machine_pll.ip"
 PLL_PARAMETERS = {
-    "gui_number_of_clocks": "2",
-    "gui_output_clock_frequency0": "100.000000",
-    "gui_output_clock_frequency1": "12.288000",
+    "gui_number_of_clocks": "5",
+    "gui_output_clock_frequency0": "100.0",
+    "gui_output_clock_frequency1": "12.295082",
+    "gui_output_clock_frequency2": "100.0",
+    "gui_phase_shift2": "1250.0",
+    "gui_output_clock_frequency3": "100.0",
+    "gui_phase_shift3": "9250.0",
+    "gui_output_clock_frequency4": "100.0",
+    "gui_phase_shift4": "1500.0",
 }
 COMPUTER_OFFSET = 0x10300
 LOADER_OFFSET = 0x10440
@@ -232,16 +238,29 @@ def _build_sidecar_sv(lpddr_map: dict[str, str]) -> str:
         "    end",
         "    assign m3_memory_ready = m3_cal_done_sync[1] & m3_emif_ok_sync[1];",
         "",
-        "    // 2-FF active-low reset synchronizers (avoids extra async reset chains in RDC-50003)",
-        "    wire m3_por_n = !fabric_reset_requested && machine_pll_locked;",
+        "    // Separate 2-FF synchronizers per source clock domain (avoids CDC-50011/CDC-50012)",
         '    (* async_reg = "true", altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)',
-        "    reg [1:0] m3_rst_sync = 2'b00;",
+        "    reg [1:0] m3_top_rst_sync  = 2'b00;",
         '    (* async_reg = "true", altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)',
-        "    reg [1:0] m3_cal_sync = 2'b00;",
-        "    always @(posedge machine_clk) m3_rst_sync <= {m3_rst_sync[0], m3_por_n};",
-        "    always @(posedge CLOCK0_50)   m3_cal_sync <= {m3_cal_sync[0], m3_por_n};",
-        "    assign m3_fabric_reset_n = m3_rst_sync[1];",
-        "    assign m3_cal_reset_n    = m3_cal_sync[1];",
+        "    reg [1:0] m3_pll_lock_sync = 2'b00;",
+        '    (* async_reg = "true", altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)',
+        "    reg [1:0] m3_cal_rst_sync  = 2'b00;",
+        '    (* async_reg = "true", altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)',
+        "    reg [1:0] m3_cal_lock_sync = 2'b00;",
+        "    reg m3_fabric_reset_n_r = 1'b0;",
+        "    reg m3_cal_reset_n_r    = 1'b0;",
+        "    always @(posedge machine_clk) begin",
+        "        m3_top_rst_sync     <= {m3_top_rst_sync[0],  top_reset_n};",
+        "        m3_pll_lock_sync    <= {m3_pll_lock_sync[0], machine_pll_locked};",
+        "        m3_fabric_reset_n_r <= m3_top_rst_sync[1] & m3_pll_lock_sync[1];",
+        "    end",
+        "    always @(posedge CLOCK0_50) begin",
+        "        m3_cal_rst_sync     <= {m3_cal_rst_sync[0],  top_reset_n};",
+        "        m3_cal_lock_sync    <= {m3_cal_lock_sync[0], machine_pll_locked};",
+        "        m3_cal_reset_n_r    <= m3_cal_rst_sync[1] & m3_cal_lock_sync[1];",
+        "    end",
+        "    assign m3_fabric_reset_n = m3_fabric_reset_n_r;",
+        "    assign m3_cal_reset_n    = m3_cal_reset_n_r;",
         "",
         "    wire [29:0] m3_axi_awaddr, m3_axi_araddr;",
         "    wire [27:0] m3_awaddr28, m3_araddr28;",
@@ -743,6 +762,7 @@ qsys_top soc_inst (
     extra_qsf += "set_global_assignment -name VERILOG_FILE fes_mailbox/fes_audio_i2s.v\n"
     extra_qsf += "set_global_assignment -name QSYS_FILE model3/model3_emif_b.qsys\n"
     extra_qsf += "set_global_assignment -name IP_FILE model3/ip/EMIF_Qsys/EMIF_Qsys_emif_ddr4a_0.ip\n"
+    extra_qsf += "set_instance_assignment -name AUTO_CLOCK_ENABLE_RECOGNITION OFF -to u_model3|u_sys|u_cpu|u_lsu\n"
     extra_qsf += "set_global_assignment -name IP_FILE model3/ip/EMIF_Qsys/EMIF_Qsys_reset_in.ip\n"
     extra_qsf += "set_global_assignment -name SYSTEMVERILOG_FILE model3/axil_driver_calibration.sv\n"
     extra_qsf += "set_global_assignment -name VERILOG_FILE model3/fes_de25_pcm_capture.v\n"

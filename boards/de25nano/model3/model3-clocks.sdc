@@ -217,7 +217,7 @@ set m3_cal_first [get_pins -compatibility_mode -nocase -nowarn {m3_cal_done_sync
 if {[get_collection_size $m3_cal_launch] == 1 && [get_collection_size $m3_cal_first] == 1} {
     set_false_path -from $m3_cal_launch -to $m3_cal_first
 }
-foreach head {m3_rst_sync[0] m3_cal_sync[0]} {
+foreach head {m3_top_rst_sync[0] m3_pll_lock_sync[0] m3_cal_rst_sync[0] m3_cal_lock_sync[0]} {
     set first_d [get_pins -compatibility_mode -nocase -nowarn "${head}|d"]
     if {[get_collection_size $first_d] == 1} {
         set_false_path -to $first_d

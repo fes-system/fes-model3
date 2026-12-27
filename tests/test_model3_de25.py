@@ -61,7 +61,7 @@ class Model3De25ContractTest(unittest.TestCase):
         self.assertIn("ldr_req_tgl", sdc)
         self.assertIn("ldr_ack_tgl", sdc)
         self.assertIn("m3_cal_done_sync[0]|d", sdc)
-        self.assertIn("m3_rst_sync[0] m3_cal_sync[0]", sdc)
+        self.assertIn("m3_top_rst_sync[0] m3_pll_lock_sync[0] m3_cal_rst_sync[0] m3_cal_lock_sync[0]", sdc)
         self.assertNotIn("m3_emif_ok_sync[0]|d", sdc)
 
     def test_signoff_bases_sources_match_tree(self):
