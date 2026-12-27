@@ -136,8 +136,9 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   share a set, the cache holds the valid and dirty bits and forwards
   the new PLRU bits. A post can also overlap a probe to a different
   word in the same set. A probe cannot read a word being written.
-  A second post can read the tag and data RAMs during the first post’s
-  update to another beat. If both use the same set, the updated metadata
+  A second post can read the tag RAMs while the first post updates the
+  same word. The data RAMs use byte enables and need no read on the
+  second request. If both use the same set, the updated metadata
   is forwarded. The system bus can grant the next request as a main
   RAM store completes, preserving the rotating port order.
   On a coherent load miss the D-cache returns the requested 64-bit beat

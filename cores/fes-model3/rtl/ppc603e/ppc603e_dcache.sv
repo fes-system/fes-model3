@@ -112,6 +112,8 @@ module ppc603e_dcache #(
     logic [3:0]  tag_we, data_we;
     logic [8:0]  data_waddr;
     logic [63:0] data_wdata;
+    logic [7:0]  data_mask;
+    logic        data_re;
 
     genvar w;
     generate
@@ -126,15 +128,16 @@ module ppc603e_dcache #(
                 .rdata (tag_q[w])
             );
 
-            ppc603e_sdpram #(.WIDTH(64), .DEPTH(512)) u_data (
-                .clk   (clk),
-                .we    (data_we[w]),
-                .waddr (data_waddr),
-                .wdata (data_wdata),
-                .re    (ram_re),
-                .raddr (data_raddr),
-                .rdata (data_q[w])
-            );
+            // An ordinary store hits only the enabled bytes. No read
+            // of the old word is needed, even for adjacent stores to
+            // different bytes in the same word.
+            (* ramstyle = "M20K, no_rw_check" *) logic [63:0] data [0:511];
+            always_ff @(posedge clk) begin
+                for (int j = 0; j < 8; j++)
+                    if (data_we[w] && data_mask[j])
+                        data[data_waddr][j*8 +: 8] <= data_wdata[j*8 +: 8];
+                if (data_re) data_q[w] <= data[data_raddr];
+            end
         end
     endgenerate
 
@@ -268,10 +271,10 @@ module ppc603e_dcache #(
 
     // The tag of a posted store is independent of the next store's
     // request. Look ahead on this edge too when both ports are free.
-    // Avoid reading the beat being modified, even on an alias.
+    // The following post reads tags only. No data read can collide.
     wire following_post = state == ST_TAG && store_pending && cpu_req && post &&
                           !op_aborted && !flash_inv && !snoop_due && !cpu_i_eff && dce &&
-                          (!older || mem_ack) && cpu_vaddr[11:3] != {req_set, req_beat};
+                          (!older || mem_ack);
     wire post_same = following_post && any_hit && cpu_vaddr[11:5] == req_set;
     always_ff @(posedge clk) begin
         retain_meta <= !rst && ((take_probe && same_set) || post_same);
@@ -291,6 +294,7 @@ module ppc603e_dcache #(
         data_we    = 4'd0;
         data_waddr = {req_set, fill_beat};
         data_wdata = mem_rdata;
+        data_mask  = 8'hFF;
         meta_we    = 1'b0;
         meta_waddr = req_set;
         meta_wdata = meta_q;
@@ -356,7 +360,8 @@ module ppc603e_dcache #(
                         if (req_we) begin
                             data_we[hit_way] = 1'b1;
                             data_waddr       = {req_set, req_beat};
-                            data_wdata       = merge_be(data_q[hit_way], req_wdata, req_be);
+                            data_wdata       = req_wdata;
+                            data_mask        = req_be;
                         end
                     end else if ((req_cmo == CMO_DCBF && any_hit && !dirty_q[hit_way]) ||
                                  (req_cmo == CMO_DCBI && any_hit)) begin
@@ -462,6 +467,7 @@ module ppc603e_dcache #(
 
     assign ram_re = take_probe || normal_ram_re;
     assign meta_re = take_probe ? !same_set : normal_meta_re;
+    assign data_re = ram_re && !following_post;
     assign tag_raddr = take_probe ? probe_index[11:5] : normal_tag_raddr;
     assign data_raddr = take_probe ? probe_index : normal_data_raddr;
     assign meta_raddr = take_probe ? probe_index[11:5] : normal_meta_raddr;

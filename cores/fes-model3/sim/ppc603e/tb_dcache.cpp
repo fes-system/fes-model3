@@ -281,7 +281,7 @@ int main() {
     tick();
     check(!d.store_pending && !d.mem_req, "repeated store");
     // Present one posted store per cycle. The first pair shares a set,
-    // the next pair changes sets. Hold both outstanding payloads through
+    // including consecutive updates to the same word. Hold both payloads through
     // stalls, then verify every byte in both lines through the probe port.
     constexpr uint32_t first = 0x1840, second = 0x1a80;
     fill(first, data);
@@ -292,7 +292,7 @@ int main() {
     unsigned push = 0, pop = 0;
     auto payload = [](unsigned i) { return uint64_t(i + 1) * 0x2908802409ab3117ULL; };
     auto mask = [](unsigned i) { return 1 + (i * 181) % 255; };
-    auto slot = [](unsigned i) { return i < 16 ? i & 7 : ((i * 0x7355aaffu) >> 20) & 7; };
+    auto slot = [](unsigned i) { return i < 8 ? i >> 1 : i < 16 ? i & 7 : ((i * 0x7355aaffu) >> 20) & 7; };
     constexpr unsigned count = 1024;
     for (unsigned clock = 0; clock < 4096 && pop != count; ++clock) {
         d.mem_ack = push > pop && (clock < 16 || (clock % 7) >= 3);
