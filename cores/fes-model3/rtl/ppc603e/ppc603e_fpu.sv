@@ -1059,6 +1059,16 @@ module ppc603e_fpu
                     end else if (cur_single && exp_a >= -14'sd123 && exp_a < 14'sd126 &&
                                  (|acc_a[109:106])) begin
                         finish_aligned(sign_a, exp_a, acc_a[110:0]);
+                    end else if (cur_single && exp_a >= -14'sd111 && exp_a < 14'sd126 &&
+                                 !(|acc_a[109:106]) && (|acc_a[105:94])) begin
+                        // A close subtraction may cancel several nibbles.
+                        // Exactly one of these shifts brings the leading
+                        // digit into the normal short rounding window.
+                        logic [1:0] nibbles;
+                        logic [110:0] shifted;
+                        nibbles = |acc_a[105:102] ? 2'd1 : |acc_a[101:98] ? 2'd2 : 2'd3;
+                        shifted = acc_a[110:0] << {nibbles,2'b00};
+                        finish_aligned(sign_a, exp_a - $signed({10'b0,nibbles,2'b00}), shifted);
                     end else if (acc_a[109:94] == 16'd0) begin
                         acc_a <= {acc_a[95:0], 16'd0};
                         exp_a <= exp_a - 14'sd16;
