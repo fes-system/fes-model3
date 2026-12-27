@@ -1,7 +1,14 @@
 # Sega Model 3 Step 1.0 on DE25-Nano: Design Study
 
-**Status:** initial feasibility study (24 December 2026). No RTL, no
-simulation, no Quartus fit yet.
+> **Historical document (24 December 2026).** Kept for context on the initial
+> feasibility analysis. Step 1.0 is now implemented as a sealed DE25-Nano
+> package (`fes.model3`) running *Virtua Fighter 3* (`vf3`), *Virtua Fighter 3
+> Team Battle* (`vf3tb`), and *Sega Bass Fishing Deluxe* (`bassdx`) at 60 fps
+> with live audio and persistence. See the repository
+> [README.md](../../../README.md) for current status.
+
+**Status at time of writing:** initial feasibility study (24 December 2026).
+No RTL, no simulation, no Quartus fit yet.
 
 **Reference snapshots inspected (read-only; behaviour described in our own words):**
 

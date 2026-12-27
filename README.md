@@ -3,27 +3,31 @@
 A from-scratch Sega Model 3 core for [FES](https://github.com/fes-system/fes).
 It is not a fork or a port.
 
-Step 1.0 comes first (the PowerPC 603e board: Virtua Fighter 3, Virtua Fighter 3
-Team Battle, Get Bass / Sega Bass Fishing). Later steppings follow.
+Step 1.0 runs on DE25-Nano (`A5EB013BB23BE4SCS`) as a native core family
+repository with a sealed package (`fes.model3`) running *Virtua Fighter 3*
+(`vf3`), *Virtua Fighter 3 Team Battle* (`vf3tb`), and *Sega Bass Fishing
+Deluxe* (`bassdx`) at 60 fps with live dual-SCSP + shared `m68000` audio
+(44.1→48 kHz), 93C46 EEPROM and Backup RAM persistence, and 8-channel ADC
+controls. Step 1.0 is staged for DE25 nightly qualification, with a held-back
+pin in draft
+[fes-distribution#43](https://github.com/fes-system/fes-distribution/pull/43).
 
-Design study and a complete standalone PowerPC 603e core (integer, IEEE FP64 FPU,
-MMU, 16 KiB 4-way I/D caches, and MPC603EUM exceptions) closed with an
-out-of-context Quartus Pro 26.3 Agilex 5 fit (`8,617.0` ALMs, `113.07` MHz min
-restricted Fmax). No full-system bitstream yet.
+Step 1.5 bring-up is in progress: the `M3L1` `CFG` `0xA8` `step15` bit and
+Step 1.5 JTAG IDCODEs are on `main` (#42).
 
 | Directory | Contents |
 | --- | --- |
-| `cores/fes-model3/docs` | The design study |
-| `cores/fes-model3/rtl/ppc603e` | Standalone PowerPC 603e core |
-| `cores/fes-model3/sim/ppc603e` | Simulations for the PowerPC 603e core |
-| `cores/fes-model3/fit/ppc603e` | Out-of-context Quartus Pro 26.3 fit flow and results |
-
-This is a native core family repository. Its layout, its `fes/core.toml`
-contract and how fes builds it are described in
-[native core family repositories](https://github.com/fes-system/fes/blob/main/docs/native-core-repos.md).
-`fes/core.toml`, `fes/core.mk` and the CI workflow are added with the first core
-package recipe, because the contract needs at least one core, recipe and
-simulation.
+| `fes/` | Native core family contract (`core.toml`, `core.mk`) |
+| `boards/de25nano/model3` | Sealed DE25-Nano Quartus Pro 26.3 package build, SDC, and signoff bases |
+| `cores/fes-model3/docs` | Initial feasibility design study (historical context) |
+| `cores/fes-model3/rtl/ppc603e` | Standalone PowerPC 603e core (integer, IEEE FP64 FPU, MMU, 16 KiB I/D caches) |
+| `cores/fes-model3/rtl/real3d` | Real3D Pro-1000 geometry, texture cache/upload, and rasterizer pipeline |
+| `cores/fes-model3/rtl/periph` | Tilegen, NCR 53C810A SCSI DMA, MPC105 PCI bridge, JTAG, 315-5649 I/O + 93C46, RTC, USART, system regs |
+| `cores/fes-model3/rtl/sound` | Dual-SCSP sound board (with shared `m68000` pinned via `fes_ref`) and 44.1→48 kHz resampler |
+| `cores/fes-model3/rtl/sys` | Integrated `model3_sys` top level, bus fabric, and Real3D host interface |
+| `cores/fes-model3/rtl/de25` | DE25-Nano LPDDR4 Bank B AXI bridge, FVC1 video capture, and `M3L1` HPS loader |
+| `cores/fes-model3/sim` | Verilator simulation suites (`ppc603e`, `real3d`, `periph`, `sound`, `sys`, `de25`) |
+| `cores/fes-model3/fit` | Out-of-context and DE25-Nano Quartus Pro 26.3 fit flows and results |
 
 Model 3 ROM sets are not part of this repository and must not be committed to
 it.
