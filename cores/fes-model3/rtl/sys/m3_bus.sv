@@ -50,7 +50,8 @@ module m3_bus (
     output logic [7:0]  sys_mem_be,
     output logic [63:0] sys_mem_wdata,
     input  logic        sys_mem_ack,
-    input  logic [63:0] sys_mem_rdata,
+    // Every system read returns the complete aligned line, high
+    // word first. Hold the response until the next read completes.
     input  logic [255:0] sys_mem_line,
 
     // Real3D bus memory port (32-bit LE: 0=cull_lo, 1=cull_hi, 2=poly_ram)
@@ -235,6 +236,30 @@ module m3_bus (
 
     state_t      state;
     logic [2:0]  stream_word;
+
+    // In ST_IDLE the registered address describes the last completed
+    // system transfer. Bank B holds its line until the next read. The
+    // fixed CROM region is immutable while running and is never the
+    // target of a system store. Reset selects region zero.
+    logic i_ack_q;
+    // A reply belongs to exactly one registered grant. Assemble MMIO
+    // words directly in the memory return register and select the
+    // addressed half for both 32-bit clients. A concurrent fixed-ROM
+    // hit uses the separately held Bank B line.
+    logic lower_word;
+    wire [31:0] word_reply = lower_word ? d_rdata[31:0] : d_rdata[63:32];
+    assign scsi_dma_rdata = word_reply;
+    wire fixed_match = !rst && state == ST_IDLE && i_req && !i_ack_q &&
+                       !i_fill && sys_mem_region == 2'd1 && (&i_addr[31:23]) &&
+                       sys_mem_addr[19:2] == i_addr[22:5];
+    wire [2:0] line_word = state == ST_IDLE ? i_addr[4:2] : stream_word;
+    wire [63:0] line_beat = sys_mem_line[{~line_word[2:1], 6'b0} +: 64];
+    wire [31:0] instruction = line_word[0] ? line_beat[31:0] : line_beat[63:32];
+
+    // A hit consumes no memory port. The arbiter masks acknowledged
+    // requests so data and DMA clients can still take this edge.
+    assign i_ack = i_ack_q || fixed_match;
+    assign i_rdata = fixed_match ? instruction : word_reply;
     wt_src_t     wt_src;
     mm_src_t     mm_src;
     byte_tgt_t   byte_tgt;
@@ -244,7 +269,6 @@ module m3_bus (
     logic [31:3] tx_daddr;
     logic [7:0]  tx_dbe;
     logic [63:0] tx_dwdata;
-    logic [63:0] tx_drdata;
     logic        beat_idx;    // 0=upper word [63:32], 1=lower word [31:0]
     logic        beat1_todo;
     logic [1:0]  byte_idx;
@@ -255,6 +279,35 @@ module m3_bus (
     wire [31:0] cur_wbyte = {cur_waddr, 2'b00};
     wire [3:0]  cur_be    = beat_idx ? tx_dbe[3:0]     : tx_dbe[7:4];
     wire [31:0] cur_wdata = beat_idx ? tx_dwdata[31:0] : tx_dwdata[63:32];
+
+    // One transaction owns the memory port. Peripheral accesses
+    // dispatch one 32-bit beat at a time and hold it through any
+    // wait states. Share the registered payload across destinations.
+    // The high culling aperture has address bits 21:20 fixed at zero.
+    logic [31:0] beat_data;
+    logic [21:2] beat_addr;
+    logic [3:0] beat_be;
+    assign sys_mem_we          = tx_we;
+    assign sys_mem_be          = tx_dbe;
+    assign sys_mem_wdata       = tx_dwdata;
+    assign r3d_bus_wdata       = beat_data;
+    assign r3d_tex_fifo_wdata  = beat_data;
+    assign r3d_cfg_wdata       = beat_data;
+    assign pci_addr_wdata      = beat_data;
+    assign pci_data_wdata      = beat_data;
+    assign tg_vram_bus_wdata   = beat_data;
+    assign tg_pal_bus_wdata    = beat_data;
+    assign tg_reg_wdata        = beat_data;
+    assign r3d_tex_port_wdata  = beat_data[23:0];
+    assign r3d_bus_be          = beat_be;
+    assign pci_data_be         = beat_be;
+    assign tg_vram_bus_be      = beat_be;
+    assign tg_pal_bus_be       = beat_be;
+    assign r3d_bus_addr        = beat_addr;
+    assign r3d_cfg_addr        = beat_addr[3:2];
+    assign tg_vram_bus_addr    = beat_addr[19:2];
+    assign tg_pal_bus_addr     = beat_addr[16:2];
+    assign tg_reg_addr         = beat_addr[6:2];
 
     // Combinational round-robin arbitration helper
     logic       arb_valid;
@@ -278,7 +331,37 @@ module m3_bus (
         end
     end
 
+    // A data store hands off its complete payload to this bus on the
+    // grant. The caller has already seen d_ack, so its next request can
+    // arbitrate on the edge that retires the held write. Reads, line
+    // refills and DMA return a registered ack and must first release it.
+    wire retire_store = state == ST_SYS_MEM && owner == 2'd0 && sys_mem_we && sys_mem_ack;
+
     // Advance helper logic via local variables in always_ff
+    task automatic reply_owner(input logic [1:0] grant);
+        case (grant)
+            2'd0: d_ack        <= 1'b1;
+            2'd1: i_ack_q      <= 1'b1;
+            default: scsi_dma_ack <= 1'b1;
+        endcase
+    endtask
+
+    task automatic finish_beat(input logic [31:0] data);
+        begin
+            if (beat_idx) d_rdata[31:0]  <= data;
+            else          d_rdata[63:32] <= data;
+            lower_word <= beat_idx;
+            if (!beat_idx && beat1_todo) begin
+                beat_idx   <= 1'b1;
+                beat1_todo <= 1'b0;
+                state      <= ST_BEAT_DIS;
+            end else begin
+                reply_owner(owner);
+                state <= ST_IDLE;
+            end
+        end
+    endtask
+
     always_ff @(posedge clk) begin
         if (rst) begin
             state              <= ST_IDLE;
@@ -292,62 +375,42 @@ module m3_bus (
             tx_daddr           <= 29'd0;
             tx_dbe             <= 8'd0;
             tx_dwdata          <= 64'd0;
-            tx_drdata          <= 64'd0;
+            beat_data          <= 32'd0;
+            beat_addr          <= 20'd0;
+            beat_be            <= 4'd0;
             beat_idx           <= 1'b0;
             beat1_todo         <= 1'b0;
             byte_idx           <= 2'd0;
             byte_rdata_buf     <= 32'd0;
             d_ack              <= 1'b0;
             d_rdata            <= 64'd0;
-            i_ack              <= 1'b0;
-            i_rdata            <= 32'd0;
+            i_ack_q            <= 1'b0;
+            lower_word         <= 1'b0;
             scsi_dma_ack       <= 1'b0;
-            scsi_dma_rdata     <= 32'd0;
             sys_mem_req        <= 1'b0;
-            sys_mem_we         <= 1'b0;
             sys_mem_region     <= 2'd0;
             sys_mem_addr       <= 24'd0;
-            sys_mem_be         <= 8'd0;
-            sys_mem_wdata      <= 64'd0;
             r3d_bus_req        <= 1'b0;
             r3d_bus_we         <= 1'b0;
             r3d_bus_region     <= 2'd0;
-            r3d_bus_addr       <= 20'd0;
-            r3d_bus_be         <= 4'd0;
-            r3d_bus_wdata      <= 32'd0;
             r3d_stat_addr      <= 4'd0;
             r3d_cmd_flush      <= 1'b0;
             r3d_tex_port_we    <= 1'b0;
-            r3d_tex_port_wdata <= 24'd0;
             r3d_tex_fifo_req   <= 1'b0;
-            r3d_tex_fifo_wdata <= 32'd0;
             r3d_cfg_we         <= 1'b0;
-            r3d_cfg_addr       <= 2'd0;
-            r3d_cfg_wdata      <= 32'd0;
             tg_vram_bus_req    <= 1'b0;
             tg_vram_bus_we     <= 1'b0;
-            tg_vram_bus_addr   <= 18'd0;
-            tg_vram_bus_be     <= 4'd0;
-            tg_vram_bus_wdata  <= 32'd0;
             tg_pal_bus_req     <= 1'b0;
             tg_pal_bus_we      <= 1'b0;
-            tg_pal_bus_addr    <= 15'd0;
-            tg_pal_bus_be      <= 4'd0;
-            tg_pal_bus_wdata   <= 32'd0;
             tg_reg_req         <= 1'b0;
             tg_reg_we          <= 1'b0;
-            tg_reg_addr        <= 5'd0;
-            tg_reg_wdata       <= 32'd0;
             scsi_reg_req       <= 1'b0;
             scsi_reg_we        <= 1'b0;
             scsi_reg_addr      <= 7'd0;
             scsi_reg_wdata     <= 8'd0;
             pci_addr_we        <= 1'b0;
-            pci_addr_wdata     <= 32'd0;
             pci_data_req       <= 1'b0;
             pci_data_we        <= 1'b0;
-            pci_data_be        <= 4'd0;
-            pci_data_wdata     <= 32'd0;
             pci_dir_we         <= 1'b0;
             pci_dir_addr       <= 8'd0;
             pci_dir_wdata      <= 8'd0;
@@ -369,7 +432,7 @@ module m3_bus (
         end else begin
             // Default 1-cycle strobes/acks
             d_ack           <= 1'b0;
-            i_ack           <= 1'b0;
+            i_ack_q         <= 1'b0;
             scsi_dma_ack    <= 1'b0;
             r3d_cmd_flush   <= 1'b0;
             r3d_tex_port_we <= 1'b0;
@@ -388,104 +451,98 @@ module m3_bus (
             sys_reg_req     <= 1'b0;
             sys_reg_we      <= 1'b0;
 
-            unique case (state)
-                ST_IDLE: begin
-                    if (arb_valid) begin
-                        logic [31:3] sa;
-                        logic [7:0]  sbe;
-                        logic [63:0] sw;
-                        logic        swe;
-                        logic [1:0]  sreg;
-                        logic [23:0] sra;
-                        logic        sro, is_sm;
+            if (state == ST_IDLE || retire_store) begin
+                state <= ST_IDLE;
+                sys_mem_req <= 1'b0;
+                if (arb_valid) begin
+                    logic [31:3] sa;
+                    logic [7:0]  sbe;
+                    logic [63:0] sw;
+                    logic        swe;
+                    logic [1:0]  sreg;
+                    logic [23:0] sra;
+                    logic        sro, is_sm;
 
-                        owner <= arb_sel;
-                        rr_ptr <= (arb_sel == 2'd2) ? 2'd0 : (arb_sel + 2'd1);
+                    owner <= arb_sel;
+                    rr_ptr <= (arb_sel == 2'd2) ? 2'd0 : (arb_sel + 2'd1);
 
-                        if (arb_sel == 2'd0) begin
-                            sa  = d_addr;
-                            sbe = d_be;
-                            sw  = d_wdata;
-                            swe = d_we;
-                        end else if (arb_sel == 2'd1) begin
-                            sa  = i_addr[31:3];
-                            sbe = i_addr[2] ? 8'h0F : 8'hF0;
-                            sw  = 64'd0;
-                            swe = 1'b0;
+                    if (arb_sel == 2'd0) begin
+                        sa  = d_addr;
+                        sbe = d_be;
+                        sw  = d_wdata;
+                        swe = d_we;
+                    end else if (arb_sel == 2'd1) begin
+                        sa  = i_addr[31:3];
+                        sbe = i_addr[2] ? 8'h0F : 8'hF0;
+                        sw  = 64'd0;
+                        swe = 1'b0;
+                    end else begin
+                        sa  = scsi_dma_addr[31:3];
+                        sbe = scsi_dma_addr[2] ? {4'd0, scsi_dma_be} : {scsi_dma_be, 4'd0};
+                        sw  = {scsi_dma_wdata, scsi_dma_wdata};
+                        swe = scsi_dma_we;
+                    end
+
+                    tx_we     <= swe;
+                    tx_daddr  <= sa;
+                    tx_dbe    <= sbe;
+                    tx_dwdata <= sw;
+                    // Disabled MMIO halves and empty transfers read zero.
+                    d_rdata   <= 64'd0;
+
+                    is_sm = is_sys_mem_addr(sa, sreg, sra, sro);
+                    if (is_sm) begin
+                        if (swe && sro) begin
+                            // Silently ignore writes to CROM
+                            if (arb_sel == 2'd0) d_ack <= 1'b1;
+                            else if (arb_sel == 2'd2) scsi_dma_ack <= 1'b1;
                         end else begin
-                            sa  = scsi_dma_addr[31:3];
-                            sbe = scsi_dma_addr[2] ? {4'd0, scsi_dma_be} : {scsi_dma_be, 4'd0};
-                            sw  = {scsi_dma_wdata, scsi_dma_wdata};
-                            swe = scsi_dma_we;
+                            // The bus owns the RAM write from this edge
+                            // until memory acknowledges it. No read, DMA
+                            // or MMIO access can pass it. Release only the
+                            // CPU store, retaining the registered payload.
+                            if (arb_sel == 2'd0 && swe) d_ack <= 1'b1;
+                            sys_mem_req    <= 1'b1;
+                            sys_mem_region <= sreg;
+                            // Bank B can prefetch the remaining lines of a
+                            // burst only on a line-aligned read. Rotate the
+                            // 256-bit reply here, preserving that contract.
+                            sys_mem_addr   <= arb_sel == 2'd0 && d_fill && !swe ?
+                                              {sra[23:2], 2'd0} : sra;
+                            stream_word    <= {sa[4:3], 1'b0};
+                            state          <= ST_SYS_MEM;
                         end
-
-                        tx_we     <= swe;
-                        tx_daddr  <= sa;
-                        tx_dbe    <= sbe;
-                        tx_dwdata <= sw;
-                        tx_drdata <= 64'd0;
-
-                        is_sm = is_sys_mem_addr(sa, sreg, sra, sro);
-                        if (is_sm) begin
-                            if (swe && sro) begin
-                                // Silently ignore writes to CROM
-                                if (arb_sel == 2'd0) d_ack <= 1'b1;
-                                else if (arb_sel == 2'd2) scsi_dma_ack <= 1'b1;
-                            end else begin
-                                // The bus owns the RAM write from this edge
-                                // until memory acknowledges it. No read, DMA
-                                // or MMIO access can pass it. Release only the
-                                // CPU store, retaining the registered payload.
-                                if (arb_sel == 2'd0 && swe) d_ack <= 1'b1;
-                                sys_mem_req    <= 1'b1;
-                                sys_mem_we     <= swe;
-                                sys_mem_region <= sreg;
-                                sys_mem_addr   <= sra;
-                                sys_mem_be     <= sbe;
-                                sys_mem_wdata  <= sw;
-                                state          <= ST_SYS_MEM;
-                            end
-                        end else if (sbe == 8'd0) begin
-                            // Zero-byte access: ack immediately
-                            if (arb_sel == 2'd0)      begin d_rdata <= 64'd0; d_ack <= 1'b1; end
-                            else if (arb_sel == 2'd1) begin i_rdata <= 32'd0; i_ack <= 1'b1; end
-                            else                      begin scsi_dma_rdata <= 32'd0; scsi_dma_ack <= 1'b1; end
+                    end else if (sbe == 8'd0) begin
+                        // Zero-byte access: ack immediately
+                        reply_owner(arb_sel);
+                    end else begin
+                        if (sbe[7:4] != 4'd0) begin
+                            beat_idx   <= 1'b0;
+                            beat1_todo <= (sbe[3:0] != 4'd0);
                         end else begin
-                            if (sbe[7:4] != 4'd0) begin
-                                beat_idx   <= 1'b0;
-                                beat1_todo <= (sbe[3:0] != 4'd0);
-                            end else begin
-                                beat_idx   <= 1'b1;
-                                beat1_todo <= 1'b0;
-                            end
-                            state <= ST_BEAT_DIS;
+                            beat_idx   <= 1'b1;
+                            beat1_todo <= 1'b0;
                         end
+                        state <= ST_BEAT_DIS;
                     end
                 end
-
+            end else unique case (state)
                 ST_SYS_MEM: begin
                     if (sys_mem_ack) begin
                         sys_mem_req <= 1'b0;
-                        sys_mem_we  <= 1'b0;
-                        if (owner == 2'd0) begin
-                            d_rdata <= sys_mem_rdata;
-                            d_ack   <= !sys_mem_we;
-                        end else if (owner == 2'd1) begin
-                            i_rdata <= tx_dbe[7] ? sys_mem_rdata[63:32] : sys_mem_rdata[31:0];
-                            i_ack   <= 1'b1;
-                        end else begin
-                            scsi_dma_rdata <= tx_dbe[7:4] != 4'd0 ? sys_mem_rdata[63:32] : sys_mem_rdata[31:0];
-                            scsi_dma_ack   <= 1'b1;
-                        end
+                        d_rdata    <= line_beat;
+                        lower_word <= tx_dbe[7:4] == 4'd0;
+                        reply_owner(owner);
                         // A cache fill holds its request even if invalidated
-                        // mid-transfer. Only word zero can start a stream.
+                        // mid-transfer. Instruction refills start at word
+                        // zero. The first D beat can be any word pair.
                         // MMIO, writebacks, DMA and scalar reads stay single.
                         if (owner == 2'd1 && i_fill && i_addr[4:2] == 3'd0) begin
                             state       <= ST_STREAM;
                             stream_word <= 3'd1;
-                        end else if (owner == 2'd0 && d_fill && !sys_mem_we && d_addr[4:3] == 2'd0) begin
+                        end else if (owner == 2'd0 && d_fill && !sys_mem_we) begin
                             state       <= ST_STREAM;
-                            stream_word <= 3'd2;
+                            stream_word <= {tx_daddr[4:3] + 2'd1, 1'b0};
                         end else begin
                             state <= ST_IDLE;
                         end
@@ -495,16 +552,16 @@ module m3_bus (
                 // Finish this line before rotating to the next master. The
                 // already fetched Bank B beat supplies one word per clock.
                 ST_STREAM: begin
+                    d_rdata    <= line_beat;
+                    lower_word <= stream_word[0];
                     if (owner == 2'd1) begin
-                        i_ack       <= 1'b1;
-                        i_rdata     <= sys_mem_line[{~stream_word, 5'b0} +: 32];
+                        i_ack_q     <= 1'b1;
                         stream_word <= stream_word + 3'd1;
                         if (stream_word == 3'd7) state <= ST_IDLE;
                     end else begin
                         d_ack       <= 1'b1;
-                        d_rdata     <= sys_mem_line[{~stream_word[2:1], 6'b0} +: 64];
                         stream_word <= stream_word + 3'd2;
-                        if (stream_word == 3'd6) state <= ST_IDLE;
+                        if (stream_word[2:1] == tx_daddr[4:3] - 2'd1) state <= ST_IDLE;
                     end
                 end
 
@@ -516,9 +573,12 @@ module m3_bus (
                     beat_done = 1'b0;
                     beat_rd   = 32'hFFFF_FFFF;
 
+                    beat_data <= bswap32(cur_wdata);
+                    beat_addr <= a[21:2];
+                    beat_be   <= bitrev4(cur_be);
+
                     // Pre-drive combinational read addresses for zero-latency peripherals
                     r3d_stat_addr  <= a[5:2];
-                    tg_reg_addr    <= a[6:2];
                     io_reg_addr    <= a[5:2];
                     usart_reg_addr <= a[2];
                     sys_reg_addr   <= a[5:2];
@@ -541,9 +601,6 @@ module m3_bus (
                         r3d_bus_req    <= 1'b1;
                         r3d_bus_we     <= tx_we;
                         r3d_bus_region <= 2'd0;
-                        r3d_bus_addr   <= a[21:2];
-                        r3d_bus_be     <= bitrev4(cur_be);
-                        r3d_bus_wdata  <= bswap32(cur_wdata);
                         wt_src         <= WT_R3D;
                         state          <= ST_BEAT_WT;
                     end else if (a[31:20] == 12'h8E0) begin
@@ -551,19 +608,13 @@ module m3_bus (
                         r3d_bus_req    <= 1'b1;
                         r3d_bus_we     <= tx_we;
                         r3d_bus_region <= 2'd1;
-                        r3d_bus_addr   <= {2'd0, a[19:2]};
-                        r3d_bus_be     <= bitrev4(cur_be);
-                        r3d_bus_wdata  <= bswap32(cur_wdata);
                         wt_src         <= WT_R3D;
                         state          <= ST_BEAT_WT;
                     end else if (a[31:24] == 8'h90) begin
                         // VROM texture port (single-word Step 1.0)
                         if (tx_we) begin
                             if (!r3d_tex_port_full) begin
-                                logic [31:0] le_w;
-                                le_w               = bswap32(cur_wdata);
                                 r3d_tex_port_we    <= 1'b1;
-                                r3d_tex_port_wdata <= le_w[23:0];
                                 beat_done          = 1'b1;
                             end else begin
                                 wt_src <= WT_PORT;
@@ -576,7 +627,6 @@ module m3_bus (
                         // Real3D Texture FIFO (0x9400_0000..0x940F_FFFF)
                         if (tx_we) begin
                             r3d_tex_fifo_req   <= 1'b1;
-                            r3d_tex_fifo_wdata <= bswap32(cur_wdata);
                             wt_src             <= WT_FIFO;
                             state              <= ST_BEAT_WT;
                         end else begin
@@ -587,17 +637,12 @@ module m3_bus (
                         r3d_bus_req    <= 1'b1;
                         r3d_bus_we     <= tx_we;
                         r3d_bus_region <= 2'd2;
-                        r3d_bus_addr   <= a[21:2];
-                        r3d_bus_be     <= bitrev4(cur_be);
-                        r3d_bus_wdata  <= bswap32(cur_wdata);
                         wt_src         <= WT_R3D;
                         state          <= ST_BEAT_WT;
                     end else if (a[31:24] == 8'h9C) begin
                         // Real3D configuration registers
                         if (tx_we) begin
                             r3d_cfg_we    <= 1'b1;
-                            r3d_cfg_addr  <= a[3:2];
-                            r3d_cfg_wdata <= bswap32(cur_wdata);
                         end
                         beat_done = 1'b1;
                     end else if (a[31:24] == 8'hC0 || a[31:24] == 8'hC1 || a[31:24] == 8'hF9) begin
@@ -644,7 +689,6 @@ module m3_bus (
                             8'h80: begin // MPC105 CONFIG_ADDR (0xF080_0CF8)
                                 if (tx_we && a[11:2] == 10'h33E) begin
                                     pci_addr_we    <= 1'b1;
-                                    pci_addr_wdata <= bswap32(cur_wdata);
                                 end
                                 beat_done = 1'b1;
                             end
@@ -652,8 +696,6 @@ module m3_bus (
                                 if (a[11:3] == 9'h19F) begin
                                     pci_data_req   <= 1'b1;
                                     pci_data_we    <= tx_we;
-                                    pci_data_be    <= bitrev4(cur_be);
-                                    pci_data_wdata <= bswap32(cur_wdata);
                                     wt_src         <= WT_PCI;
                                     state          <= ST_BEAT_WT;
                                 end else begin
@@ -666,26 +708,18 @@ module m3_bus (
                         // Tilegen VRAM (0xF100_0000..0xF10F_FFFF, 1 MiB)
                         tg_vram_bus_req   <= 1'b1;
                         tg_vram_bus_we    <= tx_we;
-                        tg_vram_bus_addr  <= a[19:2];
-                        tg_vram_bus_be    <= bitrev4(cur_be);
-                        tg_vram_bus_wdata <= bswap32(cur_wdata);
                         wt_src            <= WT_TGV;
                         state             <= ST_BEAT_WT;
                     end else if (a[31:17] == 15'b1111_0001_0001_000) begin
                         // Tilegen Palette RAM (0xF110_0000..0xF111_FFFF, 128 KiB)
                         tg_pal_bus_req   <= 1'b1;
                         tg_pal_bus_we    <= tx_we;
-                        tg_pal_bus_addr  <= a[16:2];
-                        tg_pal_bus_be    <= bitrev4(cur_be);
-                        tg_pal_bus_wdata <= bswap32(cur_wdata);
                         wt_src           <= WT_TGP;
                         state            <= ST_BEAT_WT;
                     end else if (a[31:8] == 24'hF118_00 && !a[7]) begin
                         // Tilegen Registers (0xF118_0000..0xF118_007F)
                         tg_reg_req   <= 1'b1;
                         tg_reg_we    <= tx_we;
-                        tg_reg_addr  <= a[6:2];
-                        tg_reg_wdata <= bswap32(cur_wdata);
                         mm_src       <= MM_TGREG;
                         state        <= ST_MMIO_WT;
                     end else if (a[31:8] == 24'hF8FF_F0) begin
@@ -703,36 +737,13 @@ module m3_bus (
                     end
 
                     if (beat_done) begin
-                        logic [63:0] nd;
-                        nd = tx_drdata;
-                        if (beat_idx) nd[31:0]  = beat_rd;
-                        else          nd[63:32] = beat_rd;
-                        tx_drdata <= nd;
-
-                        if (!beat_idx && beat1_todo) begin
-                            beat_idx   <= 1'b1;
-                            beat1_todo <= 1'b0;
-                            state      <= ST_BEAT_DIS;
-                        end else begin
-                            if (owner == 2'd0) begin
-                                d_rdata <= nd;
-                                d_ack   <= 1'b1;
-                            end else if (owner == 2'd1) begin
-                                i_rdata <= beat_idx ? nd[31:0] : nd[63:32];
-                                i_ack   <= 1'b1;
-                            end else begin
-                                scsi_dma_rdata <= beat_idx ? nd[31:0] : nd[63:32];
-                                scsi_dma_ack   <= 1'b1;
-                            end
-                            state <= ST_IDLE;
-                        end
+                        finish_beat(beat_rd);
                     end
                 end
 
                 ST_MMIO_WT: begin
                     // Registered address is now stable; sample readback & commit write cleanly
                     logic [31:0] beat_rd;
-                    logic [63:0] nd;
                     case (mm_src)
                         MM_STAT:  beat_rd = bswap32(r3d_stat_rdata);
                         MM_IO:    beat_rd = {io_reg_rdata, 24'h000000};
@@ -741,28 +752,7 @@ module m3_bus (
                         MM_RTC:   beat_rd = rtc_word_rdata;
                         default:  beat_rd = bswap32(tg_reg_rdata);
                     endcase
-                    nd = tx_drdata;
-                    if (beat_idx) nd[31:0]  = beat_rd;
-                    else          nd[63:32] = beat_rd;
-                    tx_drdata <= nd;
-
-                    if (!beat_idx && beat1_todo) begin
-                        beat_idx   <= 1'b1;
-                        beat1_todo <= 1'b0;
-                        state      <= ST_BEAT_DIS;
-                    end else begin
-                        if (owner == 2'd0) begin
-                            d_rdata <= nd;
-                            d_ack   <= 1'b1;
-                        end else if (owner == 2'd1) begin
-                            i_rdata <= beat_idx ? nd[31:0] : nd[63:32];
-                            i_ack   <= 1'b1;
-                        end else begin
-                            scsi_dma_rdata <= beat_idx ? nd[31:0] : nd[63:32];
-                            scsi_dma_ack   <= 1'b1;
-                        end
-                        state <= ST_IDLE;
-                    end
+                    finish_beat(beat_rd);
                 end
 
                 ST_BEAT_WT: begin
@@ -812,10 +802,7 @@ module m3_bus (
                         end
                         WT_PORT: begin
                             if (!r3d_tex_port_full) begin
-                                logic [31:0] le_w;
-                                le_w               = bswap32(cur_wdata);
                                 r3d_tex_port_we    <= 1'b1;
-                                r3d_tex_port_wdata <= le_w[23:0];
                                 got                = 1'b1;
                             end
                         end
@@ -823,29 +810,7 @@ module m3_bus (
                     endcase
 
                     if (got) begin
-                        logic [63:0] nd;
-                        nd = tx_drdata;
-                        if (beat_idx) nd[31:0]  = beat_rd;
-                        else          nd[63:32] = beat_rd;
-                        tx_drdata <= nd;
-
-                        if (!beat_idx && beat1_todo) begin
-                            beat_idx   <= 1'b1;
-                            beat1_todo <= 1'b0;
-                            state      <= ST_BEAT_DIS;
-                        end else begin
-                            if (owner == 2'd0) begin
-                                d_rdata <= nd;
-                                d_ack   <= 1'b1;
-                            end else if (owner == 2'd1) begin
-                                i_rdata <= beat_idx ? nd[31:0] : nd[63:32];
-                                i_ack   <= 1'b1;
-                            end else begin
-                                scsi_dma_rdata <= beat_idx ? nd[31:0] : nd[63:32];
-                                scsi_dma_ack   <= 1'b1;
-                            end
-                            state <= ST_IDLE;
-                        end
+                        finish_beat(beat_rd);
                     end
                 end
 
@@ -874,21 +839,7 @@ module m3_bus (
                             state         <= ST_BYTE_GAP;
                         end
                     end else if (byte_idx == 2'd3) begin
-                        logic [63:0] nd;
-                        nd = tx_drdata;
-                        if (beat_idx) nd[31:0]  = nd_buf;
-                        else          nd[63:32] = nd_buf;
-                        tx_drdata <= nd;
-                        if (!beat_idx && beat1_todo) begin
-                            beat_idx   <= 1'b1;
-                            beat1_todo <= 1'b0;
-                            state      <= ST_BEAT_DIS;
-                        end else begin
-                            if (owner == 2'd0) begin d_rdata <= nd; d_ack <= 1'b1; end
-                            else if (owner == 2'd1) begin i_rdata <= beat_idx ? nd[31:0] : nd[63:32]; i_ack <= 1'b1; end
-                            else begin scsi_dma_rdata <= beat_idx ? nd[31:0] : nd[63:32]; scsi_dma_ack <= 1'b1; end
-                            state <= ST_IDLE;
-                        end
+                        finish_beat(nd_buf);
                     end else begin
                         byte_idx <= byte_idx + 2'd1;
                     end
@@ -903,21 +854,7 @@ module m3_bus (
                     byte_rdata_buf <= nd_buf;
 
                     if (byte_idx == 2'd3) begin
-                        logic [63:0] nd;
-                        nd = tx_drdata;
-                        if (beat_idx) nd[31:0]  = nd_buf;
-                        else          nd[63:32] = nd_buf;
-                        tx_drdata <= nd;
-                        if (!beat_idx && beat1_todo) begin
-                            beat_idx   <= 1'b1;
-                            beat1_todo <= 1'b0;
-                            state      <= ST_BEAT_DIS;
-                        end else begin
-                            if (owner == 2'd0) begin d_rdata <= nd; d_ack <= 1'b1; end
-                            else if (owner == 2'd1) begin i_rdata <= beat_idx ? nd[31:0] : nd[63:32]; i_ack <= 1'b1; end
-                            else begin scsi_dma_rdata <= beat_idx ? nd[31:0] : nd[63:32]; scsi_dma_ack <= 1'b1; end
-                            state <= ST_IDLE;
-                        end
+                        finish_beat(nd_buf);
                     end else begin
                         byte_idx <= byte_idx + 2'd1;
                         state    <= ST_BYTE_RUN;

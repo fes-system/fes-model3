@@ -328,7 +328,11 @@ module r3d_raster
     wire [31:0] edge_fp;
     r3d_blk_to_f32 edge_cvt (.clk, .b({{8{edge_input[31]}}, edge_input}), .e_max(10'd155), .q(edge_fp));
     logic signed [31:0] sx_q[0:2], sy_q[0:2];
-    logic signed [39:0] e_row[0:2], e_cur[0:2], e_dx[0:2], e_dy[0:2];
+    // A pixel step is an integer multiple of 256. The low eight
+    // bits of each edge determinant stay fixed, including on wrap.
+    // Fold nonzero fractions into the top-left test: a zero upper
+    // part with a nonzero fraction is strictly inside.
+    logic signed [39:8] e_row[0:2], e_cur[0:2], e_dx[0:2], e_dy[0:2];
     logic signed [39:0] blk_row[0:6], blk_cur[0:6], blk_dx[0:6], blk_dy[0:6];
     logic [9:0]  blk_exp[0:6];
     logic signed [23:0] sm_a0, sm_b0, sm_a1, sm_b1;
@@ -732,11 +736,11 @@ module r3d_raster
     fragment_t evaluated, head;
     logic [31:0] shade_f;
     assign evaluated.shade = shade_q12(shade_f);
-    r3d_fp32_lane #(.MUL(1)) mul_u (.clk, .a(delay_cv[1][2]), .b(reciprocal), .q(evaluated.u));
-    r3d_fp32_lane #(.MUL(1)) mul_v (.clk, .a(delay_cv[2][2]), .b(reciprocal), .q(evaluated.v));
-    r3d_fp32_lane #(.MUL(1)) mul_lb (.clk, .a(delay_cv[3][2]), .b(reciprocal), .q(evaluated.lod));
-    r3d_fp32_lane #(.MUL(1)) mul_sh (.clk, .a(delay_cv[4][2]), .b(reciprocal), .q(shade_f));
-    r3d_fp32_lane #(.MUL(1)) mul_vz (.clk, .a(delay_cv[5][2]), .b(reciprocal), .q(evaluated.vz));
+    r3d_fp32_lane #(.MUL(1)) mul_u (.clk, .a(delay_cv[1][1]), .b(reciprocal), .q(evaluated.u));
+    r3d_fp32_lane #(.MUL(1)) mul_v (.clk, .a(delay_cv[2][1]), .b(reciprocal), .q(evaluated.v));
+    r3d_fp32_lane #(.MUL(1)) mul_lb (.clk, .a(delay_cv[3][1]), .b(reciprocal), .q(evaluated.lod));
+    r3d_fp32_lane #(.MUL(1)) mul_sh (.clk, .a(delay_cv[4][1]), .b(reciprocal), .q(shade_f));
+    r3d_fp32_lane #(.MUL(1)) mul_vz (.clk, .a(delay_cv[5][1]), .b(reciprocal), .q(evaluated.vz));
 
     always_ff @(posedge clk) begin
         cv_valid <= rst ? 2'd0 : {cv_valid[0], issue};
@@ -889,16 +893,46 @@ module r3d_raster
     wire skip_eight = (|before_span) && (cur_x + 10'd8 <= max_x);
     wire adv_x_lt = (cur_x < max_x) && !(|past_span);
     wire adv_y_lt = (cur_y < max_y);
-    wire signed [39:0] e_next[0:2];
+    wire signed [39:8] e_next[0:2];
     wire signed [39:0] blk_next[0:6];
+    // U, V, LOD, shade and view Z do not determine coverage. Delay
+    // their stepping by one clock to select dx, dy or dx*8 in RAM.
+    // The converter's alignment with the reciprocal then needs one
+    // fewer delay. Keep inverse W and face-dot on the issue edge.
+    logic step_plane, across, store_long;
+    logic [2:0] long_plane;
+    logic [39:0] long_delta;
+    wire put_dx = prep_step == 6'd38;
+    wire put_dy = prep_step == 6'd39;
+    wire [2:0] plane_to_write = store_long ? long_plane : ps_idx;
+    wire [1:0] delta_index = store_long ? 2'd2 : {1'b0, put_dy};
+    wire [1:0] pixel_step = !adv_x_lt ? 2'd1 : {skip_eight, 1'b0};
+    always_ff @(posedge clk) begin
+        step_plane <= !rst && advance && (adv_x_lt || adv_y_lt);
+        across <= adv_x_lt;
+        store_long <= !rst && put_dy;
+        if (put_dx) begin
+            long_plane <= ps_idx;
+            long_delta <= prep_blk_in_res << 3;
+        end
+    end
     generate
         for (genvar ej = 0; ej < 3; ej++) begin : g_e_add
-            wire signed [39:0] step_x = skip_eight ? e_dx[ej] <<< 3 : e_dx[ej];
+            wire signed [39:8] step_x = skip_eight ? e_dx[ej] <<< 3 : e_dx[ej];
             assign e_next[ej] = (adv_x_lt ? e_cur[ej] : e_row[ej]) + (adv_x_lt ? step_x : e_dy[ej]);
         end
         for (genvar bk = 0; bk < 7; bk++) begin : g_blk_add
-            wire signed [39:0] step_x = skip_eight ? blk_dx[bk] <<< 3 : blk_dx[bk];
-            assign blk_next[bk] = (adv_x_lt ? blk_cur[bk] : blk_row[bk]) + (adv_x_lt ? step_x : blk_dy[bk]);
+            if (bk == 0 || bk == 6) begin : g_test
+                wire signed [39:0] step_x = skip_eight ? blk_dx[bk] <<< 3 : blk_dx[bk];
+                assign blk_next[bk] = (adv_x_lt ? blk_cur[bk] : blk_row[bk]) + (adv_x_lt ? step_x : blk_dy[bk]);
+            end else begin : g_delayed
+                wire signed [39:0] delta;
+                r3d_sdpram #(.WIDTH(40), .DEPTH(4), .RAM_STYLE("M20K, no_rw_check")) u_step (
+                    .clk, .we(!rst && (put_dx || put_dy || store_long) && plane_to_write == 3'(bk)),
+                    .waddr(delta_index), .wdata(store_long ? long_delta : prep_blk_in_res),
+                    .re(advance && !rst), .raddr(pixel_step), .rdata(delta));
+                assign blk_next[bk] = (across ? blk_cur[bk] : blk_row[bk]) + delta;
+            end
         end
     endgenerate
 
@@ -949,7 +983,7 @@ module r3d_raster
             end
             for (int i = 0; i < 3; i++) begin
                 sx_q[i] <= 32'sd0; sy_q[i] <= 32'sd0;
-                e_row[i] <= 40'sd0; e_cur[i] <= 40'sd0; e_dx[i] <= 40'sd0; e_dy[i] <= 40'sd0;
+                e_row[i] <= '0; e_cur[i] <= '0; e_dx[i] <= '0; e_dy[i] <= '0;
                 tl[i] <= 1'b0;
             end
             min_x <= 10'd0; max_x <= 10'd0; min_y <= 10'd0; max_y <= 10'd0;
@@ -1266,9 +1300,9 @@ module r3d_raster
                         max_x <= prep_max_x; max_y <= prep_max_y;
                         cur_x <= prep_min_x; cur_y <= prep_min_y;
                         for (int j = 0; j < 3; ++j) begin
-                            e_row[j] <= prep_e_row[j]; e_cur[j] <= prep_e_row[j];
-                            e_dx[j] <= prep_e_dx[j]; e_dy[j] <= prep_e_dy[j];
-                            tl[j] <= prep_tl[j];
+                            e_row[j] <= prep_e_row[j][39:8]; e_cur[j] <= prep_e_row[j][39:8];
+                            e_dx[j] <= prep_e_dx[j][39:8]; e_dy[j] <= prep_e_dy[j][39:8];
+                            tl[j] <= prep_tl[j] || (|prep_e_row[j][7:0]);
                         end
                         step <= 6'd24;
                         state <= ST_TRI_SETUP;
@@ -1605,11 +1639,18 @@ module r3d_raster
                 end
             end
 
+            if (step_plane) begin
+                for (int bk = 1; bk <= 5; bk++) begin
+                    if (!across) blk_row[bk] <= blk_next[bk];
+                    blk_cur[bk] <= blk_next[bk];
+                end
+            end
             if (advance) begin
                 if (adv_x_lt) begin
                     cur_x <= cur_x + (skip_eight ? 10'd8 : 10'd1);
                     for (int ej = 0; ej < 3; ej++) e_cur[ej]   <= e_next[ej];
-                    for (int bk = 0; bk < 7; bk++) blk_cur[bk] <= blk_next[bk];
+                    for (int bk = 0; bk < 7; bk++)
+                        if (bk == 0 || bk == 6) blk_cur[bk] <= blk_next[bk];
                 end else if (adv_y_lt) begin
                     cur_x <= min_x;
                     cur_y <= cur_y + 10'd1;
@@ -1618,8 +1659,10 @@ module r3d_raster
                         e_cur[ej] <= e_next[ej];
                     end
                     for (int bk = 0; bk < 7; bk++) begin
-                        blk_row[bk] <= blk_next[bk];
-                        blk_cur[bk] <= blk_next[bk];
+                        if (bk == 0 || bk == 6) begin
+                            blk_row[bk] <= blk_next[bk];
+                            blk_cur[bk] <= blk_next[bk];
+                        end
                     end
                 end else begin
                     walking <= 1'b0;

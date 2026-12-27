@@ -60,7 +60,7 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
 | `ppc603e_muldiv.sv` | 3-cycle pipelined 32×32 multiplier (2 DSP) and iterative radix-2 divider |
 | `ppc603e_fp_cvt.sv` | IEEE-754 single/double conversion and packing helpers |
 | `ppc603e_fp_mul.sv` | Pipelined 53×53 significand multiplier (1 DSP) |
-| `ppc603e_fp_div.sv` | Iterative FP64 significand divider |
+| `ppc603e_fp_div.sv` | Two-bit restoring significand divider |
 | `ppc603e_fp_rsqrte.sv` | Reciprocal square-root estimate LUT (`frsqrte`) |
 | `ppc603e_fpu.sv` | Area-folded IEEE FP64 FPU (2× 112-bit accumulators, multi-cycle `{16, 8, 4, 1}` right shifter, FMA, rounding modes, FPSCR, FPRF/CR1, FP exceptions) |
 | `ppc603e_mmu.sv` | 4-entry BAT matcher, `ppc603e_tlb` (64-entry 2-way M20K), primary/secondary PTEG hash |
@@ -73,7 +73,12 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
 
 - **Pipeline.** Single-issue, in-order IF/ID/EX/MEM/WB with forwarding from
   EX/MEM and MEM/WB into EX, plus operand-register refresh while EX is stalled.
-  Branches resolve in EX with static not-taken prediction. Serialising
+  The I-cache records nearby relative branch targets on refill. For a
+  conditional branch it predicts backward taken and forward untaken,
+  reversing that choice when a two-bit counter records repeated
+  disagreement. The 4,096 counters are indexed by PC bits 13..2.
+  Branches resolve in EX, including recovery to the fall-through when
+  a predicted branch is untaken. Serialising
   instructions (`mtmsr`, `rfi`, `sync`, `isync`, `eieio`, cache ops,
   `lmw`/`stmw`, `lsw*`/`stsw*`, `lwarx`/`stwcx.`, `tlbie`/`tlbsync`/`tlbld`/`tlbli`,
   and `mfspr`/`mtspr` other than XER/LR/CTR) drain the pipeline before running.
@@ -92,8 +97,13 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   (`VE`, `OE`, `UE`, `ZE`, `XE` with `FE0`/`FE1`).
   A load can feed any of the three FP operands or a store on its write edge.
   If a divide holds the consumer, the LSU keeps its value until issue.
-  The arithmetic unit aligns the first seven positions while selecting the
-  larger magnitude. It records any discarded product bits for rounding.
+  Each divider step produces two bits. A single result uses 28 bits and
+  the nonzero remainder as sticky. This covers the possible one-bit
+  normalization shift, the 24-bit significand and the rounding bits.
+  Double results use all 56 quotient bits.
+  Normal adds, normalized subnormals and fused products share the
+  magnitude comparator and aligner. The arithmetic unit aligns the
+  first seven positions while selecting the larger magnitude. It records any discarded product bits for rounding.
   Common single-precision products and sums round on their final arithmetic
   edge. After a coarse cancellation shift, a single-precision result
   can also round as soon as its leading bit enters the same four-bit
@@ -127,10 +137,26 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   share a set, the cache holds the valid and dirty bits and forwards
   the new PLRU bits. A post can also overlap a probe to a different
   word in the same set. A probe cannot read a word being written.
-  On a coherent load miss the D-cache returns the requested 64-bit beat
-  at its acknowledgement. The rest of the line drains before the next
-  access. A snoop or invalidation during the fill prevents installation.
-  Write-back mode still completes at the end of the line.
+  A second post or an immediate load can overlap the first post’s
+  tag update. For the same word the updated way forwards its merged bytes
+  and the other ways read normally. For a shared set, the new metadata
+  is forwarded. The system bus can grant the next request as a main
+  RAM store completes, preserving the rotating port order.
+  A translated probe miss can select a clean victim without a second
+  tag lookup. The next instruction can overlap a scalar load if it
+  uses independent integer or floating-point operands.
+  A coherent load miss starts the stream with the requested 64-bit beat,
+  then wraps within the line. The I-cache fills in word order and
+  releases the requested word as soon as it arrives. During either
+  fill a subsequent cacheable read can consume a later beat when the
+  translated address matches and no invalidation intervenes. Other
+  requests wait for the line to drain. The tag becomes valid on the
+  last beat. Invalidation during a fill prevents installation.
+  Write-back mode still completes at the end of the line. The bus
+  requests an aligned 32-byte line in both cases so DDR read-ahead
+  remains available. While the I-cache is disabled, instruction reads
+  of the fixed CROM can reuse the last system response until a new
+  system transaction displaces it. Banked ROM and RAM never bypass.
   The `icache` and `dcache` targets in `sim/ppc603e` check latency,
   aliases, line boundaries, invalidation and store ordering.
 - **Register readback.** BATs, SPRGs, HID1, SDR1, EAR, RPA and IABR

@@ -118,14 +118,14 @@ module m3_de25_system #(
     wire [1:0]  sys_mem_region;
     wire [23:0] sys_mem_addr;
     wire [7:0]  sys_mem_be;
-    wire [63:0] sys_mem_wdata, sys_mem_rdata;
+    wire [63:0] sys_mem_wdata;
     wire [255:0] sys_mem_line;
 
     wire        r3d_mem_req, r3d_mem_we, r3d_mem_ack;
     wire [2:0]  r3d_mem_region;
     wire [22:0] r3d_mem_addr;
     wire [3:0]  r3d_mem_be;
-    wire [31:0] r3d_mem_wdata, r3d_mem_rdata;
+    wire [63:0] r3d_mem_wdata, r3d_mem_rdata;
 
     wire        tex_req, tex_ack;
     wire [21:0] tex_addr;
@@ -263,7 +263,6 @@ module m3_de25_system #(
         .sys_mem_be        (sys_mem_be),
         .sys_mem_wdata     (sys_mem_wdata),
         .sys_mem_ack       (sys_mem_ack),
-        .sys_mem_rdata     (sys_mem_rdata),
         .sys_mem_line      (sys_mem_line),
         .r3d_mem_req       (r3d_mem_req),
         .r3d_mem_we        (r3d_mem_we),
@@ -422,7 +421,6 @@ module m3_de25_system #(
         .sys_mem_be     (sys_mem_be),
         .sys_mem_wdata  (sys_mem_wdata),
         .sys_mem_ack    (sys_mem_ack),
-        .sys_mem_rdata  (sys_mem_rdata),
         .sys_mem_line   (sys_mem_line),
         .r3d_mem_req    (r3d_mem_req),
         .r3d_mem_we     (r3d_mem_we),
