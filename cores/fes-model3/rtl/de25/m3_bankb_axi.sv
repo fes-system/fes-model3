@@ -403,7 +403,9 @@ module m3_bankb_axi (
     // -------------------------------------------------------------------------
     // 32-entry B-response class FIFO ({is_bulk, slot[1:0], cls[3:0]})
     // -------------------------------------------------------------------------
-    logic [6:0] b_fifo [0:31];
+    // Only 224 bits are needed. New writes require b_cnt < 32,
+    // and a response can only consume a previously issued burst.
+    (* ramstyle = "MLAB, no_rw_check" *) logic [6:0] b_fifo [0:31];
     logic [4:0] b_wr_ptr, b_rd_ptr;
     logic [5:0] b_cnt;
 

@@ -649,13 +649,29 @@ module r3d_raster
     // Reserve a slot at depth issue, then join the variable-latency
     // response and the fixed-latency perspective results in order.
     // The entire pipe drains before accepting a new triangle or command.
+    // Clamp shade to [-1,1] before queueing. Truncate the unsigned
+    // significand before restoring its sign, as in f32_to_blk at Q12.
+    function automatic logic signed [13:0] shade_q12(input logic [31:0] x);
+        logic [12:0] magnitude;
+        if (x[30:23] >= 8'd127) magnitude = 13'd4096;
+        else if (x[30:23] < 8'd115) magnitude = 0;
+        else magnitude = {1'b1, x[22:11]} >> (4'd15 - x[26:23]);
+        shade_q12 = x[31] ? -$signed({1'b0, magnitude}) : $signed({1'b0, magnitude});
+    endfunction
+
+    // The only consumer of shade needs signed Q12 in [-4096,4096].
+    // Storing that value directly frees one fragment memory block.
     typedef struct packed {
         logic [9:0] x, y;
-        logic [31:0] depth, iw, u, v, lod, shade, vz;
+        logic [31:0] depth, iw, u, v, lod;
+        logic signed [13:0] shade;
+        logic [31:0] vz;
     } fragment_t;
     typedef struct packed {
         logic [9:0] x, y;
-        logic [31:0] depth, shade, vz;
+        logic [31:0] depth;
+        logic signed [13:0] shade;
+        logic [31:0] vz;
     } shade_t;
     logic drawing, walking;
     // Use the unused depth in the existing M20Ks to absorb
@@ -714,10 +730,12 @@ module r3d_raster
     r3d_fp32_mul_pipe mul_z (.clk, .rst, .in_valid(cv_valid[1]), .a(cv[0]), .b(dz_scale_f),
                              .out_valid(depth_valid), .res(depth));
     fragment_t evaluated, head;
+    logic [31:0] shade_f;
+    assign evaluated.shade = shade_q12(shade_f);
     r3d_fp32_lane #(.MUL(1)) mul_u (.clk, .a(delay_cv[1][2]), .b(reciprocal), .q(evaluated.u));
     r3d_fp32_lane #(.MUL(1)) mul_v (.clk, .a(delay_cv[2][2]), .b(reciprocal), .q(evaluated.v));
     r3d_fp32_lane #(.MUL(1)) mul_lb (.clk, .a(delay_cv[3][2]), .b(reciprocal), .q(evaluated.lod));
-    r3d_fp32_lane #(.MUL(1)) mul_sh (.clk, .a(delay_cv[4][2]), .b(reciprocal), .q(evaluated.shade));
+    r3d_fp32_lane #(.MUL(1)) mul_sh (.clk, .a(delay_cv[4][2]), .b(reciprocal), .q(shade_f));
     r3d_fp32_lane #(.MUL(1)) mul_vz (.clk, .a(delay_cv[5][2]), .b(reciprocal), .q(evaluated.vz));
 
     always_ff @(posedge clk) begin
@@ -730,16 +748,6 @@ module r3d_raster
         evaluated.depth <= depth_q;
         result_valid <= !rst && reciprocal_valid;
     end
-
-    // Clamp shade to [-1,1] during dequeue. Truncate the unsigned
-    // significand before restoring its sign, as in f32_to_blk at Q12.
-    function automatic logic signed [19:0] shade_q12(input logic [31:0] x);
-        logic [12:0] magnitude;
-        if (x[30:23] >= 8'd127) magnitude = 13'd4096;
-        else if (x[30:23] < 8'd115) magnitude = 0;
-        else magnitude = {1'b1, x[22:11]} >> (4'd15 - x[26:23]);
-        shade_q12 = x[31] ? -$signed({7'd0, magnitude}) : $signed({7'd0, magnitude});
-    endfunction
 
     logic [31:0] old_depth;
     logic head_valid;
@@ -1587,7 +1595,7 @@ module r3d_raster
                     px_depth <= sample_meta.depth;
                     px_vz_f <= sample_meta.vz;
                     tex_colour <= colour;
-                    sh_raw_q <= shade_q12(sample_meta.shade);
+                    sh_raw_q <= {{6{sample_meta.shade[13]}}, sample_meta.shade};
                     sp_lobe_q <= 0;
                     fog_a_q <= 0;
                     spec_q <= 0;

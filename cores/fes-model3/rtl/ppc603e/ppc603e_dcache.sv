@@ -265,12 +265,20 @@ module ppc603e_dcache #(
                       probe && !inv_active && !flash_inv;
     wire same_set = (on_hit && probe_index[11:5] == probe_q[11:5]) ||
                     ((tag_hit || (state == ST_TAG && store_pending)) && probe_index[11:5] == req_set);
-    always_ff @(posedge clk) begin
-        retain_meta <= !rst && take_probe && same_set;
-        latest_plru <= meta_wdata[2:0];
-    end
     wire final_ack = mem_ack && !older;
     wire may_replace = !store_pending || final_ack || (post && (!older || mem_ack));
+
+    // The tag of a posted store is independent of the next store's
+    // request. Look ahead on this edge too when both ports are free.
+    // Avoid reading the beat being modified, even on an alias.
+    wire following_post = state == ST_TAG && store_pending && cpu_req && post &&
+                          !op_aborted && !flash_inv && !snoop_due && !cpu_i_eff && dce &&
+                          (!older || mem_ack) && cpu_vaddr[11:3] != {req_set, req_beat};
+    wire post_same = following_post && any_hit && cpu_vaddr[11:5] == req_set;
+    always_ff @(posedge clk) begin
+        retain_meta <= !rst && ((take_probe && same_set) || post_same);
+        latest_plru <= meta_wdata[2:0];
+    end
 
     logic normal_ram_re, normal_meta_re;
     logic [6:0] normal_tag_raddr, normal_meta_raddr;
@@ -357,6 +365,11 @@ module ppc603e_dcache #(
                         meta_we    = 1'b1;
                         meta_wdata = {v_inv_hit, d_inv_hit, plru_q};
                     end
+                end
+                if (following_post) begin
+                    cpu_ack = 1'b1;
+                    normal_ram_re = 1'b1;
+                    normal_meta_re = !post_same;
                 end
             end
 
@@ -526,24 +539,6 @@ module ppc603e_dcache #(
                             snoop_pend[snoop_pick] <= 1'b0;
                     end else if (!flash_inv && !bypass_now && cpu_req && probe_hit) begin
                         stat_hit <= 1'b1;
-                    end else if (!flash_inv && !bypass_now && cpu_req && may_replace) begin
-                        if (store_pending && !final_ack) begin
-                            // Also handles replacement on an older ack.
-                            older      <= 1'b1;
-                            older_addr <= {req_ptag, req_set, req_beat};
-                            older_be   <= req_be;
-                            older_data <= req_wdata;
-                        end
-                        store_pending <= post;
-                        req_we    <= cpu_we;
-                        req_w_bit <= cpu_wimg[3] || COHERENT_WT;
-                        req_cmo   <= cpu_cmo;
-                        req_set   <= cpu_vaddr[11:5];
-                        req_beat  <= cpu_vaddr[4:3];
-                        req_ptag  <= cpu_paddr[31:12];
-                        req_be    <= cpu_be;
-                        req_wdata <= cpu_wdata;
-                        state     <= ST_TAG;
                     end
                 end
 
@@ -676,6 +671,27 @@ module ppc603e_dcache #(
 
                 default: state <= ST_IDLE;
             endcase
+            if (following_post || (state == ST_IDLE && !inv_active && !flash_inv && !snoop_due &&
+                    !bypass_now && cpu_req && !probe_hit && may_replace)) begin
+                if (store_pending && !final_ack) begin
+                    // Also handles replacement on an older ack.
+                    older      <= 1'b1;
+                    older_addr <= {req_ptag, req_set, req_beat};
+                    older_be   <= req_be;
+                    older_data <= req_wdata;
+                end
+                store_pending <= post;
+                req_we    <= cpu_we;
+                req_w_bit <= cpu_wimg[3] || COHERENT_WT;
+                req_cmo   <= cpu_cmo;
+                req_set   <= cpu_vaddr[11:5];
+                req_beat  <= cpu_vaddr[4:3];
+                req_ptag  <= cpu_paddr[31:12];
+                req_be    <= cpu_be;
+                req_wdata <= cpu_wdata;
+                state     <= ST_TAG;
+            end
+
         end
     end
 
