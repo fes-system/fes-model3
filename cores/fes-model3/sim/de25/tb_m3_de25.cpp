@@ -136,7 +136,8 @@ struct AxiBankB {
     int      r_delay   = 0;
 
     uint64_t aw_cnt = 0, ar_cnt = 0, w_beats = 0, r_beats = 0;
-    uint64_t clr_fb_bursts = 0, clr_ds_bursts = 0;
+    uint64_t clr_fb_bursts = 0, clr_ds_bursts = 0, spare_bursts = 0;
+    bool clear_order_ok = true;
 
     AxiBankB() : mem(BANKB_SIZE, 0) {}
 
@@ -212,8 +213,22 @@ struct AxiBankB {
             aw_q.push_back({masked, aw_l});
             aw_cnt++;
             if (aw_l == 15u) {
-                if (masked >= 0x01C00000u && masked < 0x02000000u) clr_fb_bursts++;
-                if (masked >= 0x01800000u && masked < 0x01A00000u) clr_ds_bursts++;
+                // Single draw from reset. Slot 0 is scanned, slot 1 is
+                // rendered and slot 2 may be prepared in the background.
+                if (masked >= 0x01C00000u && masked < 0x02000000u) {
+                    if (clr_fb_bursts < 1488u) {
+                        clear_order_ok &= masked == 0x01D00000u + 512u * clr_fb_bursts;
+                        clr_fb_bursts++;
+                    } else {
+                        clear_order_ok &= clr_ds_bursts == 1488u && spare_bursts < 1488u &&
+                                          masked == 0x01E00000u + 512u * spare_bursts;
+                        spare_bursts++;
+                    }
+                }
+                if (masked >= 0x01800000u && masked < 0x01A00000u) {
+                    clear_order_ok &= masked == 0x01800000u + 512u * clr_ds_bursts;
+                    clr_ds_bursts++;
+                }
             }
         }
         if (w_hs) {
@@ -1060,6 +1075,9 @@ int main(int argc, char** argv) {
     chk("fast_clear_exact_once",
         sim.axi.clr_fb_bursts == 1488u && sim.axi.clr_ds_bursts == 1488u,
         uint32_t((sim.axi.clr_fb_bursts << 16) | (sim.axi.clr_ds_bursts & 0xFFFFu)));
+
+    chk("clear_order_and_spare_isolation", sim.axi.clear_order_ok && sim.axi.spare_bursts > 0,
+        uint32_t(sim.axi.spare_bursts));
 
     // 8a. Native FES PCM2 stereo 48 kHz audio ring CRC check
     uint32_t p2_head_seq = sim.cap.pcm2_rd32(4096u * 16u + 0u);

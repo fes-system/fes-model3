@@ -1313,6 +1313,58 @@ int main(int argc, char** argv) {
     scan(190463, false);
     chk("marks_follow_front_slot_and_clear", marks_ok && !top->axi_fault, marks_ok);
 
+    // From reset the scan owns slot 0 and the draw owns slot 1.
+    // Prepare all of slot 2 with independent AW/W stalls. The next
+    // transparent draw must reuse it without a second sweep.
+    top->guest_rst = 1;
+    tick();
+    top->guest_rst = 0;
+    begin();
+    clear(false);
+    uint32_t first = fb_clr_bursts;
+    unsigned beats = 0;
+    bool spare_ok = true;
+    for (int n = 0; n < 80000 && !top->axi_idle; ++n) {
+        top->axi_awready = n % 23 >= 18;
+        top->axi_wready = n % 5 != 3;
+        if (top->axi_awvalid && top->axi_awready) {
+            spare_ok &= top->axi_awlen == 15 &&
+                        top->axi_awaddr == 0x01E00000u + (fb_clr_bursts - first) * 512u;
+        }
+        if (top->axi_wvalid && top->axi_wready) {
+            spare_ok &= top->axi_wstrb == 0xffffffffu && top->axi_wlast == (beats % 16 == 15);
+            for (int j = 0; j < 8; ++j) spare_ok &= top->axi_wdata[j] == 0;
+            ++beats;
+        }
+        tick();
+    }
+    top->axi_awready = top->axi_wready = 1;
+    chk("spare_complete_in_order", marks_ok && spare_ok && top->axi_idle &&
+        fb_clr_bursts - first == 1488 && beats == 1488 * 16, beats);
+    present(false);
+    first = fb_clr_bursts;
+    begin();
+    clear(false);
+    // The scan hasn't moved to slot 1 yet. Slot 0 is still live.
+    for (int n = 0; n < 256; ++n) tick();
+    chk("spare_reuse_and_scan_fence", marks_ok && top->axi_idle &&
+        fb_clr_bursts == first && !top->axi_fault, fb_clr_bursts - first);
+
+    // Advance the scan, then end the frame with the first spare burst
+    // still waiting for its address. Drain it but never reuse a partial.
+    top->fb_scan_sof = 1;
+    tick();
+    top->fb_scan_sof = 0;
+    top->axi_awready = 0;
+    for (int n = 0; n < 32; ++n) tick();
+    spare_ok = top->axi_awvalid && top->axi_awaddr == 0x01C00000u && !top->axi_wvalid;
+    present(true);
+    top->axi_awready = 1;
+    begin();
+    chk("partial_spare_needs_full_clear", marks_ok && spare_ok && !top->axi_fault &&
+        fb_clr_bursts - first == 1 + 1488 && b_q.empty(), fb_clr_bursts - first);
+    present(true);
+
     // Last texel of page one, high byte only. An immediately following
     // refill must drain this write before reading the tile, including when
     // ARREADY or RVALID deasserts halfway through the transaction.
