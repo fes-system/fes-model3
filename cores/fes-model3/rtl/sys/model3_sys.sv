@@ -161,10 +161,12 @@ module model3_sys #(
     output logic        dbg_ic_miss,
     output logic        dbg_dc_hit,
     output logic        dbg_dc_miss,
+    output logic [31:0] ix_trace, dx_trace, fx_trace,
     output logic        dbg_lsu_stall,
     output logic        dbg_fpu_stall,
     output logic        dbg_ibus,
     output logic        dbg_dbus,
+    output logic [31:0] host_phase, flip_events, event_lines, render_lines,
     output logic        dbg_render_busy,
     output logic        dbg_draw,
     output logic        dbg_vblank,
@@ -370,6 +372,27 @@ module model3_sys #(
     assign dbg_ibus = ppc_i_req;
     assign dbg_dbus = ppc_d_req;
     assign dbg_render_busy = r3d_frame_busy;
+    logic [8:0] last_draw, last_flush, last_render, last_start, last_scan;
+    logic [4:0] pp_num, block_num;
+    wire [8:0] ty = tg_in_active ? tg_active_y : 9'd511;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            last_draw <= '0; last_flush <= '0;
+            last_render <= '0; last_start <= '0; last_scan <= '0;
+            pp_num <= '0;
+            block_num <= '0;
+        end else begin
+            if (tg_draw_frame_pulse) last_draw <= ty;
+            if (r3d_cmd_flush) last_flush <= ty;
+            if (r3d_frame_start) last_start <= ty;
+            if (r3d_frame_done) last_render <= ty;
+            if (fb_scan_sof) last_scan <= ty;
+            if (tg_ping_pong_flip) pp_num <= pp_num + 1'd1;
+            if (tg_draw_frame_pulse && block_culling) block_num <= block_num + 1'd1;
+        end
+        event_lines <= {ty, last_draw, last_flush, pp_num};
+        render_lines <= {last_start,last_render,last_scan,block_num};
+    end
     assign dbg_draw = tg_draw_frame_pulse;
     assign dbg_vblank = tg_vblank;
     assign dbg_ppc_int_n = ppc_int_n;
@@ -416,6 +439,7 @@ module model3_sys #(
         .dbg_ic_miss  (dbg_ic_miss),
         .dbg_dc_hit   (dbg_dc_hit),
         .dbg_dc_miss  (dbg_dc_miss),
+        .ix_trace, .dx_trace, .fx_trace,
         .dbg_lsu_stall, .dbg_fpu_stall,
         .dbg_srr0    (dbg_srr0),
         .dbg_srr1    (dbg_srr1),
@@ -674,6 +698,7 @@ module model3_sys #(
         .los_val             (los_val),
         .cfg_pp_size         (cfg_pp_size),
         .cfg_flags           (cfg_flags),
+        .host_phase, .flip_events,
         .cfg_pp_upd_size     (cfg_pp_upd_size)
     );
 

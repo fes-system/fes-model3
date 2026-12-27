@@ -53,6 +53,7 @@ module ppc603e
     output logic        dbg_ic_miss,
     output logic        dbg_dc_hit,
     output logic        dbg_dc_miss,
+    output logic [31:0] ix_trace, dx_trace, fx_trace,
     output logic        dbg_lsu_stall,
     output logic        dbg_fpu_stall,
     output logic [31:0] dbg_srr0,
@@ -401,7 +402,10 @@ module ppc603e
         else if (fp_bypass && fp_dest == reg_num)       fp_operand = fpu_fpr_res;
         else                                           fp_operand = value;
     endfunction
+    wire [15:0] met_fpu;
+    wire [3:0] met_lsu;
     ppc603e_fpu u_fpu (
+        .meter (met_fpu),
         .clk       (clk),
         .rst       (rst),
         .start     (fpu_start),
@@ -606,6 +610,7 @@ module ppc603e
                     (lsu_no_offset ? 32'd0 : (id_ex_dec.use_imm ? id_ex_dec.imm : ex_rb_fwd));
 
     ppc603e_lsu u_lsu (
+        .meter (met_lsu),
         .clk         (clk),
         .rst         (rst),
         .start       (lsu_start),
@@ -730,6 +735,7 @@ module ppc603e
     ppc603e_dcache #(
         .COHERENT_WT (COHERENT_WT)
     ) u_dcache (
+        .detail (dx_trace),
         .clk           (clk),
         .rst           (rst),
         .dce           (hid0[HID0_DCE]),
@@ -1822,4 +1828,11 @@ module ppc603e
         end
     end
 
+    always_ff @(posedge clk) begin
+        ix_trace <= {id_ex_inst[31:26],id_ex_inst[10:1],met_lsu,ex_stall,wait_mem,lsu_start,
+                     id_ex_valid,id_stall,fp_wait,dbg_retire,mem_issue,lsu_last_ack,if_id_valid,
+                     dbg_lsu_stall,dbg_fpu_stall};
+        fx_trace <= {met_fpu,id_ex_inst[31:26],id_ex_inst[5:1],fpu_start,fp_issue,dbg_fpu_stall,
+                     fp_pending,wait_mem};
+    end
 endmodule

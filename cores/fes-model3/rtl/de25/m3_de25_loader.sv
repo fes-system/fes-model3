@@ -105,6 +105,8 @@ module m3_de25_loader #(
     input  logic        dbg_dbus,
     input  logic        dbg_lsu_stall,
     input  logic        dbg_fpu_stall,
+    input  logic [31:0] host_phase, flip_events, event_lines, render_lines,
+    input  logic [31:0] ix_trace, dx_trace, fx_trace, bus_trace,
     input  logic        dbg_render_busy,
     input  logic        dbg_draw,
     input  logic        dbg_vblank,
@@ -471,6 +473,14 @@ module m3_de25_loader #(
                         8'hA4: host_readdata <= {16'd0, dbg_snd_overruns};
                         8'hE0: host_readdata <= lsu_wait_count;
                         8'hE4: host_readdata <= fpu_wait_count;
+                        8'hE8: host_readdata <= host_phase;
+                        8'hEC: host_readdata <= flip_events;
+                        8'hF0: host_readdata <= event_lines;
+                        8'hF4: host_readdata <= render_lines;
+                        8'hA8: host_readdata <= ix_trace;
+                        8'hAC: host_readdata <= dx_trace;
+                        8'hB0: host_readdata <= fx_trace;
+                        8'hB4: host_readdata <= bus_trace;
                         default: host_readdata <= 32'h0000_0000;
                     endcase
                 end else if (mem_blocked_wr) begin
