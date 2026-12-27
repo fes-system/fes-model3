@@ -99,7 +99,7 @@ class Model3De25ContractTest(unittest.TestCase):
             doc = tomllib.loads(raw.decode())
             self.assertEqual(doc["core"]["id"], "fes.model3")
             self.assertEqual(doc["target"]["programming_profile"], "de25-linux-computer-v1")
-            self.assertEqual(doc["abi"], {"id": "fes.computer", "major": 1, "minor": 1})
+            self.assertEqual(doc["abi"], {"id": "fes.computer", "major": 1, "minor": 0})
             iface_ids = {i["id"] for i in doc["interfaces"]}
             self.assertIn("fes.fabric.de25-model3-loader", iface_ids)
             self.assertIn("fes.fabric.de25-hps-window", iface_ids)

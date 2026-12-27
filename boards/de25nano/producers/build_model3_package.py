@@ -46,7 +46,7 @@ MACHINE = Machine(
         ("fes.fabric.de25-model3-loader", 1, 0),
         ("fes.capture.de25-native", 1, 0, False),
     ),
-    abi_minor=1,
+    abi_minor=0,
     source_notice=SOURCE_NOTICE,
 )
 

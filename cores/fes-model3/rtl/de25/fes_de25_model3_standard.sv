@@ -155,8 +155,6 @@ module fes_de25_model3_standard #(
         video_ready_source <= pixel_reset_n && stream_ready && (video_initialized || video_ready);
     end
 
-    assign {video_vs, video_hs, video_de, video_rgb} = video[26:0];
-
     fes_de25_computer_transport transport (
         .clk(clk_sys), .reset_n(reset_n), .video_ready(video_ready_source),
         .address(computer_address), .read(computer_read), .write(computer_write),
