@@ -64,7 +64,6 @@ module r3d_geom
     localparam logic [31:0] F32_INV4M   = 32'h3480_0000; // 1/4194304
     localparam logic [31:0] F32_INV255  = 32'h3b80_8081; // 1/255
     localparam logic [31:0] F32_INV16   = 32'h3d80_0000; // 1/16
-    localparam logic [31:0] F32_INV8    = 32'h3e00_0000; // 1/8
     localparam logic [31:0] F32_INV4    = 32'h3e80_0000; // 1/4
     localparam logic [31:0] F32_INV32   = 32'h3d00_0000; // 1/32
     localparam logic [31:0] F32_31_32   = 32'h3f78_0000; // 31/32
@@ -340,6 +339,7 @@ module r3d_geom
     end
 
     logic [31:0] vp_raw [0:1];
+
     logic [23:0] cur_vp_addr, cur_node_addr, cur_plist_addr;
     logic [11:0] cur_plist_idx;
     logic        node_body_resume;
@@ -1169,20 +1169,8 @@ module r3d_geom
                         end
                         6'd1: begin vp_cfg.spot_start <= fpu_res; sub_step <= 6'd2; end
                         6'd2: begin
-                            // spot_cx = s16(vp_raw[1][15:0]) / 8
-                            sub_step <= 6'd3;
-                            call_fpu(FP32_ITOF, {{16{vp_raw[1][15]}}, vp_raw[1][15:0]}, 32'd0, ST_VP_SPOT);
-                        end
-                        6'd3: begin sub_step <= 6'd4; call_fpu(FP32_MUL, fpu_res, F32_INV8, ST_VP_SPOT); end
-                        6'd4: begin
-                            vp_cfg.spot_cx <= fpu_res;
-                            sub_step <= 6'd5;
-                            call_fpu(FP32_ITOF, {{16{vp_raw[0][15]}}, vp_raw[0][15:0]}, 32'd0, ST_VP_SPOT);
-                        end
-                        6'd5: begin sub_step <= 6'd6; call_fpu(FP32_MUL, fpu_res, F32_INV8, ST_VP_SPOT); end
-                        6'd6: begin sub_step <= 6'd7; call_fpu(FP32_SUB, 32'h43c0_0000, fpu_res, ST_VP_SPOT); end // 384 - y
-                        6'd7: begin
-                            vp_cfg.spot_cy <= fpu_res;
+                            vp_cfg.spot_x8 <= vp_raw[1][15:0];
+                            vp_cfg.spot_y8 <= 16'd3072 - vp_raw[0][15:0];
                             sub_step <= 6'd8;
                             call_fpu(FP32_ITOF, {16'd0, (vp_raw[1][31:16] == 16'd0) ? 16'd1 : vp_raw[1][31:16]}, 32'd0, ST_VP_SPOT);
                         end
@@ -1190,9 +1178,8 @@ module r3d_geom
                         6'd9: begin sub_step <= 6'd10; call_fpu(FP32_MUL, fpu_res, F32_2047, ST_VP_SPOT); end
                         6'd10: begin sub_step <= 6'd11; call_fpu(FP32_ADD, fpu_res, F32_HALF, ST_VP_SPOT); end
                         6'd11: begin sub_step <= 6'd12; call_fpu(FP32_FTOI, fpu_res, 32'd0, ST_VP_SPOT); end
-                        6'd12: begin sub_step <= 6'd13; call_fpu(FP32_ITOF, fpu_res, 32'd0, ST_VP_SPOT); end
-                        6'd13: begin
-                            vp_cfg.spot_rx_inv <= fpu_res;
+                        6'd12: begin
+                            vp_cfg.spot_rx <= |fpu_res[31:3] ? 4'd8 : fpu_res[3:0];
                             sub_step <= 6'd14;
                             call_fpu(FP32_ITOF, {16'd0, (vp_raw[0][31:16] == 16'd0) ? 16'd1 : vp_raw[0][31:16]}, 32'd0, ST_VP_SPOT);
                         end
@@ -1200,9 +1187,8 @@ module r3d_geom
                         6'd15: begin sub_step <= 6'd16; call_fpu(FP32_MUL, fpu_res, F32_2047, ST_VP_SPOT); end
                         6'd16: begin sub_step <= 6'd17; call_fpu(FP32_ADD, fpu_res, F32_HALF, ST_VP_SPOT); end
                         6'd17: begin sub_step <= 6'd18; call_fpu(FP32_FTOI, fpu_res, 32'd0, ST_VP_SPOT); end
-                        6'd18: begin sub_step <= 6'd19; call_fpu(FP32_ITOF, fpu_res, 32'd0, ST_VP_SPOT); end
-                        6'd19: begin
-                            vp_cfg.spot_ry_inv <= fpu_res;
+                        6'd18: begin
+                            vp_cfg.spot_ry <= |fpu_res[31:3] ? 4'd8 : fpu_res[3:0];
                             vp_valid <= 1'b1;
                             if (vp_disabled) begin
                                 state <= ST_VP_NEXT;
