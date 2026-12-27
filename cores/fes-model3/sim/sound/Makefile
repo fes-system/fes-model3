@@ -31,7 +31,11 @@ all: test
 fetch-m68k:
 	@mkdir -p $(M68K_DIR)
 	@for f in $(M68K_NAMES); do \
-		git -C $(FES_ROOT) show $(FES_REF):$(M68K_PATH)/$$f > $(M68K_DIR)/$$f; \
+		if [ -f "../../../../cores/fes-common/rtl/m68000/$$f" ]; then \
+			cp "../../../../cores/fes-common/rtl/m68000/$$f" "$(M68K_DIR)/$$f"; \
+		else \
+			git -C $(FES_ROOT) show $(FES_REF):$(M68K_PATH)/$$f > "$(M68K_DIR)/$$f"; \
+		fi; \
 	done
 
 lint: fetch-m68k

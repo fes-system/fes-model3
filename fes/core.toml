@@ -1,0 +1,46 @@
+# The Sega Model 3 Step 1.0 family for FES (docs/native-core-repos.md in fes-system/fes).
+version = 1
+family = "model3"
+cores = ["fes.model3"]
+fes_ref = "4b237d847f36029bdff2bbaad00508ae790832db"
+
+[de25]
+producer = "boards/de25nano/producers/build_model3_package.py"
+input_profile = "computer"
+signoff_bases = "boards/de25nano/model3/signoff_bases.py"
+
+[simulations.model3]
+full = [
+    "sim-fes-model3-periph",
+    "sim-fes-model3-sound",
+    "sim-fes-model3-real3d",
+    "sim-fes-model3-sys",
+    "sim-fes-model3-de25",
+    "sim-fes-model3-ppc603e",
+]
+smoke = [
+    "sim-fes-model3-periph",
+    "sim-fes-model3-sound",
+]
+
+[[recipes]]
+core_id = "fes.model3"
+board = "de25-nano"
+toolchain = "quartus"
+front_end = "quartus-pro"
+identity_version = 2
+producer_script = "boards/de25nano/producers/build_model3_package.py"
+producer_module = "boards.de25nano.producers.build_model3_package"
+authenticate = "_authenticate_tools"
+lock_path = "boards/de25nano/quartus.lock"
+selection_filename = "fes-model3.package-selection.toml"
+package_dir_env = "FES_MODEL3_PACKAGE_DIR"
+package_selection_env = "FES_MODEL3_PACKAGE_SELECTION"
+quartus_role = "DE25 LPDDR4 Sega Model 3 Step 1.0 package producer"
+
+[recipes.quartus]
+version = "26.3.0"
+edition = "pro"
+device_family = "agilex5"
+seeds = [1]
+threads = 2

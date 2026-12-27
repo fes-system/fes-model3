@@ -48,6 +48,7 @@ add_interface_port reset scanout_reset_n reset_n Input 1
 foreach {name prefix clock reset bits span} {
     computer computer_ clk_sys system_reset 5 32
     window window_ clk_sys system_reset 6 64
+    loader loader_ clk_sys system_reset 6 64
     avs scanout_ clk_sys reset 7 128
 } {
     add_interface $name avalon end
@@ -127,6 +128,16 @@ foreach {port role direction width} {
     m3_ext_sys_b1      ext_sys_b1      Output 8
     m3_ext_p1          ext_p1          Output 8
     m3_ext_p2          ext_p2          Output 8
+    m3_ldr_address     ldr_address     Output 6
+    m3_ldr_read        ldr_read        Output 1
+    m3_ldr_write       ldr_write       Output 1
+    m3_ldr_byteenable  ldr_byteenable  Output 4
+    m3_ldr_writedata   ldr_writedata   Output 32
+    m3_ldr_readdata    ldr_readdata    Input  32
+    m3_ldr_readdatavalid ldr_readdatavalid Input 1
+    m3_ldr_writeresponsevalid ldr_writeresponsevalid Input 1
+    m3_ldr_response    ldr_response    Input  2
+    m3_ldr_waitrequest ldr_waitrequest Input  1
 } {
     add_interface_port m3_sidecar $port $role $direction $width
 }

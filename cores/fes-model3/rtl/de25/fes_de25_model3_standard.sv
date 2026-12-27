@@ -52,7 +52,7 @@ module fes_de25_model3_standard #(
     input  wire        avm_readdatavalid,
     input  wire [1:0]  avm_response,
 
-    // fes.fabric.de25-hps-window CSR (pb_cpu_0 0x10380, clk_sys)
+    // fes.fabric.de25-hps-window CSR (pb_cpu_0 0x10400, clk_sys)
     input  wire [5:0]  window_address,
     input  wire        window_read,
     input  wire        window_write,
@@ -63,6 +63,18 @@ module fes_de25_model3_standard #(
     output wire        window_writeresponsevalid,
     output wire        window_waitrequest,
     output wire [1:0]  window_response,
+
+    // fes.fabric.de25-model3-loader CSR (pb_cpu_0 0x10440, clk_sys)
+    input  wire [5:0]  loader_address,
+    input  wire        loader_read,
+    input  wire        loader_write,
+    input  wire [3:0]  loader_byteenable,
+    input  wire [31:0] loader_writedata,
+    output wire [31:0] loader_readdata,
+    output wire        loader_readdatavalid,
+    output wire        loader_writeresponsevalid,
+    output wire        loader_waitrequest,
+    output wire [1:0]  loader_response,
 
     // Single write-only capture window master (machine_clk, 128-bit F2SDRAM)
     output wire [31:0] win_address,
@@ -105,6 +117,18 @@ module fes_de25_model3_standard #(
     output wire [7:0]   m3_ext_p1,
     output wire [7:0]   m3_ext_p2,
 
+    // Loader Avalon-MM master exported to m3_hps_loader_bridge (machine_clk)
+    output wire [5:0]   m3_ldr_address,
+    output wire         m3_ldr_read,
+    output wire         m3_ldr_write,
+    output wire [3:0]   m3_ldr_byteenable,
+    output wire [31:0]  m3_ldr_writedata,
+    input  wire [31:0]  m3_ldr_readdata,
+    input  wire         m3_ldr_readdatavalid,
+    input  wire         m3_ldr_writeresponsevalid,
+    input  wire [1:0]   m3_ldr_response,
+    input  wire         m3_ldr_waitrequest,
+
     // Diagnostic observations (terminated in Qsys)
     output wire        ui_active,
     output wire        display_faulted,
@@ -130,8 +154,6 @@ module fes_de25_model3_standard #(
         else if (video_ready) video_initialized <= 1'b1;
         video_ready_source <= pixel_reset_n && stream_ready && (video_initialized || video_ready);
     end
-
-    assign {video_vs, video_hs, video_de, video_rgb} = video[26:0];
 
     fes_de25_computer_transport transport (
         .clk(clk_sys), .reset_n(reset_n), .video_ready(video_ready_source),
@@ -361,6 +383,129 @@ module fes_de25_model3_standard #(
         .machine_drained(window_idle && p0_drained), .machine_held(window_hold),
         .fault_port(fault_port), .fault_no_grant(fault_no_grant), .fault_outside(fault_outside)
     );
+
+    // 2-FF toggle CDC bridge for the 64-byte m3_hps_loader_bridge slave
+    // (clk_sys -> machine_clk). Replaces Qsys mm_ccb to eliminate extra async
+    // reset synchronizer chains under RDC-50003.
+    (* preserve, dont_merge *) reg        ldr_busy = 1'b0;
+    (* preserve, dont_merge *) reg        ldr_req_toggle = 1'b0;
+    (* preserve, dont_merge *) reg        ldr_req_wr = 1'b0;
+    (* preserve, dont_merge *) reg [5:0]  ldr_req_addr = 6'd0;
+    (* preserve, dont_merge *) reg [3:0]  ldr_req_be = 4'd0;
+    (* preserve, dont_merge *) reg [31:0] ldr_req_wdata = 32'd0;
+    (* async_reg = "true", altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    reg [1:0] ldr_ack_sync = 2'b00;
+    (* preserve, dont_merge *) reg [31:0] ldr_resp_rdata_sys = 32'd0;
+    (* preserve, dont_merge *) reg [1:0]  ldr_resp_code_sys = 2'b00;
+    reg        ldr_readdatavalid_r = 1'b0;
+    reg        ldr_writeresponsevalid_r = 1'b0;
+
+    (* async_reg = "true", altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    reg [1:0] ldr_req_sync = 2'b00;
+    reg        ldr_req_seen = 1'b0;
+    reg [1:0]  ldr_m_state = 2'd0; // 0=IDLE, 1=ISSUE, 2=WAIT_RESP
+    (* preserve, dont_merge *) reg        ldr_m_wr = 1'b0;
+    (* preserve, dont_merge *) reg [5:0]  ldr_m_addr = 6'd0;
+    (* preserve, dont_merge *) reg [3:0]  ldr_m_be = 4'd0;
+    (* preserve, dont_merge *) reg [31:0] ldr_m_wdata = 32'd0;
+    (* preserve, dont_merge *) reg [31:0] ldr_resp_rdata = 32'd0;
+    (* preserve, dont_merge *) reg [1:0]  ldr_resp_code = 2'b00;
+    (* preserve, dont_merge *) reg        ldr_ack_toggle = 1'b0;
+
+    assign loader_waitrequest        = !reset_n || ldr_busy;
+    assign loader_readdata           = ldr_resp_rdata_sys;
+    assign loader_response           = ldr_resp_code_sys;
+    assign loader_readdatavalid      = ldr_readdatavalid_r;
+    assign loader_writeresponsevalid = ldr_writeresponsevalid_r;
+
+    assign m3_ldr_address    = ldr_m_addr;
+    assign m3_ldr_byteenable = ldr_m_be;
+    assign m3_ldr_writedata  = ldr_m_wdata;
+    assign m3_ldr_read       = (ldr_m_state == 2'd1) && !ldr_m_wr;
+    assign m3_ldr_write      = (ldr_m_state == 2'd1) &&  ldr_m_wr;
+
+    always @(posedge clk_sys) begin
+        ldr_readdatavalid_r      <= 1'b0;
+        ldr_writeresponsevalid_r <= 1'b0;
+        ldr_ack_sync             <= {ldr_ack_sync[0], ldr_ack_toggle};
+        if (!reset_n) begin
+            ldr_busy          <= 1'b0;
+            ldr_req_toggle    <= 1'b0;
+            ldr_req_wr        <= 1'b0;
+            ldr_req_addr      <= 6'd0;
+            ldr_req_be        <= 4'd0;
+            ldr_req_wdata     <= 32'd0;
+            ldr_resp_rdata_sys <= 32'd0;
+            ldr_resp_code_sys  <= 2'b00;
+        end else if (!ldr_busy) begin
+            if (loader_read || loader_write) begin
+                ldr_busy       <= 1'b1;
+                ldr_req_wr     <= loader_write;
+                ldr_req_addr   <= loader_address;
+                ldr_req_be     <= loader_byteenable;
+                ldr_req_wdata  <= loader_writedata;
+                ldr_req_toggle <= ~ldr_req_toggle;
+            end
+        end else if (ldr_ack_sync[1] == ldr_req_toggle) begin
+            ldr_resp_rdata_sys <= ldr_resp_rdata;
+            ldr_resp_code_sys  <= ldr_resp_code;
+            if (ldr_req_wr) ldr_writeresponsevalid_r <= 1'b1;
+            else            ldr_readdatavalid_r      <= 1'b1;
+            ldr_busy <= 1'b0;
+        end
+    end
+
+    always @(posedge machine_clk) begin
+        ldr_req_sync <= {ldr_req_sync[0], ldr_req_toggle};
+        if (!machine_reset_n) begin
+            ldr_req_seen   <= 1'b0;
+            ldr_m_state    <= 2'd0;
+            ldr_m_wr       <= 1'b0;
+            ldr_m_addr     <= 6'd0;
+            ldr_m_be       <= 4'd0;
+            ldr_m_wdata    <= 32'd0;
+            ldr_resp_rdata <= 32'd0;
+            ldr_resp_code  <= 2'b00;
+            ldr_ack_toggle <= 1'b0;
+        end else begin
+            case (ldr_m_state)
+                2'd0: begin
+                    if (ldr_req_sync[1] != ldr_req_seen) begin
+                        ldr_m_wr    <= ldr_req_wr;
+                        ldr_m_addr  <= ldr_req_addr;
+                        ldr_m_be    <= ldr_req_be;
+                        ldr_m_wdata <= ldr_req_wdata;
+                        ldr_m_state <= 2'd1;
+                    end
+                end
+                2'd1: begin
+                    if (!m3_ldr_waitrequest) begin
+                        if ((ldr_m_wr && m3_ldr_writeresponsevalid) ||
+                            (!ldr_m_wr && m3_ldr_readdatavalid)) begin
+                            ldr_resp_rdata <= m3_ldr_readdata;
+                            ldr_resp_code  <= m3_ldr_response;
+                            ldr_req_seen   <= ldr_req_sync[1];
+                            ldr_ack_toggle <= ldr_req_sync[1];
+                            ldr_m_state    <= 2'd0;
+                        end else begin
+                            ldr_m_state <= 2'd2;
+                        end
+                    end
+                end
+                2'd2: begin
+                    if ((ldr_m_wr && m3_ldr_writeresponsevalid) ||
+                        (!ldr_m_wr && m3_ldr_readdatavalid)) begin
+                        ldr_resp_rdata <= m3_ldr_readdata;
+                        ldr_resp_code  <= m3_ldr_response;
+                        ldr_req_seen   <= ldr_req_sync[1];
+                        ldr_ack_toggle <= ldr_req_sync[1];
+                        ldr_m_state    <= 2'd0;
+                    end
+                end
+                default: ldr_m_state <= 2'd0;
+            endcase
+        end
+    end
 
     fes_de25_min_session_display #(
         .BUILD_ID(BUILD_ID),

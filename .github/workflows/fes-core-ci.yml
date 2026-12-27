@@ -1,0 +1,7 @@
+name: FES core CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  fes:
+    uses: fes-system/fes/.github/workflows/core-ci.yml@core-workflows-v2
