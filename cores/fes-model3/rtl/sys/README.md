@@ -24,6 +24,44 @@ Clean-room full mainboard integration (Milestone M3b) combining:
 All RTL and simulation code is original and licensed under `GPL-3.0-or-later`.
 No ROM data is included.
 
+## System memory reads
+
+Bank B returns the complete aligned 32-byte line on every read, most
+significant word first. It holds the response through writes and until
+the next system read completes. The bus selects the word for the
+instruction, data or DMA client. On a data refill the CPU can request
+any of the four beats first and the bus wraps within the line.
+
+While a read-ahead burst continues, a new access can use indices
+outside the remaining range. A partial write invalidates its index even
+when another index fills on the same clock. A later miss waits for the
+active burst to finish. Peripheral transactions share one registered
+little-endian payload and keep it stable until completion. The bus
+assembles both halves of a read in one register. Only the acknowledged
+master consumes a read result. A fixed CROM hit can return directly
+from the held line at the same time.
+
+## Real3D memory ordering
+
+The four requesters hold their payload through acknowledgement. The
+arbiter grants on the request edge, holds the owner across stalls and
+rotates after each completed transfer. The port addresses 32-bit words.
+Most regions use the low word and four byte enables. Region 5 transfers
+one update log entry at an even word address. The low word contains
+the destination, region and byte enables. The high word holds the data.
+
+A culling or polygon write can release the CPU when the host latches
+its private copy. Later accesses and render starts wait for the pending
+write. Bank B accepts a posted write on FIFO insertion and tracks it
+until the AXI B response. The log has its own counter so log writes
+do not fence reads of unrelated geometry. Only a matching line
+invalidates cached geometry.
+
+The write FIFO retains the payload until issue. Its synchronous RAM
+outputs drive AXI W, including when W and AW stall independently.
+Separate rows hold zero, the clear colour and the loader word. A
+loader write waits one cycle for its row before issue.
+
 ## Raster timing
 
 The DE25 uses 4,100 machine clocks per line and 424 lines per frame at

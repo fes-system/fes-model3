@@ -932,9 +932,6 @@ int main(int argc, char** argv) {
             } else {
                 if (reg == 1 && (off >> 5) == ((fault_pc & 0x7FFFFFu) >> 5)) ++code_reads;
                 if (reg == 0 && (off >> 5) == (ISSUE_DATA >> 5)) ++fills;
-                uint64_t r = 0;
-                for (int b = 0; b < 8; b++) r = (r << 8) | (*buf)[(off + b) & mask];
-                top->sys_mem_rdata = r;
                 for (unsigned j = 0; j < 8; ++j) {
                     uint32_t word = 0;
                     for (unsigned b = 0; b < 4; ++b)
@@ -945,7 +942,7 @@ int main(int argc, char** argv) {
             top->sys_mem_ack = 1;
         }
 
-        // Serve 32-bit LE r3d_mem (0=cull_lo, 1=cull_hi, 2=poly_ram, 3=vrom, 4=tex_fifo, 5=upd_log)
+        // Serve LE r3d_mem (32-bit except for 64-bit log entries) (0=cull_lo, 1=cull_hi, 2=poly_ram, 3=vrom, 4=tex_fifo, 5=upd_log)
         top->r3d_mem_ack = 0;
         if (top->r3d_mem_req) {
             uint32_t reg = top->r3d_mem_region;
@@ -958,8 +955,10 @@ int main(int argc, char** argv) {
             uint32_t idx = a & uint32_t(buf->size() - 1);
             if (top->r3d_mem_we && reg != 3) {
                 (*buf)[idx] = SysMem::apply_be32((*buf)[idx], top->r3d_mem_wdata, uint8_t(top->r3d_mem_be));
+                if (top->r3d_mem_region == 5) (*buf)[idx+1] = uint32_t(top->r3d_mem_wdata >> 32);
             } else {
                 top->r3d_mem_rdata = (*buf)[idx];
+                if (top->r3d_mem_region == 5) top->r3d_mem_rdata |= uint64_t((*buf)[idx+1]) << 32;
             }
             top->r3d_mem_ack = 1;
         }

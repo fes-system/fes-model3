@@ -771,6 +771,10 @@ int main(int argc, char** argv) {
     chk("scan_fill", burst_ok && top->fb_scan_ack && top->fb_scan_rgba == 1003, top->fb_scan_rgba);
     tick();
 
+    auto cpu_beat = [&]() {
+        const unsigned n = 2 * (top->sys_mem_addr & 3);
+        return (uint64_t(top->sys_mem_line[7-n]) << 32) | top->sys_mem_line[6-n];
+    };
     // A PowerPC refill uses four 64-bit subwords of one 256-bit beat.
     // Let the tag sweeps finish after the preceding guest reset.
     for (unsigned i = 0; i < 1024; ++i) tick();
@@ -783,7 +787,7 @@ int main(int argc, char** argv) {
     for (unsigned j = 0; j < 8; ++j) top->axi_rdata[j] = 0x03020100u + j * 0x04040404u;
     tick();
     top->axi_rvalid = 0;
-    ppc_ok &= top->sys_mem_ack && top->sys_mem_rdata == 0x0001020304050607ull;
+    ppc_ok &= top->sys_mem_ack && cpu_beat() == 0x0001020304050607ull;
     for (unsigned j = 0; j < 8; ++j)
         ppc_ok &= top->sys_mem_line[7-j] == 0x00010203u + j * 0x04040404u;
     top->sys_mem_req = 0;
@@ -812,11 +816,11 @@ int main(int argc, char** argv) {
         top->sys_mem_addr = 0x100 + j;
         tick();
         ppc_ok &= top->sys_mem_ack &&
-                  top->sys_mem_rdata == 0x0001020304050607ull + j * 0x0808080808080808ull;
+                  cpu_beat() == 0x0001020304050607ull + j * 0x0808080808080808ull;
         top->sys_mem_req = 0;
         tick();
     }
-    chk("ppc_refill_during_ar_stall", ppc_ok && top->axi_arvalid, top->sys_mem_rdata);
+    chk("ppc_refill_during_ar_stall", ppc_ok && top->axi_arvalid, cpu_beat());
     for (unsigned n = 1; n < 16; ++n) {
         // The same M20K read port serves scanout first.
         top->sys_mem_req = top->fb_scan_req = 1;
@@ -829,13 +833,13 @@ int main(int argc, char** argv) {
         top->fb_scan_req = 0;
         tick();
         ppc_ok &= top->sys_mem_ack &&
-            top->sys_mem_rdata == __builtin_bswap64((uint64_t(n * 256 + 7) << 32) | (n * 256 + 6));
+            cpu_beat() == __builtin_bswap64((uint64_t(n * 256 + 7) << 32) | (n * 256 + 6));
         for (unsigned j = 0; j < 8; ++j)
             ppc_ok &= top->sys_mem_line[7-j] == __builtin_bswap32(n * 256 + j);
         top->sys_mem_req = 0;
         tick();
     }
-    chk("ppc_prefetch_with_scanout", ppc_ok && top->axi_arvalid, top->sys_mem_rdata);
+    chk("ppc_prefetch_with_scanout", ppc_ok && top->axi_arvalid, cpu_beat());
     unsigned scan_hits = 0, tile_hits = 0;
     for (unsigned x = 0; x < 128; ++x) {
         top->fb_scan_req = 1;
@@ -869,7 +873,7 @@ int main(int argc, char** argv) {
         }
         top->axi_rvalid = 0;
         tick();
-        geo_ok &= top->r3d_mem_ack && top->r3d_mem_rdata == base + 8;
+        geo_ok &= top->r3d_mem_ack && uint32_t(top->r3d_mem_rdata) == base + 8;
         top->r3d_mem_req = 0;
         tick();
     };
@@ -878,23 +882,54 @@ int main(int argc, char** argv) {
         top->r3d_mem_addr = 0x80 + i;
         top->r3d_mem_req = 1;
         tick();
-        geo_ok &= top->r3d_mem_ack && top->r3d_mem_rdata == 0x7000 + i && !top->axi_arvalid;
+        geo_ok &= top->r3d_mem_ack && uint32_t(top->r3d_mem_rdata) == 0x7000 + i && !top->axi_arvalid;
         top->r3d_mem_req = 0;
         tick();
     }
-    chk("r3d_read_after_stall", geo_ok && !top->axi_fault, top->r3d_mem_rdata);
+    chk("r3d_read_after_stall", geo_ok && !top->axi_fault, uint32_t(top->r3d_mem_rdata));
+    // The update log and polygon RAM can alias a geometry cache set.
+    // A write to the log must preserve both the current 32-byte beat
+    // and the other 15 beats of the resident physical line.
+    const auto geo_region = top->r3d_mem_region;
+    top->r3d_mem_region = 5;
+    top->r3d_mem_addr = 0xFE;
+    top->r3d_mem_req = top->r3d_mem_we = 1;
+    top->r3d_mem_be = 15;
+    top->r3d_mem_wdata = 0x7BAD0000;
+    top->eval();
+    for (int i = 0; i < 64 && !top->r3d_mem_ack; ++i) tick();
+    bool alias_ok = top->r3d_mem_ack;
+    tick(); // write commits on the acceptance edge
+    top->r3d_mem_req = top->r3d_mem_we = 0;
+    tick();
+    top->r3d_mem_region = geo_region;
+    top->r3d_mem_req = 1;
+    top->r3d_mem_addr = 0xFE;
+    top->eval();
+    alias_ok &= top->r3d_mem_ack && uint32_t(top->r3d_mem_rdata) == 0x707E;
+    tick();
+    top->r3d_mem_addr = 0x88;
+    top->eval();
+    tick();
+    alias_ok &= top->r3d_mem_ack && uint32_t(top->r3d_mem_rdata) == 0x7008 && !top->axi_arvalid;
+    top->r3d_mem_req = 0;
+    tick();
+    chk("log_preserves_aliasing_geo_line", alias_ok, uint32_t(top->r3d_mem_rdata));
+
     top->r3d_mem_addr = 0x88;
     top->r3d_mem_req = 1;
     top->r3d_mem_we = 1;
     top->r3d_mem_be = 1;
     top->r3d_mem_wdata = 0x48;
+    top->eval();
     for (int i = 0; i < 64 && !top->r3d_mem_ack; ++i) tick();
     geo_ok &= top->r3d_mem_ack;
+    tick();
     top->r3d_mem_req = top->r3d_mem_we = 0;
     tick();
     top->r3d_mem_req = 1;
     geo_burst(0x7040);
-    chk("r3d_posted_write_invalidates", geo_ok && !top->axi_fault, top->r3d_mem_rdata);
+    chk("r3d_posted_write_invalidates", geo_ok && !top->axi_fault, uint32_t(top->r3d_mem_rdata));
 
     // A partial store to one prefetched line invalidates it. A
     // subsequent refill of the previous line can run before its B
@@ -937,6 +972,44 @@ int main(int argc, char** argv) {
     prefetch(0x10A, 1, true);
     b_delay = 2;
     chk("ppc_prefetch_respects_partial_store", pf_ok && !top->axi_fault, b_q.size());
+
+    // Access the returned prefix while the rest of the response drains.
+    // Beat 5 fills alongside a partial store to an older cached line.
+    // A second partial store targets beat 11 and must wait for that beat.
+    top->sys_mem_req = 1;
+    top->sys_mem_addr = 0x500;
+    for (unsigned i = 0; i < 80 && !top->axi_arvalid; ++i) tick();
+    bool tail_ok = top->axi_arvalid && top->axi_araddr == 0x2800 && top->axi_arlen == 15;
+    tick();
+    for (unsigned i = 0; i < 16; ++i) {
+        top->axi_rvalid = 1;
+        top->axi_rlast = i == 15;
+        for (unsigned j = 0; j < 8; ++j) top->axi_rdata[j] = i * 0x01010101u;
+        if (i == 2 || i == 7 || i == 14) {
+            top->sys_mem_req = 1;
+            top->sys_mem_addr = i == 2 ? 0x504 : i == 7 ? 0x514 : 0x518;
+        } else if (i == 5 || i == 10) {
+            top->sys_mem_req = top->sys_mem_we = 1;
+            top->sys_mem_addr = i == 5 ? 0x120 : 0x52c;
+            top->sys_mem_be = 8;
+        }
+        tail_ok &= top->axi_rready;
+        tick();
+        const bool reply = i == 0 || i == 3 || i == 5 || i == 8 || i == 12 || i == 15;
+        tail_ok &= top->sys_mem_ack == reply && !top->axi_arvalid;
+        if (reply) {
+            if (!top->sys_mem_we)
+                tail_ok &= cpu_beat() == ((top->sys_mem_addr - 0x500) >> 2) * 0x0101010101010101ull;
+            top->sys_mem_req = top->sys_mem_we = 0;
+        }
+    }
+    top->axi_rvalid = 0;
+    for (unsigned i = 0; i < 30; ++i) tick();
+    // Read unaligned lanes so either unwanted hit is distinguishable
+    // from a single-beat miss. Both partial stores must be visible.
+    prefetch(0x121, 1, true);
+    prefetch(0x52d, 1, true);
+    chk("ppc_access_during_read_ahead", tail_ok && pf_ok && !top->axi_fault, cpu_beat());
 
     // Fill the posted write FIFO, release it at one beat per clock,
     // then stall AW and W independently. Verify the values while stalled
@@ -1010,7 +1083,7 @@ int main(int argc, char** argv) {
         top->axi_rvalid = mode != 1;
         for (unsigned k = 0; k < 8; ++k) top->axi_rdata[k] = 0x03020100u + k * 0x04040404u;
         tick();
-        ok &= top->r3d_mem_ack && top->r3d_mem_rdata == 0x1000*mode;
+        ok &= top->r3d_mem_ack && uint32_t(top->r3d_mem_rdata) == 0x1000*mode;
         top->r3d_mem_req = 0;
         if (mode == 1) {
             ok &= !top->axi_rready && top->axi_arvalid && !top->axi_idle;
@@ -1023,7 +1096,7 @@ int main(int argc, char** argv) {
         ok &= top->axi_rready && !top->axi_arvalid && accepted == 1;
         tick();
         if (mode == 2) ok &= !top->sys_mem_ack;
-        else ok &= top->sys_mem_ack && top->sys_mem_rdata == 0x18191a1b1c1d1e1full;
+        else ok &= top->sys_mem_ack && cpu_beat() == 0x18191a1b1c1d1e1full;
         top->sys_mem_req = top->axi_rvalid = top->guest_rst = 0;
         tick();
         chk(mode == 0 ? "ppc_follow_early" : mode == 1 ? "ppc_follow_late" : "ppc_follow_reset",
@@ -1078,7 +1151,7 @@ int main(int argc, char** argv) {
             if (!is_geo) top->tc_mem_req = 0;
             tick();
             if (is_geo && !cancel) {
-                ok &= top->r3d_mem_ack && top->r3d_mem_rdata == geo + 29;
+                ok &= top->r3d_mem_ack && uint32_t(top->r3d_mem_rdata) == geo + 29;
                 top->r3d_mem_req = 0;
             } else ok &= !top->r3d_mem_ack;
         };
@@ -1140,7 +1213,7 @@ int main(int argc, char** argv) {
             top->axi_rdata[7] = 0x1f1e1d1c + row;
             tick();
             ok &= !top->snd_mem_ack && top->sys_mem_ack == cpu && top->tc_mem_ack == !cpu;
-            if (cpu) ok &= top->sys_mem_rdata == 0x18191a1b1c1d1e1full;
+            if (cpu) ok &= cpu_beat() == 0x18191a1b1c1d1e1full;
             else ok &= top->tc_mem_row == row && top->tc_mem_rdata[7] == 0x1f1e1d1c + row;
         }
         top->sys_mem_req = top->tc_mem_req = top->axi_rvalid = 0;
@@ -1286,11 +1359,20 @@ int main(int argc, char** argv) {
     begin();
     for (unsigned i = 0; i < 8; ++i) put(i, true);
     put(3, false);
+    put(131071, true);
+    put(131072, true);
+    put(131075, true);
+    put(131072, false);
     put(190463, true);
     clear(false);
     present(true);
     for (unsigned i = 0; i < 8; ++i) scan(i, i != 3);
     scan(8, false);
+    scan(131071, true);
+    scan(131072, false);
+    scan(131075, true);
+    scan(0, true);
+    scan(3, false);
     scan(190463, true);
     chk("mark_survives_depth_clear", marks_ok && !top->axi_fault, marks_ok);
     begin();
@@ -1310,6 +1392,8 @@ int main(int argc, char** argv) {
     begin();
     present(true);
     scan(0, false);
+    scan(131071, false);
+    scan(131075, false);
     scan(190463, false);
     chk("marks_follow_front_slot_and_clear", marks_ok && !top->axi_fault, marks_ok);
 
@@ -1559,14 +1643,17 @@ int main(int argc, char** argv) {
         // 4. Region 3'd5 (upd_log) maps to 0x02E0_0000..0x02FF_FFFF
         bool reg5_ok = true;
         top->r3d_mem_req = 1; top->r3d_mem_we = 1;
-        top->r3d_mem_region = 5; top->r3d_mem_addr = 0x000001u;
-        top->r3d_mem_be = 0xF; top->r3d_mem_wdata = 0x12345678u;
+        top->r3d_mem_region = 5; top->r3d_mem_addr = 0x000006u;
+        top->r3d_mem_be = 0xF; top->r3d_mem_wdata = 0x12345678ABCD4321ULL;
+        top->eval();
         for (int i = 0; i < 16 && !top->r3d_mem_ack; ++i) tick();
         reg5_ok &= top->r3d_mem_ack;
+        tick();
         top->r3d_mem_req = 0; top->r3d_mem_we = 0;
         bool saw_reg5_aw = false;
         for (int i = 0; i < 24; ++i) {
-            if (top->axi_awvalid && top->axi_awaddr == 0x02E00000u && top->axi_wstrb == 0x000000F0u)
+            if (top->axi_awvalid && top->axi_awaddr == 0x02E00000u && top->axi_wstrb == 0xFF000000u &&
+                top->axi_wdata[6] == 0xABCD4321u && top->axi_wdata[7] == 0x12345678u)
                 saw_reg5_aw = true;
             tick();
         }

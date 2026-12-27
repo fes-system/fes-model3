@@ -48,7 +48,7 @@ ALL_SRCS := $(PPC_SRCS) $(R3D_SRCS) $(PERIPH_SRCS) $(SYS_SRCS)
 INC_FLAGS := -I$(PPC_DIR) -I$(R3D_DIR) -I$(PERIPH_DIR) -I$(SYS_DIR)
 LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM $(INC_FLAGS)
 
-.PHONY: all lint test test-sys test-retire-pace test-native-pace test-r3d-host clean
+.PHONY: all lint test test-sys test-retire-pace test-native-pace test-r3d-host test-bus clean
 
 all: test
 
@@ -85,6 +85,15 @@ test-native-pace:
 		|| { tail -40 $(BUILD)/native_pace.log; exit 1; }
 	./$(BUILD)/native_pace/Vm3_retire_pacer
 
+test-bus:
+	@mkdir -p $(BUILD)/bus
+	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
+		$(LINT_FLAGS) --top-module m3_bus \
+		-CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/bus $(SYS_DIR)/m3_bus.sv $(CURDIR)/tb_m3_bus.cpp > $(BUILD)/bus.log \
+		|| { tail -40 $(BUILD)/bus.log; exit 1; }
+	./$(BUILD)/bus/Vm3_bus
+
 test-r3d-host:
 	@mkdir -p $(BUILD)/r3d_host
 	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
@@ -94,7 +103,7 @@ test-r3d-host:
 		|| { tail -40 $(BUILD)/r3d_host.log; exit 1; }
 	./$(BUILD)/r3d_host/Vm3_r3d_host
 
-test: lint test-sys test-r3d-host test-retire-pace test-native-pace
+test: lint test-sys test-bus test-r3d-host test-retire-pace test-native-pace
 
 clean:
 	rm -rf $(BUILD)

@@ -43,7 +43,7 @@ module ppc603e_dcache #(
 
     // External 64-bit big-endian data bus
     output logic        mem_req,
-    output logic        mem_fill, // complete 32-byte line in ascending address order
+    output logic        mem_fill, // 32-byte line, wrapping within the line
     output logic        mem_we,
     output logic [31:3] mem_addr,
     output logic [7:0]  mem_be,
@@ -84,6 +84,9 @@ module ppc603e_dcache #(
     logic [63:0] req_wdata;
     logic [1:0]  fill_way, wb_way;
     logic [1:0]  fill_beat, wb_beat;
+    // The coherent read stream starts with the requested beat. The
+    // conventional write-back path still starts at the line boundary.
+    wire fill_last = fill_beat == (COHERENT_WT ? req_beat - 2'd1 : 2'd3);
     logic [19:0] wb_tag;
     logic        wb_inv;
     logic [63:0] resp_data;
@@ -110,6 +113,7 @@ module ppc603e_dcache #(
     logic [10:0] meta_q, meta_wdata;
 
     logic [3:0]  tag_we, data_we;
+    logic        hold_written;
     logic [8:0]  data_waddr;
     logic [63:0] data_wdata;
 
@@ -131,7 +135,7 @@ module ppc603e_dcache #(
                 .we    (data_we[w]),
                 .waddr (data_waddr),
                 .wdata (data_wdata),
-                .re    (ram_re),
+                .re    (ram_re && !(hold_written && data_we[w])),
                 .raddr (data_raddr),
                 .rdata (data_q[w])
             );
@@ -251,8 +255,9 @@ module ppc603e_dcache #(
                     req_cmo == CMO_NONE && req_we && req_w_bit;
 
     wire post = COHERENT_WT && post_ok && cpu_we && cpu_cmo == CMO_NONE;
-    wire probe_hit = probed && !cpu_we && (cpu_cmo == CMO_NONE) &&
-                     cpu_vaddr[11:3] == probe_q && any_hit;
+    wire load_probe = probed && !cpu_we && (cpu_cmo == CMO_NONE) &&
+                      cpu_vaddr[11:3] == probe_q;
+    wire probe_hit = load_probe && any_hit;
     // A hit leaves the RAM read port free for the next load.
     // On the same set only PLRU changes. Keep the old valid/dirty
     // bits and forward the new PLRU instead of colliding with its write.
@@ -263,12 +268,36 @@ module ppc603e_dcache #(
                       probe && !inv_active && !flash_inv;
     wire same_set = (on_hit && probe_index[11:5] == probe_q[11:5]) ||
                     ((tag_hit || (state == ST_TAG && store_pending)) && probe_index[11:5] == req_set);
-    always_ff @(posedge clk) begin
-        retain_meta <= !rst && take_probe && same_set;
-        latest_plru <= meta_wdata[2:0];
-    end
     wire final_ack = mem_ack && !older;
     wire may_replace = !store_pending || final_ack || (post && (!older || mem_ack));
+
+    // The tag of a posted store is independent of the next store's
+    // request. Look ahead on this edge too when both ports are free.
+    // Forward a consecutive update to the same word. Hold the
+    // output of the way being written, but refresh all other ways
+    // even for the same index (for example A, alias B, then A).
+    wire same_word = cpu_vaddr[11:3] == {req_set, req_beat};
+    logic bypass_write;
+    logic [1:0] prior_way;
+    logic [63:0] prior_word;
+    wire following_post = state == ST_TAG && store_pending && cpu_req && post &&
+                          !op_aborted && !flash_inv && !snoop_due && !cpu_i_eff && dce &&
+                          (!older || mem_ack);
+    // If a successor load launched on the previous store's acceptance
+    // cycle its speculative lookup lost the read port. Retry it while
+    // updating the store, using the same collision bypass as a post.
+    wire following_load = state == ST_TAG && store_pending && cpu_req && !cpu_we &&
+                          cpu_cmo == CMO_NONE && !snoop_due && !op_aborted &&
+                          !flash_inv && !cpu_i_eff && dce;
+    wire ahead = following_post || following_load;
+    wire post_same = ahead && any_hit && cpu_vaddr[11:5] == req_set;
+    always_ff @(posedge clk) begin
+        bypass_write <= !rst && post_same && same_word;
+        prior_word <= data_wdata;
+        prior_way <= hit_way;
+        retain_meta <= !rst && ((take_probe && same_set) || post_same);
+        latest_plru <= meta_wdata[2:0];
+    end
 
     logic normal_ram_re, normal_meta_re;
     logic [6:0] normal_tag_raddr, normal_meta_raddr;
@@ -348,13 +377,19 @@ module ppc603e_dcache #(
                         if (req_we) begin
                             data_we[hit_way] = 1'b1;
                             data_waddr       = {req_set, req_beat};
-                            data_wdata       = merge_be(data_q[hit_way], req_wdata, req_be);
+                            data_wdata       = merge_be(bypass_write && hit_way == prior_way ?
+                                                        prior_word : data_q[hit_way], req_wdata, req_be);
                         end
                     end else if ((req_cmo == CMO_DCBF && any_hit && !dirty_q[hit_way]) ||
                                  (req_cmo == CMO_DCBI && any_hit)) begin
                         meta_we    = 1'b1;
                         meta_wdata = {v_inv_hit, d_inv_hit, plru_q};
                     end
+                end
+                if (ahead) begin
+                    cpu_ack = following_post;
+                    normal_ram_re = 1'b1;
+                    normal_meta_re = !post_same;
                 end
             end
 
@@ -380,16 +415,19 @@ module ppc603e_dcache #(
                 mem_addr = {req_ptag, req_set, fill_beat};
                 mem_be   = 8'hFF;
                 // Forced write-through never allocates a store miss.
-                // Return the critical read beat once, then drain the
-                // rest in ST_FILL before accepting a new operation.
-                if (COHERENT_WT) cpu_ack = mem_ack && fill_beat == req_beat;
+                // The first beat belongs to the demand load. A later
+                // load may consume its own beat as it arrives, provided
+                // the translation matches and no invalidation intervenes.
+                if (COHERENT_WT) cpu_ack = mem_ack && (fill_beat == req_beat ||
+                    (cpu_req && !cpu_we && cpu_cmo == CMO_NONE && dce && !cpu_i_eff &&
+                     !op_aborted && !flash_inv && !snoop_due && cpu_paddr == mem_addr));
                 if (mem_ack && !op_aborted && !flash_inv) begin
                     data_we[fill_way] = 1'b1;
                     data_waddr        = {req_set, fill_beat};
                     data_wdata        = (!COHERENT_WT && req_we && fill_beat == req_beat)
                                       ? merge_be(mem_rdata, req_wdata, req_be)
                                       : mem_rdata;
-                    if (fill_beat == 2'd3) begin
+                    if (fill_last) begin
                         tag_we[fill_way] = 1'b1;
                         meta_we          = 1'b1;
                         meta_wdata       = {v_fill_next, d_fill_next, next_plru(plru_q, fill_way)};
@@ -447,6 +485,7 @@ module ppc603e_dcache #(
         end
     end
 
+    assign hold_written = ahead && same_word;
     assign ram_re = take_probe || normal_ram_re;
     assign meta_re = take_probe ? !same_set : normal_meta_re;
     assign tag_raddr = take_probe ? probe_index[11:5] : normal_tag_raddr;
@@ -461,6 +500,7 @@ module ppc603e_dcache #(
                        cpu_wdata;
     wire read_bus = state == ST_BYPASS || bypass_now || (COHERENT_WT && state == ST_FILL);
     assign cpu_rdata = read_bus ? mem_rdata :
+                       (state == ST_IDLE && bypass_write && hit_way == prior_way) ? prior_word :
                        (COHERENT_WT || state == ST_TAG || state == ST_IDLE) ? data_q[hit_way] : resp_data;
 
     always_ff @(posedge clk) begin
@@ -492,8 +532,9 @@ module ppc603e_dcache #(
             stat_hit   <= 1'b0;
             stat_miss  <= 1'b0;
         end else begin
-            probed    <= take_probe;
+            probed    <= take_probe || following_load;
             if (take_probe) probe_q <= probe_index;
+            else if (following_load) probe_q <= cpu_vaddr[11:3];
             if (mem_ack) older <= 1'b0;
             if (store_pending && final_ack) store_pending <= 1'b0;
             stat_hit  <= 1'b0;
@@ -524,24 +565,6 @@ module ppc603e_dcache #(
                             snoop_pend[snoop_pick] <= 1'b0;
                     end else if (!flash_inv && !bypass_now && cpu_req && probe_hit) begin
                         stat_hit <= 1'b1;
-                    end else if (!flash_inv && !bypass_now && cpu_req && may_replace) begin
-                        if (store_pending && !final_ack) begin
-                            // Also handles replacement on an older ack.
-                            older      <= 1'b1;
-                            older_addr <= {req_ptag, req_set, req_beat};
-                            older_be   <= req_be;
-                            older_data <= req_wdata;
-                        end
-                        store_pending <= post;
-                        req_we    <= cpu_we;
-                        req_w_bit <= cpu_wimg[3] || COHERENT_WT;
-                        req_cmo   <= cpu_cmo;
-                        req_set   <= cpu_vaddr[11:5];
-                        req_beat  <= cpu_vaddr[4:3];
-                        req_ptag  <= cpu_paddr[31:12];
-                        req_be    <= cpu_be;
-                        req_wdata <= cpu_wdata;
-                        state     <= ST_TAG;
                     end
                 end
 
@@ -612,7 +635,7 @@ module ppc603e_dcache #(
                                         state <= (wt_issue && (mem_ack || store_pending)) ? ST_IDLE : ST_BYPASS;
                                     end else begin
                                         fill_way  <= victim_way;
-                                        fill_beat <= 2'd0;
+                                        fill_beat <= COHERENT_WT ? req_beat : 2'd0;
                                         if (valid_q[victim_way] && dirty_q[victim_way]) begin
                                             wb_way   <= victim_way;
                                             wb_tag   <= tag_q[victim_way];
@@ -648,9 +671,10 @@ module ppc603e_dcache #(
 
                 ST_FILL: begin
                     if (mem_ack) begin
+                        if (COHERENT_WT) stat_hit <= cpu_ack && fill_beat != req_beat;
                         if (!COHERENT_WT && !req_we && fill_beat == req_beat)
                             resp_data <= mem_rdata;
-                        if (fill_beat == 2'd3)
+                        if (fill_last)
                             state <= COHERENT_WT ? ST_IDLE : ST_RESP;
                         else
                             fill_beat <= fill_beat + 2'd1;
@@ -674,6 +698,40 @@ module ppc603e_dcache #(
 
                 default: state <= ST_IDLE;
             endcase
+            if (following_post || (state == ST_IDLE && !inv_active && !flash_inv && !snoop_due &&
+                    !bypass_now && cpu_req && !probe_hit && may_replace)) begin
+                if (store_pending && !final_ack) begin
+                    // Also handles replacement on an older ack.
+                    older      <= 1'b1;
+                    older_addr <= {req_ptag, req_set, req_beat};
+                    older_be   <= req_be;
+                    older_data <= req_wdata;
+                end
+                // A snoop may have matched the preceding tag on this
+                // edge. snoop_due excluded any match on the new set.
+                op_aborted <= 1'b0;
+                store_pending <= post;
+                req_we    <= cpu_we;
+                req_w_bit <= cpu_wimg[3] || COHERENT_WT;
+                req_cmo   <= cpu_cmo;
+                req_set   <= cpu_vaddr[11:5];
+                req_beat  <= cpu_vaddr[4:3];
+                req_ptag  <= cpu_paddr[31:12];
+                req_be    <= cpu_be;
+                req_wdata <= cpu_wdata;
+                // The translated load has already read all four tags.
+                // With forced write-through, a replacement cannot need
+                // write-back. Reuse its victim decision on a probed miss.
+                if (COHERENT_WT && state == ST_IDLE && load_probe && !dlock) begin
+                    stat_miss <= 1'b1;
+                    fill_way  <= victim_way;
+                    fill_beat <= cpu_vaddr[4:3];
+                    state     <= ST_FILL;
+                end else begin
+                    state <= ST_TAG;
+                end
+            end
+
         end
     end
 

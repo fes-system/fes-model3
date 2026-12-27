@@ -46,8 +46,10 @@ struct HostMem {
         uint32_t idx = t->fifo_mem_addr & uint32_t(buf->size() - 1);
         if (t->fifo_mem_we) {
             (*buf)[idx] = apply_be((*buf)[idx], t->fifo_mem_wdata, uint8_t(t->fifo_mem_be));
+            if (t->fifo_mem_region == 5) (*buf)[idx+1] = uint32_t(t->fifo_mem_wdata >> 32);
         } else {
             t->fifo_mem_rdata = (*buf)[idx];
+            if (t->fifo_mem_region == 5) t->fifo_mem_rdata |= uint64_t((*buf)[idx+1]) << 32;
         }
         t->fifo_mem_ack = 1;
     }
@@ -221,6 +223,63 @@ int main(int argc, char** argv) {
     }
     chk("drain_before_frame_start", start_seen && !start_before_drain && mem.poly[0x30] == 0xCAFEBABEu,
         mem.poly[0x30], 0xCAFEBABEu);
+
+    // 6. The producer may replace the whole command after an early
+    // acknowledgement. Stall the first log entry and
+    // inject a flip and VBlank while the pair is outstanding.
+    t->rst = 1; tick(t); t->rst = 0;
+    t->fifo_mem_ack = 0;
+    mem.cull_hi[0x4] = 0xDEADBEEFu;
+    mem.poly[0x5] = 0xCAFEBABEu;
+    t->r3d_frame_busy = 1;
+    t->upd_bus_req = t->upd_bus_we = 1;
+    t->upd_bus_region = 1; t->upd_bus_addr = 4;
+    t->upd_bus_wdata = 0x12345678; t->upd_bus_be = 0x5;
+    tick(t);
+    chk("stage_log_while_stalled", t->upd_bus_ack && t->fifo_mem_req, t->upd_bus_ack, 1);
+    t->upd_bus_region = 2; t->upd_bus_addr = 5;
+    t->upd_bus_wdata = 0x87654321; t->upd_bus_be = 0xA;
+    t->r3d_frame_busy = 0;
+    bool held = true;
+    const uint64_t expected = (0x12345678ULL << 32) | (5u << 22) | (1u << 20) | 4;
+    for (int i = 0; i < 14; ++i) {
+        t->tg_ping_pong_flip = i == 1;
+        t->cmd_flush_pulse = t->tg_draw_frame_pulse = t->tg_vbl = i == 4;
+        t->fifo_mem_ack = 0;
+        tick(t);
+        held &= !t->upd_bus_ack && !t->r3d_frame_start && !pp_bit(t) &&
+            t->fifo_mem_req && t->fifo_mem_we && t->fifo_mem_region == 5 &&
+            !t->fifo_mem_addr && t->fifo_mem_wdata == expected;
+    }
+    tick(t, &mem);
+    held &= !t->upd_bus_ack && !t->r3d_frame_start;
+    chk("log_stable_and_blocks_flip", held, pp_bit(t), 0);
+    int acks = 0, stores = 0, frames = 0;
+    for (int i = 0; i < 80; ++i) {
+        if (i % 5 == 4) {
+            stores += t->fifo_mem_req && t->fifo_mem_we;
+            tick(t, &mem);
+        } else {
+            t->fifo_mem_ack = 0;
+            tick(t);
+        }
+        if (t->upd_bus_ack) {
+            ++acks;
+            if (acks == 1) {
+                t->upd_bus_we = 0;
+                t->upd_bus_wdata = 0;
+            } else {
+                t->upd_bus_req = 0;
+                held &= t->upd_bus_rdata == 0x87FE43BE;
+            }
+        }
+        if (t->r3d_frame_start) {
+            ++frames;
+            held &= stores == 2 && mem.cull_hi[4] == 0xDE34BE78u && mem.poly[5] == 0x87FE43BEu;
+        }
+    }
+    chk("ordered_stores_read_and_frame", held && stores == 2 && frames == 1 && acks == 2,
+        (acks << 16) | (stores << 8) | frames, 0x20201);
 
     delete t;
     std::printf("%s: tb_r3d_host (%d failures)\n", fails ? "FAIL" : "PASS", fails);
