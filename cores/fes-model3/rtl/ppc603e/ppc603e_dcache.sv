@@ -113,7 +113,8 @@ module ppc603e_dcache #(
     logic [10:0] meta_q, meta_wdata;
 
     logic [3:0]  tag_we, data_we;
-    logic        hold_written;
+    logic [7:0]  data_mask;
+    logic        data_re;
     logic [8:0]  data_waddr;
     logic [63:0] data_wdata;
 
@@ -130,15 +131,17 @@ module ppc603e_dcache #(
                 .rdata (tag_q[w])
             );
 
-            ppc603e_sdpram #(.WIDTH(64), .DEPTH(512)) u_data (
-                .clk   (clk),
-                .we    (data_we[w]),
-                .waddr (data_waddr),
-                .wdata (data_wdata),
-                .re    (ram_re && !(hold_written && data_we[w])),
-                .raddr (data_raddr),
-                .rdata (data_q[w])
-            );
+            // Byte enables avoid reading or forwarding the old word
+            // on a hit. Fill and zero operations enable every lane.
+            (* ramstyle = "M20K, no_rw_check" *) logic [7:0][7:0] data [0:511];
+            always_ff @(posedge clk) begin
+                if (data_we[w]) begin
+                    for (int j = 0; j < 8; j++)
+                        if (data_mask[j])
+                            data[data_waddr][j] <= data_wdata[j*8 +: 8];
+                end
+                if (data_re) data_q[w] <= data[data_raddr];
+            end
         end
     endgenerate
 
@@ -273,28 +276,21 @@ module ppc603e_dcache #(
 
     // The tag of a posted store is independent of the next store's
     // request. Look ahead on this edge too when both ports are free.
-    // Forward a consecutive update to the same word. Hold the
-    // output of the way being written, but refresh all other ways
-    // even for the same index (for example A, alias B, then A).
+    // Consecutive posts only need tags, even at the same index.
     wire same_word = cpu_vaddr[11:3] == {req_set, req_beat};
-    logic bypass_write;
-    logic [1:0] prior_way;
-    logic [63:0] prior_word;
     wire following_post = state == ST_TAG && store_pending && cpu_req && post &&
                           !op_aborted && !flash_inv && !snoop_due && !cpu_i_eff && dce &&
                           (!older || mem_ack);
     // If a successor load launched on the previous store's acceptance
     // cycle its speculative lookup lost the read port. Retry it while
-    // updating the store, using the same collision bypass as a post.
-    wire following_load = state == ST_TAG && store_pending && cpu_req && !cpu_we &&
+    // updating the store unless the indices coincide. On a
+    // collision retry in idle, independently of the external ack.
+    wire following_load = state == ST_TAG && store_pending && cpu_req && !cpu_we && !same_word &&
                           cpu_cmo == CMO_NONE && !snoop_due && !op_aborted &&
                           !flash_inv && !cpu_i_eff && dce;
     wire ahead = following_post || following_load;
     wire post_same = ahead && any_hit && cpu_vaddr[11:5] == req_set;
     always_ff @(posedge clk) begin
-        bypass_write <= !rst && post_same && same_word;
-        prior_word <= data_wdata;
-        prior_way <= hit_way;
         retain_meta <= !rst && ((take_probe && same_set) || post_same);
         latest_plru <= meta_wdata[2:0];
     end
@@ -302,6 +298,7 @@ module ppc603e_dcache #(
     logic normal_ram_re, normal_meta_re;
     logic [6:0] normal_tag_raddr, normal_meta_raddr;
     logic [8:0] normal_data_raddr;
+    wire load_retry = following_load || (state == ST_IDLE && normal_ram_re && !cpu_we);
     always_comb begin
         normal_ram_re     = 1'b0;
         normal_meta_re    = 1'b0;
@@ -312,6 +309,7 @@ module ppc603e_dcache #(
         data_we    = 4'd0;
         data_waddr = {req_set, fill_beat};
         data_wdata = mem_rdata;
+        data_mask  = 8'hff;
         meta_we    = 1'b0;
         meta_waddr = req_set;
         meta_wdata = meta_q;
@@ -337,7 +335,7 @@ module ppc603e_dcache #(
                     meta_we = 1'b1;
                     meta_waddr = probe_q[11:5];
                     meta_wdata = {valid_q, dirty_q, next_plru(plru_q, hit_way)};
-                end else if (!flash_inv && !bypass_now && cpu_req && may_replace) begin
+                end else if (!flash_inv && !bypass_now && cpu_req && (may_replace || !cpu_we)) begin
                     cpu_ack    = post;
                     normal_ram_re     = 1'b1;
                     normal_meta_re    = 1'b1;
@@ -377,8 +375,8 @@ module ppc603e_dcache #(
                         if (req_we) begin
                             data_we[hit_way] = 1'b1;
                             data_waddr       = {req_set, req_beat};
-                            data_wdata       = merge_be(bypass_write && hit_way == prior_way ?
-                                                        prior_word : data_q[hit_way], req_wdata, req_be);
+                            data_wdata       = req_wdata;
+                            data_mask        = req_be;
                         end
                     end else if ((req_cmo == CMO_DCBF && any_hit && !dirty_q[hit_way]) ||
                                  (req_cmo == CMO_DCBI && any_hit)) begin
@@ -485,7 +483,7 @@ module ppc603e_dcache #(
         end
     end
 
-    assign hold_written = ahead && same_word;
+    assign data_re = ram_re && !following_post;
     assign ram_re = take_probe || normal_ram_re;
     assign meta_re = take_probe ? !same_set : normal_meta_re;
     assign tag_raddr = take_probe ? probe_index[11:5] : normal_tag_raddr;
@@ -500,7 +498,6 @@ module ppc603e_dcache #(
                        cpu_wdata;
     wire read_bus = state == ST_BYPASS || bypass_now || (COHERENT_WT && state == ST_FILL);
     assign cpu_rdata = read_bus ? mem_rdata :
-                       (state == ST_IDLE && bypass_write && hit_way == prior_way) ? prior_word :
                        (COHERENT_WT || state == ST_TAG || state == ST_IDLE) ? data_q[hit_way] : resp_data;
 
     always_ff @(posedge clk) begin
@@ -532,9 +529,9 @@ module ppc603e_dcache #(
             stat_hit   <= 1'b0;
             stat_miss  <= 1'b0;
         end else begin
-            probed    <= take_probe || following_load;
+            probed    <= take_probe || load_retry;
             if (take_probe) probe_q <= probe_index;
-            else if (following_load) probe_q <= cpu_vaddr[11:3];
+            else if (load_retry) probe_q <= cpu_vaddr[11:3];
             if (mem_ack) older <= 1'b0;
             if (store_pending && final_ack) store_pending <= 1'b0;
             stat_hit  <= 1'b0;

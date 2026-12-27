@@ -132,8 +132,8 @@ int main() {
     fill(0x1C08, data, true);
 
     // An immediately following load has no free probe cycle. Retry the
-    // lookup alongside the post, checking both the updated word and an
-    // alias in another way with the same set and beat.
+    // lookup alongside the post on a free index, one cycle later on an
+    // alias. Neither load should wait for the external transaction.
     constexpr uint32_t storeLine = 0x1340, aliasLine = storeLine + 4096;
     fill(storeLine, data);
     fill(aliasLine, data + 7);
@@ -144,6 +144,11 @@ int main() {
         check(!d.cpu_ack, "new load used premature post ack");
         tick();
         held(storeLine);
+        if (i < 2) {
+            check(!d.cpu_ack, "read the index being written");
+            tick();
+            held(storeLine);
+        }
         const uint64_t expected = i == 0 ? 0xa423456789abcd00ULL : i == 1 ? data + 7 : data + 1;
         check(d.cpu_ack && d.cpu_rdata == expected, "load after post stalled or stale");
         tick();
