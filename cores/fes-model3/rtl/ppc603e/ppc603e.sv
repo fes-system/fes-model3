@@ -164,9 +164,6 @@ module ppc603e
         logic        wr_rd;
         logic [4:0]  rd;
         logic [31:0] rd_val;
-        logic        wr_ra;
-        logic [4:0]  ra;
-        logic [31:0] ra_val;
         logic        wr_cr;
         logic [31:0] cr_val;
         logic        wr_xer;
@@ -437,26 +434,17 @@ module ppc603e
     assign rf_rb_addr = id_dec.rb;
     assign rf_rs_addr = ((lsu_start || (lsu_busy && !mem_ahead)) && !simple_mem) ? lsu_rf_raddr : id_dec.rs;
 
-    // Single write port: LSU writes directly while serialised/stalled; else WB writes rd (or ra).
-    // Note: if WB has both wr_rd and wr_ra (never happens for LSU here because LSU writes rd directly),
-    // wr_ra wins if wr_rd==0, else wr_rd.
-    logic wb_wr_rd, wb_wr_ra;
-    assign wb_wr_rd = mem_wb.valid && mem_wb.wr_rd;
-    assign wb_wr_ra = mem_wb.valid && mem_wb.wr_ra;
-
+    // Loads write their data through the LSU port. Address updates
+    // and ordinary GPR results share the single pipeline destination.
     always_comb begin
         if (lsu_rf_we) begin
             rf_we    = 1'b1;
             rf_waddr = lsu_rf_waddr;
             rf_wdata = lsu_rf_wdata;
-        end else if (wb_wr_rd) begin
+        end else if (mem_wb.valid && mem_wb.wr_rd) begin
             rf_we    = 1'b1;
             rf_waddr = mem_wb.rd;
             rf_wdata = mem_wb.rd_val;
-        end else if (wb_wr_ra) begin
-            rf_we    = 1'b1;
-            rf_waddr = mem_wb.ra;
-            rf_wdata = mem_wb.ra_val;
         end else begin
             rf_we    = 1'b0;
             rf_waddr = 5'd0;
@@ -490,13 +478,11 @@ module ppc603e
         input pipe_wb_t    mw
     );
         fwd_gpr = base_val;
-        if (mw.valid && mw.wr_ra && mw.ra == idx) fwd_gpr = mw.ra_val;
         if (mw.valid && mw.wr_rd && mw.rd == idx) fwd_gpr = mw.rd_val;
         // A load with a dependent instruction already in EX writes
         // through the direct LSU port this cycle. If EX has to wait,
         // ex_hold_valid preserves the forwarded operand as usual.
         if (lsu_rf_we && lsu_rf_waddr == idx) fwd_gpr = lsu_rf_wdata;
-        if (em.valid && em.wr_ra && em.ra == idx) fwd_gpr = em.ra_val;
         if (em.valid && em.wr_rd && em.rd == idx) fwd_gpr = em.rd_val;
     endfunction
 
@@ -1085,7 +1071,10 @@ module ppc603e
                           id_dec.lsu_op == LSU_STFIWX) &&
                          !(id_ex_dec.lsu_op == LSU_FLOAD && id_dec.rd_fpr && id_dec.rs == id_ex_dec.rd);
     wire mem_issue = lsu_start && simple_mem &&
-                     !msr[MSR_SE] && !id_ex_dec.wr_ra && !id_ex_dec.is_serial &&
+                     !msr[MSR_SE] && !id_ex_dec.is_serial &&
+                     // An integer load with update uses two GPR writes.
+                     // Leave a cycle between the data and address writes.
+                     !(id_ex_dec.wr_ra && id_ex_dec.lsu_op == LSU_LOAD) &&
                      if_id_valid && !if_id_fault && !id_dec.is_serial && mem_independent &&
                      (id_dec.unit == UNIT_ALU || id_dec.unit == UNIT_BR ||
                       id_dec.unit == UNIT_CR || id_dec.unit == UNIT_MUL ||
@@ -1370,9 +1359,9 @@ module ppc603e
                     // Loads/lmw/lsw* write rD directly via lsu_rf_we.
                     // Update forms write EA to rA here (passes through MEM/WB).
                     if (id_ex_dec.wr_ra) begin
-                        ex_out.wr_ra  = 1'b1;
-                        ex_out.ra     = id_ex_dec.ra;
-                        ex_out.ra_val = lsu_ea;
+                        ex_out.wr_rd  = 1'b1;
+                        ex_out.rd     = id_ex_dec.ra;
+                        ex_out.rd_val = lsu_ea;
                     end
                     if (id_ex_dec.lsu_op == LSU_STWCX && id_ex_dec.rc) begin
                         cr_next[31:28] = {2'b00, lsu_stwcx_ok, xer_fwd[31]};
@@ -1530,9 +1519,14 @@ module ppc603e
             ex_mem <= ex_out;
             if (wait_mem) begin
                 mem_wb.valid <= 1'b0;
-                ex_mem.pc    <= ex_mem.pc;
-                ex_mem.inst  <= ex_mem.inst;
-                ex_mem.valid <= !ex_take_exc;
+                // Keep the address update with the faulting PC. It
+                // forwards to EX but is discarded on any fault.
+                ex_mem.pc     <= ex_mem.pc;
+                ex_mem.inst   <= ex_mem.inst;
+                ex_mem.rd     <= ex_mem.rd;
+                ex_mem.rd_val <= ex_mem.rd_val;
+                ex_mem.wr_rd  <= ex_mem.wr_rd;
+                ex_mem.valid  <= !ex_take_exc;
             end
 
             // Multi-cycle start flags.
