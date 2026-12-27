@@ -255,4 +255,48 @@ int main(int argc, char** argv) {
         tick();
     }
     std::puts("PASS: peripheral beat routing and backpressure");
+
+    // Change owner and width between consecutive reads. Narrow reads
+    // must not see the other word left by an earlier transfer.
+    dut.d_we = dut.scsi_dma_we = 0;
+    dut.r3d_bus_ack = 0;
+    auto read = [&](unsigned owner, uint32_t addr, uint8_t enables, uint64_t expected) {
+        dut.d_req = owner == 0;
+        dut.i_req = owner == 1;
+        dut.scsi_dma_req = owner == 2;
+        dut.d_addr = addr >> 3;
+        dut.i_addr = dut.scsi_dma_addr = addr >> 2;
+        dut.d_be = enables;
+        dut.scsi_dma_be = enables & 15;
+        for (unsigned n = 0; n < 48; ++n, ++step) {
+            dut.r3d_stat_rdata = 0x12345670 | dut.r3d_stat_addr;
+            dut.scsi_reg_rdata = 0x80 | dut.scsi_reg_addr;
+            dut.r3d_bus_rdata = 0x01234560 | (dut.r3d_bus_addr & 15);
+            dut.r3d_bus_ack = dut.r3d_bus_req && n % 5 == 4;
+            tick();
+            if (!(dut.i_ack || dut.d_ack || dut.scsi_dma_ack)) continue;
+            check(dut.d_ack == dut.d_req && dut.i_ack == dut.i_req &&
+                  dut.scsi_dma_ack == dut.scsi_dma_req, "MMIO reply to wrong port");
+            auto data = owner == 0 ? dut.d_rdata : owner == 1 ? dut.i_rdata : dut.scsi_dma_rdata;
+            check(data == expected, "wrong MMIO readback");
+            dut.d_req = dut.i_req = dut.scsi_dma_req = dut.r3d_bus_ack = 0;
+            tick();
+            return;
+        }
+        check(false, "MMIO read timed out");
+    };
+    read(0, 0x84000020, 0xff, 0x7856341279563412ULL);
+    read(2, 0x84000024, 0x0f, 0x79563412);
+    read(1, 0x84000020, 0x0f, 0x78563412);
+    read(0, 0x84000020, 0x0f, 0x0000000079563412ULL);
+    read(0, 0x84000020, 0xf0, 0x7856341200000000ULL);
+    read(0, 0x84000020, 0x00, 0);
+    read(0, 0x8c000008, 0xff, 0x6245230163452301ULL);
+    read(1, 0x8c00000c, 0x0f, 0x63452301);
+    read(2, 0x8c000008, 0x0f, 0x62452301);
+    read(0, 0xc0000010, 0x9a, 0x9000009394009600ULL);
+    read(0, 0xc0000010, 0x03, 0x9697);
+    read(2, 0xc0000010, 0x0f, 0x90919293);
+    read(1, 0xc0000014, 0x0f, 0x94959697);
+    std::puts("PASS: mixed-width MMIO replies to all masters");
 }
