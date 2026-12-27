@@ -191,6 +191,7 @@ module m3_de25_system #(
     // Telemetry wires
     wire        dbg_ic_hit, dbg_ic_miss, dbg_dc_hit, dbg_dc_miss;
     wire        dbg_lsu_stall, dbg_fpu_stall;
+    wire [31:0] host_phase, flip_events, event_lines, render_lines;
     wire        dbg_ibus, dbg_dbus, dbg_render_busy, dbg_draw, dbg_vblank;
     wire        dbg_retire, dbg_ppc_int_n, dbg_r3d_busy, dbg_scsi_busy;
     wire [31:0] dbg_pc, dbg_inst, dbg_nodes_visited, dbg_nodes_culled;
@@ -340,7 +341,7 @@ module m3_de25_system #(
         .checkstop         (checkstop),
         .dbg_ic_hit, .dbg_ic_miss, .dbg_dc_hit, .dbg_dc_miss,
         .dbg_lsu_stall, .dbg_fpu_stall,
-        .dbg_ibus, .dbg_dbus, .dbg_render_busy, .dbg_draw, .dbg_vblank,
+        .dbg_ibus, .dbg_dbus, .host_phase, .flip_events, .event_lines, .render_lines, .dbg_render_busy, .dbg_draw, .dbg_vblank,
         .dbg_retire        (dbg_retire),
         .dbg_pc            (dbg_pc),
         .dbg_inst          (dbg_inst),
@@ -622,7 +623,7 @@ module m3_de25_system #(
         .beacon_frame      (beacon_word[31:10]),
         .dbg_ic_hit, .dbg_ic_miss, .dbg_dc_hit, .dbg_dc_miss,
         .dbg_lsu_stall, .dbg_fpu_stall,
-        .dbg_ibus, .dbg_dbus, .dbg_render_busy, .dbg_draw, .dbg_vblank,
+        .dbg_ibus, .dbg_dbus, .host_phase, .flip_events, .event_lines, .render_lines, .dbg_render_busy, .dbg_draw, .dbg_vblank,
         .dbg_retire        (dbg_retire),
         .dbg_pc            (dbg_pc),
         .dbg_inst          (dbg_inst),

@@ -75,6 +75,7 @@ module m3_r3d_host (
     // Exported config regs (for future update-buffer support / debug)
     output logic [31:0] cfg_pp_size,
     output logic [31:0] cfg_flags,
+    output logic [31:0] host_phase, flip_events,
     output logic [31:0] cfg_pp_upd_size
 );
 
@@ -500,4 +501,29 @@ module m3_r3d_host (
         end
     end
 
+    logic last_ping;
+    logic [7:0] nflip, ncmd, nclear, nmerged;
+    always_ff @(posedge clk) begin
+        last_ping <= ping_pong;
+        if (rst) begin
+            nflip <= '0;
+            ncmd <= '0;
+            nclear <= '0;
+            nmerged <= '0;
+        end else begin
+            if (ping_pong != last_ping) nflip <= nflip + 1'd1;
+            if (cmd_flush_pulse) ncmd <= ncmd + 1'd1;
+            if (tg_ping_pong_flip && !(r3d_frame_busy || txup_busy || r3d_frame_start || txup_start ||
+                flush_pend || render_pend || upd_draining || upd_logging || upd_wr_ptr != 0) &&
+                (cmd_flush_seen || tg_draw_frame_seen || cmd_flush_pulse || tg_draw_frame_pulse))
+                nclear <= nclear + 1'd1;
+            if ((cmd_flush_seen || cmd_flush_pulse) && (tg_draw_frame_seen || tg_draw_frame_pulse) &&
+                !tg_ping_pong_flip && (tg_vbl || !pp_flipped) && render_pend)
+                nmerged <= nmerged + 1'd1;
+        end
+        host_phase <= {upd_wr_ptr[14:0],state, pp_flipped, render_pend, flush_pend, upd_drain_force,
+              r3d_frame_busy, txup_busy, upd_buf_active, cmd_flush_seen, tg_draw_frame_seen, block_culling,
+              fifo_mem_req, fifo_mem_we, fifo_mem_ack};
+        flip_events <= {nflip, ncmd, nclear, nmerged};
+    end
 endmodule
