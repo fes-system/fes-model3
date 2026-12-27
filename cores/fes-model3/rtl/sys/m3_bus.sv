@@ -278,6 +278,12 @@ module m3_bus (
         end
     end
 
+    // A data store hands off its complete payload to this bus on the
+    // grant. The caller has already seen d_ack, so its next request can
+    // arbitrate on the edge that retires the held write. Reads, line
+    // refills and DMA return a registered ack and must first release it.
+    wire retire_store = state == ST_SYS_MEM && owner == 2'd0 && sys_mem_we && sys_mem_ack;
+
     // Advance helper logic via local variables in always_ff
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -388,88 +394,89 @@ module m3_bus (
             sys_reg_req     <= 1'b0;
             sys_reg_we      <= 1'b0;
 
-            unique case (state)
-                ST_IDLE: begin
-                    if (arb_valid) begin
-                        logic [31:3] sa;
-                        logic [7:0]  sbe;
-                        logic [63:0] sw;
-                        logic        swe;
-                        logic [1:0]  sreg;
-                        logic [23:0] sra;
-                        logic        sro, is_sm;
+            if (state == ST_IDLE || retire_store) begin
+                state <= ST_IDLE;
+                sys_mem_req <= 1'b0;
+                sys_mem_we <= 1'b0;
+                if (arb_valid) begin
+                    logic [31:3] sa;
+                    logic [7:0]  sbe;
+                    logic [63:0] sw;
+                    logic        swe;
+                    logic [1:0]  sreg;
+                    logic [23:0] sra;
+                    logic        sro, is_sm;
 
-                        owner <= arb_sel;
-                        rr_ptr <= (arb_sel == 2'd2) ? 2'd0 : (arb_sel + 2'd1);
+                    owner <= arb_sel;
+                    rr_ptr <= (arb_sel == 2'd2) ? 2'd0 : (arb_sel + 2'd1);
 
-                        if (arb_sel == 2'd0) begin
-                            sa  = d_addr;
-                            sbe = d_be;
-                            sw  = d_wdata;
-                            swe = d_we;
-                        end else if (arb_sel == 2'd1) begin
-                            sa  = i_addr[31:3];
-                            sbe = i_addr[2] ? 8'h0F : 8'hF0;
-                            sw  = 64'd0;
-                            swe = 1'b0;
+                    if (arb_sel == 2'd0) begin
+                        sa  = d_addr;
+                        sbe = d_be;
+                        sw  = d_wdata;
+                        swe = d_we;
+                    end else if (arb_sel == 2'd1) begin
+                        sa  = i_addr[31:3];
+                        sbe = i_addr[2] ? 8'h0F : 8'hF0;
+                        sw  = 64'd0;
+                        swe = 1'b0;
+                    end else begin
+                        sa  = scsi_dma_addr[31:3];
+                        sbe = scsi_dma_addr[2] ? {4'd0, scsi_dma_be} : {scsi_dma_be, 4'd0};
+                        sw  = {scsi_dma_wdata, scsi_dma_wdata};
+                        swe = scsi_dma_we;
+                    end
+
+                    tx_we     <= swe;
+                    tx_daddr  <= sa;
+                    tx_dbe    <= sbe;
+                    tx_dwdata <= sw;
+                    tx_drdata <= 64'd0;
+
+                    is_sm = is_sys_mem_addr(sa, sreg, sra, sro);
+                    if (is_sm) begin
+                        if (swe && sro) begin
+                            // Silently ignore writes to CROM
+                            if (arb_sel == 2'd0) d_ack <= 1'b1;
+                            else if (arb_sel == 2'd2) scsi_dma_ack <= 1'b1;
                         end else begin
-                            sa  = scsi_dma_addr[31:3];
-                            sbe = scsi_dma_addr[2] ? {4'd0, scsi_dma_be} : {scsi_dma_be, 4'd0};
-                            sw  = {scsi_dma_wdata, scsi_dma_wdata};
-                            swe = scsi_dma_we;
+                            // The bus owns the RAM write from this edge
+                            // until memory acknowledges it. No read, DMA
+                            // or MMIO access can pass it. Release only the
+                            // CPU store, retaining the registered payload.
+                            if (arb_sel == 2'd0 && swe) d_ack <= 1'b1;
+                            sys_mem_req    <= 1'b1;
+                            sys_mem_we     <= swe;
+                            sys_mem_region <= sreg;
+                            sys_mem_addr   <= sra;
+                            sys_mem_be     <= sbe;
+                            sys_mem_wdata  <= sw;
+                            state          <= ST_SYS_MEM;
                         end
-
-                        tx_we     <= swe;
-                        tx_daddr  <= sa;
-                        tx_dbe    <= sbe;
-                        tx_dwdata <= sw;
-                        tx_drdata <= 64'd0;
-
-                        is_sm = is_sys_mem_addr(sa, sreg, sra, sro);
-                        if (is_sm) begin
-                            if (swe && sro) begin
-                                // Silently ignore writes to CROM
-                                if (arb_sel == 2'd0) d_ack <= 1'b1;
-                                else if (arb_sel == 2'd2) scsi_dma_ack <= 1'b1;
-                            end else begin
-                                // The bus owns the RAM write from this edge
-                                // until memory acknowledges it. No read, DMA
-                                // or MMIO access can pass it. Release only the
-                                // CPU store, retaining the registered payload.
-                                if (arb_sel == 2'd0 && swe) d_ack <= 1'b1;
-                                sys_mem_req    <= 1'b1;
-                                sys_mem_we     <= swe;
-                                sys_mem_region <= sreg;
-                                sys_mem_addr   <= sra;
-                                sys_mem_be     <= sbe;
-                                sys_mem_wdata  <= sw;
-                                state          <= ST_SYS_MEM;
-                            end
-                        end else if (sbe == 8'd0) begin
-                            // Zero-byte access: ack immediately
-                            if (arb_sel == 2'd0)      begin d_rdata <= 64'd0; d_ack <= 1'b1; end
-                            else if (arb_sel == 2'd1) begin i_rdata <= 32'd0; i_ack <= 1'b1; end
-                            else                      begin scsi_dma_rdata <= 32'd0; scsi_dma_ack <= 1'b1; end
+                    end else if (sbe == 8'd0) begin
+                        // Zero-byte access: ack immediately
+                        if (arb_sel == 2'd0)      begin d_rdata <= 64'd0; d_ack <= 1'b1; end
+                        else if (arb_sel == 2'd1) begin i_rdata <= 32'd0; i_ack <= 1'b1; end
+                        else                      begin scsi_dma_rdata <= 32'd0; scsi_dma_ack <= 1'b1; end
+                    end else begin
+                        if (sbe[7:4] != 4'd0) begin
+                            beat_idx   <= 1'b0;
+                            beat1_todo <= (sbe[3:0] != 4'd0);
                         end else begin
-                            if (sbe[7:4] != 4'd0) begin
-                                beat_idx   <= 1'b0;
-                                beat1_todo <= (sbe[3:0] != 4'd0);
-                            end else begin
-                                beat_idx   <= 1'b1;
-                                beat1_todo <= 1'b0;
-                            end
-                            state <= ST_BEAT_DIS;
+                            beat_idx   <= 1'b1;
+                            beat1_todo <= 1'b0;
                         end
+                        state <= ST_BEAT_DIS;
                     end
                 end
-
+            end else unique case (state)
                 ST_SYS_MEM: begin
                     if (sys_mem_ack) begin
                         sys_mem_req <= 1'b0;
                         sys_mem_we  <= 1'b0;
                         if (owner == 2'd0) begin
                             d_rdata <= sys_mem_rdata;
-                            d_ack   <= !sys_mem_we;
+                            d_ack   <= 1'b1;
                         end else if (owner == 2'd1) begin
                             i_rdata <= tx_dbe[7] ? sys_mem_rdata[63:32] : sys_mem_rdata[31:0];
                             i_ack   <= 1'b1;
