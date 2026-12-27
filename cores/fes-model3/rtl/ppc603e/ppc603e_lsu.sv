@@ -438,7 +438,6 @@ module ppc603e_lsu
                     d_req   = 1'b1;
                     d_we    = 1'b1;
                     d_cmo   = 3'd4;
-                    d_vaddr = {cur_ea[31:5], 2'b00};
                     d_addr  = {cur_pa[31:5], 2'b00};
                     d_be    = 8'hFF;
                     d_wdata = 64'd0;
@@ -454,7 +453,6 @@ module ppc603e_lsu
                     d_req   = 1'b1;
                     d_cmo   = (cur_op == LSU_DCBF)  ? 3'd1 :
                               (cur_op == LSU_DCBST) ? 3'd2 : 3'd3;
-                    d_vaddr = {cur_ea[31:5], 2'b00};
                     d_addr  = {cur_pa[31:5], 2'b00};
                 end
             end

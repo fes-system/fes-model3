@@ -75,7 +75,7 @@ module ppc603e
     assign dbg_lr    = lr;
     logic [31:0] hid0, iabr, ear, rpa, sdr1, dcmp, icmp;
     logic [3:0][31:0]  ibat_u, ibat_l, dbat_u, dbat_l;
-    logic [31:0] d_cur_sr;
+    logic [31:0] d_cur_sr, d_lsu_sr;
     logic [3:0] d_sr_idx;
     logic [15:0] sr_direct;
     logic        dec_pending;
@@ -654,7 +654,7 @@ module ppc603e
         .dbat_u      (dbat_u),
         .dbat_l      (dbat_l),
         .sr_addr     (d_sr_idx),
-        .cur_sr      (d_cur_sr),
+        .cur_sr      (d_lsu_sr),
         .sr_direct   (sr_direct),
         .dtlb_raddr  (dtlb_raddr),
         .dtlb_w0     (dtlb_w0),
@@ -995,13 +995,12 @@ module ppc603e
     // for mfsr, mfsrin and the VSID of either kind of miss.
     logic [3:0] sr_data_index;
     always_comb begin
-        sr_data_index = d_sr_idx;
         if (lsu_dtlb_miss_exc)
             sr_data_index = lsu_tlb_miss_ea[31:28];
         else if (id_ex_fault)
             sr_data_index = id_ex_pc[31:28];
-        else if (id_ex_valid && id_ex_dec.unit == UNIT_SYS)
-            sr_data_index = id_ex_dec.sys_op == SYS_MFSRIN ? ex_rb_fwd[31:28] : id_ex_dec.sr;
+        else
+            sr_data_index = (id_ex_dec.sys_op == SYS_MFSRIN) ? ex_rb_fwd[31:28] : id_ex_dec.sr;
     end
     assign exc_tlb_vsid = d_cur_sr[23:0];
 
@@ -1040,6 +1039,8 @@ module ppc603e
         .sr_instr          (i_cur_sr),
         .sr_data_addr      (sr_data_index),
         .sr_data           (d_cur_sr),
+        .sr_lsu_addr       (d_sr_idx),
+        .sr_lsu            (d_lsu_sr),
         .sr_direct         (sr_direct),
         .dec_pending_o     (dec_pending),
         .icfi_pulse_o      (icfi_pulse),

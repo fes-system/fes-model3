@@ -117,7 +117,7 @@ module ppc603e_icache (
     logic [1:0] dir_q, bypass_dir;
     logic use_dir;
     logic [11:0] dir_index;
-    logic        dir_eq_wr, dir_eq_tr;
+    logic        dir_eq_wr;
     wire [11:0] write_index = clear_ptr[12] ? train_pc : clear_ptr[11:0];
     wire [1:0] write_value = clear_ptr[12] ? train_value : 2'd1;
     wire update = !clear_ptr[12] || train;
@@ -126,7 +126,7 @@ module ppc603e_icache (
         else if (!clear_ptr[12]) clear_ptr <= clear_ptr + 13'd1;
         if (update && !rst) directions[write_index] <= write_value;
         if (ram_re) begin
-            use_dir <= !clear_ptr[12] || (train && dir_eq_tr);
+            use_dir <= !clear_ptr[12] || (train && dir_eq_wr);
             bypass_dir <= write_value;
             if (!update || !dir_eq_wr) dir_q <= directions[dir_index];
         end
@@ -241,12 +241,10 @@ module ppc603e_icache (
     logic [15:0] way_hint      [0:3];
     logic [9:0]  way_peek_idx  [0:3];
     logic [11:0] way_dir_idx   [0:3];
-    logic [3:0]  way_dir_eq_wr, way_dir_eq_tr;
+    logic [3:0]  way_dir_eq_wr;
     wire [11:0]  miss_dir_idx    = {cpu_vaddr[13:12], next_index};
     wire         miss_dir_eq_wr  = (miss_dir_idx == write_index);
-    wire         miss_dir_eq_tr  = (miss_dir_idx == train_pc);
     wire         npeek_dir_eq_wr = (cpu_vaddr[13:2] == write_index);
-    wire         npeek_dir_eq_tr = (cpu_vaddr[13:2] == train_pc);
     always_comb begin
         for (int i = 0; i < 4; i++) begin
             logic [7:0]  ht;
@@ -270,7 +268,6 @@ module ppc603e_icache (
             way_peek_idx[i]  = w_take ? way_hint[i][9:0] : next_index;
             way_dir_idx[i]   = {cpu_vaddr[13:12] ^ (w_take ? way_hint[i][11:10] : 2'b00), way_peek_idx[i]};
             way_dir_eq_wr[i] = (way_dir_idx[i] == write_index);
-            way_dir_eq_tr[i] = (way_dir_idx[i] == train_pc);
         end
     end
 
@@ -400,11 +397,6 @@ module ppc603e_icache (
                       hit_vec[1] ? way_dir_eq_wr[1] :
                       hit_vec[2] ? way_dir_eq_wr[2] :
                       hit_vec[3] ? way_dir_eq_wr[3] : miss_dir_eq_wr;
-        dir_eq_tr   = !peek      ? npeek_dir_eq_tr :
-                      hit_vec[0] ? way_dir_eq_tr[0] :
-                      hit_vec[1] ? way_dir_eq_tr[1] :
-                      hit_vec[2] ? way_dir_eq_tr[2] :
-                      hit_vec[3] ? way_dir_eq_tr[3] : miss_dir_eq_tr;
         if (peek) begin
             ram_re     = 1'b1;
             data_raddr = peek_index;

@@ -42,6 +42,8 @@ module ppc603e_spr
     output logic [31:0] sr_instr,
     input  logic [3:0]  sr_data_addr,
     output logic [31:0] sr_data,
+    input  logic [3:0]  sr_lsu_addr,
+    output logic [31:0] sr_lsu,
     output logic [15:0] sr_direct,
     output logic        dec_pending_o,
     output logic        icfi_pulse_o,
@@ -115,9 +117,9 @@ module ppc603e_spr
         sr_value <= sr_wdata;
     end
 
-    wire [1:0][3:0] sr_number = {sr_data_addr, sr_instr_addr};
-    wire [1:0][31:0] segment;
-    for (genvar i = 0; i < 2; ++i) begin : gen_segment
+    wire [2:0][3:0] sr_number = {sr_lsu_addr, sr_data_addr, sr_instr_addr};
+    wire [2:0][31:0] segment;
+    for (genvar i = 0; i < 3; ++i) begin : gen_segment
         (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] sr [0:15];
         always_ff @(posedge clk) begin
             if (sr_commit) sr[sr_index] <= sr_value;
@@ -128,6 +130,7 @@ module ppc603e_spr
     end
     assign sr_instr = segment[0];
     assign sr_data  = segment[1];
+    assign sr_lsu   = segment[2];
 
     assign msr_o         = msr;
     assign cr_o          = cr;
