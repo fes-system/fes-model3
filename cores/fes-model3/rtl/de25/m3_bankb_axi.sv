@@ -493,15 +493,23 @@ module m3_bankb_axi (
     // All reads use ARID zero. While receiving a graphics burst the
     // address channel can carry one more request. Keep its AR payload
     // stable through backpressure and accept its data only after RLAST.
-    typedef enum logic [2:0] { NEXT_NONE, NEXT_SYS, NEXT_TC, NEXT_GEO, NEXT_DS } follow_t;
-    follow_t queued;
-    wire sys_follow = queued == NEXT_SYS;
-    wire depth_follow = queued == NEXT_DS;
-    wire has_follow = queued != NEXT_NONE;
-    logic followed;
-    logic [1:0] follow_lane;
-    logic       sys_aborted;
-    wire sys_outstanding = sys_follow ||
+    typedef enum logic [2:0] { NEXT_NONE, NEXT_SYS, NEXT_TC, NEXT_GEO, NEXT_DS, NEXT_SND } follow_t;
+    follow_t queued, held;
+    logic [27:5] held_beat;
+    logic [3:0] held_lane;
+    wire already_sent = held != NEXT_NONE;
+    wire follow_t first = already_sent ? held : queued;
+    wire sys_follow = first == NEXT_SYS;
+    wire depth_follow = first == NEXT_DS;
+    wire depth_reserved = depth_follow || queued == NEXT_DS;
+    wire has_follow = already_sent || queued != NEXT_NONE;
+    logic [2:0] chain;
+    wire followed = |chain;
+    logic [3:0] follow_lane;
+    wire snd_follow = first == NEXT_SND;
+    logic snd_aborted;
+    logic sys_aborted;
+    wire sys_outstanding = sys_follow || queued == NEXT_SYS ||
         ((rd_state == RD_AR || rd_state == RD_R) && rd_client == RCL_SYS);
     logic [2:0] rd_rr_ptr;
     logic [6:0] wr_mask;
@@ -615,10 +623,10 @@ module m3_bankb_axi (
     wire req_fb_rd  = fb_rd_req   && !fb_rd_ack;
     // A previous fragment can complete while the next depth read is
     // pending. Never write into a tile being filled from older DDR data.
-    wire depth_locked = depth_follow || (rd_state == RD_FBDS_TAG) || (rd_state == RD_FBDS_FILL) ||
+    wire depth_locked = depth_reserved || (rd_state == RD_FBDS_TAG) || (rd_state == RD_FBDS_FILL) ||
                         ((rd_state == RD_AR) && rd_client == RCL_FB_RD) ||
                         rd_state == RD_FBC_CHK || rd_state == RD_FBC_AR || rd_state == RD_FBC_R;
-    wire filling_depth = depth_follow || rd_state == RD_FBDS_FILL || (rd_state == RD_AR && rd_client == RCL_FB_RD);
+    wire filling_depth = depth_reserved || rd_state == RD_FBDS_FILL || (rd_state == RD_AR && rd_client == RCL_FB_RD);
     // A held request may overlap a fill after checking the set on
     // the previous edge. The rasterizer cannot change the address
     // until ack. Never carry the comparison into a new depth read.
@@ -939,7 +947,7 @@ module m3_bankb_axi (
     wire fbs_rd_elig  = req_fb_scn && !fbs_rd_hit && !fbs_hit_pending && (slot_wr_cnt[scan_slot] == 6'd0);
     wire tgv_rd_elig  = req_tgv_rd && tgv_checked && !tgv_rd_hit && (wr_cls_cnt[CLS_TGV] == 6'd0);
     wire tgp_rd_elig  = req_tgp_rd && (wr_cls_cnt[CLS_TGP] == 6'd0);
-    wire snd_outstanding = (rd_state != RD_IDLE) && (rd_client == RCL_SND);
+    wire snd_outstanding = snd_follow || queued == NEXT_SND || (rd_state != RD_IDLE && rd_client == RCL_SND);
     wire snd_rd_elig     = req_snd_rd && snd_checked && !snd_rd_hit && !snd_buf_hit &&
                            !snd_outstanding && !snd_fill_busy &&
                            (snd_ro || (snd_wr_cnt[snd_group] == 6'd0));
@@ -947,19 +955,21 @@ module m3_bankb_axi (
     // Issue a second address while the first reply is in flight.
     // The texture and geometry read ports each hold one request until
     // service. Do not copy the current owner into the pending slot.
-    wire follow_slot = !has_follow && !snd_rd_elig && memory_ready && !guest_rst &&
+    wire follow_slot = queued == NEXT_NONE && !(&chain) && memory_ready && !guest_rst &&
                        !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
-    wire follow_tc = tc_rd_elig && rd_state != RD_TC_FILL;
-    wire follow_geo = r3d_rd_elig && rd_state != RD_R3D_FILL;
+    wire follow_tc = tc_rd_elig && held != NEXT_TC && rd_state != RD_TC_FILL;
+    wire follow_geo = r3d_rd_elig && held != NEXT_GEO && rd_state != RD_R3D_FILL;
     // A one-beat read keeps its own address and lane in rd_beat
     // and rd_sub. Its response is ordered ahead of the follow-up,
     // just as for a burst. Leave loader transfers exclusive.
     wire ordinary_read = rd_state == RD_R && rd_client != RCL_LDR;
     // Allow a chain of graphics reads only while no other client
-    // needs the round-robin arbiter. Sound still blocks all follow-ups.
-    wire other_reads = fb_rd_elig || fbs_rd_elig || tgv_rd_elig || tgp_rd_elig;
-    wire allow_graphics = (!followed || !other_reads) && (stream_active || ordinary_read);
-    wire allow_depth = !followed && (rd_state == RD_R3D_FILL || rd_state == RD_TC_FILL || ordinary_read);
+    // needs the round-robin arbiter. A sound miss takes the first open slot.
+    wire wait_for_turn = followed && (fbs_rd_elig || tgv_rd_elig || tgp_rd_elig);
+    wire allow_graphics = !wait_for_turn && (stream_active || ordinary_read);
+    wire allow_depth = !wait_for_turn &&
+                       (rd_state == RD_R3D_FILL || rd_state == RD_TC_FILL ||
+                        rd_state == RD_FBS_FILL || ordinary_read);
     wire allow_system = stream_active || (ordinary_read && rd_client != RCL_SYS);
 
     // snd_rd_elig gets strict read priority in RD_IDLE ahead of rd_pick.
@@ -1264,8 +1274,9 @@ module m3_bankb_axi (
     wire updating_next = wf_push_c && wf_push_cls_c == CLS_FB_DS;
     // Only queue an actual depth miss. Leave clean tiles for local
     // zero allocation and reads needing colour for the two-step path.
-    // The scanout refill also uses rd_fb_addr_r and cannot share it.
-    wire follow_depth = fb_rd_elig && !fb_rd_need_rgba && !fb_clr_req && !clr_pending &&
+    // Scanout retains rd_fb_addr_r. A depth-only reply gets its
+    // lane from rd_ds_addr_r, which uses the same low bits.
+    wire follow_depth = fb_rd_elig && held != NEXT_DS && !fb_rd_need_rgba && !fb_clr_req && !clr_pending &&
                         !fb_ds_pend && !ds_upd_active && !req_fb_wr && !ds_map_collision &&
                         (!ds_map_valid || ds_written_q) && ds_wr_cnt[ds_read[8:7]] == 0;
     wire follow_pair = !ds_read[7] && ds_wr_cnt[{ds_read[8], 1'b1}] == 0;
@@ -1424,11 +1435,13 @@ module m3_bankb_axi (
         if (rst) begin
             rd_state          <= RD_IDLE;
             queued            <= NEXT_NONE;
-            followed          <= 1'b0;
+            held              <= NEXT_NONE;
+            chain             <= 3'd0;
             sys_left          <= '0;
             sys_first         <= 1'b0;
             sys_safe          <= 4'd0;
-            follow_lane       <= 2'd0;
+            follow_lane       <= 4'd0;
+            snd_aborted       <= 1'b0;
             sys_aborted       <= 1'b0;
             wr_state          <= WR_IDLE;
             spare_slot        <= 2'd2;
@@ -2068,10 +2081,11 @@ module m3_bankb_axi (
             if (sys_outstanding && (guest_rst || !memory_ready))
                 sys_aborted <= 1'b1;
             if (guest_rst || !memory_ready) begin
-                if (depth_follow) ds_fill_error <= 1'b1;
-                if (queued == NEXT_GEO || (rd_state == RD_AR && rd_client == RCL_R3D))
+                if (depth_reserved) ds_fill_error <= 1'b1;
+                if (snd_outstanding) snd_aborted <= 1'b1;
+                if (held == NEXT_GEO || queued == NEXT_GEO || (rd_state == RD_AR && rd_client == RCL_R3D))
                     geo_error <= 1'b1;
-                if (queued == NEXT_TC || rd_state == RD_TC_FILL ||
+                if (held == NEXT_TC || queued == NEXT_TC || rd_state == RD_TC_FILL ||
                     (rd_state == RD_AR && rd_client == RCL_TC))
                     tc_error <= 1'b1;
             end
@@ -2081,9 +2095,19 @@ module m3_bankb_axi (
                 geo_error <= 1'b1;
             if (anticipating && (guest_rst || !memory_ready || req_tex || req_ldr))
                 cancelled <= 1'b1;
-            if (allow_system && follow_slot && sys_rd_elig) begin
+            // A sound miss would win the next idle grant. Post its
+            // single beat early, behind a read with a distinct owner.
+            // Keep the sample lane and address until both replies drain.
+            if (follow_slot && (stream_active || ordinary_read) && snd_rd_elig) begin
+                queued      <= NEXT_SND;
+                follow_lane <= snd_byte_addr[4:1];
+                snd_aborted <= 1'b0;
+                axi_araddr  <= {snd_byte_addr[27:5], 5'b0};
+                axi_arlen   <= 8'd0;
+                axi_arvalid <= 1'b1;
+            end else if (allow_system && follow_slot && sys_rd_elig) begin
                 queued      <= NEXT_SYS;
-                follow_lane <= sys_byte_addr[4:3];
+                follow_lane <= {2'b0, sys_byte_addr[4:3]};
                 sys_aborted <= 1'b0;
                 axi_araddr  <= {sys_byte_addr[27:5], 5'b00000};
                 axi_arlen   <= 8'(read_ahead);
@@ -2093,7 +2117,6 @@ module m3_bankb_axi (
                 axi_arvalid <= 1'b1;
             end else if (follow_slot && allow_depth && follow_depth) begin
                 queued <= NEXT_DS;
-                rd_fb_addr_r <= fb_rd_addr;
                 rd_ds_addr_r <= ds_read;
                 rd_fb_need_rgba_r <= 1'b0;
                 ds_fill_error <= 1'b0;
@@ -2115,7 +2138,7 @@ module m3_bankb_axi (
                     axi_araddr         <= {r3d_byte_addr[27:9], 9'b0};
                 end
             end else if (follow_slot && allow_graphics && rd_state == RD_TC_FILL &&
-                         tc_mem_next[14] && !tc_error && wr_cls_cnt[CLS_TEX] == 0 && !req_tex) begin
+                         held != NEXT_TC && tc_mem_next[14] && !tc_error && wr_cls_cnt[CLS_TEX] == 0 && !req_tex) begin
                 // The tag pipeline has identified the next miss. Use
                 // only the free follow-up slot behind a demand burst.
                 anticipating <= 1'b1;
@@ -2124,6 +2147,13 @@ module m3_bankb_axi (
                 axi_araddr   <= {5'b0011_0, tc_mem_next[13:0], 9'd0};
                 axi_arlen    <= 8'd15;
                 axi_arvalid  <= 1'b1;
+            end else if (!already_sent && has_follow && rd_state != RD_IDLE &&
+                         (!axi_arvalid || axi_arready)) begin
+                held         <= queued;
+                held_beat    <= axi_araddr[27:5];
+                held_lane    <= follow_lane;
+                queued       <= NEXT_NONE;
+                axi_arvalid  <= 1'b0;
             end else if (has_follow && axi_arready) begin
                 axi_arvalid <= 1'b0;
             end
@@ -2135,30 +2165,37 @@ module m3_bankb_axi (
 
                     // Preserve the registered address and burst length
                     // if the next transfer is still waiting for ARREADY.
-                    // Give other clients a turn after two graphics reads.
-                    followed <= has_follow;
+                    // Drain through the last queued reply after seven
+                    // handovers. Wait for a normal arbitration turn
+                    // even if an urgent sample is the next grant.
+                    if (has_follow) begin
+                        if (!(&chain)) chain <= chain + 1'b1;
+                    end else if (!snd_rd_elig) chain <= 3'd0;
                     if (has_follow) begin
                         // The previous read has drained. If AR is still
                         // stalled, finish the outstanding handshake first.
-                        queued      <= NEXT_NONE;
-                        rd_client   <= sys_follow ? RCL_SYS : depth_follow ? RCL_FB_RD :
-                                       queued == NEXT_TC ? RCL_TC : RCL_R3D;
+                        held <= NEXT_NONE;
+                        if (!already_sent) queued <= NEXT_NONE;
+                        else axi_arvalid <= axi_arvalid && !axi_arready;
+                        rd_client   <= snd_follow ? RCL_SND : sys_follow ? RCL_SYS :
+                                       depth_follow ? RCL_FB_RD :
+                                       first == NEXT_TC ? RCL_TC : RCL_R3D;
                         if (depth_follow) ds_replied <= 1'b0;
                         rd_fill_cnt <= 4'd0;
-                        rd_beat     <= axi_araddr[27:5];
-                        rd_sub      <= {2'b0, follow_lane};
-                        if (axi_arvalid && !axi_arready) begin
+                        rd_beat     <= already_sent ? held_beat : axi_araddr[27:5];
+                        rd_sub      <= already_sent ? held_lane : follow_lane;
+                        if (!already_sent && axi_arvalid && !axi_arready) begin
                             axi_arvalid <= 1'b1;
                             rd_state    <= RD_AR;
                         end else if (depth_follow) begin
                             axi_rready  <= !updating_next;
                             rd_state    <= RD_FBDS_FILL;
-                        end else if (anticipating) begin
+                        end else if (first == NEXT_TC && anticipating) begin
                             rd_state <= RD_VERIFY;
                         end else begin
                             axi_rready  <= 1'b1;
-                            rd_state    <= sys_follow ? RD_R :
-                                           queued == NEXT_TC ? RD_TC_FILL : RD_R3D_FILL;
+                            rd_state    <= (sys_follow || snd_follow) ? RD_R :
+                                           first == NEXT_TC ? RD_TC_FILL : RD_R3D_FILL;
                         end
                     end else if (memory_ready) begin
                         if (req_ldr && !ldr_we && (wf_cnt == 5'd0) && !wf_q_valid &&
@@ -2176,6 +2213,7 @@ module m3_bankb_axi (
                         end else if (!guest_rst && !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight && (snd_rd_elig || rd_found)) begin
                             if (snd_rd_elig) begin
                                 rd_client   <= RCL_SND;
+                                snd_aborted <= 1'b0;
                                 rd_beat     <= snd_byte_addr[27:5];
                                 rd_sub      <= snd_byte_addr[4:1];
                                 axi_araddr  <= {snd_byte_addr[27:5], 5'b00000};
@@ -2338,7 +2376,7 @@ module m3_bankb_axi (
                                 tg_pal_rdata <= ext_w32(axi_rdata, rd_sub[2:0]);
                                 tg_pal_ack   <= 1'b1;
                             end
-                            RCL_SND: if (!guest_rst && memory_ready) begin
+                            RCL_SND: if (!snd_aborted && !guest_rst && memory_ready) begin
                                 if (axi_rresp == 2'b00 && axi_rlast) begin
                                     snd_valid[rd_beat[11:5]] <= 1'b0;
                                     snd_fill_buf             <= axi_rdata;
@@ -2433,7 +2471,7 @@ module m3_bankb_axi (
                         if (axi_rlast != (!pair_depth && rd_fill_cnt == 4'd15)) axi_fault <= 1'b1;
                         if (!ds_replied && rd_fill_cnt == rd_ds_addr_r[6:3]) begin
                             logic [39:0] dw;
-                            dw             = ext_ds(axi_rdata, rd_fb_addr_r[2:0]);
+                            dw             = ext_ds(axi_rdata, rd_ds_addr_r[2:0]);
                             fbrd_depth_r   <= dw[31:0];
                             fbrd_stencil_r <= dw[39:32];
                             if (!rd_fb_need_rgba_r && !axi_rlast && (pair_depth || rd_fill_cnt != 4'd15) &&
@@ -2456,7 +2494,7 @@ module m3_bankb_axi (
                                 rd_state <= RD_IDLE;
                             end else if (!rd_fb_need_rgba_r) begin
                                 {held_stencil, held_depth} <= rd_fill_cnt == rd_ds_addr_r[6:3] ?
-                                    ext_ds(axi_rdata, rd_fb_addr_r[2:0]) : {fbrd_stencil_r, fbrd_depth_r};
+                                    ext_ds(axi_rdata, rd_ds_addr_r[2:0]) : {fbrd_stencil_r, fbrd_depth_r};
                                 slow_ack     <= 1'b1;
                                 rd_state      <= RD_IDLE;
                             end else begin
