@@ -103,6 +103,8 @@ module m3_bankb_axi (
     input  logic         fb_frame_start,
     input  logic         fb_frame_done,
     input  logic         fb_scan_sof,
+    input  logic         fb_scan_eof,
+    output logic         fb_scan_fresh,
 
     input  logic         fb_scan_req,
     input  logic [17:0]  fb_scan_addr,
@@ -254,6 +256,24 @@ module m3_bankb_axi (
     // Triple-buffered FB slot management
     // -------------------------------------------------------------------------
     logic [1:0] scan_slot, latest_slot, work_slot;
+    // Once the last pixel has left the compositor, its slot is free.
+    // If two frames finish between scans, move the older one into
+    // this free position in the queue. No pixels move. Both finished
+    // surfaces stay protected by the same draw-slot exclusion rule.
+    logic between_scans, held_next;
+    wire waiting = latest_slot != scan_slot;
+    wire retain = fb_frame_done && waiting && (between_scans || fb_scan_eof);
+    assign fb_scan_fresh = fb_scan_sof && (waiting || fb_frame_done) &&
+                           !guest_rst && memory_ready && !rst;
+    always_ff @(posedge clk) begin
+        if (rst || guest_rst || !memory_ready || fb_scan_sof) begin
+            between_scans <= 1'b0;
+            held_next <= 1'b0;
+        end else begin
+            if (fb_scan_eof) between_scans <= 1'b1;
+            if (retain) held_next <= 1'b1;
+        end
+    end
 
     // -------------------------------------------------------------------------
     // Region address translation
@@ -473,9 +493,10 @@ module m3_bankb_axi (
     // All reads use ARID zero. While receiving a graphics burst the
     // address channel can carry one more request. Keep its AR payload
     // stable through backpressure and accept its data only after RLAST.
-    typedef enum logic [1:0] { NEXT_NONE, NEXT_SYS, NEXT_TC, NEXT_GEO } follow_t;
+    typedef enum logic [2:0] { NEXT_NONE, NEXT_SYS, NEXT_TC, NEXT_GEO, NEXT_DS } follow_t;
     follow_t queued;
     wire sys_follow = queued == NEXT_SYS;
+    wire depth_follow = queued == NEXT_DS;
     wire has_follow = queued != NEXT_NONE;
     logic followed;
     logic [1:0] follow_lane;
@@ -483,7 +504,9 @@ module m3_bankb_axi (
     wire sys_outstanding = sys_follow ||
         ((rd_state == RD_AR || rd_state == RD_R) && rd_client == RCL_SYS);
     logic [2:0] rd_rr_ptr;
-    logic [2:0] wr_rr_ptr;
+    logic [6:0] wr_mask;
+    logic       wf_push_c;
+    logic [3:0] wf_push_cls_c;
 
     logic [27:5] rd_beat;
     logic [3:0]  rd_sub;
@@ -554,7 +577,9 @@ module m3_bankb_axi (
                        !fb_clr_req && !clr_pending && b_cnt < 6'd32 && wf_cnt == 0 &&
                        !wf_q_valid && !fb_ds_pend && scan_slot == latest_slot &&
                        spare_slot != latest_slot && spare_slot != work_slot;
-    assign axi_idle = !start_spare && !has_follow && (rd_state == RD_IDLE) && !fbs_hit_pending && !fbds_checked &&
+    logic geo_hint;
+    assign axi_idle = !geo_hint && !start_spare && !has_follow && (rd_state == RD_IDLE) &&
+                      !fbs_hit_pending && !fbds_checked &&
                       (wr_state == WR_IDLE) &&
                       (wf_cnt == 5'd0) &&
                       (b_cnt == 6'd0) &&
@@ -568,8 +593,18 @@ module m3_bankb_axi (
                       !ldr_wr_b_pend;
 
     // Masked request signals
-    wire req_sys_rd = sys_mem_req && !sys_mem_we && !sys_mem_ack;
-    wire req_sys_wr = sys_mem_req &&  sys_mem_we && !sys_mem_ack;
+    logic sys_ack_q;
+    // An accepted store owns its FIFO entry immediately. Reads and
+    // discarded ROM writes retain their registered response.
+    wire sys_post;
+    assign sys_mem_ack = sys_ack_q || sys_post;
+    wire req_sys_rd = sys_mem_req && !sys_mem_we && !sys_ack_q;
+    wire req_sys_wr = sys_mem_req &&  sys_mem_we && !sys_ack_q;
+    logic geo_ack_q, geo_buffered;
+    logic [27:5] geo_beat;
+    wire geo_forward = r3d_mem_req && !r3d_mem_we && !geo_ack_q && geo_buffered &&
+                       geo_beat == r3d_byte_addr[27:5] && !guest_rst && memory_ready &&
+                       !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
     wire req_r3d_rd = r3d_mem_req && !r3d_mem_we && !geo_ack_q && !geo_forward;
     wire req_r3d_wr = r3d_mem_req &&  r3d_mem_we && !geo_ack_q;
     logic tc_error;
@@ -580,10 +615,10 @@ module m3_bankb_axi (
     wire req_fb_rd  = fb_rd_req   && !fb_rd_ack;
     // A previous fragment can complete while the next depth read is
     // pending. Never write into a tile being filled from older DDR data.
-    wire depth_locked = (rd_state == RD_FBDS_TAG) || (rd_state == RD_FBDS_FILL) ||
+    wire depth_locked = depth_follow || (rd_state == RD_FBDS_TAG) || (rd_state == RD_FBDS_FILL) ||
                         ((rd_state == RD_AR) && rd_client == RCL_FB_RD) ||
                         rd_state == RD_FBC_CHK || rd_state == RD_FBC_AR || rd_state == RD_FBC_R;
-    wire filling_depth = rd_state == RD_FBDS_FILL || (rd_state == RD_AR && rd_client == RCL_FB_RD);
+    wire filling_depth = depth_follow || rd_state == RD_FBDS_FILL || (rd_state == RD_AR && rd_client == RCL_FB_RD);
     // A held request may overlap a fill after checking the set on
     // the previous edge. The rasterizer cannot change the address
     // until ack. Never carry the comparison into a new depth read.
@@ -624,14 +659,9 @@ module m3_bankb_axi (
     // Adjacent polygon words normally share a beat. The RAM output
     // already holds all eight lanes. Forward a matching word directly,
     // preserving the selected lane for clients sampling after ack.
-    logic geo_ack_q, geo_buffered;
-    logic [27:5] geo_beat;
-    wire geo_forward = r3d_mem_req && !r3d_mem_we && !geo_ack_q && geo_buffered &&
-                       geo_beat == r3d_byte_addr[27:5] && !guest_rst && memory_ready &&
-                       !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
     // A write is complete at the enqueue edge. Never accept a new
     // one during the registered reply to a read or a discarded ROM write.
-    wire geo_post = wf_push_c && (wf_push_cls_c == CLS_R3D || wf_push_cls_c == CLS_LOG);
+    wire geo_post;
     assign r3d_mem_ack = geo_ack_q || geo_forward || geo_post;
 
     wire [4:0] geo_set = r3d_byte_addr[13:9];
@@ -639,8 +669,21 @@ module m3_bankb_axi (
     wire geo_re = req_r3d_rd && r3d_rd_hit && !guest_rst && memory_ready &&
                   !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
     wire geo_fill = rd_state == RD_R3D_FILL && axi_rready && axi_rvalid;
-    wire geo_commit = geo_fill && &rd_fill_cnt && axi_rlast && !geo_error &&
+    wire log_entry = r3d_mem_region == 3'd5;
+    wire geo_stale = req_r3d_wr && (log_entry == (rd_beat[27:21] == 7'b0010_111));
+    wire geo_commit = geo_fill && &rd_fill_cnt && axi_rlast && !geo_error && !geo_stale &&
                       axi_rresp == 2'b00 && !guest_rst && memory_ready;
+    // The host posts the destination of every update before
+    // requesting the following pair. Use the store cycle to read
+    // the next beat only inside a verified, resident line.
+    logic log_advance;
+    always_ff @(posedge clk) begin
+        log_advance <= !rst && geo_forward && log_entry && r3d_rd_hit &&
+                       &r3d_byte_addr[4:3] && !(&r3d_byte_addr[8:5]);
+    end
+    wire read_ahead_log = log_advance && req_r3d_wr && !log_entry && !req_ldr;
+    wire [27:5] geo_source = read_ahead_log ? {geo_beat[27:9], geo_beat[8:5] + 4'd1} :
+                                               r3d_byte_addr[27:5];
     always_ff @(posedge clk) begin
         if (geo_fill)
             geo_data[{rd_beat[13:9], rd_fill_cnt}] <= axi_rdata;
@@ -651,9 +694,9 @@ module m3_bankb_axi (
             geo_buffered <= 1'b0;
         else if (geo_re)
             geo_buffered <= 1'b1;
-        if (geo_re) begin
-            geo_q    <= geo_data[r3d_byte_addr[13:5]];
-            geo_beat <= r3d_byte_addr[27:5];
+        if (geo_re || read_ahead_log) begin
+            geo_q    <= geo_data[geo_source[13:5]];
+            geo_beat <= geo_source;
         end
         if (geo_re || geo_forward) geo_lane <= r3d_byte_addr[4:2];
     end
@@ -661,7 +704,6 @@ module m3_bankb_axi (
     // All other regions retain the indexed 32-bit lane in the low word.
     wire [2:0] geo_selected = geo_forward ? r3d_byte_addr[4:2] : geo_lane;
     assign r3d_mem_rdata = {ext_w32(geo_q, {geo_selected[2:1], 1'b1}), ext_w32(geo_q, geo_selected)};
-    wire log_entry = r3d_mem_region == 3'd5;
     wire [31:0] geo_mask = log_entry ? (32'hFF << {r3d_byte_addr[4:3], 3'b000}) :
                            ({28'd0, r3d_mem_be} << {r3d_byte_addr[4:2], 2'b00});
     wire [31:0] geo_high = log_entry ? r3d_mem_wdata[63:32] : r3d_mem_wdata[31:0];
@@ -804,20 +846,30 @@ module m3_bankb_axi (
     // through B, including the last log entry at the start of replay.
     wire r3d_clear = log_entry ? wr_cls_cnt[CLS_LOG] == 0 : wr_cls_cnt[CLS_R3D] == 0;
     wire r3d_rd_elig  = req_r3d_rd && !r3d_rd_hit && (r3d_ro || r3d_clear);
+    // Vertex packets and the private update log are contiguous.
+    // Log replay consumes four entries per beat, interleaved with
+    // writes to disjoint cull and polygon addresses. Start its hint
+    // earlier and fence only the matching side of the transfer.
+    logic [27:9] hint_line;
+    wire hint_log = hint_line[27:21] == 7'b0010_111;
+    wire hint_write = req_r3d_wr && (log_entry == hint_log);
+    wire hint_safe = hint_log ? wr_cls_cnt[CLS_LOG] == 0 : wr_cls_cnt[CLS_R3D] == 0;
+    wire start_hint = !guest_rst && memory_ready && !req_ldr && !ldr_wr_inflight &&
+                      !ldr_rd_inflight && geo_hint && !hint_write && !axi_fault && hint_safe;
+    wire next_packet = (r3d_mem_region == 3'd2 || r3d_mem_region == 3'd3) &&
+                       r3d_byte_addr[8:5] == 4'd12 && !(&r3d_byte_addr[21:9]);
+    wire next_log = log_entry && r3d_byte_addr[8:2] == 7'd32 && !(&r3d_byte_addr[20:9]);
+    always_ff @(posedge clk) begin
+        if (rst || guest_rst || !memory_ready || req_ldr || fb_frame_done ||
+            hint_write || r3d_rd_elig || (rd_state == RD_IDLE && !has_follow && start_hint))
+            geo_hint <= 1'b0;
+        else if ((geo_re && next_packet) || ((geo_re || geo_forward) && next_log)) begin
+            geo_hint <= 1'b1;
+            hint_line <= r3d_byte_addr[27:9] + 1'b1;
+        end
+    end
+
     wire tc_rd_elig   = req_tc     && (wr_cls_cnt[CLS_TEX] == 6'd0);
-    // Issue a second address while the first reply is in flight.
-    // The texture and geometry read ports each hold one request until
-    // service. Do not copy the current owner into the pending slot.
-    wire follow_slot = !has_follow && !snd_rd_elig && memory_ready && !guest_rst &&
-                       !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
-    wire follow_tc = tc_rd_elig && rd_state != RD_TC_FILL;
-    wire follow_geo = r3d_rd_elig && rd_state != RD_R3D_FILL;
-    // A one-beat read keeps its own address and lane in rd_beat
-    // and rd_sub. Its response is ordered ahead of the follow-up,
-    // just as for a burst. Leave loader transfers exclusive.
-    wire ordinary_read = rd_state == RD_R && rd_client != RCL_LDR;
-    wire allow_graphics = !followed && (stream_active || ordinary_read);
-    wire allow_system = stream_active || (ordinary_read && rd_client != RCL_SYS);
     // A write can change the beat-valid mask in its tile tag.
     // Avoid same-address mixed-port accesses to either RAM.
     wire ds_collision = (ds_upd_active && ds_upd_set[9:4] == depth_index(ds_read)) ||
@@ -892,6 +944,24 @@ module m3_bankb_axi (
                            !snd_outstanding && !snd_fill_busy &&
                            (snd_ro || (snd_wr_cnt[snd_group] == 6'd0));
 
+    // Issue a second address while the first reply is in flight.
+    // The texture and geometry read ports each hold one request until
+    // service. Do not copy the current owner into the pending slot.
+    wire follow_slot = !has_follow && !snd_rd_elig && memory_ready && !guest_rst &&
+                       !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
+    wire follow_tc = tc_rd_elig && rd_state != RD_TC_FILL;
+    wire follow_geo = r3d_rd_elig && rd_state != RD_R3D_FILL;
+    // A one-beat read keeps its own address and lane in rd_beat
+    // and rd_sub. Its response is ordered ahead of the follow-up,
+    // just as for a burst. Leave loader transfers exclusive.
+    wire ordinary_read = rd_state == RD_R && rd_client != RCL_LDR;
+    // Allow a chain of graphics reads only while no other client
+    // needs the round-robin arbiter. Sound still blocks all follow-ups.
+    wire other_reads = fb_rd_elig || fbs_rd_elig || tgv_rd_elig || tgp_rd_elig;
+    wire allow_graphics = (!followed || !other_reads) && (stream_active || ordinary_read);
+    wire allow_depth = !followed && (rd_state == RD_R3D_FILL || rd_state == RD_TC_FILL || ordinary_read);
+    wire allow_system = stream_active || (ordinary_read && rd_client != RCL_SYS);
+
     // snd_rd_elig gets strict read priority in RD_IDLE ahead of rd_pick.
     wire [7:0] rd_elig_v = {
         1'b0, tgp_rd_elig, tgv_rd_elig, fbs_rd_elig, fb_rd_elig,
@@ -919,29 +989,29 @@ module m3_bankb_axi (
         req_snd_wr, req_tgp_wr, req_tgv_wr, req_fb_wr && (!clearing || background), req_tex, req_r3d_wr, req_sys_wr && sys_port_free
     };
 
-    logic       wr_found;
+    // Prefer clients above the last winner. If none are waiting,
+    // start again from client zero. Keep the low two grants on the
+    // direct path back to the CPU and geometry host.
+    wire [6:0] wr_above = wr_reqv & wr_mask;
+    wire [6:0] wr_choices = |wr_above ? wr_above : wr_reqv;
+    wire wr_found = |wr_reqv;
     logic [2:0] wr_pick;
     always_comb begin
-        wr_found = 1'b0;
-        wr_pick  = 3'd0;
-        for (int i = 0; i < 7; i++) begin
-            int idx;
-            idx = int'(wr_rr_ptr) + i;
-            if (idx >= 7) idx = idx - 7;
-            if (!wr_found && wr_reqv[idx]) begin
-                wr_found = 1'b1;
-                wr_pick  = 3'(idx);
-            end
-        end
+        wr_pick = 3'd0;
+        for (int i = 6; i >= 0; --i)
+            if (wr_choices[i]) wr_pick = 3'(i);
     end
+    wire [6:0] wr_mask_next = 7'h7f << (wr_pick == 3'd6 ? 3'd0 : wr_pick + 3'd1);
 
     wire can_push_wr   = memory_ready && !guest_rst && !req_ldr && !ldr_wr_inflight &&
                          !ldr_rd_inflight && (clearing ||
                          (!fb_clr_req && !clr_pending && wr_state != WR_CLR_DRAIN && wr_state != WR_CLR_WAIT));
 
+    wire wr_room = can_push_wr && !fb_ds_pend && (wf_cnt < 5'd16);
+    assign sys_post = wr_room && wr_choices[0] && !sys_ro;
+    assign geo_post = wr_room && wr_choices[1] && !wr_choices[0] && !r3d_ro;
+
     // Combinational drive for wf_push / wf_re / fbds_* / fbs_* RAM ports
-    logic       wf_push_c;
-    logic [3:0] wf_push_cls_c;
     logic [1:0] wf_push_slot_c;
     logic [316:0] wf_push_data_c;
     wire [27:0] wf_dsa  = {8'h18, fb_ds_pend_addr, 2'b00};
@@ -1192,6 +1262,13 @@ module m3_bankb_axi (
     // Reserve the single cache write port one cycle ahead. AXI holds
     // the refill beat until the posted update has used that port.
     wire updating_next = wf_push_c && wf_push_cls_c == CLS_FB_DS;
+    // Only queue an actual depth miss. Leave clean tiles for local
+    // zero allocation and reads needing colour for the two-step path.
+    // The scanout refill also uses rd_fb_addr_r and cannot share it.
+    wire follow_depth = fb_rd_elig && !fb_rd_need_rgba && !fb_clr_req && !clr_pending &&
+                        !fb_ds_pend && !ds_upd_active && !req_fb_wr && !ds_map_collision &&
+                        (!ds_map_valid || ds_written_q) && ds_wr_cnt[ds_read[8:7]] == 0;
+    wire follow_pair = !ds_read[7] && ds_wr_cnt[{ds_read[8], 1'b1}] == 0;
     wire ds_start_beat = !fbds_update_tag_q[{1'b0, ds_upd_set[3:0]}];
 
     // fb_ds cache RAM control
@@ -1329,7 +1406,7 @@ module m3_bankb_axi (
     // Main sequential logic
     // -------------------------------------------------------------------------
     always_ff @(posedge clk) begin
-        sys_mem_ack <= 1'b0;
+        sys_ack_q <= 1'b0;
         geo_ack_q <= 1'b0;
         tex_ack     <= 1'b0;
         tc_mem_ack  <= 1'b0;
@@ -1362,7 +1439,7 @@ module m3_bankb_axi (
             background        <= 1'b0;
             rd_client         <= RCL_SYS;
             rd_rr_ptr         <= 3'd0;
-            wr_rr_ptr         <= 3'd0;
+            wr_mask           <= 7'h7f;
             rd_beat           <= 23'd0;
             rd_sub            <= 4'd0;
             rd_fill_cnt       <= 4'd0;
@@ -1475,13 +1552,13 @@ module m3_bankb_axi (
             // Buffer hits use no AR bandwidth and can run beside a burst.
             if (req_sys_rd && sys_rd_hit && sys_port_free && !guest_rst && memory_ready &&
                 !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight) begin
-                sys_mem_ack   <= 1'b1;
+                sys_ack_q   <= 1'b1;
             end
             if (pf_can_read && pf_hit) begin
                 sys_buf_v     <= 1'b1;
                 sys_buf_tag   <= sys_byte_addr[27:5];
                 sys_buf_data  <= fbs_buf_q;
-                sys_mem_ack   <= 1'b1;
+                sys_ack_q   <= 1'b1;
             end
             if (geo_re) geo_ack_q <= 1'b1;
             if (snd_fill_busy) begin
@@ -1601,10 +1678,13 @@ module m3_bankb_axi (
                     // Triple-buffer transitions
                     logic [1:0] eff_latest, eff_scan;
                     eff_latest = fb_frame_done ? work_slot : latest_slot;
-                    eff_scan   = fb_scan_sof ? eff_latest : scan_slot;
+                    // On overload retain the two newest completions.
+                    // While a scan is active it always owns its slot.
+                    eff_scan   = retain ? latest_slot :
+                                 fb_scan_sof && !held_next ? eff_latest : scan_slot;
                     if (fb_frame_done) latest_slot <= eff_latest;
-                    if (fb_scan_sof) begin
-                        scan_slot <= eff_latest;
+                    if (fb_scan_sof || retain) begin
+                        scan_slot <= eff_scan;
                         fbs_valid <= 1'b0;
                     end
                     // Start only once geometry has reached its first
@@ -1663,11 +1743,10 @@ module m3_bankb_axi (
                         ds_upd_lane   <= fb_ds_pend_addr[2:0];
                         ds_upd_data   <= fb_ds_pend_data;
                     end else begin
-                        wr_rr_ptr <= (wr_pick == 3'd6) ? 3'd0 : (wr_pick + 3'd1);
+                        wr_mask <= wr_mask_next;
                         unique case (wr_pick)
                             3'd0: begin
                                 sys_buf_v   <= 1'b0;
-                                sys_mem_ack <= 1'b1;
                             end
                             3'd1: begin
                                 // A store to another physical line may map to the
@@ -1717,8 +1796,8 @@ module m3_bankb_axi (
                               (wr_pick == 3'd3 && !fb_wr_rgba_we && !fb_wr_ds_we) ||
                               (wr_pick == 3'd6 && snd_ro))) begin
                     // Drop guest R/O writes or empty FB writes immediately
-                    wr_rr_ptr <= (wr_pick == 3'd6) ? 3'd0 : (wr_pick + 3'd1);
-                    if (wr_pick == 3'd0)      sys_mem_ack <= 1'b1;
+                    wr_mask <= wr_mask_next;
+                    if (wr_pick == 3'd0)      sys_ack_q <= 1'b1;
                     else if (wr_pick == 3'd1) geo_ack_q <= 1'b1;
                     else if (wr_pick == 3'd3) fb_wr_ack   <= 1'b1;
                     else                      snd_mem_ack <= 1'b1;
@@ -1989,12 +2068,17 @@ module m3_bankb_axi (
             if (sys_outstanding && (guest_rst || !memory_ready))
                 sys_aborted <= 1'b1;
             if (guest_rst || !memory_ready) begin
+                if (depth_follow) ds_fill_error <= 1'b1;
                 if (queued == NEXT_GEO || (rd_state == RD_AR && rd_client == RCL_R3D))
                     geo_error <= 1'b1;
                 if (queued == NEXT_TC || rd_state == RD_TC_FILL ||
                     (rd_state == RD_AR && rd_client == RCL_TC))
                     tc_error <= 1'b1;
             end
+            // A host store may race a speculative read. Drain the burst
+            // but never install old data after the invalidation.
+            if (geo_stale && (rd_state == RD_R3D_FILL || (rd_state == RD_AR && rd_client == RCL_R3D)))
+                geo_error <= 1'b1;
             if (anticipating && (guest_rst || !memory_ready || req_tex || req_ldr))
                 cancelled <= 1'b1;
             if (allow_system && follow_slot && sys_rd_elig) begin
@@ -2006,6 +2090,16 @@ module m3_bankb_axi (
                 sys_left    <= read_ahead;
                 sys_first   <= 1'b1;
                 sys_safe    <= safe_now;
+                axi_arvalid <= 1'b1;
+            end else if (follow_slot && allow_depth && follow_depth) begin
+                queued <= NEXT_DS;
+                rd_fb_addr_r <= fb_rd_addr;
+                rd_ds_addr_r <= ds_read;
+                rd_fb_need_rgba_r <= 1'b0;
+                ds_fill_error <= 1'b0;
+                pair_depth <= follow_pair;
+                axi_araddr <= {8'h18, ds_read[17:7], 9'd0};
+                axi_arlen <= follow_pair ? 8'd31 : 8'd15;
                 axi_arvalid <= 1'b1;
             end else if (follow_slot && allow_graphics && (follow_tc || follow_geo)) begin
                 axi_arvalid <= 1'b1;
@@ -2036,23 +2130,29 @@ module m3_bankb_axi (
             unique case (rd_state)
                 RD_IDLE: begin
                     axi_arvalid <= 1'b0;
-                    axi_arlen   <= 8'd0;
+                    if (!has_follow) axi_arlen <= 8'd0;
                     axi_rready  <= 1'b0;
 
-                    // Return to round-robin arbitration after a pair.
+                    // Preserve the registered address and burst length
+                    // if the next transfer is still waiting for ARREADY.
+                    // Give other clients a turn after two graphics reads.
                     followed <= has_follow;
                     if (has_follow) begin
                         // The previous read has drained. If AR is still
                         // stalled, finish the outstanding handshake first.
                         queued      <= NEXT_NONE;
-                        rd_client   <= sys_follow ? RCL_SYS : queued == NEXT_TC ? RCL_TC : RCL_R3D;
+                        rd_client   <= sys_follow ? RCL_SYS : depth_follow ? RCL_FB_RD :
+                                       queued == NEXT_TC ? RCL_TC : RCL_R3D;
+                        if (depth_follow) ds_replied <= 1'b0;
                         rd_fill_cnt <= 4'd0;
                         rd_beat     <= axi_araddr[27:5];
                         rd_sub      <= {2'b0, follow_lane};
-                        axi_arlen   <= sys_follow ? 8'(sys_left) : 8'd15;
                         if (axi_arvalid && !axi_arready) begin
                             axi_arvalid <= 1'b1;
                             rd_state    <= RD_AR;
+                        end else if (depth_follow) begin
+                            axi_rready  <= !updating_next;
+                            rd_state    <= RD_FBDS_FILL;
                         end else if (anticipating) begin
                             rd_state <= RD_VERIFY;
                         end else begin
@@ -2158,6 +2258,16 @@ module m3_bankb_axi (
                                 default: ;
                             endcase
                             end
+                        end else if (start_hint) begin
+                            rd_client                   <= RCL_R3D;
+                            rd_beat                     <= {hint_line, 4'd0};
+                            rd_fill_cnt                 <= 4'd0;
+                            geo_error                   <= 1'b0;
+                            geo_valid[hint_line[13:9]]  <= 1'b0;
+                            axi_araddr                  <= {hint_line, 9'd0};
+                            axi_arlen                   <= 8'd15;
+                            axi_arvalid                 <= 1'b1;
+                            rd_state                    <= RD_AR;
                         end
                     end
                 end
@@ -2218,7 +2328,7 @@ module m3_bankb_axi (
                                 sys_buf_v     <= axi_rresp == 2'b00 && axi_rlast == (sys_left == 0);
                                 sys_buf_tag   <= rd_beat;
                                 sys_buf_data  <= axi_rdata;
-                                sys_mem_ack   <= 1'b1;
+                                sys_ack_q   <= 1'b1;
                             end
                             RCL_TGV: begin
                                 tg_vram_rdata <= ext_w32(axi_rdata, rd_sub[2:0]);
