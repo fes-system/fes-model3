@@ -4,7 +4,8 @@
 //   Slots 32..63 = Slave SCSP  (chip 1)
 // All slot registers, voice state, monitor RAM, FM ring buffers, and attenuation
 // LUT use M20K RAMs via m3_scsp_sdpram (zero FF-exploded arrays, zero Warning 14496).
-// Dual even/odd slot register banks load 2 words/cycle (7 cycles/slot = 448 cyc/sample).
+// Dual even/odd slot register banks read two words per clock. The next
+// slot starts loading while the previous one stores its state.
 // Empty EFREG channels (EFSDL == 0) skip wet mix multiplies (64 cyc idle).
 // MVOL uses a 46-bit signed product before >>> 14 and saturation clamp.
 
@@ -134,7 +135,7 @@ module m3_scsp_voice
     // Active slot working registers
     logic [5:0]  cur_slot;
     logic        cur_chip;
-    logic [2:0]  ld_idx; // 0..6 (reads 2 words/cycle -> 12 words in 7 cycles)
+    logic [2:0]  ld_idx; // 0..6, issue first pair during the preceding STORE
     logic [15:0] sr [0:11];
     logic [31:0] cur_addr_r, nxt_addr_r;
     logic        active_r, back_r;
@@ -398,6 +399,12 @@ module m3_scsp_voice
                 2'd1:    begin sreg_e_raddr = {kex_chip, kex_slot, 3'd2}; sreg_o_raddr = {kex_chip, kex_slot, 3'd2}; end
                 default: begin sreg_e_raddr = {kex_chip, kex_slot, 3'd4}; sreg_o_raddr = {kex_chip, kex_slot, 3'd4}; end
             endcase
+        end else if (state == ST_SL_STORE) begin
+            // The state RAM write still targets cur_slot. Begin the next
+            // slot's state and STWINH reads on the independent read ports.
+            st_raddr     = cur_slot + 6'd1;
+            sreg_e_raddr = {st_raddr, 3'd3};
+            sreg_o_raddr = {st_raddr, 3'd3};
         end else if (state == ST_EF_RD) begin
             sreg_o_raddr = {ef_loop_chip, 1'b0, ef_loop_idx, 3'd5}; // word 11
         end
@@ -479,17 +486,21 @@ module m3_scsp_voice
         end
     end
 
-    // Attenuation LUT address mux
+    // Feed the synchronous LUT one operation ahead. Once EG is valid
+    // the same multiplier consumes one gain per clock, including when
+    // the slot bypasses MIXS. EF word 11 arrives on the second RD cycle.
+    wire [9:0] direct_att = scsp_add_att({tl_eff_c, 2'b00}, sdl_att(s_disdl));
+    wire [9:0] direct_l_att = scsp_add_att(direct_att, pan_att(s_dipan, 1'b1));
     always_comb begin
         att_raddr = 10'd0;
         unique case (state)
-            ST_SL_ATT_EG: att_raddr = scsp_add_att(eg_lvl_c, alfo_r);
-            ST_SL_STACK:  att_raddr = {tl_eff_c, 2'b00};
-            ST_SL_MIXS:   att_raddr = scsp_add_att({tl_eff_c, 2'b00}, sdl_att(s_imxl));
-            ST_SL_DIR_L:  att_raddr = scsp_add_att(scsp_add_att({tl_eff_c, 2'b00}, sdl_att(s_disdl)), pan_att(s_dipan, 1'b1));
-            ST_SL_DIR_R:  att_raddr = scsp_add_att(scsp_add_att({tl_eff_c, 2'b00}, sdl_att(s_disdl)), pan_att(s_dipan, 1'b0));
-            ST_EF_L:      att_raddr = scsp_add_att(sdl_att(s_efsdl), pan_att(s_efpan, 1'b1));
-            ST_EF_R:      att_raddr = scsp_add_att(sdl_att(s_efsdl), pan_att(s_efpan, 1'b0));
+            ST_SL_ATT_EG: att_raddr = att_wait ? {tl_eff_c, 2'b00} : scsp_add_att(eg_lvl_c, alfo_r);
+            ST_SL_STACK:  att_raddr = s_imxl == 3'd0 ? direct_l_att :
+                                      scsp_add_att({tl_eff_c, 2'b00}, sdl_att(s_imxl));
+            ST_SL_MIXS:   att_raddr = direct_l_att;
+            ST_SL_DIR_L:  att_raddr = scsp_add_att(direct_att, pan_att(s_dipan, 1'b0));
+            ST_EF_RD:     att_raddr = scsp_add_att(sdl_att(sreg_o_q[7:5]), pan_att(sreg_o_q[4:0], 1'b1));
+            ST_EF_L:      att_raddr = scsp_add_att(sdl_att(s_efsdl), pan_att(s_efpan, 1'b0));
             ST_MVOL_0:    att_raddr = (mvol[0] == 4'd0) ? 10'h3FF : {1'b0, (4'd15 - mvol[0]), 5'd0};
             ST_MVOL_1:    att_raddr = (mvol[1] == 4'd0) ? 10'h3FF : {1'b0, (4'd15 - mvol[1]), 5'd0};
             default:      att_raddr = 10'd0;
@@ -671,7 +682,7 @@ module m3_scsp_voice
 
                 ST_SL_LD: begin
                     // Pipelined dual-bank load: sr[6..7] arrives at ld_idx==1 alongside
-                    // st_misc_q, letting inactive slots skip straight to ST_SL_STORE (3 cyc).
+                    // st_misc_q, letting inactive slots skip straight to ST_SL_STORE.
                     unique case (ld_idx)
                         3'd1: begin sr[6]  <= sreg_e_q; sr[7]  <= sreg_o_q; end
                         3'd2: begin sr[0]  <= sreg_e_q; sr[1]  <= sreg_o_q; end
@@ -820,7 +831,8 @@ module m3_scsp_voice
                 ST_SL_MEM1: begin
                     if (mem_ack) begin
                         pcm_p1 <= decode_pcm(mem_rdata, s_pcm8b, mem_baddr1[0], sb_xor);
-                        if (mem_baddr1[19:1] == mem_baddr2[19:1]) begin
+                        // At an integer position the neighbour has zero weight.
+                        if (cur_addr_r[13:0] == 0 || mem_baddr1[19:1] == mem_baddr2[19:1]) begin
                             mem_req <= 1'b0;
                             pcm_p2  <= decode_pcm(mem_rdata, s_pcm8b, mem_baddr2[0], sb_xor);
                             state   <= ST_SL_INTERP;
@@ -858,7 +870,8 @@ module m3_scsp_voice
                     nxt_addr_r <= na;
                     back_r     <= bk;
                     active_r   <= act;
-                    att_wait   <= 1'b0;
+                    // SDIR bypasses EG. Issue the stack gain immediately.
+                    att_wait   <= s_sdir;
                     state      <= ST_SL_ATT_EG;
                 end
 
@@ -873,51 +886,31 @@ module m3_scsp_voice
                 end
 
                 ST_SL_STACK: begin
-                    if (!att_wait) begin
-                        att_wait <= 1'b1;
-                    end else begin
-                        att_wait    <= 1'b0;
-                        stack_val_r <= scsp_clamp16(att_mul_c >>> 12);
-                        state       <= (s_imxl != 3'd0) ? ST_SL_MIXS :
-                                       (s_disdl != 3'd0) ? ST_SL_DIR_L : ST_SL_STORE;
-                    end
+                    stack_val_r <= scsp_clamp16(att_mul_c >>> 12);
+                    state       <= (s_imxl != 3'd0) ? ST_SL_MIXS :
+                                   (s_disdl != 3'd0) ? ST_SL_DIR_L : ST_SL_STORE;
                 end
 
                 ST_SL_MIXS: begin
-                    if (!att_wait) begin
-                        att_wait <= 1'b1;
-                    end else begin
-                        att_wait <= 1'b0;
-                        if (s_imxl != 3'd0) begin
-                            mixs_we   <= 1'b1;
-                            mixs_chip <= cur_chip;
-                            mixs_sel  <= s_isel;
-                            mixs_add  <= att_mul_c[27:8];
-                        end
-                        state <= (s_disdl != 3'd0) ? ST_SL_DIR_L : ST_SL_STORE;
+                    if (s_imxl != 3'd0) begin
+                        mixs_we   <= 1'b1;
+                        mixs_chip <= cur_chip;
+                        mixs_sel  <= s_isel;
+                        mixs_add  <= att_mul_c[27:8];
                     end
+                    state <= (s_disdl != 3'd0) ? ST_SL_DIR_L : ST_SL_STORE;
                 end
 
                 ST_SL_DIR_L: begin
-                    if (!att_wait) begin
-                        att_wait <= 1'b1;
-                    end else begin
-                        att_wait <= 1'b0;
-                        if (s_disdl != 3'd0)
-                            out_l[cur_chip] <= out_l[cur_chip] + (att_mul_c >>> 10);
-                        state <= ST_SL_DIR_R;
-                    end
+                    if (s_disdl != 3'd0)
+                        out_l[cur_chip] <= out_l[cur_chip] + (att_mul_c >>> 10);
+                    state <= ST_SL_DIR_R;
                 end
 
                 ST_SL_DIR_R: begin
-                    if (!att_wait) begin
-                        att_wait <= 1'b1;
-                    end else begin
-                        att_wait <= 1'b0;
-                        if (s_disdl != 3'd0)
-                            out_r[cur_chip] <= out_r[cur_chip] + (att_mul_c >>> 10);
-                        state <= ST_SL_STORE;
-                    end
+                    if (s_disdl != 3'd0)
+                        out_r[cur_chip] <= out_r[cur_chip] + (att_mul_c >>> 10);
+                    state <= ST_SL_STORE;
                 end
 
                 ST_SL_STORE: begin
@@ -934,7 +927,7 @@ module m3_scsp_voice
                     end else begin
                         cur_slot <= cur_slot + 6'd1;
                         cur_chip <= (cur_slot == 6'd31) ? 1'b1 : cur_chip;
-                        ld_idx   <= 3'd0;
+                        ld_idx   <= 3'd1;
                         state    <= ST_SL_LD;
                     end
                 end
@@ -962,7 +955,7 @@ module m3_scsp_voice
                     end else begin
                         att_wait <= 1'b0;
                         if (sreg_o_q[7:5] == 3'd0) begin
-                            // Skip empty EFREG channel (saves 4 cycles/slot)
+                            // Skip empty EFREG channel
                             if (ef_loop_idx == 4'd15) begin
                                 if (ef_loop_chip == 1'b0) begin
                                     ef_loop_chip <= 1'b1;
@@ -982,33 +975,23 @@ module m3_scsp_voice
                 end
 
                 ST_EF_L: begin
-                    if (!att_wait) begin
-                        att_wait <= 1'b1;
-                    end else begin
-                        att_wait <= 1'b0;
-                        out_l[ef_loop_chip] <= out_l[ef_loop_chip] + (att_mul_c >>> 10);
-                        state <= ST_EF_R;
-                    end
+                    out_l[ef_loop_chip] <= out_l[ef_loop_chip] + (att_mul_c >>> 10);
+                    state <= ST_EF_R;
                 end
 
                 ST_EF_R: begin
-                    if (!att_wait) begin
-                        att_wait <= 1'b1;
-                    end else begin
-                        att_wait <= 1'b0;
-                        out_r[ef_loop_chip] <= out_r[ef_loop_chip] + (att_mul_c >>> 10);
-                        if (ef_loop_idx == 4'd15) begin
-                            if (ef_loop_chip == 1'b0) begin
-                                ef_loop_chip <= 1'b1;
-                                ef_loop_idx  <= 4'd0;
-                                state        <= ST_EF_RD;
-                            end else begin
-                                state <= ST_MVOL_0;
-                            end
+                    out_r[ef_loop_chip] <= out_r[ef_loop_chip] + (att_mul_c >>> 10);
+                    if (ef_loop_idx == 4'd15) begin
+                        if (ef_loop_chip == 1'b0) begin
+                            ef_loop_chip <= 1'b1;
+                            ef_loop_idx  <= 4'd0;
+                            state        <= ST_EF_RD;
                         end else begin
-                            ef_loop_idx <= ef_loop_idx + 4'd1;
-                            state       <= ST_EF_RD;
+                            state <= ST_MVOL_0;
                         end
+                    end else begin
+                        ef_loop_idx <= ef_loop_idx + 4'd1;
+                        state       <= ST_EF_RD;
                     end
                 end
 

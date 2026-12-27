@@ -1790,7 +1790,7 @@ int main(int argc, char** argv) {
     tick();
     chk("texture_page_last_tile", tex_ok && !top->axi_fault && top->axi_idle, tex_ok);
 
-    // Sound 16 KiB M20K cache, CLS_SND invalidation + 4-group non-blocking fence,
+    // Sound cache, posted byte writes and four non-blocking write groups,
     // strict snd_rd_elig priority over PPC/Real3D reads, and region 5 (upd_log) R/W.
     // Run before texture_error_blocks_publication, which intentionally latches axi_fault.
     {
@@ -1798,7 +1798,7 @@ int main(int argc, char** argv) {
         top->axi_arready = top->axi_awready = top->axi_wready = 1;
         top->axi_rvalid = top->axi_bvalid = 0;
 
-        auto snd_rd_miss = [&](uint32_t region, uint32_t waddr, uint32_t beat0, uint16_t exp, bool check_no_ar = false) -> int {
+        auto snd_read = [&](uint32_t region, uint32_t waddr, uint32_t beat0, uint16_t exp, bool check_no_ar = false) -> int {
             top->snd_mem_req = 1;
             top->snd_mem_we = 0;
             top->snd_mem_region = region;
@@ -1824,72 +1824,118 @@ int main(int argc, char** argv) {
             return ar_seen;
         };
 
-        // 1. Fill RAM reg 0, immediately hit via fill-buffer forwarding (snd_buf_hit, 0 ARs),
-        //    wait >8 cycles for background M20K drain, fill ROM reg 3 (wait drain), then verify
+        // Fill RAM reg 0, immediately hit via fill-buffer forwarding (snd_buf_hit, 0 ARs),
+        //    wait for the background fill, fill ROM reg 3, then verify
         //    M20K hits on both RAM & ROM with 0 AXI ARs.
-        int ar1 = snd_rd_miss(0, 0x0010, 0xAAAA1111u, 0x1111u);
-        int ar_fwd = snd_rd_miss(0, 0x0010, 0xDEAD0000u, 0x1111u, true);
+        int ar1 = snd_read(0, 0x0010, 0xAAAA1111u, 0x1111u);
+        int ar_fwd = snd_read(0, 0x0010, 0xDEAD0000u, 0x1111u, true);
         for (int i = 0; i < 12; ++i) tick();
-        int ar2 = snd_rd_miss(3, 0x0110, 0xBBBB2222u, 0x2222u);
+        int ar2 = snd_read(3, 0x0110, 0xBBBB2222u, 0x2222u);
         for (int i = 0; i < 12; ++i) tick();
-        int ar3 = snd_rd_miss(0, 0x0010, 0xDEAD0000u, 0x1111u, true);
-        int ar4 = snd_rd_miss(3, 0x0110, 0xDEAD0000u, 0x2222u, true);
+        int ar3 = snd_read(0, 0x0010, 0xDEAD0000u, 0x1111u, true);
+        int ar4 = snd_read(3, 0x0110, 0xDEAD0000u, 0x2222u, true);
         chk("snd_cache_ram_rom_hit", sc_ok && ar1 == 1 && ar_fwd == 0 && ar2 == 1 && ar3 == 0 && ar4 == 0,
             (ar1 << 12) | (ar2 << 8) | (ar3 << 4) | ar4);
 
-        // 1b. CLS_SND write during active background fill aborts fill & invalidates line
-        int ar_mid = snd_rd_miss(0, 0x0030, 0xEEEE6666u, 0x6666u);
-        top->snd_mem_req = 1; top->snd_mem_we = 1;
-        top->snd_mem_region = 0; top->snd_mem_addr = 0x0030;
-        top->snd_mem_be = 3; top->snd_mem_wdata = 0x7777u;
-        bool mid_wr_ok = false;
-        for (int i = 0; i < 16 && !top->snd_mem_ack; ++i) tick();
-        mid_wr_ok = (top->snd_mem_ack != 0);
-        top->snd_mem_req = 0; top->snd_mem_we = 0;
-        for (int i = 0; i < 16; ++i) tick();
-        int ar_mid_re = snd_rd_miss(0, 0x0030, 0xFFFF7777u, 0x7777u);
-        for (int i = 0; i < 12; ++i) tick();
-        chk("snd_cache_abort_fill_on_write", mid_wr_ok && ar_mid == 1 && ar_mid_re == 1,
-            (ar_mid << 4) | ar_mid_re);
+        // Post stores separately from their B responses so reads see the
+        // new bytes while the matching AXI group is still fenced.
+        b_delay = 100;
+        auto post_sound = [&](uint32_t addr, uint16_t data, unsigned be) {
+            top->snd_mem_req = top->snd_mem_we = 1;
+            top->snd_mem_region = 0;
+            top->snd_mem_addr = addr;
+            top->snd_mem_be = be;
+            top->snd_mem_wdata = data;
+            for (int i = 0; i < 16 && !top->snd_mem_ack; ++i) tick();
+            sc_ok &= top->snd_mem_ack;
+            top->snd_mem_req = top->snd_mem_we = 0;
+            top->snd_mem_be = top->snd_mem_wdata = 0;
+            for (int i = 0; i < 24 && !(top->axi_awvalid && top->axi_wvalid); ++i) tick();
+            sc_ok &= top->axi_awvalid && top->axi_wvalid &&
+                     top->axi_awaddr == (0x06000000u | ((addr * 2) & ~31u)) &&
+                     top->axi_wstrb == (be << ((addr & 15) * 2));
+            tick();
+        };
+        auto return_b = [&] {
+            sc_ok &= b_q.size() == 1 && !top->axi_bvalid;
+            top->axi_bvalid = 1;
+            top->axi_bresp = 0;
+            tick();
+            top->axi_bvalid = 0;
+            tick();
+        };
 
-        // 2. Write to RAM group 0 (0x0000..0x001F), hold B response -> invalidates line 0,
-        //    blocks read to same group 0 while allowing hit/miss to group 1 (0x0020)!
-        bool grp_ok = true;
-        top->snd_mem_req = 1; top->snd_mem_we = 1;
-        top->snd_mem_region = 0; top->snd_mem_addr = 0x0010;
-        top->snd_mem_be = 3; top->snd_mem_wdata = 0x55AAu;
-        for (int i = 0; i < 16 && !top->snd_mem_ack; ++i) tick();
-        grp_ok &= top->snd_mem_ack;
-        top->snd_mem_req = 0; top->snd_mem_we = 0;
-        tick();
-        // Wait for AW+W handshake, do not assert B yet (so snd_wr_cnt[0] == 1)
-        for (int i = 0; i < 16 && !(top->axi_awvalid && top->axi_wvalid); ++i) tick();
-        tick();
-        // Read different group (addr 0x0020 -> byte 0x0040 -> snd_group 2 != 0) MUST issue AR immediately
-        top->snd_mem_req = 1; top->snd_mem_region = 0; top->snd_mem_addr = 0x0020;
-        bool other_grp_ar = false;
-        for (int i = 0; i < 20; ++i) {
-            if (top->axi_arvalid) { other_grp_ar = true; break; }
-            tick();
-        }
-        grp_ok &= other_grp_ar;
-        if (other_grp_ar) {
-            tick();
-            top->axi_rvalid = top->axi_rlast = 1;
-            for (int j = 0; j < 8; ++j) top->axi_rdata[j] = 0xCCCC3333u;
-            tick();
-            top->axi_rvalid = top->axi_rlast = 0;
-        }
-        grp_ok &= top->snd_mem_ack && (top->snd_mem_rdata == 0x3333u);
-        top->snd_mem_req = 0; tick();
-        // Complete pending B for group 0
-        top->axi_bvalid = 1; top->axi_bresp = 0; tick(); top->axi_bvalid = 0; tick();
-        // Re-reading 0x0010 MUST miss cache (invalidated by CLS_SND write)
-        int ar_inv = snd_rd_miss(0, 0x0010, 0xDDDD55AAu, 0x55AAu);
-        for (int i = 0; i < 12; ++i) tick();
-        chk("snd_cache_inv_and_group_fence", grp_ok && ar_inv == 1, ar_inv);
+        // A write arriving during refill must survive the final RAM write.
+        sc_ok &= snd_read(0, 0x0030, 0xEEEE6666u, 0x6666u) == 1;
+        post_sound(0x0030, 0x7777, 3);
+        sc_ok &= snd_read(0, 0x0030, 0, 0x7777, true) == 0;
+        return_b();
+        chk("snd_cache_write_during_fill", sc_ok, sc_ok);
 
-        // 3. Strict snd_rd_elig priority over sys_rd when both become eligible in RD_IDLE
+        // Visit all sixteen halfwords, alternating high and low byte
+        // enables. A write hit must leave every adjacent byte unchanged.
+        uint16_t expected[16];
+        for (unsigned i = 0; i < 16; ++i) {
+            const unsigned be = (i & 2) ? 2 : 1;
+            const uint16_t old = (i & 1) ? 0xAAAA : 0x1111 + i / 2;
+            const uint16_t data = 0x3456 + i * 0x101;
+            expected[i] = be == 2 ? (data & 0xFF00) | (old & 0xFF) :
+                                    (old & 0xFF00) | (data & 0xFF);
+            post_sound(0x0010 + i, data, be);
+            sc_ok &= snd_read(0, 0x0010 + i, 0, expected[i], true) == 0;
+            return_b();
+        }
+        for (unsigned i = 0; i < 16; ++i)
+            sc_ok &= snd_read(0, 0x0010 + i, 0, expected[i], true) == 0;
+        chk("snd_cache_byte_merge_all_lanes", sc_ok, sc_ok);
+
+        // A write miss leaves the DDR read fence in effect. An unrelated
+        // group still proceeds. The same group waits through B.
+        post_sound(0x0050, 0x55AA, 3);
+        sc_ok &= snd_read(0, 0x0020, 0xCCCC3333u, 0x3333u) == 1;
+        top->snd_mem_req = 1;
+        top->snd_mem_addr = 0x0050;
+        for (int i = 0; i < 16; ++i) {
+            tick();
+            sc_ok &= !top->axi_arvalid && !top->snd_mem_ack;
+        }
+        return_b();
+        sc_ok &= snd_read(0, 0x0050, 0xDDDD55AAu, 0x55AAu) == 1;
+        chk("snd_cache_write_group_fence", sc_ok, sc_ok);
+
+        // Toggle a page bit and its folded index bit together. A third
+        // alias displaces the older of two residents. A nonresident write
+        // cannot evict or update either one.
+        constexpr unsigned a = 0x0580, b = a ^ 0x1010, c = a ^ 0x2020;
+        sc_ok &= snd_read(0, a, 0x1122, 0x1122) == 1;
+        sc_ok &= snd_read(0, b, 0x3344, 0x3344) == 1;
+        post_sound(b, 0x5600, 2);
+        sc_ok &= snd_read(0, b, 0, 0x5644, true) == 0;
+        return_b();
+        post_sound(c, 0xFFFF, 3);
+        return_b();
+        sc_ok &= snd_read(0, b, 0, 0x5644, true) == 0;
+        sc_ok &= snd_read(0, a, 0, 0x1122, true) == 0;
+        sc_ok &= snd_read(0, c, 0xFFFF, 0xFFFF) == 1;
+        sc_ok &= snd_read(0, a, 0, 0x1122, true) == 0;
+        sc_ok &= snd_read(0, b, 0x5644, 0x5644) == 1;
+        b_delay = 2;
+        chk("snd_cache_two_way_replacement", sc_ok && !top->axi_fault, sc_ok);
+
+        // Reset during the four-word fill. Neither the old tag nor
+        // a read made during the directory scrub may survive it.
+        top->guest_rst = 1;
+        tick();
+        top->guest_rst = 0;
+        sc_ok &= snd_read(0, b, 0x1234, 0x1234) == 1;
+        for (int i = 0; i < 1024; ++i) tick();
+        sc_ok &= snd_read(0, a, 0x5678, 0x5678) == 1;
+        sc_ok &= snd_read(0, b, 0x9ABC, 0x9ABC) == 1;
+        for (int i = 0; i < 4; ++i) tick();
+        sc_ok &= snd_read(0, a, 0, 0x5678, true) == 0;
+        chk("snd_cache_reset_during_refill", sc_ok && !top->axi_fault, sc_ok);
+
+        // Strict snd_rd_elig priority over sys_rd when both become eligible in RD_IDLE
         bool prio_ok = true;
         top->snd_mem_req = 1; top->snd_mem_we = 0;
         top->snd_mem_region = 3; top->snd_mem_addr = 0x0200; // uncached ROM 0x07000400 (1-cyc lookup)

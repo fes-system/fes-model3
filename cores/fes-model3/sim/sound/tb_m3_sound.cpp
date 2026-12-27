@@ -530,6 +530,112 @@ void test_cycle_budget_and_overruns(Harness& h) {
                 h.dut.dbg_active_slots, h.peak_l, h.peak_r);
 }
 
+// A synthetic pair of delay programs, plus 16 looping PCM voices on each
+// chip. Exercise both RAM banks, IWT followed by a MEMS consumer, dry
+// panning with and without MIXS, and wet panning. No external files.
+void setup_dual_effects(Harness& h) {
+    M68kAsm a;
+    a.move_sr(0x2700);
+    for (unsigned c = 0; c < 2; ++c) {
+        uint32_t chip = c ? 0x300000 : 0x100000;
+        auto& ram = c ? h.mem.ram2 : h.mem.ram1;
+        a.move_w_imm_abs(15, chip + 0x400);
+        a.move_w_imm_abs(0x4000, chip + 0x700); // COEF[0] = 0.5
+        for (unsigned i = 0; i < 8192; ++i)
+            ram[i] = uint16_t(200 + (i % 137) + 300 * c);
+        for (unsigned s = 0; s < 16; ++s) {
+            uint32_t base = chip + s * 32;
+            uint32_t addr = 0x20000 + s * 4096;
+            for (unsigned i = 0; i < 2048; ++i)
+                ram[addr / 2 + i] = uint16_t(30 + s * 5 + i % 53);
+            a.move_w_imm_abs(uint16_t(addr), base + 2);
+            a.move_w_imm_abs(2048, base + 6);
+            a.move_w_imm_abs(31, base + 8);
+            a.move_w_imm_abs(0x0100, base + 12);
+            a.move_w_imm_abs(s * 37, base + 16);
+            a.move_w_imm_abs(s == 0 ? 0 : (s << 3) | 5, base + 20);
+            a.move_w_imm_abs((c ? 0xC300 : 0xD300) | (s < 4 ? (c ? 0xD2 : 0xC2) : 0), base + 22);
+            a.move_w_imm_abs(0x0820 | (addr >> 16), base);
+        }
+        // One read per tap. Six taps also write a delayed value back.
+        // Pad out each program to run both short and long ALU stretches.
+        for (unsigned tap = 0; tap < 15 + c; ++tap) {
+            uint32_t p = chip + 0x800 + tap * 6 * 8;
+            a.move_w_imm_abs(529 + 401 * tap, chip + 0x780 + tap * 2);
+            a.move_w_imm_abs(0x2000, p + 4);              // MRD
+            a.move_w_imm_abs(0x100 | tap * 4, p + 6);    // NOFL, MASA
+            a.move_w_imm_abs(0x0020, p + 2 * 8 + 2);    // IWT to MEMS[0]
+            a.move_w_imm_abs(0xA000, p + 3 * 8 + 2);    // X = MEMS[0], Y = COEF[0]
+            a.move_w_imm_abs(0x0002, p + 3 * 8 + 4);    // ZERO
+            a.move_w_imm_abs((tap < 6 ? 0x4000 : 0) | 0x1000 | ((tap & 3) << 8), p + 4 * 8 + 4);
+            a.move_w_imm_abs(0x100 | tap * 4, p + 4 * 8 + 6);
+        }
+        a.move_w_imm_abs(2, chip + 0x800 + 8 * (c ? 111 : 107) + 4);
+    }
+    for (uint32_t chip : {0x100000, 0x300000}) {
+        a.move_w_imm_abs(0, chip + 0xBF0);
+        a.move_w_imm_abs(0x1822, chip + 15 * 32);
+    }
+    a.move_w_imm_abs(0x1234, 0x018000); // completion marker outside the effects buffers
+    a.bra_self();
+    a.load_into(h.mem);
+    h.reset();
+    for (int i = 0; i < 500000 && h.mem.ram1[0xC000] != 0x1234; ++i) h.tick();
+    check(h.mem.ram1[0xC000] == 0x1234, "dual effects setup timed out");
+    h.wait_samples(8);
+    check(h.dut.dbg_active_slots == 32, "both PCM banks must be active");
+}
+
+void test_dual_effects_budget() {
+    Harness h;
+    setup_dual_effects(h);
+    // Warm up for two outputs at the same latency as the measured window.
+    auto start = h.cyc;
+    auto count = h.audio_samples;
+    auto late = h.dut.dbg_overruns;
+    unsigned reads[2] = {}, writes[2] = {};
+    unsigned requests = 0;
+    for (unsigned sample = 0; sample < 130; ++sample) {
+        if (sample == 2) {
+            start = h.cyc;
+            count = h.audio_samples;
+            late = h.dut.dbg_overruns;
+        }
+        auto before = h.audio_samples;
+        while (h.audio_samples == before && h.cyc - start < 400000) {
+            unsigned region = h.dut.snd_mem_region;
+            bool wr = h.dut.snd_mem_we;
+            bool effect = region < 2 && h.dut.snd_mem_addr < 8192 && h.dut.snd_mem_req;
+            // One in eight sample/delay reads takes a 40-cycle trip to
+            // memory. The rest hit the local RAM. Count a held request once.
+            if (!h.mem.pending) {
+                bool miss = h.dut.snd_mem_req && !wr && region < 2 && (++requests % 8 == 0);
+                h.mem.latency = miss ? 39 : 2;
+            }
+            auto addr = h.dut.snd_mem_addr;
+            auto data = h.dut.snd_mem_wdata;
+            h.tick();
+            if (effect && h.dut.snd_mem_ack && sample >= 2) {
+                ++(wr ? writes : reads)[region];
+                if (wr) {
+                    unsigned expected = (200 + addr % 137 + 300 * region) / 2;
+                    check(data == expected, "immediate MEMS consumer did not see IWT result");
+                }
+            }
+        }
+        check(h.audio_samples != before, "dual chip output stalled");
+    }
+    std::printf("  dual cycles=%llu overruns=%u reads=%u/%u writes=%u/%u out=%d/%d\n",
+                (unsigned long long)(h.cyc - start), h.dut.dbg_overruns - late,
+                reads[0], reads[1], writes[0], writes[1], h.cap_l.back(), h.cap_r.back());
+    check(h.audio_samples == count + 128, "dual chip output count");
+    check(h.cap_l.back() > h.cap_r.back() && h.cap_r.back() > 0, "dual effects stereo balance");
+    check(reads[0] == 15 * 128 && reads[1] == 16 * 128, "effect reads lost");
+    check(writes[0] == 6 * 128 && writes[1] == 6 * 128, "effect writes lost");
+    check(h.dut.dbg_overruns == late && h.cyc - start <= 2268 * 128, "dual effects missed 44.1 kHz deadline");
+    std::printf("PASS: test_dual_effects_budget\n");
+}
+
 void test_vf3_rom(Harness& h, const std::string& dir) {
     auto load_le16 = [](const std::string& path, std::vector<uint16_t>& dst) -> long {
         FILE* f = std::fopen(path.c_str(), "rb");
@@ -604,6 +710,7 @@ int main(int argc, char** argv) {
     test_mvol_sat_and_bf0_race(h);
     test_efreg_cpu_isolation(h);
     test_cycle_budget_and_overruns(h);
+    test_dual_effects_budget();
     if (!vf3_dir.empty()) {
         test_vf3_rom(h, vf3_dir);
     }
