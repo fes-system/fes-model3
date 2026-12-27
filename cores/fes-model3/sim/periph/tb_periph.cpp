@@ -162,6 +162,23 @@ int main(int argc, char** argv) {
                  extract32(132) == 0x216C3057u && extract32(164) == 0x116C7057u;
     chk("jtag_step1_idcodes", id_ok && t->block_culling == 0 && t->sun_clamp_en == 1);
 
+    // 2b. Step 1.5 JTAG 10-device chain IDCODEs
+    t->step15 = 1;
+    for (int i = 0; i < 5; i++) jtag_clk(t, 1, 0);
+    jtag_clk(t, 0, 0); jtag_clk(t, 1, 0); jtag_clk(t, 0, 0); jtag_clk(t, 0, 0);
+    std::vector<int> dr15(196, 0);
+    for (int i = 0; i < 196; i++) dr15[i] = jtag_clk(t, i == 195 ? 1 : 0, 0);
+    auto extract32_15 = [&](int pos) {
+        uint32_t v = 0;
+        for (int b = 0; b < 32; b++) v |= uint32_t(dr15[pos + b]) << b;
+        return v;
+    };
+    bool id15_ok = extract32_15(3) == 0x216C6057u && extract32_15(35) == 0x216C6057u &&
+                   extract32_15(68) == 0x316C5057u && extract32_15(100) == 0x216C4057u &&
+                   extract32_15(132) == 0x316C3057u && extract32_15(164) == 0x316C7057u;
+    chk("jtag_step15_idcodes", id15_ok);
+    t->step15 = 0;
+
     // Shift IR=0x08 (MODEWORD) into all 6 ASICs (46b: Jup5,Mer5,Ven5,Ear5,R0_4,M0_5,M1_5,R1_4,R2_4,R3_4)
     jtag_clk(t, 1, 0); jtag_clk(t, 0, 0); // UpdateDR -> RTI
     jtag_clk(t, 1, 0); jtag_clk(t, 1, 0); jtag_clk(t, 0, 0); jtag_clk(t, 0, 0); // ShiftIR

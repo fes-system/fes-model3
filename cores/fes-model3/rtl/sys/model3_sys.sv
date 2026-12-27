@@ -22,6 +22,7 @@ module model3_sys #(
 ) (
     input  logic        clk,
     input  logic        rst,
+    input  logic        step15 = 1'b0,
 
     // One pulse per requested output frame in the machine clock domain.
     input  logic        scanout_tick,
@@ -512,6 +513,7 @@ module model3_sys #(
     ) u_periph (
         .clk                 (clk),
         .rst                 (rst),
+        .step15              (step15),
         .tg_reg_req          (tg_reg_req),
         .tg_reg_we           (tg_reg_we),
         .tg_reg_addr         (tg_reg_addr),

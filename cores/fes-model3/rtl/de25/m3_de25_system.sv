@@ -108,6 +108,7 @@ module m3_de25_system #(
     // Board I/O & EEPROM wires
     wire [7:0]  in_sys_b0, in_sys_b1, in_p1, in_p2, in_dsw;
     wire [63:0] in_adc;
+    wire        cfg_step15;
     wire [7:0]  out_port_e, out_port_f;
     wire        eep_host_en, eep_host_we;
     wire [5:0]  eep_host_addr;
@@ -234,6 +235,7 @@ module m3_de25_system #(
     ) u_sys (
         .clk               (clk),
         .rst               (guest_rst),
+        .step15            (cfg_step15),
         // Start near mid-screen. The presentation worker can process
         // the first stripes before the next top of frame. Line 352 is
         // reported once per raster by fes_de25_model3_standard.
@@ -604,6 +606,7 @@ module m3_de25_system #(
         .in_p2             (in_p2),
         .in_dsw            (in_dsw),
         .in_adc            (in_adc),
+        .cfg_step15        (cfg_step15),
         .out_port_e        (out_port_e),
         .out_port_f        (out_port_f),
         .eep_host_en       (eep_host_en),

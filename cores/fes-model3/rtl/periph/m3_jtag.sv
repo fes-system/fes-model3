@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Clean-room IEEE 1149.1 JTAG TAP & 10-device Real3D daisy chain for
-// Sega Model 3 Step 1.0 (driven via system registers 0xF010000C / 0xF0100010).
+// Sega Model 3 Step 1.0 / Step 1.5 (driven via system registers 0xF010000C / 0xF0100010).
 //
 // Chain order (TDI -> dev[0] -> ... -> dev[9] -> TDO, LSB shifted out first):
 //   0: Jupiter  (5b IR, IDCODE 0x116C7057)
@@ -17,6 +17,7 @@
 module m3_jtag (
     input  logic        clk,
     input  logic        rst,
+    input  logic        step15,
 
     // TAP pins from m3_sys_regs
     input  logic        trst_n,
@@ -31,11 +32,23 @@ module m3_jtag (
     output logic [56:0] upd_mem_cfg
 );
 
-    localparam logic [31:0] ID_JUPITER = 32'h116C_7057;
-    localparam logic [31:0] ID_MERCURY = 32'h216C_3057;
-    localparam logic [31:0] ID_VENUS   = 32'h116C_4057;
-    localparam logic [31:0] ID_EARTH0  = 32'h216C_5057;
-    localparam logic [31:0] ID_MARS    = 32'h116C_6057;
+    localparam logic [31:0] ID_JUPITER_10 = 32'h116C_7057;
+    localparam logic [31:0] ID_MERCURY_10 = 32'h216C_3057;
+    localparam logic [31:0] ID_VENUS_10   = 32'h116C_4057;
+    localparam logic [31:0] ID_EARTH0_10  = 32'h216C_5057;
+    localparam logic [31:0] ID_MARS_10    = 32'h116C_6057;
+
+    localparam logic [31:0] ID_JUPITER_15 = 32'h316C_7057;
+    localparam logic [31:0] ID_MERCURY_15 = 32'h316C_3057;
+    localparam logic [31:0] ID_VENUS_15   = 32'h216C_4057;
+    localparam logic [31:0] ID_EARTH0_15  = 32'h316C_5057;
+    localparam logic [31:0] ID_MARS_15    = 32'h216C_6057;
+
+    wire [31:0] id_jupiter = step15 ? ID_JUPITER_15 : ID_JUPITER_10;
+    wire [31:0] id_mercury = step15 ? ID_MERCURY_15 : ID_MERCURY_10;
+    wire [31:0] id_venus   = step15 ? ID_VENUS_15   : ID_VENUS_10;
+    wire [31:0] id_earth0  = step15 ? ID_EARTH0_15  : ID_EARTH0_10;
+    wire [31:0] id_mars    = step15 ? ID_MARS_15    : ID_MARS_10;
 
     localparam logic [4:0] IR_IDCODE   = 5'h03;
     localparam logic [4:0] IR_MODEWORD = 5'h08;
@@ -169,15 +182,15 @@ module m3_jtag (
                     end
 
                     TAP_CAP_DR: begin
-                        dr_sr0 <= (ir_lat0 == IR_IDCODE) ? ID_JUPITER : ((ir_lat0 == IR_MODEWORD) ? mw_jup : 32'd0);
-                        dr_sr1 <= (ir_lat1 == IR_IDCODE) ? {25'd0, ID_MERCURY} :
+                        dr_sr0 <= (ir_lat0 == IR_IDCODE) ? id_jupiter : ((ir_lat0 == IR_MODEWORD) ? mw_jup : 32'd0);
+                        dr_sr1 <= (ir_lat1 == IR_IDCODE) ? {25'd0, id_mercury} :
                                   (ir_lat1 == IR_MODEWORD) ? {25'd0, mw_mer} :
                                   (ir_lat1 == IR_MER_CFG)  ? upd_mem_cfg : 57'd0;
-                        dr_sr2 <= (ir_lat2 == IR_IDCODE) ? ID_VENUS  : ((ir_lat2 == IR_MODEWORD) ? mw_ven : 32'd0);
-                        dr_sr3 <= (ir_lat3 == IR_IDCODE) ? ID_EARTH0 : ((ir_lat3 == IR_MODEWORD) ? mw_ear : 32'd0);
+                        dr_sr2 <= (ir_lat2 == IR_IDCODE) ? id_venus  : ((ir_lat2 == IR_MODEWORD) ? mw_ven : 32'd0);
+                        dr_sr3 <= (ir_lat3 == IR_IDCODE) ? id_earth0 : ((ir_lat3 == IR_MODEWORD) ? mw_ear : 32'd0);
                         dr_sr4 <= 1'b0;
-                        dr_sr5 <= (ir_lat5 == IR_IDCODE) ? ID_MARS   : ((ir_lat5 == IR_MODEWORD) ? mw_m0  : 32'd0);
-                        dr_sr6 <= (ir_lat6 == IR_IDCODE) ? ID_MARS   : ((ir_lat6 == IR_MODEWORD) ? mw_m1  : 32'd0);
+                        dr_sr5 <= (ir_lat5 == IR_IDCODE) ? id_mars   : ((ir_lat5 == IR_MODEWORD) ? mw_m0  : 32'd0);
+                        dr_sr6 <= (ir_lat6 == IR_IDCODE) ? id_mars   : ((ir_lat6 == IR_MODEWORD) ? mw_m1  : 32'd0);
                         dr_sr7 <= 1'b0;
                         dr_sr8 <= 1'b0;
                         dr_sr9 <= 1'b0;

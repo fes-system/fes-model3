@@ -8,6 +8,7 @@ module m3_periph_top #(
 ) (
     input  logic        clk,
     input  logic        rst,
+    input  logic        step15 = 1'b0,
 
     // Tilegen
     input  logic        tg_reg_req,
@@ -213,6 +214,7 @@ module m3_periph_top #(
     m3_jtag u_jtag (
         .clk           (clk),
         .rst           (rst),
+        .step15        (step15),
         .trst_n        (jtag_trst_n),
         .tck           (jtag_tck),
         .tdi           (jtag_tdi),
