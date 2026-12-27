@@ -843,15 +843,19 @@ module m3_bankb_axi (
         wire patch = snd_patch && snd_hits[w];
         wire refill = snd_fill_busy && snd_fill_way == (w != 0);
         wire [9:0] dest = {snd_set_q, snd_fill_busy ? snd_fill_cnt : snd_addr_q[4:3]};
-        wire [63:0] data = snd_fill_busy ? snd_fill_buf[snd_fill_cnt * 64 +: 64] :
-                                           {4{snd_wdata_q}};
+        // A byte write enable per lane costs eight separate M20Ks
+        // per way. Fetch the old word alongside the tags, then merge
+        // and write a full word during ack. The next request cannot
+        // read this port until the registered ack is gone.
         wire [7:0] enables = {6'd0, snd_be_q} << {snd_addr_q[2:1], 1'b0};
+        wire [63:0] patched;
+        for (genvar i = 0; i < 8; i++) begin : gen_byte
+            assign patched[i*8 +: 8] = enables[i] ? snd_wdata_q[(i%2)*8 +: 8] : snd_q[w][i*8 +: 8];
+        end
         always_ff @(posedge clk) begin
-            for (int i = 0; i < 8; i++) begin
-                if (refill || (patch && enables[i]))
-                    words[dest][i * 8 +: 8] <= data[i * 8 +: 8];
-            end
-            if (snd_lookup)
+            if (refill || patch)
+                words[dest] <= refill ? snd_fill_buf[snd_fill_cnt * 64 +: 64] : patched;
+            if (snd_lookup || snd_store)
                 snd_q[w] <= words[{snd_set, snd_byte_addr[4:3]}];
         end
     end
