@@ -6,8 +6,8 @@
 //     buffered updates are pending.
 //   - Writes to cull_hi (region 1) / poly_ram (region 2) while busy or flipped
 //     with pending updates are logged to region 5 (upd_log), preserve byte
-//     enables, stall RAW reads, and drain atomically at tg_vbl before
-//     r3d_frame_start.
+//     enables, stall RAW reads, and drain through the most recent complete
+//     submission before r3d_frame_start. Later writes wait for the next draw.
 
 #include "Vm3_r3d_host.h"
 #include "verilated.h"
@@ -280,6 +280,121 @@ int main(int argc, char** argv) {
     }
     chk("ordered_stores_read_and_frame", held && stores == 2 && frames == 1 && acks == 2,
         (acks << 16) | (stores << 8) | frames, 0x20201);
+
+    // 7. A new scene uploads a different list pointer before its objects.
+    // Finish the older queued scene in that gap. Both submissions must
+    // use their own lists, including when a log write is still in flight.
+    auto submit = [&]() {
+        t->cmd_flush_pulse = t->tg_draw_frame_pulse = 1;
+        tick(t, &mem);
+        t->cmd_flush_pulse = t->tg_draw_frame_pulse = 0;
+    };
+    auto start = [&](int limit) {
+        t->r3d_frame_busy = 0;
+        for (int i = 0; i < limit; ++i) {
+            tick(t, &mem);
+            if (t->upd_bus_ack && t->upd_bus_req) return false;
+            if (t->r3d_frame_start) {
+                t->r3d_frame_busy = 1;
+                return true;
+            }
+        }
+        return false;
+    };
+    t->rst = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 1;
+    mem.cull_hi[0] = mem.cull_hi[7] = mem.cull_hi[8] = 0;
+    bool ok = bus_write(t, mem, 1, 0, 15, 8);
+    ok &= bus_write(t, mem, 1, 8, 15, 0x1111);
+    submit();
+    ok &= bus_write(t, mem, 1, 0, 15, 7);
+    chk("upload_next_pointer_while_busy", ok && !mem.cull_hi[0], mem.cull_hi[0], 0);
+    ok &= start(64);
+    chk("queued_frame_uses_its_own_list", ok && mem.cull_hi[0] == 8 &&
+        mem.cull_hi[8] == 0x1111, mem.cull_hi[0], 8);
+    ok &= bus_write(t, mem, 1, 7, 15, 0x2222);
+    t->tg_draw_frame_pulse = 1; tick(t, &mem); t->tg_draw_frame_pulse = 0;
+    t->cmd_flush_pulse = 1; tick(t, &mem); t->cmd_flush_pulse = 0;
+    ok &= start(64);
+    chk("next_frame_replays_remaining_pairs", ok && mem.cull_hi[0] == 7 &&
+        mem.cull_hi[7] == 0x2222, mem.cull_hi[0], 7);
+
+    // 8. Two complete submissions while busy select the latest one.
+    // Leave the next partial upload for a later frame. A read of it
+    // must wait through the render and return the most recent word.
+    ok = bus_write(t, mem, 2, 6, 15, 0x1111);
+    submit();
+    ok &= bus_write(t, mem, 2, 6, 15, 0x2222);
+    submit();
+    ok &= bus_write(t, mem, 2, 6, 1, 0x33);
+    tick(t, &mem);
+    t->upd_bus_req = 1;
+    t->upd_bus_we = 0;
+    t->upd_bus_region = 2;
+    t->upd_bus_addr = 6;
+    ok &= start(64);
+    chk("latest_submission_wins", ok && mem.poly[6] == 0x2222, mem.poly[6], 0x2222);
+    for (int i = 0; i < 10; ++i) {
+        tick(t, &mem);
+        ok &= !t->upd_bus_ack && !t->r3d_frame_start;
+    }
+    t->r3d_frame_busy = 0;
+    for (int i = 0; i < 32 && !t->upd_bus_ack; ++i) tick(t, &mem);
+    chk("read_waits_for_later_upload", ok && t->upd_bus_ack && t->upd_bus_rdata == 0x2233,
+        t->upd_bus_rdata, 0x2233);
+    t->upd_bus_req = 0;
+
+    // 9. Fill the log across a submission, leave a write waiting at the
+    // full boundary and resume across the physical end of the ring.
+    constexpr uint32_t capacity = 262140, cut = capacity - 4;
+    t->rst = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 1;
+    mem.poly[3] = 0;
+    ok = true;
+    for (uint32_t i = 1; i <= capacity && ok; ++i) {
+        ok &= bus_write(t, mem, 2, 3, 15, i);
+        if (i == cut) submit();
+    }
+    t->upd_bus_req = t->upd_bus_we = 1;
+    t->upd_bus_region = 2;
+    t->upd_bus_addr = 3;
+    t->upd_bus_be = 15;
+    t->upd_bus_wdata = capacity + 1;
+    for (int i = 0; i < 8; ++i) {
+        tick(t, &mem);
+        ok &= !t->upd_bus_ack && !t->r3d_frame_start;
+    }
+    chk("full_log_stalls_writer", ok && !mem.poly[3], mem.poly[3], 0);
+    ok &= start(2 * capacity + 32);
+    chk("full_log_stops_at_submission", ok && mem.poly[3] == cut, mem.poly[3], cut);
+    // Keep the blocked request asserted through the first acknowledgement.
+    for (uint32_t i = capacity + 1; i <= capacity + 9 && ok; ++i)
+        ok &= bus_write(t, mem, 2, 3, 15, i);
+    submit();
+    ok &= start(64);
+    chk("wrapped_log_replays_suffix", ok && mem.poly[3] == capacity + 9,
+        mem.poly[3], capacity + 9);
+
+    // 10. A newer draw arrives just as the first one could launch.
+    // Wait for the rest of the second list and start only once.
+    t->rst = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 1;
+    mem.cull_hi[1] = 0;
+    ok = bus_write(t, mem, 1, 1, 15, 1);
+    submit();
+    ok &= bus_write(t, mem, 1, 1, 15, 2);
+    t->r3d_frame_busy = 0;
+    for (int i = 0; i < 32 && !mem.cull_hi[1]; ++i) tick(t, &mem);
+    tick(t, &mem);  // empty texture flush
+    submit();
+    ok &= !t->r3d_frame_start;
+    ok &= start(64);
+    t->r3d_frame_busy = 0;
+    for (int i = 0; i < 16; ++i) {
+        tick(t, &mem);
+        ok &= !t->r3d_frame_start;
+    }
+    chk("resubmit_at_launch", ok && mem.cull_hi[1] == 2, mem.cull_hi[1], 2);
 
     delete t;
     std::printf("%s: tb_r3d_host (%d failures)\n", fails ? "FAIL" : "PASS", fails);

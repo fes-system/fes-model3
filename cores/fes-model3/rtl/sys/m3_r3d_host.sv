@@ -5,6 +5,7 @@
 //   - Single-word VROM texture upload queue (0x9000_0000, 64x24 M20K)
 //   - CPU Texture FIFO writer & packet drainer (0x9400_0000 -> r3d_mem region 4)
 //   - Configuration registers (0x9C00_0000..0x9C00_000F)
+//   - Ordered culling and polygon updates (r3d_mem region 5)
 //   - Ping-pong / Tilegen draw-frame / VBlank synchronization for r3d_top
 
 module m3_r3d_host (
@@ -72,7 +73,7 @@ module m3_r3d_host (
     input  logic        r3d_frame_busy,
     input  logic [31:0] los_val [0:3],
 
-    // Exported config regs (for future update-buffer support / debug)
+    // Update-buffer configuration and debug
     output logic [31:0] cfg_pp_size,
     output logic [31:0] cfg_flags,
     output logic [31:0] cfg_pp_upd_size
@@ -148,12 +149,29 @@ module m3_r3d_host (
     logic [18:0] upd_wr_ptr;
     logic [18:0] upd_rd_ptr;
     logic        upd_drain_force;
-    logic [31:0] upd_meta_lat;
+    logic [18:0] upd_end;
+    logic        upd_waiting;
 
     wire q_pop          = (state == ST_Q_RD);
-    wire upd_draining = (state == ST_UPD_DRAIN_RD) ||
+    wire upd_draining   = (state == ST_UPD_DRAIN_RD) ||
                           (state == ST_UPD_DRAIN_WR);
-    wire upd_logging = state == ST_UPD_LOG;
+    wire upd_logging    = state == ST_UPD_LOG;
+
+    // A render can be waiting when the next upload starts. Stop replay
+    // at the last submitted scene. Later pairs stay in the same ring for
+    // the following frame. The high bit distinguishes full from empty.
+    wire [18:0] upd_count = upd_wr_ptr - upd_rd_ptr;
+    wire upd_empty = upd_rd_ptr == upd_wr_ptr;
+    wire upd_full = upd_count >= 19'd262140;
+    wire [18:0] upd_limit = (render_pend && !upd_waiting) ? upd_end : upd_wr_ptr;
+    wire upd_replayed = upd_rd_ptr == upd_limit;
+    wire upd_request = upd_bus_req && !upd_bus_ack;
+
+    // After a flip the same pair of events takes effect at VBlank.
+    wire cmd_now = cmd_flush_seen || cmd_flush_pulse;
+    wire draw_now = tg_draw_frame_seen || tg_draw_frame_pulse;
+    wire submit = !tg_ping_pong_flip && (tg_vbl || !pp_flipped) && cmd_now && draw_now;
+
     wire upd_buf_active = r3d_frame_busy || r3d_frame_start ||
                           (pp_flipped && (cfg_pp_upd_size > cfg_pp_size));
 
@@ -179,6 +197,8 @@ module m3_r3d_host (
             upd_wr_ptr         <= 19'd0;
             upd_rd_ptr         <= 19'd0;
             upd_drain_force    <= 1'b0;
+            upd_end            <= 19'd0;
+            upd_waiting        <= 1'b0;
             upd_bus_ack        <= 1'b0;
             upd_bus_rdata      <= 32'd0;
             fifo_mem_req       <= 1'b0;
@@ -233,47 +253,32 @@ module m3_r3d_host (
             endcase
 
             // Frame / ping-pong / flush event tracking
-            begin
-                logic next_cmd_seen, next_tg_seen, next_pp_flip;
-                logic r3d_idle_now;
-                next_cmd_seen = cmd_flush_seen;
-                next_tg_seen  = tg_draw_frame_seen;
-                next_pp_flip  = pp_flipped;
-                r3d_idle_now  = !r3d_frame_busy && !txup_busy && !r3d_frame_start && !txup_start &&
-                                !flush_pend && !render_pend && !upd_draining && !upd_logging &&
-                                (upd_wr_ptr == 19'd0);
-
-                if (cmd_flush_pulse)     next_cmd_seen = 1'b1;
-                if (tg_draw_frame_pulse) next_tg_seen  = 1'b1;
-
-                if (tg_ping_pong_flip) begin
-                    if (r3d_idle_now) begin
-                        ping_pong     <= ~ping_pong;
-                        next_pp_flip   = 1'b1;
-                        next_cmd_seen  = 1'b0;
-                        next_tg_seen   = 1'b0;
-                    end
-                end else if (tg_vbl) begin
-                    next_pp_flip = 1'b0;
-                    if (upd_logging || upd_wr_ptr != 19'd0) upd_drain_force <= 1'b1;
-                    if (next_cmd_seen) flush_pend <= 1'b1;
-                    if (next_cmd_seen && next_tg_seen) begin
-                        render_pend   <= 1'b1;
-                        next_cmd_seen  = 1'b0;
-                        next_tg_seen   = 1'b0;
-                    end
-                end else if (!next_pp_flip) begin
-                    if (cmd_flush_pulse) flush_pend <= 1'b1;
-                    if (next_cmd_seen && next_tg_seen) begin
-                        render_pend   <= 1'b1;
-                        next_cmd_seen  = 1'b0;
-                        next_tg_seen   = 1'b0;
-                    end
+            cmd_flush_seen     <= cmd_now && !submit;
+            tg_draw_frame_seen <= draw_now && !submit;
+            if (tg_ping_pong_flip) begin
+                if (!r3d_frame_busy && !txup_busy && !r3d_frame_start && !txup_start &&
+                    !flush_pend && !render_pend && !upd_draining && !upd_logging && upd_empty) begin
+                    ping_pong          <= ~ping_pong;
+                    pp_flipped         <= 1'b1;
+                    cmd_flush_seen     <= 1'b0;
+                    tg_draw_frame_seen <= 1'b0;
                 end
+            end else if (tg_vbl) begin
+                pp_flipped <= 1'b0;
+                if (upd_logging || !upd_empty) upd_drain_force <= 1'b1;
+                if (cmd_now) flush_pend <= 1'b1;
+            end else if (!pp_flipped && cmd_flush_pulse) begin
+                flush_pend <= 1'b1;
+            end
 
-                cmd_flush_seen     <= next_cmd_seen;
-                tg_draw_frame_seen <= next_tg_seen;
-                pp_flipped         <= next_pp_flip;
+            // The bus can be a store ahead of the memory port. Count
+            // that pair now. If another access was already waiting on
+            // the bus, close the submission when we acknowledge it.
+            // A newer complete submission can replace a pending one.
+            if (submit) render_pend <= 1'b1;
+            if (submit || (upd_waiting && upd_bus_ack)) begin
+                upd_end <= upd_wr_ptr + 19'(upd_logging);
+                upd_waiting <= submit && upd_request;
             end
 
             // Drain / FIFO write / Update-Buffer / Render FSM
@@ -295,28 +300,25 @@ module m3_r3d_host (
                             // FIFO full: acknowledge and drop to avoid bus hang
                             tex_fifo_ack <= 1'b1;
                         end
-                    // 2. Drain buffered Real3D updates atomically when idle
+                    // 2. Replay up to the submitted boundary when idle
                     end else if (!r3d_frame_busy && !r3d_frame_start && !txup_busy &&
-                                 (upd_wr_ptr != 19'd0) &&
+                                 !upd_replayed &&
                                  (upd_drain_force || !pp_flipped ||
-                                  (upd_bus_req && !upd_bus_ack &&
-                                   (!upd_bus_we || upd_wr_ptr >= 19'd262140)))) begin
-                        // Fetch the first pair immediately. Only this FSM
-                        // writes the log, so the end pointer is now stable.
-                        upd_rd_ptr      <= 19'd0;
+                                  (upd_request && (!upd_bus_we || upd_full)))) begin
+                        // Start at the oldest pair still in the ring.
                         fifo_mem_req    <= 1'b1;
                         fifo_mem_we     <= 1'b0;
                         fifo_mem_region <= 3'd5;
-                        fifo_mem_addr   <= 23'd0;
+                        fifo_mem_addr   <= {4'd0, upd_rd_ptr[17:0], 1'b0};
                         fifo_mem_be     <= 4'hF;
                         state           <= ST_UPD_DRAIN_RD;
-                    // 3. Stage cull_hi and poly_ram stores. The payload is
-                    // private after acceptance. Hold off every subsequent
-                    // access and frame start until the store completes.
-                    end else if (upd_bus_req && !upd_bus_ack) begin
+                    // 3. While busy we can still log later stores. When
+                    // idle, launch the pending scene before another
+                    // access can change its culling or polygon data.
+                    end else if (upd_request && (r3d_frame_busy || !render_pend || upd_waiting)) begin
                         if (upd_bus_we) begin
-                            if (upd_buf_active || (upd_wr_ptr != 19'd0)) begin
-                                if (upd_wr_ptr < 19'd262140) begin
+                            if (upd_buf_active || !upd_empty) begin
+                                if (!upd_full) begin
                                     fifo_mem_req    <= 1'b1;
                                     fifo_mem_we     <= 1'b1;
                                     fifo_mem_region <= 3'd5;
@@ -338,7 +340,7 @@ module m3_r3d_host (
                                 fifo_mem_wdata  <= {32'd0, upd_bus_wdata};
                                 state           <= ST_UPD_DIRECT;
                             end
-                        end else if (upd_wr_ptr == 19'd0) begin
+                        end else if (upd_empty) begin
                             fifo_mem_req    <= 1'b1;
                             fifo_mem_we     <= 1'b0;
                             fifo_mem_region <= {1'b0, upd_bus_region};
@@ -349,7 +351,7 @@ module m3_r3d_host (
                         end
                         // else: read-after-write while busy -> stall until idle drain
                     // 4. Flush texture upload queue / CPU FIFO when updates are drained
-                    end else if (flush_pend && !txup_busy && !r3d_frame_busy && (upd_wr_ptr == 19'd0)) begin
+                    end else if (flush_pend && !txup_busy && !r3d_frame_busy && upd_replayed) begin
                         if (q_cnt != 7'd0) begin
                             q_re  <= 1'b1;
                             state <= ST_Q_WAIT_RAM;
@@ -361,8 +363,9 @@ module m3_r3d_host (
                             fifo_rd_ptr <= 19'd0;
                             flush_pend  <= 1'b0;
                         end
-                    // 5. Start Real3D render strictly when updates are drained
-                    end else if (!flush_pend && render_pend && !txup_busy && !r3d_frame_busy && (upd_wr_ptr == 19'd0)) begin
+                    // 5. A new submission on this clock moves the boundary
+                    end else if (!flush_pend && render_pend && !txup_busy && !r3d_frame_busy &&
+                                 upd_replayed && !upd_waiting && !submit) begin
                         render_pend <= 1'b0;
                         if (!block_culling) r3d_frame_start <= 1'b1;
                     end
@@ -404,16 +407,14 @@ module m3_r3d_host (
                         logic [18:0] next_ptr;
                         next_ptr = upd_rd_ptr + 19'd1;
                         fifo_mem_we <= 1'b0;
-                        if (next_ptr < upd_wr_ptr) begin
-                            upd_rd_ptr      <= next_ptr;
+                        upd_rd_ptr <= next_ptr;
+                        if (next_ptr != upd_limit) begin
                             fifo_mem_region <= 3'd5;
                             fifo_mem_addr   <= {4'd0, next_ptr[17:0], 1'b0};
                             fifo_mem_be     <= 4'hF;
                             state           <= ST_UPD_DRAIN_RD;
                         end else begin
                             fifo_mem_req    <= 1'b0;
-                            upd_wr_ptr      <= 19'd0;
-                            upd_rd_ptr      <= 19'd0;
                             upd_drain_force <= 1'b0;
                             state           <= ST_IDLE;
                         end

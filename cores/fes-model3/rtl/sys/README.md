@@ -60,6 +60,15 @@ until the AXI B response. The log has its own counter so log writes
 do not fence reads of unrelated geometry. Only a matching line
 invalidates cached geometry.
 
+The host keeps the update log in a 2 MiB ring. A command flush and a
+Tilegen draw together mark the end of a scene. After a ping-pong flip
+this takes effect at VBlank. If another frame is still rendering, the
+host keeps logging new writes. When the renderer is free, the host
+replays only through the most recent complete submission. The next
+upload can already contain a new list pointer without its objects.
+Those writes stay in the ring until the submitted scene is safe from
+changes. A read waits for all earlier writes to reach live memory.
+
 The write FIFO retains the payload until issue. Its synchronous RAM
 outputs drive AXI W, including when W and AW stall independently.
 Separate rows hold zero, the clear colour and the loader word. A
