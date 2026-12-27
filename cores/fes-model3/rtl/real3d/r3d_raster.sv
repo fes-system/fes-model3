@@ -756,7 +756,7 @@ module r3d_raster
     wire pass_z = !norm_depth[31] && (norm_depth >= old_depth);
     // Keep a metadata slot for each accepted sample until its ordered
     // response has been consumed. The sampler needs no response stalls.
-    logic [3:0] sent, received, shaded;
+    logic [FRAG_BITS-1:0] sent, received, shaded;
     logic sample_pending, discard;
     logic [31:0] colour;
     wire translucent = !col_a_q[19] && col_a_q < 20'sd4092;
@@ -791,14 +791,14 @@ module r3d_raster
     logic sampled;
     always_ff @(posedge clk) sampled <= !rst && take_sample;
     wire next_sample = (!sample_pending || take_sample) && shaded != received;
-    wire enqueue = head_valid && pass_z && (sent + 4'd1) != shaded;
+    wire enqueue = head_valid && pass_z && (sent + 1'b1) != shaded;
     wire dispatch = enqueue && (!tri_r.textured || !ts_busy);
     wire response = tri_r.textured ? ts_resp_valid : dispatch;
 
-    r3d_sdpram #(.WIDTH($bits(shade_t)), .DEPTH(16), .RAM_STYLE("M20K, no_rw_check")) u_shade (
+    r3d_sdpram #(.WIDTH($bits(shade_t)), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_shade (
         .clk, .we(dispatch), .waddr(sent), .wdata({head.x, head.y, head.depth, head.shade, head.vz}),
         .re(next_sample), .raddr(shaded), .rdata(sample_meta));
-    r3d_sdpram #(.WIDTH(33), .DEPTH(16), .RAM_STYLE("M20K, no_rw_check")) u_colours (
+    r3d_sdpram #(.WIDTH(33), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_colours (
         .clk, .we(response), .waddr(received), .wdata({ts_out_discard, ts_out_r, ts_out_g, ts_out_b, ts_out_a}),
         .re(next_sample), .raddr(shaded), .rdata({discard, colour}));
 
@@ -809,9 +809,9 @@ module r3d_raster
             shaded <= 0;
             sample_pending <= 1'b0;
         end else begin
-            if (dispatch) sent <= sent + 4'd1;
-            if (response) received <= received + 4'd1;
-            if (next_sample) shaded <= shaded + 4'd1;
+            if (dispatch) sent <= sent + 1'b1;
+            if (response) received <= received + 1'b1;
+            if (next_sample) shaded <= shaded + 1'b1;
             sample_pending <= next_sample || (sample_pending && !take_sample);
         end
     end

@@ -40,6 +40,7 @@ module r3d_geom
 
     // Active viewport notification (1-cycle pulse before its triangles stream)
     output logic        vp_valid,
+    input  logic        vp_hold,
     output r3d_vp_t     vp_cfg,
 
     // Clipped screen-space triangle stream
@@ -1001,7 +1002,9 @@ module r3d_geom
                 // =============================================================
                 // Viewport list walk
                 // =============================================================
-                ST_VP_START: begin
+                // Keep vp_cfg stable until the rasterizer has consumed
+                // the previous notification at its triangle boundary.
+                ST_VP_START: if (!vp_hold) begin
                     if ((cur_vp_addr == 24'd0) || !cull_addr_ok(cur_vp_addr)) begin
                         state <= ST_DONE;
                     end else begin

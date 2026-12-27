@@ -187,7 +187,7 @@ module r3d_top
     logic [1:0]  g_mem_region;
     logic [22:0] g_mem_addr;
     r3d_vp_t     g_vp_cfg;
-    logic        g_tri_valid, g_tri_ready, g_vp_valid;
+    logic        g_tri_valid, g_tri_ready, g_vp_valid, vp_hold;
     r3d_tri_t    g_tri_out;
 
     r3d_geom #(.EXT_FPU(1'b1)) u_geom (
@@ -217,6 +217,7 @@ module r3d_top
         .mem_rdata         (geom_mem_rdata),
         /* verilator lint_off PINCONNECTEMPTY */
         .vp_valid          (g_vp_valid),
+        .vp_hold,
         /* verilator lint_on PINCONNECTEMPTY */
         .vp_cfg            (g_vp_cfg),
         .tri_valid         (g_tri_valid),
@@ -467,10 +468,12 @@ module r3d_top
 
     // Geometry can continue walking the display list while the rasterizer
     // draws a large triangle. The output register counts as another entry.
-    // Keep a single viewport in the rasterizer: a viewport change fences the
-    // first triangle of the next viewport until the previous one has drained.
+    // Keep the new viewport in the geometry registers and mark the first
+    // triangle that needs it. Geometry can enqueue all of its triangles
+    // before waiting at the next viewport. No wide viewport RAM or mux.
     logic [9:0] tri_wr, tri_rd;
     logic vp_pending;
+    logic [9:0] vp_first;
     wire tri_empty = tri_wr == tri_rd;
     wire tri_full = (tri_wr[9] != tri_rd[9]) && (tri_wr[8:0] == tri_rd[8:0]);
     // During a depth clear only the write channel is active. Geometry
@@ -484,10 +487,11 @@ module r3d_top
     end
     wire no_triangles = tri_empty && !r_tri_valid;
     wire tri_drained = no_triangles && !r_busy && !clearing;
-    wire vp_ready = no_triangles && (!r_busy || clearing);
-    assign g_tri_ready = state == ST_RUN_GEOM && !tri_full && (!vp_pending || vp_ready);
+    wire change_vp = vp_hold && tri_rd == vp_first;
+    assign g_tri_ready = state == ST_RUN_GEOM && !tri_full;
     wire tri_push = g_tri_valid && g_tri_ready;
-    wire tri_fetch = !clearing && !tri_empty && (!r_tri_valid || r_tri_ready);
+    wire tri_fetch = !clearing && !tri_empty && (!r_tri_valid || r_tri_ready) &&
+                     (!change_vp || (!r_tri_valid && !r_busy));
 
     r3d_sdpram #(.WIDTH($bits(r3d_tri_t)), .DEPTH(512), .RAM_STYLE("M20K, no_rw_check"))
     tri_fifo (
@@ -501,12 +505,20 @@ module r3d_top
             tri_rd      <= '0;
             r_tri_valid <= 1'b0;
             vp_pending  <= 1'b1;
+            vp_hold     <= 1'b0;
+            vp_first    <= '0;
         end else begin
             if (tri_push) tri_wr <= tri_wr + 1'b1;
             if (tri_fetch) tri_rd <= tri_rd + 1'b1;
             if (tri_fetch || r_tri_ready) r_tri_valid <= tri_fetch;
             if (g_start || g_vp_valid) vp_pending <= 1'b1;
             else if (tri_push) vp_pending <= 1'b0;
+            if (tri_push && vp_pending) begin
+                vp_first <= tri_wr;
+                vp_hold <= 1'b1;
+            end else if (tri_fetch && change_vp) begin
+                vp_hold <= 1'b0;
+            end
         end
     end
 
@@ -547,7 +559,7 @@ module r3d_top
             r_vp_load     = 1'b1;
             r_vp_in.los_x = los_x_tbl[r_los_pri];
             r_vp_in.los_y = los_y_tbl[r_los_pri];
-        end else if (tri_push && vp_pending) begin
+        end else if (tri_fetch && change_vp) begin
             r_vp_load = 1'b1;
             r_vp_in   = g_vp_cfg;
         end
