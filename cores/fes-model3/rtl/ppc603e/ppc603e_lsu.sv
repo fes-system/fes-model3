@@ -14,6 +14,7 @@ module ppc603e_lsu
     import ppc603e_mmu_pkg::*;
 (
     input  logic        clk,
+    output logic [3:0]  meter,
     input  logic        rst,
 
     // Start command from core (pulsed when idle)
@@ -483,137 +484,142 @@ module ppc603e_lsu
             end
             stwcx_ok        <= 1'b0;
 
-            unique case (state)
-                ST_IDLE: begin
-                    if (start) begin
-                        cur_op       <= op;
-                        cur_ea       <= ea;
-                        cur_pa       <= ea;
-                        d_wimg_r     <= 4'b0011;
-                        rexlating    <= 1'b0;
-                        cur_size     <= mem_size;
-                        cur_sign     <= mem_sign;
-                        cur_rev      <= mem_rev;
-                        cur_reg      <= rd_start;
-                        cur_ra       <= ra_idx;
-                        cur_wdata    <= store_val;
-                        cur_fp_wdata <= fp_store_val;
-                        accum        <= 32'd0;
-                        fp_accum     <= 64'd0;
-                        byte_idx     <= 7'd0;
-                        split_second <= 1'b0;
-                        byte_off     <= 3'd0;
-                        dcbz_beat    <= 2'd0;
-
-                        unique case (op)
-                            LSU_LOAD, LSU_STORE, LSU_FLOAD, LSU_FSTORE, LSU_STFIWX: begin
-                                if (is_ext && !ear_en) begin
-                                    dsi_exc     <= 1'b1;
-                                    align_dar   <= ea;
-                                    align_dsisr <= DSISR_EAR_DIS | ((op == LSU_STORE) ? DSISR_STORE : 32'd0);
-                                    done        <= 1'b1;
-                                end else if (is_ext && ea[1:0] != 2'b00) begin
-                                    align_exc   <= 1'b1;
-                                    align_dar   <= ea;
-                                    align_dsisr <= align_dsisr_from_inst(inst);
-                                    done        <= 1'b1;
-                                end else if (dr_en) begin
-                                    xlate_ret <= ST_REQ;
-                                    state     <= ST_XLATE;
-                                end else begin
-                                    state <= ST_REQ;
-                                end
-                            end
-                            LSU_LWARX: begin
-                                if (ea[1:0] != 2'b00) begin
-                                    align_exc   <= 1'b1;
-                                    align_dar   <= ea + 32'd4;
-                                    align_dsisr <= align_dsisr_from_inst(inst);
-                                    done        <= 1'b1;
-                                end else if (dr_en) begin
-                                    xlate_ret <= ST_REQ;
-                                    state     <= ST_XLATE;
-                                end else begin
-                                    res_valid <= 1'b1;
-                                    res_addr  <= ea[31:2];
-                                    state     <= ST_REQ;
-                                end
-                            end
-                            LSU_STWCX: begin
-                                if (ea[1:0] != 2'b00) begin
-                                    align_exc   <= 1'b1;
-                                    align_dar   <= ea + 32'd4;
-                                    align_dsisr <= align_dsisr_from_inst(inst);
-                                    res_valid   <= 1'b0;
-                                    done        <= 1'b1;
-                                end else if (dr_en) begin
-                                    // Translate first so DSI fires before checking reservation (p178).
-                                    xlate_ret <= ST_REQ;
-                                    state     <= ST_XLATE;
-                                end else if (res_valid && res_addr == ea[31:2]) begin
-                                    res_valid <= 1'b0;
-                                    state     <= ST_REQ;
-                                end else begin
-                                    res_valid <= 1'b0;
-                                    stwcx_ok  <= 1'b0;
-                                    done      <= 1'b1;
-                                end
-                            end
-                            LSU_LMW, LSU_STMW: begin
-                                if (ea[1:0] != 2'b00) begin
-                                    align_exc   <= 1'b1;
-                                    align_dar   <= ea + 32'd4;
-                                    align_dsisr <= align_dsisr_from_inst(inst);
-                                    done        <= 1'b1;
-                                end else if (dr_en) begin
-                                    xlate_ret <= ST_MULT;
-                                    state     <= ST_XLATE;
-                                end else begin
-                                    state <= ST_MULT;
-                                end
-                            end
-                            LSU_LSWI, LSU_STSWI: begin
-                                byte_total <= (nb_field == 5'd0) ? 7'd32 : {2'd0, nb_field};
-                                if (dr_en) begin
-                                    xlate_ret <= (op == LSU_LSWI) ? ST_STR_RD : ST_STR_WR;
-                                    state     <= ST_XLATE;
-                                end else begin
-                                    state <= (op == LSU_LSWI) ? ST_STR_RD : ST_STR_WR;
-                                end
-                            end
-                            LSU_LSWX, LSU_STSWX: begin
-                                if (xer_cnt == 7'd0) begin
-                                    done <= 1'b1;
-                                end else begin
-                                    byte_total <= xer_cnt;
-                                    if (dr_en) begin
-                                        xlate_ret <= (op == LSU_LSWX) ? ST_STR_RD : ST_STR_WR;
-                                        state     <= ST_XLATE;
-                                    end else begin
-                                        state <= (op == LSU_LSWX) ? ST_STR_RD : ST_STR_WR;
-                                    end
-                                end
-                            end
-                            LSU_DCBZ: begin
-                                if (dr_en) begin
-                                    xlate_ret <= ST_DCBZ;
-                                    state     <= ST_XLATE;
-                                end else begin
-                                    state <= ST_DCBZ;
-                                end
-                            end
-                            LSU_DCBF, LSU_DCBST, LSU_DCBI, LSU_ICBI: begin
-                                if (dr_en) begin
-                                    xlate_ret <= ST_CMO;
-                                    state     <= ST_XLATE;
-                                end else begin
-                                    state <= ST_CMO;
-                                end
-                            end
-                            default: done <= 1'b1;
-                        endcase
-                    end
+            if (start) begin
+                // A second scalar operation can start on the final
+                // acknowledgement. Keep the writeback of the first,
+                // but no completion pulse for the new instruction.
+                if (state != ST_IDLE) begin
+                    finish_word();
+                    done <= 1'b0;
                 end
+                cur_op       <= op;
+                cur_ea       <= ea;
+                cur_pa       <= ea;
+                d_wimg_r     <= 4'b0011;
+                rexlating    <= 1'b0;
+                cur_size     <= mem_size;
+                cur_sign     <= mem_sign;
+                cur_rev      <= mem_rev;
+                cur_reg      <= rd_start;
+                cur_ra       <= ra_idx;
+                cur_wdata    <= store_val;
+                cur_fp_wdata <= fp_store_val;
+                accum        <= 32'd0;
+                fp_accum     <= 64'd0;
+                byte_idx     <= 7'd0;
+                split_second <= 1'b0;
+                byte_off     <= 3'd0;
+                dcbz_beat    <= 2'd0;
+
+                unique case (op)
+                    LSU_LOAD, LSU_STORE, LSU_FLOAD, LSU_FSTORE, LSU_STFIWX: begin
+                        if (is_ext && !ear_en) begin
+                            dsi_exc     <= 1'b1;
+                            align_dar   <= ea;
+                            align_dsisr <= DSISR_EAR_DIS | ((op == LSU_STORE) ? DSISR_STORE : 32'd0);
+                            done        <= 1'b1;
+                        end else if (is_ext && ea[1:0] != 2'b00) begin
+                            align_exc   <= 1'b1;
+                            align_dar   <= ea;
+                            align_dsisr <= align_dsisr_from_inst(inst);
+                            done        <= 1'b1;
+                        end else if (dr_en) begin
+                            xlate_ret <= ST_REQ;
+                            state     <= ST_XLATE;
+                        end else begin
+                            state <= ST_REQ;
+                        end
+                    end
+                    LSU_LWARX: begin
+                        if (ea[1:0] != 2'b00) begin
+                            align_exc   <= 1'b1;
+                            align_dar   <= ea + 32'd4;
+                            align_dsisr <= align_dsisr_from_inst(inst);
+                            done        <= 1'b1;
+                        end else if (dr_en) begin
+                            xlate_ret <= ST_REQ;
+                            state     <= ST_XLATE;
+                        end else begin
+                            res_valid <= 1'b1;
+                            res_addr  <= ea[31:2];
+                            state     <= ST_REQ;
+                        end
+                    end
+                    LSU_STWCX: begin
+                        if (ea[1:0] != 2'b00) begin
+                            align_exc   <= 1'b1;
+                            align_dar   <= ea + 32'd4;
+                            align_dsisr <= align_dsisr_from_inst(inst);
+                            res_valid   <= 1'b0;
+                            done        <= 1'b1;
+                        end else if (dr_en) begin
+                            // Translate first so DSI fires before checking reservation (p178).
+                            xlate_ret <= ST_REQ;
+                            state     <= ST_XLATE;
+                        end else if (res_valid && res_addr == ea[31:2]) begin
+                            res_valid <= 1'b0;
+                            state     <= ST_REQ;
+                        end else begin
+                            res_valid <= 1'b0;
+                            stwcx_ok  <= 1'b0;
+                            done      <= 1'b1;
+                        end
+                    end
+                    LSU_LMW, LSU_STMW: begin
+                        if (ea[1:0] != 2'b00) begin
+                            align_exc   <= 1'b1;
+                            align_dar   <= ea + 32'd4;
+                            align_dsisr <= align_dsisr_from_inst(inst);
+                            done        <= 1'b1;
+                        end else if (dr_en) begin
+                            xlate_ret <= ST_MULT;
+                            state     <= ST_XLATE;
+                        end else begin
+                            state <= ST_MULT;
+                        end
+                    end
+                    LSU_LSWI, LSU_STSWI: begin
+                        byte_total <= (nb_field == 5'd0) ? 7'd32 : {2'd0, nb_field};
+                        if (dr_en) begin
+                            xlate_ret <= (op == LSU_LSWI) ? ST_STR_RD : ST_STR_WR;
+                            state     <= ST_XLATE;
+                        end else begin
+                            state <= (op == LSU_LSWI) ? ST_STR_RD : ST_STR_WR;
+                        end
+                    end
+                    LSU_LSWX, LSU_STSWX: begin
+                        if (xer_cnt == 7'd0) begin
+                            done <= 1'b1;
+                        end else begin
+                            byte_total <= xer_cnt;
+                            if (dr_en) begin
+                                xlate_ret <= (op == LSU_LSWX) ? ST_STR_RD : ST_STR_WR;
+                                state     <= ST_XLATE;
+                            end else begin
+                                state <= (op == LSU_LSWX) ? ST_STR_RD : ST_STR_WR;
+                            end
+                        end
+                    end
+                    LSU_DCBZ: begin
+                        if (dr_en) begin
+                            xlate_ret <= ST_DCBZ;
+                            state     <= ST_XLATE;
+                        end else begin
+                            state <= ST_DCBZ;
+                        end
+                    end
+                    LSU_DCBF, LSU_DCBST, LSU_DCBI, LSU_ICBI: begin
+                        if (dr_en) begin
+                            xlate_ret <= ST_CMO;
+                            state     <= ST_XLATE;
+                        end else begin
+                            state <= ST_CMO;
+                        end
+                    end
+                    default: done <= 1'b1;
+                endcase
+            end else unique case (state)
+                ST_IDLE: begin end
 
                 ST_XLATE: begin
                     logic [31:0] access_len, last_ea;
@@ -880,4 +886,5 @@ module ppc603e_lsu
         end
     end
 
+    assign meter = state;
 endmodule

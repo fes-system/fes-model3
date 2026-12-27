@@ -83,6 +83,7 @@ module model3_sys #(
 
     output logic        tc_mem_req,
     output logic [13:0] tc_mem_addr,
+    output logic [14:0] tc_mem_next,
     input  logic        tc_mem_ack,
     input  logic [3:0]   tc_mem_row,
     input  logic [255:0] tc_mem_rdata,
@@ -161,6 +162,7 @@ module model3_sys #(
     output logic        dbg_ic_miss,
     output logic        dbg_dc_hit,
     output logic        dbg_dc_miss,
+    output logic [31:0] sampled, issue_trace, pix_trace,
     output logic        dbg_lsu_stall,
     output logic        dbg_fpu_stall,
     output logic        dbg_ibus,
@@ -416,6 +418,7 @@ module model3_sys #(
         .dbg_ic_miss  (dbg_ic_miss),
         .dbg_dc_hit   (dbg_dc_hit),
         .dbg_dc_miss  (dbg_dc_miss),
+        .sampled, .issue_trace,
         .dbg_lsu_stall, .dbg_fpu_stall,
         .dbg_srr0    (dbg_srr0),
         .dbg_srr1    (dbg_srr1),
@@ -468,6 +471,7 @@ module model3_sys #(
         .tex_ack           (tex_ack),
         .tc_mem_req        (tc_mem_req),
         .tc_mem_addr       (tc_mem_addr),
+        .tc_mem_next       (tc_mem_next),
         .tc_mem_ack        (tc_mem_ack),
         .tc_mem_row        (tc_mem_row),
         .tc_mem_rdata      (tc_mem_rdata),
@@ -673,6 +677,7 @@ module model3_sys #(
         .los_val             (los_val),
         .cfg_pp_size         (cfg_pp_size),
         .cfg_flags           (cfg_flags),
+        .pix_trace,
         .cfg_pp_upd_size     (cfg_pp_upd_size)
     );
 

@@ -73,6 +73,7 @@ module m3_r3d_host (
     // Exported config regs (for future update-buffer support / debug)
     output logic [31:0] cfg_pp_size,
     output logic [31:0] cfg_flags,
+    output logic [31:0] pix_trace,
     output logic [31:0] cfg_pp_upd_size
 );
 
@@ -516,4 +517,8 @@ module m3_r3d_host (
         end
     end
 
+    always_ff @(posedge clk) pix_trace <= {
+        upd_wr_ptr[14:0], state, pp_flipped, render_pend, flush_pend, upd_drain_force,
+        r3d_frame_busy, txup_busy, upd_buf_active, upd_bus_req, upd_bus_we, upd_bus_ack,
+        fifo_mem_req, fifo_mem_we, fifo_mem_ack};
 endmodule
