@@ -83,29 +83,49 @@ module ppc603e_bat_match (
     output logic [1:0]  pp
 );
 
+    logic [3:0]        m;
+    logic [3:0][31:0]  entry_pa;
+
     always_comb begin
-        hit  = 1'b0;
-        pa   = ea;
-        wimg = 4'b0011;
-        pp   = 2'b00;
         for (int i = 0; i < 4; i++) begin
             logic [14:0] bepi, brpn;
             logic [10:0] bl;
             logic        vs, vp, v_ok;
-            bepi = bat_u[i][31:17];
-            bl   = bat_u[i][12:2];
-            vs   = bat_u[i][1];
-            vp   = bat_u[i][0];
-            brpn = bat_l[i][31:17];
-            v_ok = (vs && !pr) || (vp && pr);
-            if (!hit && v_ok &&
-                (ea[31:28] == bepi[14:11]) &&
-                ((ea[27:17] & ~bl) == (bepi[10:0] & ~bl))) begin
-                hit  = 1'b1;
-                pa   = {brpn[14:11], brpn[10:0] | (ea[27:17] & bl), ea[16:0]};
-                wimg = bat_l[i][6:3];
-                pp   = bat_l[i][1:0];
-            end
+            bepi        = bat_u[i][31:17];
+            bl          = bat_u[i][12:2];
+            vs          = bat_u[i][1];
+            vp          = bat_u[i][0];
+            brpn        = bat_l[i][31:17];
+            v_ok        = (vs && !pr) || (vp && pr);
+            m[i]        = v_ok && (ea[31:28] == bepi[14:11]) &&
+                          (((ea[27:17] ^ bepi[10:0]) & ~bl) == 11'd0);
+            entry_pa[i] = {brpn[14:11], brpn[10:0] | (ea[27:17] & bl), ea[16:0]};
+        end
+
+        hit  = 1'b0;
+        pa   = ea;
+        wimg = 4'b0011;
+        pp   = 2'b00;
+        if (m[0]) begin
+            hit  = 1'b1;
+            pa   = entry_pa[0];
+            wimg = bat_l[0][6:3];
+            pp   = bat_l[0][1:0];
+        end else if (m[1]) begin
+            hit  = 1'b1;
+            pa   = entry_pa[1];
+            wimg = bat_l[1][6:3];
+            pp   = bat_l[1][1:0];
+        end else if (m[2]) begin
+            hit  = 1'b1;
+            pa   = entry_pa[2];
+            wimg = bat_l[2][6:3];
+            pp   = bat_l[2][1:0];
+        end else if (m[3]) begin
+            hit  = 1'b1;
+            pa   = entry_pa[3];
+            wimg = bat_l[3][6:3];
+            pp   = bat_l[3][1:0];
         end
     end
 

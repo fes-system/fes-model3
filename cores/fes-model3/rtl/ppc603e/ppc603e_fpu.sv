@@ -310,15 +310,27 @@ module ppc603e_fpu
     wire [109:0] mx = xzero ? 110'd0 : issuing ? {1'b1, fra[51:0], 57'd0} :
                       fusing ? product_mag : {ma, 57'd0};
     wire [109:0] my = yzero ? 110'd0 : {(issuing ? {1'b1, frb[51:0]} : mb), 57'd0};
-    wire swap = !xzero && (yzero || ex > ey || (ex == ey && mx >= my));
-    wire [13:0] distance = (xzero || yzero) ? 14'd0 : (swap ? ex - ey : ey - ex);
+    // my[56:0] is always zero, so mx >= my reduces to the upper 53 bits.
+    // When ex == ey (and !converting), distance and fine are 0, so the
+    // barrel shifter can run in parallel with the equal-exponent compare.
+    wire exp_gt = ex > ey;
+    wire exp_eq = ex == ey;
+    wire mx_ge_my = mx[109:57] >= my[109:57];
+    wire swap_neq = !xzero && (yzero || exp_gt);
+    wire swap = swap_neq || (!xzero && exp_eq && mx_ge_my);
+    wire [13:0] exp_diff_xy = ex - ey;
+    wire [13:0] exp_diff_yx = ey - ex;
+    wire [13:0] distance = (xzero || yzero || exp_eq) ? 14'd0 :
+                           (exp_gt ? exp_diff_xy : exp_diff_yx);
     // Integer conversions share the alignment shifter with add/FMA.
     // The integer part has eb+1 bits, so shift the significand by
     // (31-eb) mod 8 here, then pick the byte boundary on the next edge.
     wire converting = issuing && (op == FP_CTIW || op == FP_CTIWZ);
-    wire [109:0] smaller = (converting || swap) ? my : mx;
+    wire [109:0] pre_smaller = (converting || swap_neq) ? my : mx;
     wire [2:0] fine = converting ? ~ey[2:0] : distance[2:0];
-    wire [109:0] aligned = smaller >> fine;
+    wire [109:0] shifted_smaller = pre_smaller >> fine;
+    wire [109:0] eq_smaller = swap ? my : mx;
+    wire [109:0] aligned = (!converting && exp_eq) ? eq_smaller : shifted_smaller;
     // The product has at least four trailing zeros and an addend
     // has 57, so only shifts of five to seven can lose low bits.
     task automatic align_terms(input logic sx, sy);
@@ -328,8 +340,8 @@ module ppc603e_fpu
             acc_b      <= {2'd0, swap ? mx : my};
             acc_a      <= {2'd0, aligned};
             acc_sticky <= distance[2] &&
-                ((|distance[1:0] && smaller[4]) ||
-                 (distance[1] && smaller[5]) || (&distance[1:0] && smaller[6]));
+                ((|distance[1:0] && pre_smaller[4]) ||
+                 (distance[1] && pre_smaller[5]) || (&distance[1:0] && pre_smaller[6]));
             al_sub     <= sx != sy;
             sh_rem     <= {distance[13:3], 3'b000};
             sh_ret     <= ST_ADD;
@@ -1000,14 +1012,11 @@ module ppc603e_fpu
                     add_sum = {1'b0, acc_b} +
                               {1'b0, al_sub ? ~acc_a : acc_a} +
                               {112'd0, (al_sub && !acc_sticky)};
-                    if (al_sub && (add_sum[111:0] == 112'd0) && !acc_sticky) begin
-                        sign_a     <= (cur_fpscr[1:0] == 2'd3) ^ cur_neg_all; // RM gives -0; fnm* negates
-                        acc_a      <= 112'd0;
-                        acc_sticky <= 1'b0;
-                    end else begin
+                    acc_a <= add_sum[111:0];
+                    if (al_sub && (add_sum[111:0] == 112'd0) && !acc_sticky)
+                        sign_a <= (cur_fpscr[1:0] == 2'd3) ^ cur_neg_all; // RM gives -0; fnm* negates
+                    else
                         sign_a <= sign_b;
-                        acc_a  <= add_sum[111:0];
-                    end
                     // Most sums need no leading-zero scan. Move a
                     // carry past bit 109 into the exponent here and
                     // keep the exact guard, round and sticky bits.
@@ -1027,21 +1036,6 @@ module ppc603e_fpu
                         rnd_s <= acc_sticky || add_sum[0] ||
                                  (cur_single ? |normalized[83:0] : |normalized[54:0]);
                         state <= ST_ROUND;
-                    end
-
-                    // The single-precision path needs only a guard
-                    // bit and the OR of the remaining bits. A sum can
-                    // carry by one or cancel several leading digits.
-                    // Keep the exponent normal even after this shift
-                    // and allow one more carry from rounding.
-                    if (cur_single && exp_b >= -14'sd123 && exp_b < 14'sd126 &&
-                        (|add_sum[110:106])) begin
-                        finish_aligned(sign_b, exp_b, add_sum[110:0]);
-                    end else if (cur_single && al_sub && add_sum[111:0] == 0 && !acc_sticky) begin
-                        // Exact cancellation. -1023 becomes a zero
-                        // encoded exponent after biasing.
-                        finish_single((cur_fpscr[1:0] == 2'd3) ^ cur_neg_all,
-                                      -14'sd1023, 24'd0, 1'b0);
                     end
                 end
 

@@ -116,7 +116,8 @@ module ppc603e_icache (
     logic [12:0] clear_ptr;
     logic [1:0] dir_q, bypass_dir;
     logic use_dir;
-    wire [1:0] dir_page = cpu_vaddr[13:12] ^ (branch_hint[15] ? branch_hint[11:10] : 2'b0);
+    wire take_hint = !discard && branch_hint[15];
+    wire [1:0] dir_page = cpu_vaddr[13:12] ^ (take_hint ? branch_hint[11:10] : 2'b0);
     wire [11:0] dir_index = {dir_page, data_raddr};
     wire [11:0] write_index = clear_ptr[12] ? train_pc : clear_ptr[11:0];
     wire [1:0] write_value = clear_ptr[12] ? train_value : 2'd1;
@@ -264,12 +265,15 @@ module ppc603e_icache (
                 tag_raddr  = icbi_vidx;
                 meta_raddr = icbi_vidx;
             end else if (!flash_inv && !bypass_now) begin
+                if (cpu_req && match_next && any_hit) begin
+                    {hint_target, cpu_rdata} = data_q[hit_way];
+                    cached_word = 1'b1;
+                end
                 if (discard) begin
                     cpu_ack = cpu_req;
                     peek    = 1'b1;
                 end else if (cpu_req && match_next && any_hit) begin
                     cpu_ack    = 1'b1;
-                    {hint_target, cpu_rdata} = data_q[hit_way]; cached_word = 1'b1;
                     meta_we    = 1'b1;
                     meta_wdata = {valid_q, next_plru(plru_q, hit_way)};
                     peek       = 1'b1;
@@ -285,12 +289,15 @@ module ppc603e_icache (
                 cpu_rdata = mem_rdata;
             end
         end else if (state == ST_TAG) begin
+            if (any_hit && !op_aborted && !flash_inv) begin
+                {hint_target, cpu_rdata} = data_q[hit_way];
+                cached_word = 1'b1;
+            end
             if (discard && !op_aborted && !flash_inv) begin
                 cpu_ack    = 1'b1;
                 peek       = !icbi_req;
             end else if (any_hit && !op_aborted && !flash_inv) begin
                 cpu_ack    = 1'b1;
-                {hint_target, cpu_rdata} = data_q[hit_way]; cached_word = 1'b1;
                 peek       = !icbi_req;
                 meta_we    = 1'b1;
                 meta_wdata = {valid_q, next_plru(plru_q, hit_way)};
@@ -344,7 +351,7 @@ module ppc603e_icache (
         if (cached_word && cpu_rdata == 32'h4e80_0020 &&
             (cpu_paddr[31:23] == 9'd0 || cpu_paddr[31:23] == 9'h1ff))
             branch_hint = link_hint;
-        peek_index = branch_hint[15] ? branch_hint[9:0] : next_index;
+        peek_index = take_hint ? branch_hint[9:0] : next_index;
         if (peek) begin
             ram_re     = 1'b1;
             data_raddr = peek_index;
