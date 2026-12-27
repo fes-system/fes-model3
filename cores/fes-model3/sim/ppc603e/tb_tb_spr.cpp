@@ -29,6 +29,9 @@ struct Asm {
     void stw(int rs, int16_t d, int ra) { emit((36u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | uint16_t(d)); }
     void stwx(int rs, int ra, int rb) { emit((31u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | (uint32_t(rb) << 11) | (151u << 1)); }
     void slwi(int ra, int rs, uint32_t n) { emit((21u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | (n << 11) | ((31u - n) << 1)); }
+    void mfsr(unsigned rt, unsigned sr) { emit((31u << 26) | (rt << 21) | (sr << 16) | (595u << 1)); }
+    void mfsrin(unsigned rt, unsigned rb) { emit((31u << 26) | (rt << 21) | (rb << 11) | (659u << 1)); }
+    void mtsr(unsigned sr, unsigned rs) { emit((31u << 26) | (rs << 21) | (sr << 16) | (210u << 1)); }
     void mfspr(int rt, uint32_t spr) {
         emit((31u << 26) | (uint32_t(rt) << 21) | ((spr & 0x1Fu) << 16) | (((spr >> 5) & 0x1Fu) << 11) | (339u << 1));
     }
@@ -115,6 +118,38 @@ int main(int argc, char** argv) {
     sysv.mftb(4, 268u); sysv.stw(4, 0x10, 10);
     sysv.mftb(5, 269u); sysv.stw(5, 0x14, 10);
     sysv.stw(20, 0x18, 10);
+    // Distinct payloads catch register aliases and loss of reserved
+    // bits that translation and breakpoint logic do not consume.
+    constexpr unsigned regs[] = {
+        528, 529, 530, 531, 532, 533, 534, 535, 536, 537, 538, 539, 540, 541, 542, 543,
+        272, 273, 274, 275, 25, 282, 982, 1010, 1009
+    };
+    auto pattern = [](unsigned reg) { return 0x5a5a1234u ^ (reg * 0x0491132du); };
+    for (unsigned reg : regs) {
+        sysv.mfspr(4, reg);
+        sysv.stw(4, 0x100 + 4 * reg, 10);
+        sysv.li32(3, pattern(reg));
+        sysv.mtspr(reg, 3);
+    }
+    for (unsigned reg : regs) {
+        sysv.mfspr(4, reg);
+        sysv.stw(4, 0x1100 + 4 * reg, 10);
+    }
+    for (unsigned sr = 0; sr < 16; ++sr) {
+        sysv.mfsr(4, sr);
+        sysv.stw(4, 0x40 + 4 * sr, 10);
+        sysv.li32(3, pattern(sr));
+        sysv.mtsr(sr, 3);
+    }
+    for (unsigned sr = 0; sr < 16; ++sr) {
+        sysv.mfsr(4, sr);
+        sysv.stw(4, 0x80 + 4 * sr, 10);
+        // The indexed read selects a different register via the high
+        // four bits of the just-written GPR. Ignore all lower bits.
+        sysv.li32(5, ((15 - sr) << 28) | 0x0a5236e9u);
+        sysv.mfsrin(4, 5);
+        sysv.stw(4, 0xc0 + 4 * sr, 10);
+    }
     sysv.li32(3, 0xD04E1234u); sysv.stw(3, 0x1C, 10);
     sysv.b_self();
     for (size_t i = 0; i < sysv.words.size(); i++)
@@ -176,6 +211,22 @@ int main(int argc, char** argv) {
         if (!ok) fails++;
     };
 
+    for (unsigned reg : regs) {
+        char label[32];
+        std::snprintf(label, sizeof label, "spr_%u_reset", reg);
+        chk(label, get_be32(ram, 0x100 + 4 * reg), 0);
+        std::snprintf(label, sizeof label, "spr_%u_readback", reg);
+        chk(label, get_be32(ram, 0x1100 + 4 * reg), pattern(reg));
+    }
+    for (unsigned sr = 0; sr < 16; ++sr) {
+        char label[32];
+        std::snprintf(label, sizeof label, "sr_%u_reset", sr);
+        chk(label, get_be32(ram, 0x40 + 4 * sr), 0);
+        std::snprintf(label, sizeof label, "sr_%u_readback", sr);
+        chk(label, get_be32(ram, 0x80 + 4 * sr), pattern(sr));
+        std::snprintf(label, sizeof label, "sr_%u_indexed", 15 - sr);
+        chk(label, get_be32(ram, 0xc0 + 4 * sr), pattern(15 - sr));
+    }
     chk("done_sentinel",        get_be32(ram, 0x1C), 0xD04E1234u);
     chk("sup_mtspr_268_tbl",    get_be32(ram, 0x00), 0x12345670u);
     chk("sup_mtspr_269_tbu",    get_be32(ram, 0x04), 0x89ABCDEFu);

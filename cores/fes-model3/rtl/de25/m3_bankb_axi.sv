@@ -288,16 +288,20 @@ module m3_bankb_axi (
     wire [27:0] tc_byte_addr       = {5'b0011_0, tc_mem_addr, 9'd0};
     // Keep the 496-pixel linear port and colour buffer. Store depth and
     // stencil as 31x48 tiles of 16x8, one aligned 16-beat burst per tile.
-    // 496 = 31*16. For all 14-bit q, (q*16913)>>19 == floor(q/31):
-    // 16913*31 = 2^19 + 15 and 15*q < 2^19.
+    // Split q = pixel/16 into base-32 digits a,b,c. Since 32 = 31+1,
+    // q = 31 * (33*a + b) + (a + b + c). The digit sum is at most
+    // 77, so two comparisons suffice to finish both the quotient
+    // (row) and the remainder (tile column) without using a DSP.
     function automatic logic [17:0] depth_pixel(input logic [17:0] pixel);
-        logic [28:0] prod;
+        logic [6:0] sum;
+        logic [1:0] carry;
         logic [8:0] y;
         logic [4:0] col;
         logic [10:0] tile;
-        prod = pixel[17:4] * 15'd16913;
-        y = prod[27:19];
-        col = pixel[8:4] + y[4:0];
+        sum = {3'd0, pixel[17:14]} + {2'd0, pixel[13:9]} + {2'd0, pixel[8:4]};
+        carry = sum >= 7'd62 ? 2'd2 : {1'b0, sum >= 7'd31};
+        y = pixel[17:9] + {5'd0, pixel[17:14]} + {7'd0, carry};
+        col = sum[4:0] + {3'd0, carry};
         tile = {y[8:3], col} - {5'b0, y[8:3]};
         depth_pixel = {tile, y[2:0], pixel[3:0]};
     endfunction
