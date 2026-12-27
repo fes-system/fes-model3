@@ -60,6 +60,16 @@ static bool scan_frame(Vr3d_top* top, FbMem& fb) {
     return seen == W * H;
 }
 
+// Derived tests must keep their input when the scene list changes.
+static const r3d_ref::SceneDesc& base_scene(const char* name) {
+    static const auto inputs = r3d_ref::get_all_scenes();
+    for (const auto& scene : inputs) {
+        if (scene.name == name) return scene;
+    }
+    std::fprintf(stderr, "Missing input scene %s\n", name);
+    std::exit(EXIT_FAILURE);
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     auto* top = new Vr3d_top;
@@ -103,10 +113,11 @@ int main(int argc, char** argv) {
         }
     };
     auto scenes = r3d_ref::get_all_scenes();
+    const auto& flat = base_scene("flat_tri");
     // A non-aligned right edge leaves the last column transparent.
     // It must not be rounded to an entire 256-bit write beat.
     scenes.push_back({"fog_prefix", false, false, [](r3d_ref::RefRenderer& r) {
-        r3d_ref::get_all_scenes().front().build(r);
+        base_scene("flat_tri").build(r);
         r.cull_hi[1] = 0x01000000u;
         r.cull_hi[2] = 0;
         r.cull_hi[0x14] = (unsigned(H) << 18) | ((W - 1) << 2);
@@ -120,7 +131,7 @@ int main(int argc, char** argv) {
     // products, including when write backpressure holds a previous colour.
     // The far quad exercises both signs of delta with a factor above 1.
     scenes.push_back({"fog_blend", false, false, [](r3d_ref::RefRenderer& r) {
-        r3d_ref::get_all_scenes()[6].build(r);
+        base_scene("fog_layers").build(r);
         r.poly_ram[0x106] |= 31u << 11;
         r.poly_ram[0x206] |= 31u << 11;
         for (int v : {1, 2}) {
@@ -308,7 +319,7 @@ int main(int argc, char** argv) {
     {
         auto f2b = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; };
         ref.reset_memory();
-        scenes[0].build(ref);
+        flat.build(ref);
         for (int i = 0; i < 0x26; i++) ref.cull_lo[0x400 + i] = ref.cull_hi[i];
         ref.cull_lo[0x400 + 0x00] = 0u; // pri 0, enabled
         ref.cull_lo[0x400 + 0x01] = 0x01000000u;
@@ -325,9 +336,9 @@ int main(int argc, char** argv) {
         ref.cull_hi[0x23] = 0u;
         ref.cull_hi[0x25] = 0x00FF0000u;
 
-        ref.render_frame(scenes[0].sun_clamp, false);
+        ref.render_frame(flat.sun_clamp, false);
         fb.reset();
-        top->sun_clamp = scenes[0].sun_clamp ? 1 : 0;
+        top->sun_clamp = flat.sun_clamp ? 1 : 0;
         top->frame_start = 1;
         top->clk = 0; top->eval();
         top->clk = 1; top->eval();
@@ -406,20 +417,14 @@ int main(int argc, char** argv) {
     {
         auto f2b = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; };
         ref.reset_memory();
-        const auto fog = std::find_if(scenes.begin(), scenes.end(), [](const auto& sc) {
-            return sc.name == "fog_layers";
-        });
-        if (fog == scenes.end()) {
-            std::fprintf(stderr, "Missing fog_layers input for fog_sat\n");
-            return 1;
-        }
-        fog->build(ref); // red quads at z=-3/-10, fog rgb=(0,0.5,1.0)
+        const auto& fog = base_scene("fog_layers");
+        fog.build(ref); // red quads at z=-3/-10, fog rgb=(0,0.5,1.0)
         ref.cull_hi[0x23] = f2b(20.0f); // (-view_z)*20 = 200.0 -> saturates q12_conv_res to +524287
         ref.cull_hi[0x25] = (ref.cull_hi[0x25] & 0xFFFF0000u) | 255u; // fog_start = +1.0 (+4096)
 
-        ref.render_frame(fog->sun_clamp, false);
+        ref.render_frame(fog.sun_clamp, false);
         fb.reset();
-        top->sun_clamp = fog->sun_clamp ? 1 : 0;
+        top->sun_clamp = fog.sun_clamp ? 1 : 0;
         top->frame_start = 1;
         top->clk = 0; top->eval();
         top->clk = 1; top->eval();
@@ -529,13 +534,13 @@ int main(int argc, char** argv) {
     {
         auto f2b = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; };
         ref.reset_memory();
-        scenes[0].build(ref); // sets up valid viewport, light, base scene at cull_lo[0]
+        flat.build(ref); // sets up valid viewport, light, base scene at cull_lo[0]
         // Clear cull_lo/cull_hi so only our 150-node sibling chain runs.
         std::fill(ref.cull_lo.begin(), ref.cull_lo.end(), 0u);
         std::fill(ref.cull_hi.begin(), ref.cull_hi.end(), 0u);
-        // Copy viewport setup from scenes[0] by rebuilding and overwriting root pointer.
-        scenes[0].build(ref);
-        // Copy culling node template from scenes[0]'s root node at cull_lo[0x100].
+        // Copy viewport setup from flat_tri by rebuilding and overwriting root pointer.
+        flat.build(ref);
+        // Copy culling node template from flat_tri's root node at cull_lo[0x100].
         uint32_t root_base  = 0x100u;
         uint32_t orig_child = ref.cull_lo[root_base + 5];
         uint32_t orig_w0    = ref.cull_lo[root_base + 0];
