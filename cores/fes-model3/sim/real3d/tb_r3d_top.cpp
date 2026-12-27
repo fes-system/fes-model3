@@ -504,6 +504,97 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Masked fog fill was never issued\n");
         ++fails;
     }
+
+    // Deep sibling chain (> 130 siblings) verifies u_trav_stk DEPTH=512 does not
+    // truncate nodes past the old 120/126 guard.
+    {
+        auto f2b = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; };
+        ref.reset_memory();
+        scenes[0].build(ref); // sets up valid viewport, light, base scene at cull_lo[0]
+        // Clear cull_lo/cull_hi so only our 150-node sibling chain runs.
+        std::fill(ref.cull_lo.begin(), ref.cull_lo.end(), 0u);
+        std::fill(ref.cull_hi.begin(), ref.cull_hi.end(), 0u);
+        // Copy viewport setup from scenes[0] by rebuilding and overwriting root pointer.
+        scenes[0].build(ref);
+        // Copy culling node template from scenes[0]'s root node at cull_lo[0x100].
+        uint32_t root_base  = 0x100u;
+        uint32_t orig_child = ref.cull_lo[root_base + 5];
+        uint32_t orig_w0    = ref.cull_lo[root_base + 0];
+        uint32_t orig_w1    = ref.cull_lo[root_base + 1];
+        uint32_t orig_w2    = ref.cull_lo[root_base + 2];
+        uint32_t orig_w3    = ref.cull_lo[root_base + 3];
+        uint32_t orig_w4    = ref.cull_lo[root_base + 4];
+        uint32_t orig_w7    = ref.cull_lo[root_base + 7];
+        const int N = 150;
+        for (int i = 0; i < N; ++i) {
+            uint32_t addr = 0x2000u + uint32_t(i) * 8u;
+            uint32_t next_sib = (i + 1 < N) ? (0x2000u + uint32_t(i + 1) * 8u) : 0u;
+            ref.cull_lo[addr + 0] = orig_w0 & ~0x04u;
+            ref.cull_lo[addr + 1] = orig_w1;
+            ref.cull_lo[addr + 2] = orig_w2;
+            ref.cull_lo[addr + 3] = orig_w3;
+            ref.cull_lo[addr + 4] = orig_w4;
+            ref.cull_lo[addr + 5] = (i == N - 1) ? orig_child : 0u;
+            ref.cull_lo[addr + 6] = next_sib | ((i + 1 < N) ? 0u : (1u << 24));
+            ref.cull_lo[addr + 7] = orig_w7;
+        }
+        // Redirect root culling node's sibling pointer to our 150-node chain
+        ref.cull_lo[root_base + 5] = 0u;
+        ref.cull_lo[root_base + 6] = 0x2000u;
+
+        // Run RTL directly (check that dbg_nodes_visited >= 150 and dbg_tris_out > 0)
+        fb.reset();
+        top->sun_clamp = 0;
+        top->frame_start = 1;
+        top->clk = 0; top->eval();
+        top->clk = 1; top->eval();
+        top->frame_start = 0;
+        uint64_t cycles = 0;
+        bool done = false;
+        while (cycles < 40000000ull) {
+            top->geom_mem_ack = 0;
+            if (top->geom_mem_req) {
+                uint32_t a = top->geom_mem_addr, reg = top->geom_mem_region, w = 0;
+                if (reg == 0 && a < ref.cull_lo.size()) w = ref.cull_lo[a];
+                else if (reg == 1 && a < ref.cull_hi.size()) w = ref.cull_hi[a];
+                else if (reg == 2 && a < ref.poly_ram.size()) w = ref.poly_ram[a];
+                else if (reg == 3 && a < ref.vrom.size()) w = ref.vrom[a];
+                top->geom_mem_rdata = w;
+                top->geom_mem_ack = 1;
+            }
+            serve_tile();
+            serve_clear();
+            top->fb_rd_ack = 0;
+            if (top->fb_rd_req) {
+                uint32_t a = top->fb_rd_addr;
+                if (a < uint32_t(W * H)) {
+                    top->fb_rd_rgba = fb.rgba[a];
+                    top->fb_rd_depth = fb.depth[a]; top->fb_rd_stencil = fb.stencil[a];
+                }
+                top->fb_rd_ack = 1;
+            }
+            top->fb_wr_ack = 0;
+            if (top->fb_wr_req) {
+                uint32_t a = top->fb_wr_addr;
+                if (a < uint32_t(W * H)) {
+                    if (top->fb_wr_rgba_we) { fb.rgba[a] = top->fb_wr_rgba; fb.mark[a] = top->fb_wr_mark ? 1u : 0u; }
+                    if (top->fb_wr_ds_we) { fb.depth[a] = top->fb_wr_depth; fb.stencil[a] = uint8_t(top->fb_wr_stencil); }
+                }
+                top->fb_wr_ack = 1;
+            }
+            top->clk = 0; top->eval();
+            top->clk = 1; top->eval();
+            cycles++;
+            if (top->frame_done) { done = true; break; }
+        }
+        bool ok = done && (top->dbg_nodes_visited >= uint32_t(N)) && (top->dbg_tris_out > 0u);
+        (void)f2b;
+        if (!ok) ++fails;
+        std::printf("  %-14s %s  nodes=%u  tris=%u  cyc=%llu\n",
+                    "deep_sib_150", ok ? "PASS" : "FAIL",
+                    top->dbg_nodes_visited, top->dbg_tris_out, (unsigned long long)cycles);
+    }
+
     delete top;
     if (fails) { std::printf("FAIL: %d scenes failed\n", fails); return 1; }
     std::printf("PASS: r3d_top (all %zu/%zu scenes passed)\n", scenes.size(), scenes.size());

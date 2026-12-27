@@ -71,6 +71,7 @@ struct LoaderTB {
         top.dbg_snd_active_slots = 0;
         top.dbg_snd_peak_l = 0;
         top.dbg_snd_peak_r = 0;
+        top.dbg_snd_overruns = 0;
         top.dbg_snd_audio_l = 0;
         top.dbg_snd_audio_r = 0;
         top.ldr_started = 0;
@@ -329,6 +330,13 @@ int main(int argc, char** argv) {
     tb.check("adc_lo_write_be", adc_lo == 0x3322AA00u, adc_lo, 0x3322AA00u);
     tb.check("adc_hi_write_be", adc_hi == 0xBB665544u, adc_hi, 0xBB665544u);
     tb.check("adc_out_port", tb.top.in_adc == 0xBB6655443322AA00ULL, tb.top.in_adc, 0xBB6655443322AA00ULL);
+
+    // Verify DBG_SND_OVERRUNS (0xA4) readback
+    uint32_t ov0 = tb.read_reg(kRegBase + 0xA4u);
+    tb.check("snd_overruns_reset", ov0 == 0u, ov0, 0u);
+    tb.top.dbg_snd_overruns = 0x1234u;
+    uint32_t ov1 = tb.read_reg(kRegBase + 0xA4u);
+    tb.check("snd_overruns_read", ov1 == 0x1234u, ov1, 0x1234u);
 
     if (tb.failures == 0) {
         std::printf("PASS: m3_de25_loader axi_idle backpressure (%d/%d checks, 0 failures)\n",

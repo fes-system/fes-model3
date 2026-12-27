@@ -57,7 +57,8 @@ module m3_sound_board
     output logic [7:0]  dbg_irq_cnt,
     output logic [6:0]  dbg_active_slots,
     output logic [15:0] dbg_peak_l,
-    output logic [15:0] dbg_peak_r
+    output logic [15:0] dbg_peak_r,
+    output logic [15:0] dbg_overruns
 );
 
     // -------------------------------------------------------------------------
@@ -311,7 +312,8 @@ module m3_sound_board
         .audio_valid      (audio_valid),
         .dbg_active_slots (dbg_active_slots),
         .dbg_peak_l       (dbg_peak_l),
-        .dbg_peak_r       (dbg_peak_r)
+        .dbg_peak_r       (dbg_peak_r),
+        .dbg_overruns     (dbg_overruns)
     );
 
     // -------------------------------------------------------------------------
@@ -481,6 +483,24 @@ module m3_sound_board
             snd_mem_addr   <= boot_mem_addr;
             snd_mem_be     <= 2'b11;
             snd_mem_wdata  <= boot_mem_wdata;
+        end else if (voice_mem_req) begin
+            arb_busy       <= 1'b1;
+            arb_owner      <= 3'd4;
+            snd_mem_req    <= 1'b1;
+            snd_mem_we     <= 1'b0;
+            snd_mem_region <= {1'b0, voice_mem_chip};
+            snd_mem_addr   <= {4'd0, voice_mem_addr};
+            snd_mem_be     <= 2'b11;
+            snd_mem_wdata  <= 16'd0;
+        end else if (dsp_mem_req) begin
+            arb_busy       <= 1'b1;
+            arb_owner      <= 3'd3;
+            snd_mem_req    <= 1'b1;
+            snd_mem_we     <= dsp_mem_we;
+            snd_mem_region <= {1'b0, dsp_mem_chip};
+            snd_mem_addr   <= {4'd0, dsp_mem_addr};
+            snd_mem_be     <= 2'b11;
+            snd_mem_wdata  <= dsp_mem_wdata;
         end else if (dma_mem_req) begin
             arb_busy       <= 1'b1;
             arb_owner      <= 3'd1;
@@ -499,24 +519,6 @@ module m3_sound_board
             snd_mem_addr   <= bus_mem_addr;
             snd_mem_be     <= bus_mem_be;
             snd_mem_wdata  <= bus_mem_wdata;
-        end else if (dsp_mem_req) begin
-            arb_busy       <= 1'b1;
-            arb_owner      <= 3'd3;
-            snd_mem_req    <= 1'b1;
-            snd_mem_we     <= dsp_mem_we;
-            snd_mem_region <= {1'b0, dsp_mem_chip};
-            snd_mem_addr   <= {4'd0, dsp_mem_addr};
-            snd_mem_be     <= 2'b11;
-            snd_mem_wdata  <= dsp_mem_wdata;
-        end else if (voice_mem_req) begin
-            arb_busy       <= 1'b1;
-            arb_owner      <= 3'd4;
-            snd_mem_req    <= 1'b1;
-            snd_mem_we     <= 1'b0;
-            snd_mem_region <= {1'b0, voice_mem_chip};
-            snd_mem_addr   <= {4'd0, voice_mem_addr};
-            snd_mem_be     <= 2'b11;
-            snd_mem_wdata  <= 16'd0;
         end
     end
 

@@ -341,9 +341,16 @@ module model3_sys #(
     logic [19:0] r3d_bus_addr;
     logic [3:0]  r3d_bus_be;
     logic [31:0] r3d_bus_wdata, r3d_bus_rdata;
+    logic        r3d_bus_direct_ack, upd_bus_ack;
+    logic [31:0] upd_bus_rdata;
+    wire         r3d_bus_buf_sel    = (r3d_bus_region == 2'd1) || (r3d_bus_region == 2'd2);
+    wire         r3d_bus_direct_req = r3d_bus_req && !r3d_bus_buf_sel;
+    wire         upd_bus_req        = r3d_bus_req &&  r3d_bus_buf_sel;
 
     logic        host_fifo_req, host_fifo_we, host_fifo_ack;
-    logic [17:0] host_fifo_addr;
+    logic [2:0]  host_fifo_region;
+    logic [22:0] host_fifo_addr;
+    logic [3:0]  host_fifo_be;
     logic [31:0] host_fifo_wdata, host_fifo_rdata;
 
     logic        geom_mem_req, geom_mem_ack;
@@ -636,9 +643,19 @@ module model3_sys #(
         .cfg_we              (r3d_cfg_we),
         .cfg_addr            (r3d_cfg_addr),
         .cfg_wdata           (r3d_cfg_wdata),
+        .upd_bus_req         (upd_bus_req),
+        .upd_bus_we          (r3d_bus_we),
+        .upd_bus_region      (r3d_bus_region),
+        .upd_bus_addr        (r3d_bus_addr),
+        .upd_bus_be          (r3d_bus_be),
+        .upd_bus_wdata       (r3d_bus_wdata),
+        .upd_bus_ack         (upd_bus_ack),
+        .upd_bus_rdata       (upd_bus_rdata),
         .fifo_mem_req        (host_fifo_req),
         .fifo_mem_we         (host_fifo_we),
+        .fifo_mem_region     (host_fifo_region),
         .fifo_mem_addr       (host_fifo_addr),
+        .fifo_mem_be         (host_fifo_be),
         .fifo_mem_wdata      (host_fifo_wdata),
         .fifo_mem_ack        (host_fifo_ack),
         .fifo_mem_rdata      (host_fifo_rdata),
@@ -785,20 +802,21 @@ module model3_sys #(
     logic [22:0] rm_addr;
     logic [3:0] rm_be;
     wire geom_direct = !rst && !rm_busy && geom_mem_req && !host_fifo_req &&
-                       !r3d_bus_req && !txup_vrom_req;
+                       !r3d_bus_direct_req && !txup_vrom_req;
     assign r3d_mem_req = rm_busy || geom_direct;
     assign r3d_mem_region = rm_busy ? rm_region : {1'b0, geom_mem_region};
     assign r3d_mem_addr = rm_busy ? rm_addr : geom_mem_addr;
     assign r3d_mem_be = rm_busy ? rm_be : 4'hf;
 
-    assign r3d_bus_ack    = rm_busy && (rm_owner == 2'd0) && r3d_mem_ack;
-    assign host_fifo_ack  = rm_busy && (rm_owner == 2'd1) && r3d_mem_ack;
-    assign geom_mem_ack   = (geom_direct || (rm_busy && rm_owner == 2'd2)) && r3d_mem_ack;
-    assign txup_vrom_ack  = rm_busy && (rm_owner == 2'd3) && r3d_mem_ack;
-    assign r3d_bus_rdata  = r3d_mem_rdata;
-    assign host_fifo_rdata= r3d_mem_rdata;
-    assign geom_mem_rdata = r3d_mem_rdata;
-    assign txup_vrom_rdata= r3d_mem_rdata;
+    assign r3d_bus_direct_ack = rm_busy && (rm_owner == 2'd0) && r3d_mem_ack;
+    assign r3d_bus_ack        = r3d_bus_buf_sel ? upd_bus_ack : r3d_bus_direct_ack;
+    assign host_fifo_ack      = rm_busy && (rm_owner == 2'd1) && r3d_mem_ack;
+    assign geom_mem_ack       = (geom_direct || (rm_busy && rm_owner == 2'd2)) && r3d_mem_ack;
+    assign txup_vrom_ack      = rm_busy && (rm_owner == 2'd3) && r3d_mem_ack;
+    assign r3d_bus_rdata      = r3d_bus_buf_sel ? upd_bus_rdata : r3d_mem_rdata;
+    assign host_fifo_rdata    = r3d_mem_rdata;
+    assign geom_mem_rdata     = r3d_mem_rdata;
+    assign txup_vrom_rdata    = r3d_mem_rdata;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -821,7 +839,7 @@ module model3_sys #(
             logic [3:0] rvec;
             found = 1'b0;
             sel   = 2'd0;
-            rvec  = {txup_vrom_req, geom_mem_req, host_fifo_req, r3d_bus_req};
+            rvec  = {txup_vrom_req, geom_mem_req, host_fifo_req, r3d_bus_direct_req};
             for (int k = 0; k < 4; k++) begin
                 logic [1:0] c;
                 c = rm_rr + 2'(k);
@@ -844,9 +862,9 @@ module model3_sys #(
                     end
                     2'd1: begin
                         r3d_mem_we     <= host_fifo_we;
-                        rm_region <= 3'd4; // tex_fifo
-                        rm_addr   <= {5'd0, host_fifo_addr};
-                        rm_be     <= 4'hF;
+                        rm_region      <= host_fifo_region;
+                        rm_addr        <= host_fifo_addr;
+                        rm_be          <= host_fifo_be;
                         r3d_mem_wdata  <= host_fifo_wdata;
                     end
                     2'd2: begin
