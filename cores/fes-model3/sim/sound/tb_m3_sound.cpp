@@ -5,9 +5,11 @@
 //   2. MIDI RX/TX FIFOs (high-byte non-pop vs odd-byte/word pop), timers & autovec IRQ
 //   3. 16-bit & 8-bit PCM, loop modes 0/1/2/3, AEG, LFO, FM, stereo pan, Dual-SCSP mix, MVOL
 //   4. SCSP DMA, 0x7C0..0x7FF non-mirror check, DSP delay+feedback+IWT ordering+EFREG wet mix
-//   5. Optional real VF3 sound ROM run (--vf3-dir <dir>): boots epr-19231.21, runs timers/MIDI,
+//   5. Playback cadence during memory stalls, starvation and reset
+//   6. Optional real VF3 sound ROM run (--vf3-dir <dir>): boots epr-19231.21, runs timers/MIDI,
 //      verifies active SCSP voices and non-zero stereo 44.1 kHz PCM.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -533,7 +535,10 @@ void test_cycle_budget_and_overruns(Harness& h) {
 // A synthetic pair of delay programs, plus 16 looping PCM voices on each
 // chip. Exercise both RAM banks, IWT followed by a MEMS consumer, dry
 // panning with and without MIXS, and wet panning. No external files.
-void setup_dual_effects(Harness& h) {
+void setup_dual_effects(Harness& h, bool spaced = false) {
+    // Keep the four wet output channels fixed. Leave a silent slot
+    // before each other voice to force a fresh register load.
+    auto slot = [spaced](unsigned s) { return spaced && s >= 4 ? 2 * s : s; };
     M68kAsm a;
     a.move_sr(0x2700);
     for (unsigned c = 0; c < 2; ++c) {
@@ -544,7 +549,7 @@ void setup_dual_effects(Harness& h) {
         for (unsigned i = 0; i < 8192; ++i)
             ram[i] = uint16_t(200 + (i % 137) + 300 * c);
         for (unsigned s = 0; s < 16; ++s) {
-            uint32_t base = chip + s * 32;
+            uint32_t base = chip + slot(s) * 32;
             uint32_t addr = 0x20000 + s * 4096;
             for (unsigned i = 0; i < 2048; ++i)
                 ram[addr / 2 + i] = uint16_t(30 + s * 5 + i % 53);
@@ -574,7 +579,7 @@ void setup_dual_effects(Harness& h) {
     }
     for (uint32_t chip : {0x100000, 0x300000}) {
         a.move_w_imm_abs(0, chip + 0xBF0);
-        a.move_w_imm_abs(0x1822, chip + 15 * 32);
+        a.move_w_imm_abs(0x1822, chip + slot(15) * 32);
     }
     a.move_w_imm_abs(0x1234, 0x018000); // completion marker outside the effects buffers
     a.bra_self();
@@ -634,6 +639,89 @@ void test_dual_effects_budget() {
     check(writes[0] == 6 * 128 && writes[1] == 6 * 128, "effect writes lost");
     check(h.dut.dbg_overruns == late && h.cyc - start <= 2268 * 128, "dual effects missed 44.1 kHz deadline");
     std::printf("PASS: test_dual_effects_budget\n");
+}
+
+// Once the voices and effects are running, the 68k makes no more
+// changes. Vary the slot spacing or memory latency and compare every pair.
+void test_sample_cadence() {
+    struct Capture {
+        std::vector<uint32_t> stereo;
+        unsigned irregular = 0, missed = 0;
+    };
+    auto play = [](int delay, bool spaced = false) {
+        Harness h;
+        setup_dual_effects(h, spaced);
+        h.wait_samples(96);
+        check(h.audio_samples >= 96, "cadence warmup");
+        auto last = h.cyc;
+        auto initial = h.dut.dbg_overruns;
+        auto limit = h.cyc + 500000;
+        Capture got;
+        bool stalled = false;
+        while (h.cyc < limit && got.stereo.size() + got.missed < 192) {
+            if (!stalled && got.stereo.size() == 8 && !h.mem.pending &&
+                h.dut.snd_mem_req && !h.dut.snd_mem_we && h.dut.snd_mem_region < 2) {
+                h.mem.latency = delay;
+                stalled = true;
+            }
+            h.tick();
+            h.mem.latency = 1;
+            got.missed = h.dut.dbg_overruns - initial;
+            if (h.dut.audio_valid) {
+                auto dt = h.cyc - last;
+                if (dt != 2267 && dt != 2268) ++got.irregular;
+                last = h.cyc;
+                got.stereo.push_back((uint32_t(h.dut.audio_left) << 16) | h.dut.audio_right);
+            }
+        }
+        check(stalled && got.stereo.size() + got.missed == 192, "native tick accounting");
+        return got;
+    };
+
+    auto ref = play(1);
+    auto spaced = play(1, true);
+    check(!spaced.missed && !spaced.irregular && spaced.stereo == ref.stereo,
+          "prefetched registers differ from separate loads");
+    auto delayed = play(80000);  // 0.8 ms, about 35 native sample periods
+    check(!ref.missed && !delayed.missed, "short stall lost a sample");
+    check(!ref.irregular && !delayed.irregular, "output moved off the 44.1 kHz clock");
+    check(ref.stereo == delayed.stereo, "short stall changed the sample order or value");
+    check(ref.stereo[16] != ref.stereo[17], "cadence fixture must vary");
+
+    auto empty = play(180000);  // exhaust the buffer
+    check(empty.missed > 0 && empty.missed < 40 && empty.irregular == 1, "underrun and recovery");
+    check(std::equal(empty.stereo.begin(), empty.stereo.end(), ref.stereo.begin()),
+          "duplicate or stale sample after starvation");
+    std::printf("PASS: test_sample_cadence (starved ticks=%u)\n", empty.missed);
+}
+
+void test_queue_reset() {
+    Harness h;
+    setup_dual_effects(h);
+    h.wait_samples(100);
+    check(h.cap_l.size() >= 100 && h.cap_l.back() != 0, "populate the playback queue before reset");
+
+    // Reboot with a silent program. The old stereo RAM contents must
+    // be unreachable, even though reset only clears the queue pointers.
+    h.mem.clear();
+    M68kAsm a;
+    a.bra_self();
+    a.load_into(h.mem);
+    h.reset();
+    for (unsigned i = 0; i < 2000 && !h.dut.dbg_boot_valid; ++i) h.tick();
+    check(h.dut.dbg_boot_valid, "silent program boot");
+    uint64_t boot = h.cyc;
+    for (unsigned n = 1; n <= 130; ++n) {
+        // The mixer consumes the registered tick one clock later.
+        uint64_t due = boot + (n * 100000000ULL + 44099) / 44100 + 1;
+        while (h.cyc < due) {
+            h.tick();
+            check(bool(h.dut.audio_valid) == (n > 64 && h.cyc == due), "sample timing after reset");
+            check(!h.dut.audio_left && !h.dut.audio_right, "stale audio after reset");
+        }
+    }
+    check(!h.dut.dbg_overruns && h.audio_samples == 66, "queue accounting after reset");
+    std::printf("PASS: test_queue_reset\n");
 }
 
 void test_vf3_rom(Harness& h, const std::string& dir) {
@@ -711,6 +799,8 @@ int main(int argc, char** argv) {
     test_efreg_cpu_isolation(h);
     test_cycle_budget_and_overruns(h);
     test_dual_effects_budget();
+    test_sample_cadence();
+    test_queue_reset();
     if (!vf3_dir.empty()) {
         test_vf3_rom(h, vf3_dir);
     }
