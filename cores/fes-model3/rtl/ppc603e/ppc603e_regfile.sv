@@ -66,10 +66,10 @@ module ppc603e_regfile (
     logic [31:0] byp_wdata_ab, byp_wdata_s;
 
     always_ff @(posedge clk) begin
+        byp_wdata_ab <= wdata;
         if (re_ab) begin
-            byp_a        <= we && (pw == pa);
-            byp_b        <= we && (pw == pb);
-            byp_wdata_ab <= wdata;
+            byp_a <= we && (pw == pa);
+            byp_b <= we && (pw == pb);
         end
         if (re_s) begin
             byp_s       <= we && (pw == ps);

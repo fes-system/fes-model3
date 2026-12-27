@@ -184,21 +184,6 @@ module ppc603e_lsu
         .pp    (dbat_pp)
     );
 
-    logic        start_dbat_hit;
-    logic [31:0] start_dbat_pa;
-    logic [3:0]  start_dbat_wimg;
-    logic [1:0]  start_dbat_pp;
-    ppc603e_bat_match u_dbat_start (
-        .ea    (ea),
-        .pr    (pr_mode),
-        .bat_u (dbat_u),
-        .bat_l (dbat_l),
-        .hit   (start_dbat_hit),
-        .pa    (start_dbat_pa),
-        .wimg  (start_dbat_wimg),
-        .pp    (start_dbat_pp)
-    );
-
     wire start_is_store = (op == LSU_STORE) || (op == LSU_STMW) ||
                           (op == LSU_STSWI) || (op == LSU_STSWX) ||
                           (op == LSU_DCBZ)  || (op == LSU_STWCX) ||
@@ -207,17 +192,56 @@ module ppc603e_lsu
     wire start_is_simple = (op == LSU_LOAD) || (op == LSU_STORE) ||
                            (op == LSU_FLOAD) || (op == LSU_FSTORE) ||
                            (op == LSU_STFIWX);
-    wire [3:0] start_nbytes = (mem_size == 2'd0) ? 4'd1 :
-                              (mem_size == 2'd1) ? 4'd2 :
-                              (mem_size == 2'd2) ? 4'd4 : 4'd8;
-    wire [3:0] start_first_fit = 4'd8 - {1'b0, ea[2:0]};
-    wire start_bat_ok = (start_dbat_pp == 2'b10) || (start_dbat_pp[0] && !start_is_store);
-    wire start_bat_ci = ci_en && ((start_dbat_pa & ci_mask) == (ci_base & ci_mask));
+
+    logic              start_dbat_hit;
+    logic [31:0]       start_dbat_pa;
+    logic [3:0]        start_dbat_wimg;
+    logic [3:0]        start_m, start_ent_ok, start_ent_probe;
+    logic [3:0][31:0]  start_ent_pa;
+    always_comb begin
+        for (int i = 0; i < 4; i++) begin
+            logic [14:0] bepi, brpn;
+            logic [10:0] bl;
+            logic        v_ok, e_ok, e_ci;
+            bepi = dbat_u[i][31:17];
+            bl   = dbat_u[i][12:2];
+            brpn = dbat_l[i][31:17];
+            v_ok = (dbat_u[i][1] && !pr_mode) || (dbat_u[i][0] && pr_mode);
+            e_ok = (dbat_l[i][1:0] == 2'b10) || (dbat_l[i][0] && !start_is_store);
+            start_m[i]         = v_ok && (ea[31:28] == bepi[14:11]) &&
+                                 (((ea[27:17] ^ bepi[10:0]) & ~bl) == 11'd0);
+            start_ent_pa[i]    = {brpn[14:11], brpn[10:0] | (ea[27:17] & bl), ea[16:0]};
+            e_ci               = ci_en && ((start_ent_pa[i] & ci_mask) == (ci_base & ci_mask));
+            start_ent_ok[i]    = e_ok;
+            start_ent_probe[i] = e_ok && !dbat_l[i][5] && !e_ci;
+        end
+    end
+    assign start_dbat_hit  = |start_m;
+    assign start_dbat_pa   = !dr_en     ? ea :
+                             start_m[0] ? start_ent_pa[0] :
+                             start_m[1] ? start_ent_pa[1] :
+                             start_m[2] ? start_ent_pa[2] :
+                             start_m[3] ? start_ent_pa[3] : ea;
+    assign start_dbat_wimg = !dr_en     ? 4'b0011 :
+                             start_m[0] ? dbat_l[0][6:3] :
+                             start_m[1] ? dbat_l[1][6:3] :
+                             start_m[2] ? dbat_l[2][6:3] :
+                             start_m[3] ? dbat_l[3][6:3] : 4'b0011;
+    wire start_bat_ok = start_m[0] ? start_ent_ok[0] :
+                        start_m[1] ? start_ent_ok[1] :
+                        start_m[2] ? start_ent_ok[2] :
+                        start_m[3] ? start_ent_ok[3] : 1'b0;
+    wire start_bat_probe_hit = start_m[0] ? start_ent_probe[0] :
+                               start_m[1] ? start_ent_probe[1] :
+                               start_m[2] ? start_ent_probe[2] :
+                               start_m[3] ? start_ent_probe[3] : 1'b0;
+    wire start_single_beat = (mem_size == 2'd0) ||
+                             (mem_size == 2'd1 && ea[2:0] != 3'd7) ||
+                             (mem_size == 2'd2 && (!ea[2] || ea[1:0] == 2'b00)) ||
+                             (ea[2:0] == 3'd0);
     wire start_ext_fault = is_ext && (!ear_en || ea[1:0] != 2'b00);
-    wire start_bat_lookup = dr_en && start_is_simple && !start_ext_fault &&
-                            start_dbat_hit && start_bat_ok &&
-                            (start_nbytes <= start_first_fit) &&
-                            dce && !start_dbat_wimg[2] && !start_bat_ci;
+    wire start_bat_lookup = dr_en && dce && start_is_simple && !start_ext_fault &&
+                            start_single_beat && start_bat_probe_hit;
     logic start_dbat_hit_q, start_bat_ok_q, bat_lookup_q;
 
     logic        cur_sr_t, cur_key;
@@ -545,8 +569,8 @@ module ppc603e_lsu
                 end
                 cur_op           <= op;
                 cur_ea           <= ea;
-                cur_pa           <= (dr_en && start_dbat_hit) ? start_dbat_pa : ea;
-                d_wimg_r         <= (dr_en && start_dbat_hit) ? start_dbat_wimg : 4'b0011;
+                cur_pa           <= start_dbat_pa;
+                d_wimg_r         <= start_dbat_wimg;
                 start_dbat_hit_q <= start_dbat_hit;
                 start_bat_ok_q   <= start_bat_ok;
                 bat_lookup_q     <= start_bat_lookup;

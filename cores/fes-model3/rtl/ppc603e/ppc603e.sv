@@ -431,7 +431,7 @@ module ppc603e
     // A regular transfer takes store data from EX and leaves the port
     // free for the next instruction on its last beat.
     logic rf_re_ab, rf_re_s;
-    assign rf_re_ab   = if_id_valid;
+    assign rf_re_ab   = !ex_redirect && !ex_stall && if_id_valid && !id_stall;
     assign rf_re_s    = lsu_start || lsu_busy || rf_re_ab;
     assign rf_ra_addr = id_dec.ra;
     assign rf_rb_addr = id_dec.rb;
@@ -1544,6 +1544,12 @@ module ppc603e
             id_ex_fault_code <= 2'd0;
             id_ex_fault_key  <= 1'b0;
             id_ex_fault_way  <= 1'b0;
+            id_ex_ra_val  <= 32'd0;
+            id_ex_rb_val  <= 32'd0;
+            id_ex_rs_val  <= 32'd0;
+            id_ex_ra_val  <= 32'd0;
+            id_ex_rb_val  <= 32'd0;
+            id_ex_rs_val  <= 32'd0;
             ex_hold_valid <= 1'b0;
             fpscr         <= 32'd0;
             ex_mem        <= '0;
@@ -1637,11 +1643,6 @@ module ppc603e
                 fpu_started <= 1'b0;
             end
 
-            // Refresh operand hold latches unconditionally; read only when ex_hold_valid == 1.
-            id_ex_ra_val <= ex_ra_fwd;
-            id_ex_rb_val <= ex_rb_fwd;
-            id_ex_rs_val <= ex_rs_fwd;
-
             // ID -> EX.
             if (ex_redirect) begin
                 id_ex_valid   <= 1'b0;
@@ -1672,8 +1673,12 @@ module ppc603e
                     id_ex_fault <= 1'b0;
                 end
             end else if (id_ex_valid) begin
-                // Values retiring out of ex_mem/mem_wb are captured unconditionally above.
+                // Refresh operand registers while EX waits (e.g. LSU drain) so values
+                // retiring out of ex_mem/mem_wb are not lost.
                 ex_hold_valid <= 1'b1;
+                id_ex_ra_val  <= ex_ra_fwd;
+                id_ex_rb_val  <= ex_rb_fwd;
+                id_ex_rs_val  <= ex_rs_fwd;
             end
 
             if (imtlb_inv)
