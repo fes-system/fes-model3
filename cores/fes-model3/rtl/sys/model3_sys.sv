@@ -162,6 +162,7 @@ module model3_sys #(
     output logic        dbg_ic_miss,
     output logic        dbg_dc_hit,
     output logic        dbg_dc_miss,
+    output logic [31:0] sampled, issue_trace, pix_trace, slot_trace, phase_trace,
     output logic        dbg_lsu_stall,
     output logic        dbg_fpu_stall,
     output logic        dbg_ibus,
@@ -371,6 +372,22 @@ module model3_sys #(
     assign dbg_ibus = ppc_i_req;
     assign dbg_dbus = ppc_d_req;
     assign dbg_render_busy = r3d_frame_busy;
+    logic [8:0] last_draw, last_flush;
+    logic [2:0] pp_num;
+    wire [8:0] ty = tg_in_active ? tg_active_y : 9'd511;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            last_draw <= '0;
+            last_flush <= '0;
+            pp_num <= '0;
+        end else begin
+            if (tg_draw_frame_pulse) last_draw <= ty;
+            if (r3d_cmd_flush) last_flush <= ty;
+            if (tg_ping_pong_flip) pp_num <= pp_num + 1'd1;
+        end
+        phase_trace <= {ty, last_draw, last_flush, pp_num, r3d_frame_busy,
+                        scsi_dma_ack && scsi_dma_we && (scsi_dma_addr[31:23] == 9'd0)};
+    end
     assign dbg_draw = tg_draw_frame_pulse;
     assign dbg_vblank = tg_vblank;
     assign dbg_ppc_int_n = ppc_int_n;
@@ -417,6 +434,7 @@ module model3_sys #(
         .dbg_ic_miss  (dbg_ic_miss),
         .dbg_dc_hit   (dbg_dc_hit),
         .dbg_dc_miss  (dbg_dc_miss),
+        .sampled, .issue_trace, .slot_trace,
         .dbg_lsu_stall, .dbg_fpu_stall,
         .dbg_srr0    (dbg_srr0),
         .dbg_srr1    (dbg_srr1),
@@ -675,6 +693,7 @@ module model3_sys #(
         .los_val             (los_val),
         .cfg_pp_size         (cfg_pp_size),
         .cfg_flags           (cfg_flags),
+        .pix_trace,
         .cfg_pp_upd_size     (cfg_pp_upd_size)
     );
 
