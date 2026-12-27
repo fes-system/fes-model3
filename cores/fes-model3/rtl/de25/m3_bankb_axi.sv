@@ -568,8 +568,13 @@ module m3_bankb_axi (
                       !ldr_wr_b_pend;
 
     // Masked request signals
-    wire req_sys_rd = sys_mem_req && !sys_mem_we && !sys_mem_ack;
-    wire req_sys_wr = sys_mem_req &&  sys_mem_we && !sys_mem_ack;
+    logic sys_ack_q;
+    // An accepted store owns its FIFO entry immediately. Reads and
+    // discarded ROM writes retain their registered response.
+    wire sys_post = wf_push_c && wf_push_cls_c == CLS_SYS;
+    assign sys_mem_ack = sys_ack_q || sys_post;
+    wire req_sys_rd = sys_mem_req && !sys_mem_we && !sys_ack_q;
+    wire req_sys_wr = sys_mem_req &&  sys_mem_we && !sys_ack_q;
     wire req_r3d_rd = r3d_mem_req && !r3d_mem_we && !geo_ack_q && !geo_forward;
     wire req_r3d_wr = r3d_mem_req &&  r3d_mem_we && !geo_ack_q;
     logic tc_error;
@@ -1329,7 +1334,7 @@ module m3_bankb_axi (
     // Main sequential logic
     // -------------------------------------------------------------------------
     always_ff @(posedge clk) begin
-        sys_mem_ack <= 1'b0;
+        sys_ack_q <= 1'b0;
         geo_ack_q <= 1'b0;
         tex_ack     <= 1'b0;
         tc_mem_ack  <= 1'b0;
@@ -1475,13 +1480,13 @@ module m3_bankb_axi (
             // Buffer hits use no AR bandwidth and can run beside a burst.
             if (req_sys_rd && sys_rd_hit && sys_port_free && !guest_rst && memory_ready &&
                 !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight) begin
-                sys_mem_ack   <= 1'b1;
+                sys_ack_q   <= 1'b1;
             end
             if (pf_can_read && pf_hit) begin
                 sys_buf_v     <= 1'b1;
                 sys_buf_tag   <= sys_byte_addr[27:5];
                 sys_buf_data  <= fbs_buf_q;
-                sys_mem_ack   <= 1'b1;
+                sys_ack_q   <= 1'b1;
             end
             if (geo_re) geo_ack_q <= 1'b1;
             if (snd_fill_busy) begin
@@ -1667,7 +1672,6 @@ module m3_bankb_axi (
                         unique case (wr_pick)
                             3'd0: begin
                                 sys_buf_v   <= 1'b0;
-                                sys_mem_ack <= 1'b1;
                             end
                             3'd1: begin
                                 // A store to another physical line may map to the
@@ -1718,7 +1722,7 @@ module m3_bankb_axi (
                               (wr_pick == 3'd6 && snd_ro))) begin
                     // Drop guest R/O writes or empty FB writes immediately
                     wr_rr_ptr <= (wr_pick == 3'd6) ? 3'd0 : (wr_pick + 3'd1);
-                    if (wr_pick == 3'd0)      sys_mem_ack <= 1'b1;
+                    if (wr_pick == 3'd0)      sys_ack_q <= 1'b1;
                     else if (wr_pick == 3'd1) geo_ack_q <= 1'b1;
                     else if (wr_pick == 3'd3) fb_wr_ack   <= 1'b1;
                     else                      snd_mem_ack <= 1'b1;
@@ -2218,7 +2222,7 @@ module m3_bankb_axi (
                                 sys_buf_v     <= axi_rresp == 2'b00 && axi_rlast == (sys_left == 0);
                                 sys_buf_tag   <= rd_beat;
                                 sys_buf_data  <= axi_rdata;
-                                sys_mem_ack   <= 1'b1;
+                                sys_ack_q   <= 1'b1;
                             end
                             RCL_TGV: begin
                                 tg_vram_rdata <= ext_w32(axi_rdata, rd_sub[2:0]);

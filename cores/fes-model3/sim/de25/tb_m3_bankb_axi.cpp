@@ -78,7 +78,11 @@ int main(int argc, char** argv) {
     std::vector<SnoopEv> snoops;
     bool b_fast = false; // true: 1-cycle B latency
 
+    bool sys_write = false;
     auto tick = [&]() {
+        // A writable system word completes on FIFO admission.
+        top->eval();
+        sys_write = top->sys_mem_req && top->sys_mem_we && top->sys_mem_ack;
         bool aw_hs = top->axi_awvalid && top->axi_awready;
         uint32_t aw_a = top->axi_awaddr;
         uint32_t aw_l = top->axi_awlen;
@@ -254,7 +258,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 100000 && !top->fb_clr_ack; ++i) {
             top->axi_awready = i % 19 > 6;
             top->axi_wready = i % 7 != 2;
-            if (i >= 100 && !top->sys_mem_ack && pushed < count) {
+            if (i >= 100 && pushed < count) {
                 top->sys_mem_req = 1;
                 top->sys_mem_addr = pushed * 4;
                 top->sys_mem_wdata = uint64_t(pushed + 1);
@@ -282,7 +286,7 @@ int main(int argc, char** argv) {
                 }
             }
             tick();
-            if (top->sys_mem_ack) {
+            if (sys_write) {
                 ok &= top->sys_mem_req;
                 top->sys_mem_req = 0;
                 ++pushed;
@@ -939,8 +943,11 @@ int main(int argc, char** argv) {
     top->sys_mem_addr = 0x10A;
     top->sys_mem_be = 8;
     b_delay = 100;
-    for (unsigned i = 0; i < 20 && !top->sys_mem_ack; ++i) tick();
-    pf_ok &= top->sys_mem_ack;
+    for (unsigned i = 0; i < 20; ++i) {
+        tick();
+        if (sys_write) break;
+    }
+    pf_ok &= sys_write;
     top->sys_mem_req = top->sys_mem_we = 0;
     tick();
     // Miss on another block using the same index as 0x104.
@@ -996,7 +1003,7 @@ int main(int argc, char** argv) {
         tail_ok &= top->axi_rready;
         tick();
         const bool reply = i == 0 || i == 3 || i == 5 || i == 8 || i == 12 || i == 15;
-        tail_ok &= top->sys_mem_ack == reply && !top->axi_arvalid;
+        tail_ok &= (top->sys_mem_we ? sys_write : top->sys_mem_ack) == reply && !top->axi_arvalid;
         if (reply) {
             if (!top->sys_mem_we)
                 tail_ok &= cpu_beat() == ((top->sys_mem_addr - 0x500) >> 2) * 0x0101010101010101ull;
@@ -1041,7 +1048,7 @@ int main(int argc, char** argv) {
         }
         if (c >= 45 && c < 61) consecutive += top->axi_awvalid && top->axi_wvalid;
         tick();
-        if (top->sys_mem_ack && ++queued == 96) top->sys_mem_req = 0;
+        if (sys_write && ++queued == 96) top->sys_mem_req = 0;
         if (queued == 96 && top->axi_idle) break;
     }
     stream_ok &= queued == 96 && aw == queued && w == queued && top->axi_idle
@@ -1229,8 +1236,11 @@ int main(int argc, char** argv) {
     for (unsigned j : {0u, 3u}) {
         top->sys_mem_req = top->sys_mem_we = 1;
         top->sys_mem_addr = 0x228 + j;
-        for (int t = 0; t < 32 && !top->sys_mem_ack; ++t) tick();
-        fence_ok &= top->sys_mem_ack;
+        for (int t = 0; t < 32; ++t) {
+            tick();
+            if (sys_write) break;
+        }
+        fence_ok &= sys_write;
         top->sys_mem_req = top->sys_mem_we = 0;
         tick();
     }
