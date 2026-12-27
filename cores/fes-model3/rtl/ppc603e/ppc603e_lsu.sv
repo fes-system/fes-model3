@@ -294,7 +294,7 @@ module ppc603e_lsu
     logic [2:0]  st_rot_amt, ld_rot_amt;
     logic [63:0] st_packed, st_rot_out, ld_rot_out;
     logic [7:0]  st_mask, merge_be;
-    logic [63:0] ld_merged, ld_word, ld_fp_single;
+    logic [63:0] ld_word, ld_fp_single;
     logic [31:0] ld_int_raw, ld_int_fmt;
 
     assign st_req_we  = (cur_op == LSU_STORE) || (cur_op == LSU_STWCX) ||
@@ -320,12 +320,11 @@ module ppc603e_lsu
     wire [127:0] ld_repeated_word = {d_rdata, d_rdata};
     assign ld_rot_out = ld_repeated_word[{1'b0, ld_rot_amt, 3'b000} +: 64];
 
+    wire [7:0] accum_be = split_second ? merge_be : 8'h00;
     always_comb begin
         for (int i = 0; i < 8; i++)
-            ld_merged[63 - 8*i -: 8] = merge_be[7 - i] ? fp_accum[63 - 8*i -: 8] : ld_rot_out[63 - 8*i -: 8];
+            ld_word[63 - 8*i -: 8] = accum_be[7 - i] ? fp_accum[63 - 8*i -: 8] : ld_rot_out[63 - 8*i -: 8];
     end
-
-    assign ld_word      = split_second ? ld_merged : ld_rot_out;
     assign ld_fp_single = fp_single_to_double_load(ld_word[63:32]);
     assign ld_int_raw   = (cur_size == 2'd0) ? {24'd0, ld_word[63:56]} :
                           (cur_size == 2'd1) ? {16'd0, ld_word[63:48]} :
@@ -509,10 +508,8 @@ module ppc603e_lsu
             res_addr     <= 30'd0;
             rf_we        <= 1'b0;
             rf_waddr     <= 5'd0;
-            rf_wdata     <= 32'd0;
             fp_rf_we     <= 1'b0;
             fp_rf_waddr  <= 5'd0;
-            fp_rf_wdata  <= 64'd0;
             done            <= 1'b0;
             align_exc       <= 1'b0;
             dsi_exc         <= 1'b0;

@@ -507,9 +507,18 @@ module ppc603e_dcache #(
                        (state == ST_DCBZ_FILL) ? 64'd0 :
                        cpu_wdata;
     wire read_bus = state == ST_BYPASS || bypass_now || (COHERENT_WT && state == ST_FILL);
-    assign cpu_rdata = read_bus ? mem_rdata :
-                       (state == ST_IDLE && bypass_write && hit_way == prior_way) ? prior_word :
-                       (COHERENT_WT || state == ST_TAG || state == ST_IDLE) ? data_q[hit_way] : resp_data;
+    wire use_hit_way = COHERENT_WT || state == ST_TAG || state == ST_IDLE;
+    logic [63:0] way_rdata [0:3];
+    always_comb begin
+        for (int i = 0; i < 4; i++) begin
+            way_rdata[i] = (state == ST_IDLE && bypass_write && (2'(i) == prior_way))
+                         ? prior_word : data_q[i];
+        end
+    end
+    wire [63:0] hit_rdata = hit_vec[0] ? way_rdata[0] :
+                            hit_vec[1] ? way_rdata[1] :
+                            hit_vec[2] ? way_rdata[2] : way_rdata[3];
+    assign cpu_rdata = read_bus ? mem_rdata : (use_hit_way ? hit_rdata : resp_data);
 
     always_ff @(posedge clk) begin
         if (rst) begin
