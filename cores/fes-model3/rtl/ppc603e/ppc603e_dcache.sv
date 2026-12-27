@@ -280,6 +280,8 @@ module ppc603e_dcache #(
     logic bypass_write;
     logic [1:0] prior_way;
     logic [63:0] prior_word;
+    wire [63:0] cache_word = bypass_write && hit_way == prior_way ?
+                             prior_word : data_q[hit_way];
     wire following_post = state == ST_TAG && store_pending && cpu_req && post &&
                           !op_aborted && !flash_inv && !snoop_due && !cpu_i_eff && dce &&
                           (!older || mem_ack);
@@ -377,8 +379,7 @@ module ppc603e_dcache #(
                         if (req_we) begin
                             data_we[hit_way] = 1'b1;
                             data_waddr       = {req_set, req_beat};
-                            data_wdata       = merge_be(bypass_write && hit_way == prior_way ?
-                                                        prior_word : data_q[hit_way], req_wdata, req_be);
+                            data_wdata       = merge_be(cache_word, req_wdata, req_be);
                         end
                     end else if ((req_cmo == CMO_DCBF && any_hit && !dirty_q[hit_way]) ||
                                  (req_cmo == CMO_DCBI && any_hit)) begin
@@ -497,8 +498,7 @@ module ppc603e_dcache #(
                        cpu_wdata;
     wire read_bus = state == ST_BYPASS || bypass_now || (COHERENT_WT && state == ST_FILL);
     assign cpu_rdata = read_bus ? mem_rdata :
-                       (state == ST_IDLE && bypass_write && hit_way == prior_way) ? prior_word :
-                       (COHERENT_WT || state == ST_TAG || state == ST_IDLE) ? data_q[hit_way] : resp_data;
+                       (COHERENT_WT || state == ST_TAG || state == ST_IDLE) ? cache_word : resp_data;
 
     always_ff @(posedge clk) begin
         if (rst) begin

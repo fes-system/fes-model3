@@ -396,7 +396,7 @@ module m3_bankb_axi (
     // -------------------------------------------------------------------------
     // 16-entry posted Write FIFO ({slot[1:0], cls[3:0], beat[27:5], wstrb[31:0], wdata[255:0]})
     // -------------------------------------------------------------------------
-    logic [316:0] wf_q;
+    logic [316:256] wf_q;
     logic [3:0]   wf_wr_ptr, wf_rd_ptr;
     logic [4:0]   wf_cnt;
     logic         wf_q_valid;
@@ -1061,18 +1061,6 @@ module m3_bankb_axi (
         if (wf_push_c) headers[insert_at] <= {wf_push_data_c[316:288], accumulated};
         if (wf_re) wf_q[316:256] <= headers[wf_rd_ptr];
     end
-    // Every client repeats its payload at least four times. Only
-    // the byte strobes are lane-specific.
-    for (genvar n = 0; n < 8; n++) begin : gen_wf_lane
-        (* ramstyle = "M20K, no_rw_check" *) logic [31:0] data [0:15];
-        assign lanes[n] = |next_mask[4*n +: 4];
-        assign accumulated[4*n +: 4] = next_mask[4*n +: 4] | {4{prior_lanes[n]}};
-        always_ff @(posedge clk) begin
-            if (wf_push_c && lanes[n]) data[insert_at] <= wf_push_data_c[32*(n%2) +: 32];
-            if (wf_re) wf_q[32*n +: 32] <= data[wf_rd_ptr];
-        end
-    end
-
     // Bounded from the first pixel even for continuous writes to one
     // address. Close on reset or a fence so that the queue can drain.
     wire close_groups = guest_rst || !memory_ready || req_ldr || fb_clr_req ||
@@ -1122,6 +1110,42 @@ module m3_bankb_axi (
                      (wr_state == WR_ISSUE && !interleaved && !wr_cur_is_ldr &&
                       write_sent && b_cnt < 6'd31));
     assign wf_re = !open_head && (!wf_q_valid || wf_issue) && wf_cnt > {4'd0, wf_q_valid};
+
+    // Look ahead at headers only. wf_cnt keeps the payload allocated
+    // through wf_issue, so the registered data output can drive AXI
+    // directly and hold across independent W and AW stalls. Use spare
+    // rows in each lane for the three broadcast sources.
+    localparam logic [4:0] ZERO_ROW = 5'd16, CLEAR_ROW = 5'd17, LOADER_ROW = 5'd18;
+    logic [3:0] payload_slot;
+    logic loader_staged;
+    wire stage_loader = wr_state == WR_IDLE && req_ldr && ldr_we &&
+                        !loader_staged && !wf_push_c && memory_ready;
+    wire stage_clear = wr_state == WR_CLR_DRAIN && !wf_push_c;
+    wire [4:0] data_slot = rst ? ZERO_ROW : stage_loader ? LOADER_ROW :
+                           stage_clear ? CLEAR_ROW : {1'b0, insert_at};
+    wire [4:0] out_slot = wf_issue ? {1'b0, payload_slot} :
+                          wr_state == WR_CLR_BURST ? CLEAR_ROW :
+                          loader_staged && req_ldr && ldr_we ? LOADER_ROW : ZERO_ROW;
+    wire send_payload = wf_issue || wr_state == WR_IDLE ||
+                        (wr_state == WR_CLR_BURST && !axi_awvalid && !axi_wvalid);
+    always_ff @(posedge clk) begin
+        if (wf_re) payload_slot <= wf_rd_ptr;
+        if (rst || !req_ldr || !ldr_we || !memory_ready) loader_staged <= 1'b0;
+        else if (stage_loader) loader_staged <= 1'b1;
+    end
+    for (genvar n = 0; n < 8; n++) begin : gen_wf_lane
+        (* ramstyle = "M20K, no_rw_check" *) logic [31:0] data [0:18];
+        assign lanes[n] = |next_mask[4*n +: 4];
+        assign accumulated[4*n +: 4] = next_mask[4*n +: 4] | {4{prior_lanes[n]}};
+        wire [31:0] value = rst ? 32'd0 : stage_clear ? clr_color :
+                            stage_loader ? (ldr_clear_beat ? 32'd0 : ldr_wdata) :
+                            wf_push_data_c[32*(n%2) +: 32];
+        always_ff @(posedge clk) begin
+            if (rst || stage_loader || stage_clear || (wf_push_c && lanes[n]))
+                data[data_slot] <= value;
+            if (!rst && send_payload) axi_wdata[32*n +: 32] <= data[out_slot];
+        end
+    end
 
     // After clearing all 1,488 depth tiles, only a write can make
     // one nonzero. Skip both reads and clears of clean tiles. Keep
@@ -1345,7 +1369,6 @@ module m3_bankb_axi (
             axi_awaddr        <= 28'd0;
             axi_awlen         <= 8'd0;
             axi_awvalid       <= 1'b0;
-            axi_wdata         <= 256'd0;
             axi_wstrb         <= 32'd0;
             axi_wlast         <= 1'b1;
             axi_wvalid        <= 1'b0;
@@ -1707,7 +1730,7 @@ module m3_bankb_axi (
                             if (clr_pending && (wf_cnt == 5'd0) && !wf_q_valid &&
                                          !fb_ds_pend && !ds_upd_active) begin
                                 wr_state <= WR_CLR_DRAIN;
-                            end else if (req_ldr && ldr_we && (wf_cnt == 5'd0) && !wf_q_valid &&
+                            end else if (req_ldr && ldr_we && loader_staged && (wf_cnt == 5'd0) && !wf_q_valid &&
                                          (b_cnt == 6'd0) && (rd_state == RD_IDLE) && !has_follow && !fb_ds_pend &&
                                          !ds_upd_active && !pal_clr_active && !ldr_wr_b_pend) begin
                                 ldr_started     <= 1'b1;
@@ -1742,10 +1765,8 @@ module m3_bankb_axi (
                                     end
                                 end
                                 if (ldr_clear_beat) begin
-                                    axi_wdata <= 256'd0;
                                     axi_wstrb <= 32'hFFFF_FFFF;
                                 end else begin
-                                    axi_wdata <= {8{ldr_wdata}};
                                     axi_wstrb <= {28'd0, ldr_be} << {ldr_addr[4:2], 2'b00};
                                 end
                                 wr_state <= WR_ISSUE;
@@ -1757,7 +1778,6 @@ module m3_bankb_axi (
                                 axi_awlen <= 8'd15;
                                 axi_awvalid <= 1'b1;
                                 axi_wvalid <= 1'b1;
-                                axi_wdata <= 256'd0;
                                 axi_wstrb <= '1;
                                 axi_wlast <= 1'b0;
                                 aw_done <= 1'b0;
@@ -1820,7 +1840,6 @@ module m3_bankb_axi (
                                 axi_awaddr    <= {clr_next_beat, 5'b00000};
                                 axi_awlen     <= 8'd15;
                                 axi_awvalid   <= 1'b1;
-                                axi_wdata     <= {8{clr_color}};
                                 axi_wstrb     <= clr_strobe;
                                 axi_wvalid    <= 1'b1;
                                 axi_wlast     <= 1'b0;
@@ -1886,7 +1905,6 @@ module m3_bankb_axi (
                     axi_awlen      <= 8'd0;
                     axi_awvalid    <= 1'b1;
                     axi_wstrb      <= wf_q[287:256];
-                    axi_wdata      <= wf_q[255:0];
                     axi_wlast      <= 1'b1;
                     axi_wvalid     <= 1'b1;
                     aw_done        <= 1'b0;
