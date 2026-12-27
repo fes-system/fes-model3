@@ -54,10 +54,9 @@ package r3d_pkg;
         logic        sun_clamp;
         logic [15:0] los_x;
         logic [15:0] los_y;
-        logic [31:0] spot_cx;
-        logic [31:0] spot_cy;
-        logic [31:0] spot_rx_inv;
-        logic [31:0] spot_ry_inv;
+        // Position in eighths and integer scales capped at eight.
+        logic [15:0] spot_x8, spot_y8;
+        logic [3:0] spot_rx, spot_ry;
         logic [31:0] spot_start;
         logic [31:0] spot_extent;
         logic [2:0]  spot_col;
