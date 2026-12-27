@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
     top->r3d_mem_req = 0; top->r3d_mem_we = 0; top->r3d_mem_region = 0; top->r3d_mem_addr = 0;
     top->r3d_mem_be = 0; top->r3d_mem_wdata = 0;
     top->tex_req = 0; top->tex_addr = 0; top->tex_wdata = 0; top->tex_be = 0;
-    top->tc_mem_req = 0; top->tc_mem_addr = 0;
+    top->tc_mem_req = 0; top->tc_mem_addr = 0; top->tc_mem_next = 0;
     top->fb_rd_req = 0; top->fb_rd_need_rgba = 0; top->fb_rd_addr = 0;
     top->fb_wr_req = 0; top->fb_wr_addr = 0; top->fb_wr_rgba_we = 0; top->fb_wr_rgba = 0;
     top->fb_wr_mark = 0; top->fb_wr_ds_we = 0; top->fb_wr_depth = 0; top->fb_wr_stencil = 0;
@@ -1521,6 +1521,72 @@ int main(int argc, char** argv) {
         chk("r3d_region5_upd_log_addr", reg5_ok && saw_reg5_aw && !top->axi_fault, saw_reg5_aw);
         top->axi_arready = 0;
     }
+
+    // The following miss may claim the second AR during a refill,
+    // but no data may escape until the actual demand matches it.
+    // Hold AR beyond the first RLAST, delay the demand, withdraw
+    // it, or reset the guest with the second address in flight.
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        const unsigned tile = 0x2100 + mode;
+        const bool late_ar = mode == 1;
+        const bool correct = mode == 0;
+        top->tc_mem_addr = 0x3fff;
+        top->tc_mem_req = 1;
+        accept_tile();
+        top->tc_mem_next = 0x4000 | tile;
+        tick();
+        tex_ok &= top->axi_arvalid && top->axi_arlen == 15 &&
+                  top->axi_araddr == 0x03000000 + (tile << 9);
+        top->axi_arready = !late_ar;
+        for (unsigned row = 0; row < 16; ++row) {
+            send_row(row, row == 15, false);
+            tex_ok &= top->tc_mem_ack && top->tc_mem_row == row &&
+                      bool(top->axi_arvalid) == late_ar;
+        }
+        top->tc_mem_req = top->tc_mem_next = 0;
+        tick();
+        if (late_ar) {
+            for (int i = 0; i < 10; ++i) {
+                tex_ok &= top->axi_arvalid && top->axi_arlen == 15 &&
+                          top->axi_araddr == 0x03000000 + (tile << 9) && !top->axi_rready;
+                tick();
+            }
+            top->axi_arready = 1;
+            tick();
+        }
+        top->axi_arready = 0;
+        top->axi_rdata[0] = 0;
+        top->axi_rvalid = 1;
+        top->axi_rlast = 0;
+        for (int i = 0; i < 12; ++i) {
+            tick();
+            tex_ok &= !top->axi_rready && !top->tc_mem_ack && !top->axi_idle;
+        }
+        top->guest_rst = mode == 3;
+        top->tc_mem_req = correct || late_ar;
+        top->tc_mem_addr = correct ? tile : 0x3fff;
+        for (int i = 0; i < 40 && !top->axi_rready; ++i) tick();
+        tex_ok &= top->axi_rready && !top->tc_mem_ack;
+        top->guest_rst = 0;
+        for (unsigned row = 0; row < 16; ++row) {
+            send_row(row, row == 15, false);
+            tex_ok &= bool(top->tc_mem_ack) == correct;
+            if (correct)
+                tex_ok &= top->tc_mem_row == row && top->tc_mem_rdata[7] == row * 8 + 7;
+        }
+        if (late_ar) {
+            // The mismatching demand is still waiting. Issue its own AR.
+            accept_tile();
+            for (unsigned row = 0; row < 16; ++row) {
+                send_row(row, row == 15, false);
+                tex_ok &= top->tc_mem_ack && top->tc_mem_row == row;
+            }
+        }
+        top->tc_mem_req = 0;
+        tick();
+        chk("texture_verify_next_tile", tex_ok && !top->axi_fault && top->axi_idle, mode);
+    }
+    top->tc_mem_addr = 0x3fff;
 
     // Interrupted bursts must never qualify the row which commits the tag.
     top->tc_mem_req = 1;

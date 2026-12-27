@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // 64 KiB texture cache. Each of the 128 entries holds a 16x16 tile.
-// A hit in the last used way accepts another lookup in the same cycle.
-// The second way adds one read. A miss blocks the next lookup
-// until all 16 rows of the aligned, 512-byte AXI burst have arrived.
+// Look up upcoming tags during a fill. A FIFO keeps the data reads
+// in order and blocks at the missing entry until the final beat.
 module r3d_tex_cache (
     input  logic         clk,
     input  logic         rst,
@@ -24,6 +23,7 @@ module r3d_tex_cache (
     // Tile address {page, y[9:4], x[10:4]}. mem_ack qualifies one row.
     output logic         mem_req,
     output logic [13:0]  mem_addr,
+    output logic [14:0]  mem_next,
     input  logic         mem_ack,
     input  logic [3:0]   mem_row,
     input  logic [255:0] mem_rdata,
@@ -32,53 +32,63 @@ module r3d_tex_cache (
     output logic [31:0]  dbg_misses
 );
 
-    typedef enum logic [2:0] {
-        ST_FLUSH, ST_IDLE, ST_LOOKUP, ST_REFILL, ST_RETRY
-    } state_t;
-    state_t state;
-
-    // Two ways per set. Predict the most recently used way to keep
-    // both data banks single-read. Read both tags on every lookup
-    // and repeat the data read on a hit in the other way.
     wire [13:0] tile = {req_page, req_y[9:4], req_x[10:4]};
     wire [5:0] set_in = {tile[9:7], tile[2:0]} ^
                         {tile[3], tile[13:12], tile[6:4]};
     logic [63:0] recent;
-    wire [6:0] index_in = {recent[set_in], set_in};
-    logic [6:0] index_q;
     logic [5:0] flush_idx;
-    logic [3:0] row_q, x_q;
-    logic [17:0] tags_q;
-    logic replay_q;
+    logic scrubbing, lookup, reserved;
+    logic [5:0] set_q;
+    logic [13:0] tile_q;
+    logic [7:0] offset_q;
+    logic [6:0] fill_index;
+    logic [17:0] fill_tags, tags_q;
     logic [255:0] even_q, odd_q;
-    wire [8:0] tag = {1'b1, mem_addr[13:10], mem_addr[6:3]};
-    wire hit0 = tags_q[8:0] == tag;
-    wire hit1 = tags_q[17:9] == tag;
-    wire hit = index_q[6] ? hit1 : hit0;
-    wire other = state == ST_LOOKUP && !hit && (hit0 || hit1);
-    wire [17:0] updated = index_q[6] ? {tag, tags_q[8:0]} : {tags_q[17:9], tag};
-    wire retry = state == ST_RETRY;
+    logic [3:0] x_q, row_q;
+    wire [8:0] tag = {1'b1, tile_q[13:10], tile_q[6:3]};
+    // Forward the reservation to younger lookups. The tags in RAM
+    // change only when every row has arrived. Keep forwarding the
+    // most recent fill if a lookup was held across its final beat.
+    wire [17:0] tags = reserved && set_q == fill_index[5:0] ? fill_tags : tags_q;
+    wire hit0 = tags[8:0] == tag;
+    wire hit1 = tags[17:9] == tag;
+    wire hit = hit0 || hit1;
+    assign mem_next = {mem_req && lookup && !hit && !rst && !flush, tile_q};
+    wire way = hit ? hit1 : ~recent[set_q];
+    wire [6:0] index_q = {way, set_q};
+    wire [17:0] updated = way ? {tag, tags[8:0]} : {tags[17:9], tag};
     wire refill = mem_req && mem_ack && !rst && !flush;
     wire last = refill && (&mem_row);
-    wire scrubbing = state == ST_FLUSH;
-    assign busy = rst || flush || !(state == ST_IDLE || (state == ST_LOOKUP && hit));
-    assign mem_req = state == ST_REFILL;
-    wire accept = req_valid && !busy;
-    wire [6:0] rd_index = other ? {~index_q[6], index_q[5:0]} : retry ? index_q : index_in;
-    wire [3:0] rd_row = (retry || other) ? row_q : req_y[3:0];
 
-    // Lookup, refill and scrub cycles are mutually exclusive. ST_RETRY
-    // deliberately re-reads after the last write (no mixed-port bypass).
+    // Every queued tap occupies a read of one way. The barrier is
+    // the first tap of the outstanding miss. Older hits can drain
+    // while the memory is fetching it. Conservatively hold a victim
+    // if this group of ways might still have an older reader.
+    (* ramstyle = "MLAB, no_rw_check" *) logic [14:0] taps [0:15];
+    logic [3:0] put, get, barrier;
+    logic [15:0] readers;
+    wire empty = put == get;
+    wire full = put + 4'd1 == get;
+    wire [3:0] group_idx = {way, set_q[2:0]};
+    wire conflict = !empty && readers[group_idx];
+    wire submit = lookup && !full && (hit || (!mem_req && !conflict));
+    wire issue = !empty && (!mem_req || get != barrier);
+    wire accept = req_valid && !busy;
+    assign busy = rst || flush || scrubbing || (lookup && !submit) ||
+                  (last && set_in == fill_index[5:0]);
+    wire [6:0] rd_index = taps[get][14:8];
+    wire [3:0] rd_row = taps[get][7:4];
+
     // Interleave even and odd rows to read both without duplicating
     // storage. An odd starting row needs the next even row.
     wire [2:0] even_row = rd_row[3:1] + {2'd0, rd_row[0]};
     r3d_sdpram #(.WIDTH(256), .DEPTH(1024), .RAM_STYLE("M20K, no_rw_check")) u_even (
-        .clk, .we(refill && !mem_row[0]), .waddr({index_q, mem_row[3:1]}), .wdata(mem_rdata),
-        .re(accept || retry || other), .raddr({rd_index, even_row}), .rdata(even_q)
+        .clk, .we(refill && !mem_row[0]), .waddr({fill_index, mem_row[3:1]}), .wdata(mem_rdata),
+        .re(issue), .raddr({rd_index, even_row}), .rdata(even_q)
     );
     r3d_sdpram #(.WIDTH(256), .DEPTH(1024), .RAM_STYLE("M20K, no_rw_check")) u_odd (
-        .clk, .we(refill && mem_row[0]), .waddr({index_q, mem_row[3:1]}), .wdata(mem_rdata),
-        .re(accept || retry || other), .raddr({rd_index, rd_row[3:1]}), .rdata(odd_q)
+        .clk, .we(refill && mem_row[0]), .waddr({fill_index, mem_row[3:1]}), .wdata(mem_rdata),
+        .re(issue), .raddr({rd_index, rd_row[3:1]}), .rdata(odd_q)
     );
     wire [15:0] e0 = even_q[{x_q, 4'd0} +: 16];
     wire [15:0] e1 = even_q[{(x_q + 4'd1), 4'd0} +: 16];
@@ -86,64 +96,69 @@ module r3d_tex_cache (
     wire [15:0] o1 = odd_q[{(x_q + 4'd1), 4'd0} +: 16];
     r3d_sdpram #(.WIDTH(18), .DEPTH(64), .RAM_STYLE("M20K, no_rw_check")) u_tags (
         .clk(clk),
-        .we(scrubbing || last), .waddr(scrubbing ? flush_idx : index_q[5:0]),
-        .wdata(scrubbing ? 18'd0 : updated),
-        .re(accept || retry), .raddr(rd_index[5:0]), .rdata(tags_q)
+        .we(scrubbing || last), .waddr(scrubbing ? flush_idx : fill_index[5:0]),
+        .wdata(scrubbing ? 18'd0 : fill_tags),
+        .re(accept), .raddr(set_in), .rdata(tags_q)
     );
 
+    logic read_q;
     always_ff @(posedge clk) begin
-        resp_valid <= 1'b0;
         if (rst || flush) begin
-            state       <= ST_FLUSH;
-            flush_idx   <= '0;
-            recent      <= '0;
-            index_q     <= '0;
-            row_q       <= '0;
-            x_q         <= '0;
-            mem_addr    <= '0;
-            replay_q    <= 1'b0;
-            dbg_hits    <= '0;
-            dbg_misses  <= '0;
-            resp_texel  <= '0;
-            resp_texel1 <= '0;
-            resp_texel2 <= '0;
-            resp_texel3 <= '0;
+            scrubbing <= 1'b1;
+            flush_idx <= '0;
+            recent <= '0;
+            reserved <= 1'b0;
+            mem_req <= 1'b0;
+            mem_addr <= '0;
+            put <= '0;
+            get <= '0;
+            lookup <= 1'b0;
+            read_q <= 1'b0;
+            resp_valid <= 1'b0;
+            dbg_hits <= '0;
+            dbg_misses <= '0;
         end else begin
-            replay_q <= retry;
-            if (accept) begin
-                index_q  <= index_in;
-                row_q    <= req_y[3:0];
-                x_q      <= req_x[3:0];
-                mem_addr <= tile;
+            if (scrubbing) begin
+                flush_idx <= flush_idx + 1'b1;
+                if (&flush_idx) scrubbing <= 1'b0;
             end
-            case (state)
-                ST_FLUSH: begin
-                    flush_idx <= flush_idx + 6'd1;
-                    if (&flush_idx) state <= ST_IDLE;
+            if (accept || submit) lookup <= accept;
+            if (accept) begin
+                set_q <= set_in;
+                tile_q <= tile;
+                offset_q <= {req_y[3:0], req_x[3:0]};
+            end
+            if (empty) readers <= '0;
+            if (last) mem_req <= 1'b0;
+            if (submit) begin
+                taps[put] <= {index_q, offset_q};
+                readers[group_idx] <= 1'b1;
+                put <= put + 1'b1;
+                recent[set_q] <= way;
+                if (hit) dbg_hits <= dbg_hits + 1'b1;
+                else begin
+                    mem_req <= 1'b1;
+                    mem_addr <= tile_q;
+                    barrier <= put;
+                    reserved <= 1'b1;
+                    fill_index <= index_q;
+                    fill_tags <= updated;
+                    dbg_misses <= dbg_misses + 1'b1;
                 end
-                ST_IDLE: if (accept) state <= ST_LOOKUP;
-                ST_LOOKUP: begin
-                    if (hit) begin
-                        recent[index_q[5:0]] <= index_q[6];
-                        resp_valid  <= 1'b1;
-                        resp_texel  <= row_q[0] ? o0 : e0;
-                        resp_texel1 <= row_q[0] ? o1 : e1;
-                        resp_texel2 <= row_q[0] ? e0 : o0;
-                        resp_texel3 <= row_q[0] ? e1 : o1;
-                        if (!replay_q) dbg_hits <= dbg_hits + 32'd1;
-                        state       <= accept ? ST_LOOKUP : ST_IDLE;
-                    end else if (other) begin
-                        index_q[6] <= ~index_q[6];
-                    end else begin
-                        index_q[6] <= ~recent[index_q[5:0]];
-                        dbg_misses <= dbg_misses + 32'd1;
-                        state      <= ST_REFILL;
-                    end
-                end
-                ST_REFILL: if (last) state <= ST_RETRY;
-                ST_RETRY: state <= ST_LOOKUP;
-                default: state <= ST_FLUSH;
-            endcase
+            end
+            read_q <= issue;
+            if (issue) begin
+                row_q <= rd_row;
+                x_q <= taps[get][3:0];
+                get <= get + 1'b1;
+            end
+            resp_valid <= read_q;
+            if (read_q) begin
+                resp_texel  <= row_q[0] ? o0 : e0;
+                resp_texel1 <= row_q[0] ? o1 : e1;
+                resp_texel2 <= row_q[0] ? e0 : o0;
+                resp_texel3 <= row_q[0] ? e1 : o1;
+            end
         end
     end
 endmodule
