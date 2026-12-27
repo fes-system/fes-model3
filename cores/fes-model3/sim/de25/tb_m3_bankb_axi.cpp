@@ -966,6 +966,44 @@ int main(int argc, char** argv) {
     b_delay = 2;
     chk("ppc_prefetch_respects_partial_store", pf_ok && !top->axi_fault, b_q.size());
 
+    // Access the returned prefix while the rest of the response drains.
+    // Beat 5 fills alongside a partial store to an older cached line.
+    // A second partial store targets beat 11 and must wait for that beat.
+    top->sys_mem_req = 1;
+    top->sys_mem_addr = 0x500;
+    for (unsigned i = 0; i < 80 && !top->axi_arvalid; ++i) tick();
+    bool tail_ok = top->axi_arvalid && top->axi_araddr == 0x2800 && top->axi_arlen == 15;
+    tick();
+    for (unsigned i = 0; i < 16; ++i) {
+        top->axi_rvalid = 1;
+        top->axi_rlast = i == 15;
+        for (unsigned j = 0; j < 8; ++j) top->axi_rdata[j] = i * 0x01010101u;
+        if (i == 2 || i == 7 || i == 14) {
+            top->sys_mem_req = 1;
+            top->sys_mem_addr = i == 2 ? 0x504 : i == 7 ? 0x514 : 0x518;
+        } else if (i == 5 || i == 10) {
+            top->sys_mem_req = top->sys_mem_we = 1;
+            top->sys_mem_addr = i == 5 ? 0x120 : 0x52c;
+            top->sys_mem_be = 8;
+        }
+        tail_ok &= top->axi_rready;
+        tick();
+        const bool reply = i == 0 || i == 3 || i == 5 || i == 8 || i == 12 || i == 15;
+        tail_ok &= top->sys_mem_ack == reply && !top->axi_arvalid;
+        if (reply) {
+            if (!top->sys_mem_we)
+                tail_ok &= top->sys_mem_rdata == ((top->sys_mem_addr - 0x500) >> 2) * 0x0101010101010101ull;
+            top->sys_mem_req = top->sys_mem_we = 0;
+        }
+    }
+    top->axi_rvalid = 0;
+    for (unsigned i = 0; i < 30; ++i) tick();
+    // Read unaligned lanes so either unwanted hit is distinguishable
+    // from a single-beat miss. Both partial stores must be visible.
+    prefetch(0x121, 1, true);
+    prefetch(0x52d, 1, true);
+    chk("ppc_access_during_read_ahead", tail_ok && pf_ok && !top->axi_fault, top->sys_mem_rdata);
+
     // Fill the posted write FIFO, release it at one beat per clock,
     // then stall AW and W independently. Verify the values while stalled
     // as well as the accepted order over multiple pointer wraps.

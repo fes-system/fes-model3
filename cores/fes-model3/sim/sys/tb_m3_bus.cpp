@@ -197,4 +197,60 @@ int main(int argc, char** argv) {
         std::printf("port %u: %u completed, %u on prior store ack\n", i, ends[i], overlap[i]);
     }
     std::puts("PASS: delayed main RAM arbitration");
+
+    // Every MMIO destination sees the selected half of the same
+    // transaction. Hold the handshaken destinations for several clocks
+    // and check the little-endian payload on every active cycle.
+    dut.rst = 1;
+    dut.d_req = dut.i_req = dut.scsi_dma_req = dut.sys_mem_ack = 0;
+    tick();
+    dut.rst = 0;
+    const unsigned targets[] = {0x8c341230, 0x8e0a1630, 0x98341238, 0x94000008,
+                                0x90000000, 0x9c000008, 0xf10ebca8, 0xf1111238,
+                                0xf1180058, 0xf0800cf8, 0xf0c00cf8};
+    for (unsigned target = 0; target < sizeof(targets) / sizeof(*targets); ++target) {
+        dut.d_req = dut.d_we = 1;
+        dut.d_addr = targets[target] >> 3;
+        dut.d_be = 0xd4;
+        dut.d_wdata = 0x1234567887654321ULL;
+        unsigned beats = 0, held = 0;
+        for (unsigned n = 0; n < 40; ++n, ++step) {
+            dut.r3d_tex_port_full = n < 5;
+            const bool ready = held == 3;
+            dut.r3d_bus_ack = dut.r3d_bus_req && ready;
+            dut.r3d_tex_fifo_ack = dut.r3d_tex_fifo_req && ready;
+            dut.tg_vram_bus_ack = dut.tg_vram_bus_req && ready;
+            dut.tg_pal_bus_ack = dut.tg_pal_bus_req && ready;
+            dut.pci_data_ack = dut.pci_data_req && ready;
+            auto verify = [&](bool active, unsigned port, unsigned data, bool ack,
+                              unsigned addr = 0, unsigned mask = 0, unsigned be = 0) {
+                if (!active) return;
+                unsigned expected = beats ? 0x21436587 : 0x78563412;
+                if (port == 4) expected &= 0xffffff;
+                check(port == target && beats < 2 && data == expected, "wrong MMIO data");
+                check(addr == (((targets[target] >> 2) + beats) & mask), "wrong MMIO address");
+                if (port < 3 || port == 6 || port == 7 || port == 10)
+                    check(be == (beats ? 2 : 11), "wrong MMIO byte order");
+                if (ack) { ++beats; held = 0; } else ++held;
+            };
+            verify(dut.r3d_bus_req, dut.r3d_bus_region, dut.r3d_bus_wdata, ready,
+                   dut.r3d_bus_addr, 0xfffff, dut.r3d_bus_be);
+            verify(dut.r3d_tex_fifo_req, 3, dut.r3d_tex_fifo_wdata, ready);
+            verify(dut.r3d_tex_port_we, 4, dut.r3d_tex_port_wdata, true);
+            verify(dut.r3d_cfg_we, 5, dut.r3d_cfg_wdata, true, dut.r3d_cfg_addr, 3);
+            verify(dut.tg_vram_bus_req, 6, dut.tg_vram_bus_wdata, ready,
+                   dut.tg_vram_bus_addr, 0x3ffff, dut.tg_vram_bus_be);
+            verify(dut.tg_pal_bus_req, 7, dut.tg_pal_bus_wdata, ready,
+                   dut.tg_pal_bus_addr, 0x7fff, dut.tg_pal_bus_be);
+            verify(dut.tg_reg_req, 8, dut.tg_reg_wdata, true, dut.tg_reg_addr, 31);
+            verify(dut.pci_addr_we, 9, dut.pci_addr_wdata, true);
+            verify(dut.pci_data_req, 10, dut.pci_data_wdata, ready, 0, 0, dut.pci_data_be);
+            if (dut.d_ack) break;
+            tick();
+        }
+        check(dut.d_ack && beats == (target == 9 ? 1u : 2u), "missing MMIO transfer");
+        dut.d_req = 0;
+        tick();
+    }
+    std::puts("PASS: peripheral beat routing and backpressure");
 }

@@ -760,7 +760,9 @@ module m3_bankb_axi (
     // block without crossing a page or a memory-region boundary.
     // A posted store may alias a later line, even when the demand
     // line is safe. Snapshot the eligible groups at AR allocation.
-    // No new system writes can post until this response has drained.
+    // After the critical line, accesses can use any index outside
+    // the unreturned tail. This also excludes same-index accesses
+    // to other physical tags during a speculative fill.
     localparam int PF_BITS = 4;
     logic [PF_BITS-1:0] sys_left;
     logic [3:0] sys_safe;
@@ -777,7 +779,11 @@ module m3_bankb_axi (
     (* ramstyle = "M20K, no_rw_check" *) logic [14:0] pf_tag [0:511];
     logic [14:0] pf_q;
     logic pf_checked;
-    wire pf_can_read = req_sys_rd && !sys_rd_hit && !sys_outstanding && pf_eligible &&
+    wire behind_tail = rd_state == RD_R && rd_client == RCL_SYS && !sys_first && !sys_aborted &&
+                       (rd_beat[13:9] != sys_byte_addr[13:9] ||
+                        sys_byte_addr[8:5] < rd_beat[8:5]);
+    wire sys_port_free = !sys_outstanding || behind_tail;
+    wire pf_can_read = req_sys_rd && !sys_rd_hit && sys_port_free && pf_eligible &&
                        !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
     wire pf_lookup = pf_can_read && !pf_checked && !fbs_re;
     wire pf_hit = pf_checked && pf_q == {1'b1, sys_byte_addr[27:14]};
@@ -899,7 +905,7 @@ module m3_bankb_axi (
     // Write-push arbiter (round-robin among 7 guest write clients)
     wire clearing = wr_state == WR_CLR_BURST || interleaved;
     wire [6:0] wr_reqv = {
-        req_snd_wr, req_tgp_wr, req_tgv_wr, req_fb_wr && (!clearing || background), req_tex, req_r3d_wr, req_sys_wr && !sys_outstanding
+        req_snd_wr, req_tgp_wr, req_tgv_wr, req_fb_wr && (!clearing || background), req_tex, req_r3d_wr, req_sys_wr && sys_port_free
     };
 
     logic       wr_found;
@@ -1198,14 +1204,17 @@ module m3_bankb_axi (
         end
     end
 
-    // Scrub tags using the first half of the existing VRAM tag
-    // sweep. Invalidate even a partial store when it enters the FIFO.
+    // Port A installs speculative lines. Port B looks up or
+    // invalidates the client's index, including partial stores.
+    // The address check above excludes mixed-port collisions.
     always_ff @(posedge clk) begin
         if (!tgv_init[10] && !tgv_init[9]) pf_tag[tgv_init[8:0]] <= 15'd0;
         else if (pf_fill) pf_tag[rd_beat[13:5]] <= {1'b1, rd_beat[27:14]};
-        else if (wf_push_c && wf_push_cls_c == CLS_SYS)
+    end
+    always_ff @(posedge clk) begin
+        if (wf_push_c && wf_push_cls_c == CLS_SYS && tgv_init[10])
             pf_tag[sys_byte_addr[13:5]] <= 15'd0;
-        if (pf_lookup) pf_q <= pf_tag[sys_byte_addr[13:5]];
+        else if (pf_lookup) pf_q <= pf_tag[sys_byte_addr[13:5]];
         pf_checked <= pf_can_read && (pf_checked || pf_lookup);
         if (fbs_we || pf_fill)
             fbs_buf[fbs_we ? {5'd0, fbs_waddr} : rd_beat[13:5]] <= axi_rdata;
@@ -1432,7 +1441,7 @@ module m3_bankb_axi (
             end
             // A 32-byte PPC line refill repeats accesses to one beat.
             // Buffer hits use no AR bandwidth and can run beside a burst.
-            if (req_sys_rd && sys_rd_hit && !sys_outstanding && !guest_rst && memory_ready &&
+            if (req_sys_rd && sys_rd_hit && sys_port_free && !guest_rst && memory_ready &&
                 !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight) begin
                 sys_return_lane <= sys_byte_addr[4:3];
                 sys_mem_ack   <= 1'b1;
