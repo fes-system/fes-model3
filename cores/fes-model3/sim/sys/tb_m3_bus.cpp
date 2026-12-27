@@ -115,6 +115,7 @@ int main(int argc, char** argv) {
     Transfer p[3], bus;
     unsigned rr = 0, owner = 0, delay = 0;
     unsigned accepts[3] = {}, ends[3] = {}, overlap[3] = {};
+    bool read_ack = false;
     for (step = 0; step < 400000; ++step) {
         if (step < 399000) {
             for (unsigned j = 0; j < 3; ++j) {
@@ -134,7 +135,7 @@ int main(int argc, char** argv) {
         dut.scsi_dma_req = p[2].active; dut.scsi_dma_we = p[2].write;
         dut.scsi_dma_addr = p[2].addr; dut.scsi_dma_be = p[2].be;
         dut.scsi_dma_wdata = p[2].data;
-        bool ack[] = {bool(dut.d_ack), bool(dut.i_ack), bool(dut.scsi_dma_ack)};
+        bool ack[] = {read_ack, bool(dut.i_ack), bool(dut.scsi_dma_ack)};
         for (unsigned j = 0; j < 3; ++j) {
             if (ack[j]) {
                 check(p[j].active, "duplicate acknowledgement");
@@ -161,6 +162,7 @@ int main(int argc, char** argv) {
         bool retire = done && prior_store;
         bool grant = !bus.active || retire;
         int expected = done && !prior_store ? int(owner) : -1;
+        bool store_grant = false;
         if (done) bus.active = false;
         if (grant) {
             for (unsigned i = 0; i < 3; ++i) {
@@ -175,13 +177,19 @@ int main(int argc, char** argv) {
                     if (!(bus.addr & 1)) bus.be <<= 4;
                     bus.addr >>= 1;
                     bus.data |= bus.data << 32;
-                } else if (bus.write) expected = 0;
-                delay = step < 1000 ? 1 : gen() % 11;
+                } else if (bus.write) {
+                    store_grant = true;
+                    p[0].active = false;
+                    ++ends[0];
+                }
+                delay = step < 1000 ? 0 : gen() % 11;
                 break;
             }
         }
+        dut.eval();
+        check(bool(dut.d_ack) == (read_ack || store_grant), "wrong data-port acknowledgement");
         tick();
-        check(bool(dut.d_ack) == (expected == 0), "wrong data-port acknowledgement");
+        read_ack = expected == 0;
         check(bool(dut.i_ack) == (expected == 1), "wrong instruction acknowledgement");
         check(bool(dut.scsi_dma_ack) == (expected == 2), "wrong DMA acknowledgement");
         if (done && !prior_store) {
@@ -192,7 +200,7 @@ int main(int argc, char** argv) {
                 if (expected == 2) check(dut.scsi_dma_rdata == word, "DMA read");
             }
         }
-        if (step == 999) check(accepts[0] == 500, "expected one store every two clocks");
+        if (step == 999) check(accepts[0] == 1000, "expected one store per clock");
     }
     for (unsigned i = 0; i < 3; ++i) {
         check(accepts[i] > 10000 && accepts[i] == ends[i] && overlap[i] > 300, "incomplete handoffs");
