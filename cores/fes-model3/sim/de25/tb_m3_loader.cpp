@@ -54,7 +54,7 @@ struct LoaderTB {
         top.dbg_draw = top.dbg_vblank = 0;
         top.dbg_retire = 0;
         top.fb_frame_done = 0;
-        top.fb_scan_sof = 0;
+        top.fb_scan_fresh = 0;
         top.dbg_pc = 0;
         top.dbg_inst = 0;
         top.dbg_tris_out = 0;
@@ -178,17 +178,18 @@ int main(int argc, char** argv) {
     tb.write_reg(kRegCmd, kCmdRun);
     tb.check("running_after_run", tb.top.running == 1, tb.top.running, 1);
 
-    // Two completions before one scan, a repeat, and a simultaneous flip.
+    // Two completions followed by a fresh scan, a repeat and a simultaneous flip.
     tb.top.fb_frame_done = 1;
     tb.tick(); tb.tick();
     tb.top.fb_frame_done = 0;
-    tb.top.fb_scan_sof = 1;
-    tb.tick(); tb.tick();
-    tb.top.fb_frame_done = 1;
+    tb.top.fb_scan_fresh = 1;
     tb.tick();
-    tb.top.fb_frame_done = 0;
+    tb.top.fb_scan_fresh = 0;
     tb.tick();
-    tb.top.fb_scan_sof = 0;
+    tb.top.fb_frame_done = tb.top.fb_scan_fresh = 1;
+    tb.tick();
+    tb.top.fb_frame_done = tb.top.fb_scan_fresh = 0;
+    tb.tick();
     uint32_t counts = tb.read_reg(kRegBase + 0x74);
     tb.check("fresh_vs_rendered", counts == 0x20003, counts, 0x20003);
 

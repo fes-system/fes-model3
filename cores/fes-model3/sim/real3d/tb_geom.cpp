@@ -72,6 +72,7 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
     top->pass_layered = layered ? 1 : 0;
     top->sun_clamp = 0;
     top->tri_ready = 1;
+    top->vp_hold = 0;
     top->mem_ack = 0;
     top->start = 1;
     top->clk = 0; top->eval();

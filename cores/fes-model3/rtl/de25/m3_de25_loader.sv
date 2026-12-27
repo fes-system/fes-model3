@@ -110,7 +110,7 @@ module m3_de25_loader #(
     input  logic        dbg_vblank,
     input  logic        dbg_retire,
     input  logic        fb_frame_done,
-    input  logic        fb_scan_sof,
+    input  logic        fb_scan_fresh,
     input  logic [31:0] dbg_pc,
     input  logic [31:0] dbg_inst,
     input  logic [31:0] dbg_tris_out,
@@ -332,20 +332,17 @@ module m3_de25_loader #(
         end
     end
 
-    // A scan picks the latest completed slot, including a completion
-    // on that clock. Repeated scans count once, superseded frames count
-    // only in rendered. Neither counter implies an FVC1 or HDMI delivery.
+    // The slot owner knows whether this scan consumes a completion.
+    // Repeats and superseded frames do not increment the scan count.
+    // Neither counter implies an FVC1 or HDMI delivery.
     logic [15:0] rendered, scanned;
-    logic fresh;
     always_ff @(posedge clk) begin
         if (clear_perf) begin
             rendered <= 16'd0;
             scanned  <= 16'd0;
-            fresh    <= 1'b0;
         end else begin
             if (fb_frame_done) rendered <= rendered + 16'd1;
-            if (fb_scan_sof && (fresh || fb_frame_done)) scanned <= scanned + 16'd1;
-            fresh <= !fb_scan_sof && (fresh || fb_frame_done);
+            if (fb_scan_fresh) scanned <= scanned + 16'd1;
         end
     end
 
