@@ -28,7 +28,8 @@ module ppc603e_icache (
     input  logic        discard,       // branch kills the current fetch
     output logic        cpu_ack,
     output logic [31:0] cpu_rdata,
-    output logic [8:0]  branch_hint,   // taken and target word in this 1 KiB block
+    input  logic [15:0] link_hint,
+    output logic [15:0] branch_hint,   // taken, page XOR and word within the page
     output logic [1:0]  confidence,
     input  logic        train,
     input  logic [13:2] train_pc,
@@ -86,16 +87,22 @@ module ppc603e_icache (
     logic        use_bypass;
     logic [3:0]  tag_we, data_we;
 
-    // A target and its successor must both stay in this block.
-    // 0xff is therefore free to mean "no local branch". Form the
-    // target on refill, keeping all 32 instruction bits intact.
-    wire [8:0] local_target = {1'b0, req_set[4:0], fill_beat} + mem_rdata[10:2];
-    wire short_b = mem_rdata[31:26] == 6'd18 &&
-                   ((&mem_rdata[25:10]) || !(|mem_rdata[25:10]));
-    wire short_bc = mem_rdata[31:26] == 6'd16 &&
-                    ((&mem_rdata[15:10]) || !(|mem_rdata[15:10]));
-    wire local_jump = (short_b || short_bc) && !mem_rdata[1] && !local_target[8];
-    wire [7:0] fill_hint = local_jump ? local_target[7:0] : 8'hff;
+    // A relative B within a 128 KiB block has seven redundant sign
+    // bits in the displacement. A page-local BC has two. Store target
+    // bits there and restore the sign extension on every hit, even on
+    // a predicted fall-through. 0xff in the low byte denotes verbatim
+    // instructions and excludes the final word of each page.
+    wire [15:0] dest = {1'b0, req_ptag[4:0], req_set, fill_beat} + mem_rdata[17:2];
+    wire [10:0] page_word = {1'b0, req_set, fill_beat} + mem_rdata[12:2];
+    wire local_b = mem_rdata[31:26] == 6'd18 && !mem_rdata[1] && !dest[15] &&
+                   ((&mem_rdata[25:17]) || !(|mem_rdata[25:17]));
+    wire local_bc = mem_rdata[31:26] == 6'd16 && !mem_rdata[1] && !page_word[10] &&
+                    ((&mem_rdata[15:12]) || !(|mem_rdata[15:12]));
+    wire [6:0] block_bits = {dest[14:10] ^ req_ptag[4:0], dest[9:8]};
+    wire [39:0] fill_data = dest[7:0] == 8'hff ? {8'hff, mem_rdata} :
+        local_b  ? {dest[7:0], mem_rdata[31:25], block_bits, mem_rdata[17:0]} :
+        local_bc ? {dest[7:0], mem_rdata[31:15], dest[9:8], mem_rdata[12:0]} :
+                   {8'hff, mem_rdata};
     logic [11:2] peek_index;
 
     // Two-bit counters record disagreement with the static direction
@@ -107,7 +114,8 @@ module ppc603e_icache (
     logic [12:0] clear_ptr;
     logic [1:0] dir_q, bypass_dir;
     logic use_dir;
-    wire [11:0] dir_index = {cpu_vaddr[13:12], data_raddr};
+    wire [1:0] dir_page = cpu_vaddr[13:12] ^ (branch_hint[15] ? branch_hint[11:10] : 2'b0);
+    wire [11:0] dir_index = {dir_page, data_raddr};
     wire [11:0] write_index = clear_ptr[12] ? train_pc : clear_ptr[11:0];
     wire [1:0] write_value = clear_ptr[12] ? train_value : 2'd1;
     wire update = !clear_ptr[12] || train;
@@ -123,6 +131,7 @@ module ppc603e_icache (
     end
     assign confidence = !clear_ptr[12] ? 2'd1 : use_dir ? bypass_dir : dir_q;
     logic [7:0] hint_target;
+    logic cached_word;
 
     genvar w;
     generate
@@ -141,7 +150,7 @@ module ppc603e_icache (
                 .clk   (clk),
                 .we    (data_we[w]),
                 .waddr ({req_set, fill_beat}),
-                .wdata ({fill_hint, mem_rdata}),
+                .wdata (fill_data),
                 .re    (ram_re),
                 .raddr (data_raddr),
                 .rdata (data_q[w])
@@ -239,6 +248,7 @@ module ppc603e_icache (
         cpu_ack    = 1'b0;
         cpu_rdata  = resp_data;
         hint_target = 8'hff;
+        cached_word = 1'b0;
         icbi_ack   = (state == ST_ICBI_DONE);
 
         if (state == ST_IDLE) begin
@@ -257,7 +267,7 @@ module ppc603e_icache (
                     peek    = 1'b1;
                 end else if (cpu_req && match_next && any_hit) begin
                     cpu_ack    = 1'b1;
-                    {hint_target, cpu_rdata} = data_q[hit_way];
+                    {hint_target, cpu_rdata} = data_q[hit_way]; cached_word = 1'b1;
                     meta_we    = 1'b1;
                     meta_wdata = {valid_q, next_plru(plru_q, hit_way)};
                     peek       = 1'b1;
@@ -278,7 +288,7 @@ module ppc603e_icache (
                 peek       = !icbi_req;
             end else if (any_hit && !op_aborted && !flash_inv) begin
                 cpu_ack    = 1'b1;
-                {hint_target, cpu_rdata} = data_q[hit_way];
+                {hint_target, cpu_rdata} = data_q[hit_way]; cached_word = 1'b1;
                 peek       = !icbi_req;
                 meta_we    = 1'b1;
                 meta_wdata = {valid_q, next_plru(plru_q, hit_way)};
@@ -320,12 +330,19 @@ module ppc603e_icache (
         // A taken hint only comes from an actual, cacheable hit.
         // A redirect always overrides it. Limit speculation to the
         // Model 3 main RAM and CROM physical windows on that bus.
-        branch_hint = {1'b0, hint_target};
+        branch_hint = {1'b0, cpu_rdata[27] ? cpu_rdata[24:18] : {5'd0, cpu_rdata[14:13]}, hint_target};
+        if (hint_target != 8'hff) begin
+            if (cpu_rdata[27]) cpu_rdata[24:18] = {7{cpu_rdata[25]}};
+            else              cpu_rdata[14:13] = {2{cpu_rdata[15]}};
+        end
         if ((cpu_paddr[31:23] == 9'd0 || cpu_paddr[31:23] == 9'h1ff) &&
             hint_target != 8'hff &&
             (cpu_rdata[27] || (cpu_rdata[15] ^ confidence[1])))
-            branch_hint[8] = 1'b1;
-        peek_index = branch_hint[8] ? {cpu_vaddr[11:10], hint_target} : next_index;
+            branch_hint[15] = 1'b1;
+        if (cached_word && cpu_rdata == 32'h4e80_0020 &&
+            (cpu_paddr[31:23] == 9'd0 || cpu_paddr[31:23] == 9'h1ff))
+            branch_hint = link_hint;
+        peek_index = branch_hint[15] ? branch_hint[9:0] : next_index;
         if (peek) begin
             ram_re     = 1'b1;
             data_raddr = peek_index;

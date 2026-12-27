@@ -34,6 +34,7 @@ int main() {
             check(!dut.cpu_ack && !dut.mem_req, "activity during idle", 0);
         }
     };
+    dut.link_hint = 0;
     idle(128);
 
     constexpr uint32_t addr = 0x10002500, alias = addr + 0x1000;
@@ -58,7 +59,7 @@ int main() {
             }
             const bool ack = dut.cpu_ack;
             if (ack && hint >= 0)
-                check((dut.branch_hint & 0x100 ? dut.branch_hint : 0) == hint,
+                check((dut.branch_hint & 0x8000 ? dut.branch_hint : 0) == hint,
                       "wrong local branch prediction", pa);
             if (ack) check(dut.cpu_rdata == (pa ^ revision), "stale or wrong word", pa);
             tick();
@@ -214,29 +215,29 @@ int main() {
         fetch(pa, 8, 0, 0, 0);
         fetch(pa, 0, 2, 0, hint);
     };
-    branch(0x41010, 0x4082fff4, 0x101);  // bne -12
+    branch(0x41010, 0x4082fff4, 0x8001);  // bne -12
     fetch(0x41004, 0, 1);
-    branch(0x41024, 0x48000009, 0x10b);  // bl +8
+    branch(0x41024, 0x48000009, 0x800b);  // bl +8
     branch(0x41044, 0x4800000a, 0);     // absolute
     branch(0x41064, 0x40820008, 0);     // forward conditional
-    branch(0x41084, 0x4bfffffc, 0x120);  // b -4
-    branch(0x410a4, 0x48000200, 0x1a9); // second half of block
-    branch(0x411fc, 0x48000004, 0x180); // cross a 512 B boundary
-    branch(0x41200, 0x4082fffc, 0x17f);
-    branch(0x413fc, 0x48000004, 0);     // overflow
-    branch(0x41400, 0x4082fffc, 0);     // underflow
+    branch(0x41084, 0x4bfffffc, 0x8020);  // b -4
+    branch(0x410a4, 0x48000200, 0x80a9); // second half of block
+    branch(0x411fc, 0x48000004, 0x8080); // cross a 512 B boundary
+    branch(0x41200, 0x4082fffc, 0x807f);
+    branch(0x413fc, 0x48000004, 0x8100); // across a 1 KiB boundary
+    branch(0x41400, 0x4082fffc, 0);     // target ends in 0xff
     branch(0x417c0, 0x4800003c, 0);     // target is the final word
-    branch(0x41820, 0x40820400, 0);     // forward outside the block
+    branch(0x41820, 0x40820400, 0);     // forward, static fall-through
     idle(4096);
     branch(0x42020, 0x40820008, 0);
     dut.train = 1;
     dut.train_pc = 0x20 >> 2;
     dut.train_value = 2;
-    fetch(0x42020, 0, 2, 0, 0x10a);  // train and read together
+    fetch(0x42020, 0, 2, 0, 0x800a);  // train and read together
     dut.train = 0;
     fetch(0x42028, 0, 1);
-    fetch(0x42020, 0, 2, 0, 0x10a);  // retained
-    branch(0x42420, 0x4082fffc, 0x107);
+    fetch(0x42020, 0, 2, 0, 0x800a);  // retained
+    branch(0x42420, 0x4082fffc, 0x8107);
     dut.train = 1;
     dut.train_pc = 0x420 >> 2;
     dut.train_value = 3;
@@ -244,5 +245,23 @@ int main() {
     dut.train = 0;
     fetch(0x42424, 0, 1);            // predicted fall-through
     branch(0x10004010, 0x4082fff4, 0); // outside RAM and CROM
+    branch(0x43f20, 0x4bfff0f1, 0x8004); // bl back to 0x43010
+    branch(0x44020, 0x48000f54, 0x83dd); // b forward to 0x44f74
+    branch(0x45fc0, 0x4082f48d, 0x8113); // bcl back to 0x4544c
+    branch(0x46040, 0x4bffffbc, 0);     // before this page
+    branch(0x47ffc, 0x48000004, 0xbc00);     // after this page
+    branch(0x48f00, 0x480000fc, 0);     // target is the last page word
+    branch(0x49ef0, 0x4082c180, 0);     // long BC, preserve bits 14 and 13
+    branch(0x4abe0, 0x48004410, 0x93fc);     // long B, preserve bits 14 and 13
+    branch(0x51d24, 0x4bfee391, 0xc42d); // return across 17 pages
+    branch(0x5fa80, 0x48000800, 0);      // beyond 128 KiB
+    branch(0x60100, 0x4bfffe00, 0);      // before 128 KiB
+    branch(0x63040, 0x4e800020, 0); // unresolved LR
+    dut.link_hint = 0x9821;
+    branch(0x63080, 0x4e800020, 0x9821);
+    branch(0x630c0, 0x4e800021, 0); // bclrl
+    branch(0x63100, 0x4d820020, 0); // conditional
+    branch(0x63140, 0x4e800420, 0); // bctr
+    branch(0x10063140, 0x4e800020, 0);
     std::puts("PASS: icache latency, refill, branch, aliases, invalidation, inhibition and lock");
 }

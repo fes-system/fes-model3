@@ -105,9 +105,20 @@ module ppc603e
     logic [31:0] if_buf_inst;
 
     // 1-entry instruction micro-TLB & ITLB translation FSM (IR=1 only)
-    logic        imtlb_valid;
+    logic        imtlb_valid, imtlb_bat;
     logic [31:12] imtlb_vpage, imtlb_ppage;
     logic [3:0]  imtlb_wimg;
+
+    // Every BAT comparison and protection check ignores the low
+    // 17 bits. Cache one such block even for larger BAT mappings.
+    // Page table translations still cover just their 4 KiB page.
+    function automatic logic translated(input logic [31:12] page);
+        translated = imtlb_valid && imtlb_vpage[31:17] == page[31:17] &&
+                     (imtlb_bat || imtlb_vpage[16:12] == page[16:12]);
+    endfunction
+    function automatic logic [31:2] fetch_pa(input logic [31:2] va);
+        fetch_pa = {imtlb_ppage[31:17], imtlb_bat ? va[16:12] : imtlb_ppage[16:12], va[11:2]};
+    endfunction
     logic [3:0]  i_wimg_r;
     logic        if_xlate_wait;
     logic        if_fault_hold;
@@ -120,7 +131,7 @@ module ppc603e
     // IF/ID
     logic        if_id_valid;
     logic        if_buf_pred, if_id_pred, id_ex_pred;
-    logic [8:0]  branch_hint;
+    logic [15:0] branch_hint;
     logic [1:0]  confidence, if_buf_dir, if_id_dir, id_ex_dir, train_dir;
     logic        train;
     logic [31:0] if_id_pc;
@@ -153,9 +164,6 @@ module ppc603e
         logic        wr_rd;
         logic [4:0]  rd;
         logic [31:0] rd_val;
-        logic        wr_ra;
-        logic [4:0]  ra;
-        logic [31:0] ra_val;
         logic        wr_cr;
         logic [31:0] cr_val;
         logic        wr_xer;
@@ -426,26 +434,17 @@ module ppc603e
     assign rf_rb_addr = id_dec.rb;
     assign rf_rs_addr = ((lsu_start || (lsu_busy && !mem_ahead)) && !simple_mem) ? lsu_rf_raddr : id_dec.rs;
 
-    // Single write port: LSU writes directly while serialised/stalled; else WB writes rd (or ra).
-    // Note: if WB has both wr_rd and wr_ra (never happens for LSU here because LSU writes rd directly),
-    // wr_ra wins if wr_rd==0, else wr_rd.
-    logic wb_wr_rd, wb_wr_ra;
-    assign wb_wr_rd = mem_wb.valid && mem_wb.wr_rd;
-    assign wb_wr_ra = mem_wb.valid && mem_wb.wr_ra;
-
+    // Loads write their data through the LSU port. Address updates
+    // and ordinary GPR results share the single pipeline destination.
     always_comb begin
         if (lsu_rf_we) begin
             rf_we    = 1'b1;
             rf_waddr = lsu_rf_waddr;
             rf_wdata = lsu_rf_wdata;
-        end else if (wb_wr_rd) begin
+        end else if (mem_wb.valid && mem_wb.wr_rd) begin
             rf_we    = 1'b1;
             rf_waddr = mem_wb.rd;
             rf_wdata = mem_wb.rd_val;
-        end else if (wb_wr_ra) begin
-            rf_we    = 1'b1;
-            rf_waddr = mem_wb.ra;
-            rf_wdata = mem_wb.ra_val;
         end else begin
             rf_we    = 1'b0;
             rf_waddr = 5'd0;
@@ -479,13 +478,11 @@ module ppc603e
         input pipe_wb_t    mw
     );
         fwd_gpr = base_val;
-        if (mw.valid && mw.wr_ra && mw.ra == idx) fwd_gpr = mw.ra_val;
         if (mw.valid && mw.wr_rd && mw.rd == idx) fwd_gpr = mw.rd_val;
         // A load with a dependent instruction already in EX writes
         // through the direct LSU port this cycle. If EX has to wait,
         // ex_hold_valid preserves the forwarded operand as usual.
         if (lsu_rf_we && lsu_rf_waddr == idx) fwd_gpr = lsu_rf_wdata;
-        if (em.valid && em.wr_ra && em.ra == idx) fwd_gpr = em.ra_val;
         if (em.valid && em.wr_rd && em.rd == idx) fwd_gpr = em.rd_val;
     endfunction
 
@@ -671,6 +668,16 @@ module ppc603e
         .d_rdata     (dc_cpu_rdata)
     );
 
+    // A cached blr can use LR when every older writer has resolved.
+    // Forward a branch's link directly, but wait for an mtlr in EX.
+    wire link_ex = id_ex_valid && id_ex_dec.wr_lr;
+    wire [31:2] link_pc = link_ex ? id_ex_pc[31:2] + 30'd1 : lr_fwd[31:2];
+    wire link_known = !if_buf_valid && !(if_id_valid && id_dec.wr_lr) &&
+                      (!link_ex || id_ex_dec.unit == UNIT_BR) &&
+                      link_pc[31:17] == i_req_vaddr[31:17] && !(&link_pc[11:2]);
+    wire [15:0] link_hint = {link_known, i_req_vaddr[16:12] ^ link_pc[16:12],
+                             link_pc[11:2]};
+
     ppc603e_icache u_icache (
         .clk       (clk),
         .rst       (rst),
@@ -688,7 +695,7 @@ module ppc603e
         .discard   (ex_br_redir),
         .cpu_ack   (ic_cpu_ack),
         .cpu_rdata (ic_cpu_rdata),
-        .branch_hint, .confidence, .train,
+        .branch_hint, .link_hint, .confidence, .train,
         .train_pc  (id_ex_pc[13:2]),
         .train_value(train_dir),
         .icbi_req  (icbi_req),
@@ -758,6 +765,12 @@ module ppc603e
     // -------------------------------------------------------------------------
     // Branch resolution in EX
     // -------------------------------------------------------------------------
+    // A cross-page branch can reuse the hit's translation only in
+    // real mode or inside the same instruction BAT block.
+    wire [4:0] jump_mask = branch_hint[14:10];
+    wire predict = branch_hint[15] && (!msr[MSR_IR] || jump_mask == 0 ||
+                   (imtlb_bat && translated(i_req_vaddr[31:12])));
+    wire [31:12] jump_page = {i_req_vaddr[31:17], i_req_vaddr[16:12] ^ jump_mask};
     logic        br_ctr_dec;
     logic [31:0] br_ctr_next;
     logic        br_ctr_ok, br_cond_ok, br_taken;
@@ -1068,7 +1081,10 @@ module ppc603e
                           id_dec.lsu_op == LSU_STFIWX) &&
                          !(id_ex_dec.lsu_op == LSU_FLOAD && id_dec.rd_fpr && id_dec.rs == id_ex_dec.rd);
     wire mem_issue = lsu_start && simple_mem &&
-                     !msr[MSR_SE] && !id_ex_dec.wr_ra && !id_ex_dec.is_serial &&
+                     !msr[MSR_SE] && !id_ex_dec.is_serial &&
+                     // An integer load with update uses two GPR writes.
+                     // Leave a cycle between the data and address writes.
+                     !(id_ex_dec.wr_ra && id_ex_dec.lsu_op == LSU_LOAD) &&
                      if_id_valid && !if_id_fault && !id_dec.is_serial && mem_independent &&
                      (id_dec.unit == UNIT_ALU || id_dec.unit == UNIT_BR ||
                       id_dec.unit == UNIT_CR || id_dec.unit == UNIT_MUL ||
@@ -1353,9 +1369,9 @@ module ppc603e
                     // Loads/lmw/lsw* write rD directly via lsu_rf_we.
                     // Update forms write EA to rA here (passes through MEM/WB).
                     if (id_ex_dec.wr_ra) begin
-                        ex_out.wr_ra  = 1'b1;
-                        ex_out.ra     = id_ex_dec.ra;
-                        ex_out.ra_val = lsu_ea;
+                        ex_out.wr_rd  = 1'b1;
+                        ex_out.rd     = id_ex_dec.ra;
+                        ex_out.rd_val = lsu_ea;
                     end
                     if (id_ex_dec.lsu_op == LSU_STWCX && id_ex_dec.rc) begin
                         cr_next[31:28] = {2'b00, lsu_stwcx_ok, xer_fwd[31]};
@@ -1410,6 +1426,7 @@ module ppc603e
             if_buf_pc     <= 32'd0;
             if_buf_inst   <= 32'd0;
             imtlb_valid   <= 1'b0;
+            imtlb_bat     <= 1'b0;
             imtlb_vpage   <= 20'd0;
             imtlb_ppage   <= 20'd0;
             imtlb_wimg    <= 4'b0001;
@@ -1512,9 +1529,14 @@ module ppc603e
             ex_mem <= ex_out;
             if (wait_mem) begin
                 mem_wb.valid <= 1'b0;
-                ex_mem.pc    <= ex_mem.pc;
-                ex_mem.inst  <= ex_mem.inst;
-                ex_mem.valid <= !ex_take_exc;
+                // Keep the address update with the faulting PC. It
+                // forwards to EX but is discarded on any fault.
+                ex_mem.pc     <= ex_mem.pc;
+                ex_mem.inst   <= ex_mem.inst;
+                ex_mem.rd     <= ex_mem.rd;
+                ex_mem.rd_val <= ex_mem.rd_val;
+                ex_mem.wr_rd  <= ex_mem.wr_rd;
+                ex_mem.valid  <= !ex_take_exc;
             end
 
             // Multi-cycle start flags.
@@ -1587,12 +1609,11 @@ module ppc603e
                     i_kill        <= 1'b1;
                     redir_pending <= 1'b1;
                     redir_pc      <= ex_redir_pc[31:2];
-                end else if (ex_br_redir && msr[MSR_IR] && imtlb_valid &&
-                             imtlb_vpage == br_target[31:12]) begin
-                    // Same virtual page, same translation and attributes.
+                end else if (ex_br_redir && msr[MSR_IR] && translated(br_target[31:12])) begin
+                    // Same translation and memory attributes.
                     i_active      <= 1'b1;
                     i_kill        <= 1'b0;
-                    i_req_addr    <= {imtlb_ppage, br_target[11:2]};
+                    i_req_addr    <= fetch_pa(br_target[31:2]);
                     i_req_vaddr   <= br_target[31:2];
                     i_wimg_r      <= imtlb_wimg;
                     fetch_pc      <= br_target[31:2] + 30'd1;
@@ -1667,7 +1688,7 @@ module ppc603e
                             end
                         end else begin
                             logic can_issue_next;
-                            can_issue_next = !msr[MSR_IR] || (imtlb_valid && (imtlb_vpage == fetch_pc[31:12]));
+                            can_issue_next = !msr[MSR_IR] || translated(fetch_pc[31:12]);
                             if (id_can_take && !fed_id) begin
                                 if_id_valid <= 1'b1;
                                 if_id_pc    <= {i_req_vaddr, 2'b00};
@@ -1676,15 +1697,15 @@ module ppc603e
                                 if_id_fault <= 1'b0;
                                 // Issue the predicted target with the same
                                 // physical page and attributes as the hit.
-                                if (can_issue_next && branch_hint[8]) begin
+                                if (can_issue_next && predict) begin
                                     if_id_pred  <= 1'b1;
                                     i_active    <= 1'b1;
-                                    i_req_addr  <= {i_req_addr[31:10], branch_hint[7:0]};
-                                    i_req_vaddr <= {i_req_vaddr[31:10], branch_hint[7:0]};
-                                    fetch_pc    <= {i_req_vaddr[31:10], branch_hint[7:0] + 8'd1};
+                                    i_req_addr  <= {i_req_addr[31:17], i_req_addr[16:12] ^ jump_mask, branch_hint[9:0]};
+                                    i_req_vaddr <= {jump_page, branch_hint[9:0]};
+                                    fetch_pc    <= {jump_page, branch_hint[9:0] + 10'd1};
                                 end else if (can_issue_next) begin
                                     i_active    <= 1'b1;
-                                    i_req_addr  <= msr[MSR_IR] ? {imtlb_ppage, fetch_pc[11:2]} : fetch_pc;
+                                    i_req_addr  <= msr[MSR_IR] ? fetch_pa(fetch_pc) : fetch_pc;
                                     i_req_vaddr <= fetch_pc;
                                     i_wimg_r    <= msr[MSR_IR] ? imtlb_wimg : 4'b0001;
                                     fetch_pc    <= fetch_pc + 30'd1;
@@ -1695,12 +1716,12 @@ module ppc603e
                                 if_buf_valid <= 1'b1;
                                 if_buf_pc    <= {i_req_vaddr, 2'b00};
                                 if_buf_inst  <= ic_cpu_rdata;
-                                if_buf_pred  <= branch_hint[8];
+                                if_buf_pred  <= predict;
                                 if_buf_dir   <= confidence;
                                 // Keep the hint with a buffered branch and
                                 // fetch the target when the stall lifts.
-                                if (branch_hint[8])
-                                    fetch_pc <= {i_req_vaddr[31:10], branch_hint[7:0]};
+                                if (predict)
+                                    fetch_pc <= {jump_page, branch_hint[9:0]};
                                 i_active     <= 1'b0;
                             end
                         end
@@ -1736,6 +1757,7 @@ module ppc603e
                     end else begin
                         imtlb_valid <= 1'b1;
                         imtlb_vpage <= fetch_pc[31:12];
+                        imtlb_bat   <= 1'b0;
                         imtlb_ppage <= itlb_rpn;
                         imtlb_wimg  <= itlb_wimg;
                         i_active    <= 1'b1;
@@ -1757,10 +1779,10 @@ module ppc603e
                         i_req_vaddr <= fetch_pc;
                         i_wimg_r    <= 4'b0001;
                         fetch_pc    <= fetch_pc + 30'd1;
-                    end else if (imtlb_valid && (imtlb_vpage == fetch_pc[31:12])) begin
+                    end else if (translated(fetch_pc[31:12])) begin
                         i_active    <= 1'b1;
                         i_kill      <= 1'b0;
-                        i_req_addr  <= {imtlb_ppage, fetch_pc[11:2]};
+                        i_req_addr  <= fetch_pa(fetch_pc);
                         i_req_vaddr <= fetch_pc;
                         i_wimg_r    <= imtlb_wimg;
                         fetch_pc    <= fetch_pc + 30'd1;
@@ -1776,6 +1798,7 @@ module ppc603e
                         end else begin
                             imtlb_valid <= 1'b1;
                             imtlb_vpage <= fetch_pc[31:12];
+                            imtlb_bat   <= 1'b1;
                             imtlb_ppage <= ibat_pa[31:12];
                             imtlb_wimg  <= ibat_wimg;
                             i_active    <= 1'b1;
