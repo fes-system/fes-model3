@@ -204,8 +204,6 @@ module ppc603e_lsu
                            (op == LSU_STFIWX);
 
     logic              start_dbat_hit;
-    logic [31:0]       start_dbat_pa;
-    logic [3:0]        start_dbat_wimg;
     logic [3:0]        start_m, start_ent_ok, start_ent_probe;
     logic [3:0][31:0]  start_ent_pa;
     always_comb begin
@@ -227,16 +225,18 @@ module ppc603e_lsu
         end
     end
     assign start_dbat_hit  = |start_m;
-    assign start_dbat_pa   = !dr_en     ? ea :
-                             start_m[0] ? start_ent_pa[0] :
-                             start_m[1] ? start_ent_pa[1] :
-                             start_m[2] ? start_ent_pa[2] :
-                             start_m[3] ? start_ent_pa[3] : ea;
-    assign start_dbat_wimg = !dr_en     ? 4'b0011 :
-                             start_m[0] ? dbat_l[0][6:3] :
-                             start_m[1] ? dbat_l[1][6:3] :
-                             start_m[2] ? dbat_l[2][6:3] :
-                             start_m[3] ? dbat_l[3][6:3] : 4'b0011;
+    logic [31:17] bat_pa_q;
+    logic [3:0]   bat_wimg_q;
+    always_ff @(posedge clk) begin
+        bat_pa_q   <= start_m[0] ? start_ent_pa[0][31:17] :
+                      start_m[1] ? start_ent_pa[1][31:17] :
+                      start_m[2] ? start_ent_pa[2][31:17] :
+                                   start_ent_pa[3][31:17];
+        bat_wimg_q <= start_m[0] ? dbat_l[0][6:3] :
+                      start_m[1] ? dbat_l[1][6:3] :
+                      start_m[2] ? dbat_l[2][6:3] :
+                                   dbat_l[3][6:3];
+    end
     wire start_bat_ok = start_m[0] ? start_ent_ok[0] :
                         start_m[1] ? start_ent_ok[1] :
                         start_m[2] ? start_ent_ok[2] :
@@ -373,7 +373,7 @@ module ppc603e_lsu
     // virtual probe. All other accesses wait for a translated ST_REQ.
     // A probe never covers a split or reservation operation.
     wire bat_ok = (dbat_pp == 2'b10) || (dbat_pp[0] && !cur_is_store);
-    assign d_wimg = d_wimg_r;
+    assign d_wimg = bat_lookup_q ? bat_wimg_q : d_wimg_r;
 
     // Compute bus signals from current state.
     always_comb begin
@@ -400,7 +400,7 @@ module ppc603e_lsu
             ST_REQ, ST_XLATE: begin
                 d_req   = (state == ST_REQ) || bat_lookup_q;
                 d_we    = st_req_we;
-                d_addr  = cur_pa[31:3];
+                d_addr  = {bat_lookup_q ? bat_pa_q : cur_pa[31:17], cur_pa[16:3]};
                 d_wdata = st_rot_out;
                 d_be    = split_second ? (8'hFF << 3'(4'd8 - {1'b0, byte_off})) : (st_mask >> cur_ea[2:0]);
             end
@@ -578,8 +578,8 @@ module ppc603e_lsu
                 end
                 cur_op           <= op;
                 cur_ea           <= ea;
-                cur_pa           <= start_dbat_pa;
-                d_wimg_r         <= start_dbat_wimg;
+                cur_pa           <= ea;
+                d_wimg_r         <= 4'b0011;
                 start_dbat_hit_q <= start_dbat_hit;
                 start_bat_ok_q   <= start_bat_ok;
                 bat_lookup_q     <= start_bat_lookup;
@@ -708,8 +708,8 @@ module ppc603e_lsu
                     logic [3:0]  xlate_bat_wimg;
                     xlate_bat_hit  = rexlating ? dbat_hit  : start_dbat_hit_q;
                     xlate_bat_ok   = rexlating ? bat_ok    : start_bat_ok_q;
-                    xlate_bat_pa   = rexlating ? dbat_pa   : cur_pa;
-                    xlate_bat_wimg = rexlating ? dbat_wimg : d_wimg_r;
+                    xlate_bat_pa   = rexlating ? dbat_pa   : {bat_pa_q, cur_ea[16:0]};
+                    xlate_bat_wimg = rexlating ? dbat_wimg : bat_wimg_q;
                     if (xlate_bat_hit) begin
                         if (!xlate_bat_ok) begin
                             dsi_exc     <= 1'b1;

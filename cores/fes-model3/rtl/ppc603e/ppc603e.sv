@@ -148,6 +148,7 @@ module ppc603e
     logic [31:0] id_ex_pc;
     logic [31:0] id_ex_inst;
     dec_t        id_ex_dec;
+    logic        id_ex_lsu_zero_a;
     logic        id_ex_fault;
     exc_t        id_ex_fault_exc;
     logic [1:0]  id_ex_fault_code;
@@ -626,10 +627,8 @@ module ppc603e
     wire mem_fault = mem_ahead && lsu_done &&
                      (lsu_dtlb_miss_exc || lsu_dsi_exc || lsu_align_exc);
     logic [31:0] lsu_ea;
-    logic        lsu_no_offset;
-    assign lsu_no_offset = (id_ex_dec.lsu_op == LSU_LSWI) || (id_ex_dec.lsu_op == LSU_STSWI);
-    assign lsu_ea = (id_ex_dec.ra_zero && id_ex_dec.ra == 5'd0 ? 32'd0 : ex_ra_fwd) +
-                    (lsu_no_offset ? 32'd0 : (id_ex_dec.use_imm ? id_ex_dec.imm : ex_rb_fwd));
+    assign lsu_ea = (id_ex_lsu_zero_a ? 32'd0 : ex_ra_fwd) +
+                    (id_ex_dec.use_imm ? id_ex_dec.imm : ex_rb_fwd);
 
     ppc603e_lsu u_lsu (
         .clk         (clk),
@@ -1097,10 +1096,11 @@ module ppc603e
                          id_ex_dec.lsu_op == LSU_FLOAD || id_ex_dec.lsu_op == LSU_FSTORE ||
                          id_ex_dec.lsu_op == LSU_STFIWX);
     wire fp_may_trap = msr[MSR_FE0] || msr[MSR_FE1];
-    logic ex_block_exec;
-    assign ex_block_exec = wait_mem || mem_fault || async_irq_ok || trace_pending ||
-                           iabr_hit || power_halt || checkstop_r || checkstop_enter ||
-                           (!sreset_pend && mcp_pend && hid0[HID0_EMCP] && !msr[MSR_ME]);
+    logic ex_block_no_wmem, ex_block_exec;
+    assign ex_block_no_wmem = mem_fault || async_irq_ok || trace_pending ||
+                              iabr_hit || power_halt || checkstop_r || checkstop_enter ||
+                              (!sreset_pend && mcp_pend && hid0[HID0_EMCP] && !msr[MSR_ME]);
+    assign ex_block_exec = wait_mem || ex_block_no_wmem;
     assign md_start  = is_md  && !md_started  && !ex_block_exec;
     wire store_wait = id_ex_dec.rd_fpr && fp_pending && !fpu_done && fp_dest == id_ex_dec.rs;
     assign lsu_start = is_lsu && !lsu_started && (pipe_drained || simple_mem) &&
@@ -1108,12 +1108,14 @@ module ppc603e
     // A trapping operation may finish on the very next edge. Its
     // exception is a pulse, so launch only at a precise boundary,
     // including the last posted store.
-    assign fpu_start = is_fpu && !fpu_started && (!fp_pending || fpu_done) &&
-                       (!fp_may_trap || pipe_drained) &&
-                       !async_irq_any && !ex_block_exec;
+    wire fpu_ready_no_wmem = is_fpu && !fpu_started && (!fp_pending || fpu_done) &&
+                             (!fp_may_trap || pipe_drained) &&
+                             !async_irq_any && !ex_block_no_wmem;
+    assign fpu_start = fpu_ready_no_wmem && !wait_mem;
 
-    wire fp_issue = fpu_start && !fp_may_trap && !msr[MSR_SE] &&
-                    id_ex_dec.wr_fpr && !id_ex_dec.wr_cr_fld && !id_ex_dec.rc;
+    wire fp_issue_no_wmem = fpu_ready_no_wmem && !fp_may_trap && !msr[MSR_SE] &&
+                            id_ex_dec.wr_fpr && !id_ex_dec.wr_cr_fld && !id_ex_dec.rc;
+    wire fp_issue = fp_issue_no_wmem && !wait_mem;
     wire lsu_fault = lsu_started && lsu_done &&
                      (lsu_dtlb_miss_exc || lsu_dsi_exc || lsu_align_exc);
 
@@ -1165,7 +1167,7 @@ module ppc603e
         (((id_ex_dec.unit == UNIT_EXC) || (id_ex_dec.unit == UNIT_ALU && alu_trap) ||
           trace_pending || iabr_hit || lsu_fault) && !pipe_drained) ||
         (is_md  && !md_done) ||
-        (is_fpu && !fp_issue && !(fpu_started && fpu_done)) ||
+        (is_fpu && !fp_issue_no_wmem && !(fpu_started && fpu_done)) ||
         (is_lsu && !mem_issue && !(lsu_started && (lsu_done || (simple_mem && lsu_last_ack))))
     );
 
@@ -1174,7 +1176,9 @@ module ppc603e
     // Stores wait in EX for their source. Keep a load to the pending
     // destination out of EX until the older result is irrevocable.
     // A colliding load gets the write port for one cycle.
-    wire [4:0] fp_out = fp_issue ? id_ex_dec.rd : fp_dest;
+    wire [4:0] fp_out = (fp_pending && !fpu_done) ? fp_dest : id_ex_dec.rd;
+    wire fp_wait_no_wmem = (fp_issue_no_wmem || (fp_pending && !fpu_done)) &&
+                           (id_dec.is_serial || (id_dec.unit == UNIT_LSU && id_dec.wr_fpr && id_dec.rd == fp_out));
     wire fp_wait = (fp_issue || (fp_pending && !fpu_done)) &&
                    (id_dec.is_serial || (id_dec.unit == UNIT_LSU && id_dec.wr_fpr && id_dec.rd == fp_out));
 
@@ -1187,7 +1191,7 @@ module ppc603e
                       (ex_mem.valid && (ex_mem.wr_msr || ex_mem.wr_spr)) ||
                       (mem_wb.valid && (mem_wb.wr_msr || mem_wb.wr_spr)) ||
                       (if_id_valid && id_dec.is_serial && (id_ex_valid || ex_mem.valid || mem_wb.valid || store_pending)) ||
-                      (if_id_valid && fp_wait) ||
+                      (if_id_valid && fp_wait_no_wmem) ||
                       (id_ex_valid && id_ex_dec.is_serial);
 
     // Branch / rfi / exception redirects.
@@ -1540,7 +1544,8 @@ module ppc603e
             id_ex_valid   <= 1'b0;
             id_ex_pc      <= 32'd0;
             id_ex_inst    <= 32'd0;
-            id_ex_dec     <= '0;
+            id_ex_dec        <= '0;
+            id_ex_lsu_zero_a <= 1'b0;
             id_ex_fault      <= 1'b0;
             id_ex_fault_exc  <= EXC_NONE;
             id_ex_fault_code <= 2'd0;
@@ -1661,8 +1666,10 @@ module ppc603e
                         id_ex_dec         <= '0;
                         id_ex_dec.unit    <= UNIT_EXC;
                         id_ex_dec.dec_exc <= if_id_fault_exc;
+                        id_ex_lsu_zero_a  <= 1'b0;
                     end else begin
-                        id_ex_dec <= id_dec;
+                        id_ex_dec        <= id_dec;
+                        id_ex_lsu_zero_a <= id_dec.ra_zero && (id_dec.ra == 5'd0);
                     end
                 end else begin
                     id_ex_valid <= 1'b0;

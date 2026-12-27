@@ -660,9 +660,9 @@ module ppc603e_decode
                     10'd20:  begin dec.unit = UNIT_LSU; dec.dec_exc = EXC_NONE; dec.lsu_op = LSU_LWARX; dec.mem_size = 2'd2; dec.use_ra = 1'b1; dec.ra_zero = 1'b1; dec.use_rb = 1'b1; dec.wr_rd = 1'b1; dec.is_serial = 1'b1; end
                     10'd150: begin dec.unit = UNIT_LSU; dec.dec_exc = EXC_NONE; dec.lsu_op = LSU_STWCX; dec.mem_size = 2'd2; dec.use_ra = 1'b1; dec.ra_zero = 1'b1; dec.use_rb = 1'b1; dec.use_rs = 1'b1; dec.rc = rc; dec.rd_xer = rc; dec.is_serial = 1'b1; end
                     10'd533: begin dec.unit = UNIT_LSU; dec.dec_exc = EXC_NONE; dec.lsu_op = LSU_LSWX;  dec.use_ra = 1'b1; dec.ra_zero = 1'b1; dec.use_rb = 1'b1; dec.rd_xer = 1'b1; dec.is_serial = 1'b1; end
-                    10'd597: begin dec.unit = UNIT_LSU; dec.dec_exc = EXC_NONE; dec.lsu_op = LSU_LSWI;  dec.use_ra = 1'b1; dec.ra_zero = 1'b1; dec.is_serial = 1'b1; end
+                    10'd597: begin dec.unit = UNIT_LSU; dec.dec_exc = EXC_NONE; dec.lsu_op = LSU_LSWI;  dec.use_ra = 1'b1; dec.ra_zero = 1'b1; dec.use_imm = 1'b1; dec.imm = 32'd0; dec.is_serial = 1'b1; end
                     10'd661: begin dec.unit = UNIT_LSU; dec.dec_exc = EXC_NONE; dec.lsu_op = LSU_STSWX; dec.use_ra = 1'b1; dec.ra_zero = 1'b1; dec.use_rb = 1'b1; dec.rd_xer = 1'b1; dec.is_serial = 1'b1; end
-                    10'd725: begin dec.unit = UNIT_LSU; dec.dec_exc = EXC_NONE; dec.lsu_op = LSU_STSWI; dec.use_ra = 1'b1; dec.ra_zero = 1'b1; dec.is_serial = 1'b1; end
+                    10'd725: begin dec.unit = UNIT_LSU; dec.dec_exc = EXC_NONE; dec.lsu_op = LSU_STSWI; dec.use_ra = 1'b1; dec.ra_zero = 1'b1; dec.use_imm = 1'b1; dec.imm = 32'd0; dec.is_serial = 1'b1; end
 
                     // Indexed floating-point loads/stores (FP unavailable when MSR[FP]=0).
                     10'd535, 10'd567, 10'd599, 10'd631,
