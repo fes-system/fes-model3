@@ -1903,10 +1903,19 @@ int main(int argc, char** argv) {
         sc_ok &= snd_read(0, 0x0050, 0xDDDD55AAu, 0x55AAu) == 1;
         chk("snd_cache_write_group_fence", sc_ok, sc_ok);
 
+        // Eight voices in consecutive 8 KiB buffers, each a line
+        // farther into its sample. All eight lines should stay hot.
+        unsigned fills = 0, refills = 0;
+        for (unsigned i = 0; i < 8; ++i)
+            fills += snd_read(0, 0x10000 + i * 0x1010, 0x5C00 + i, 0x5C00 + i);
+        for (unsigned i = 0; i < 8; ++i)
+            refills += snd_read(0, 0x10000 + i * 0x1010, 0x5C00 + i, 0x5C00 + i);
+        chk("snd_cache_voice_strides", sc_ok && fills == 8 && refills == 0, refills);
+
         // Toggle a page bit and its folded index bit together. A third
         // alias displaces the older of two residents. A nonresident write
         // cannot evict or update either one.
-        constexpr unsigned a = 0x0580, b = a ^ 0x1010, c = a ^ 0x2020;
+        constexpr unsigned a = 0x0580, b = a ^ 0x1080, c = a ^ 0x2400;
         sc_ok &= snd_read(0, a, 0x1122, 0x1122) == 1;
         sc_ok &= snd_read(0, b, 0x3344, 0x3344) == 1;
         post_sound(b, 0x5600, 2);

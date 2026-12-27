@@ -765,7 +765,13 @@ module m3_bankb_axi (
     // The upper address bits in each tag recover all bits folded into
     // the index. Both the cache and the write FIFO use physical addresses.
     function automatic logic [7:0] sound_set(input logic [27:5] line);
-        sound_set = line[12:5] ^ line[20:13] ^ {2'd0, line[20], line[24:20]};
+        // Adjacent sample banks often advance at slightly different
+        // pitches. Spread successive page bits across the set index
+        // so their changing sample offsets don't cancel the page.
+        logic [7:0] page;
+        page = {line[20], line[14], line[16], line[18],
+                line[13], line[15], line[17], line[19]};
+        sound_set = line[12:5] ^ page ^ {2'd0, line[20], line[24:20]};
     endfunction
     wire [7:0] snd_set = sound_set(snd_byte_addr[27:5]);
     // Directory word: most recently read way, {valid, tag} for ways 1 and 0.

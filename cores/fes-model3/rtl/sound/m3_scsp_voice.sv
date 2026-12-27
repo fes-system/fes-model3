@@ -4,8 +4,8 @@
 //   Slots 32..63 = Slave SCSP  (chip 1)
 // All slot registers, voice state, monitor RAM, FM ring buffers, and attenuation
 // LUT use M20K RAMs via m3_scsp_sdpram (zero FF-exploded arrays, zero Warning 14496).
-// Dual even/odd slot register banks read two words per clock. The next
-// slot starts loading while the previous one stores its state.
+// The mixer reads two register words per clock. Once a field's last
+// use has passed its latch can take the same field of the next slot.
 // Empty EFREG channels (EFSDL == 0) skip wet mix multiplies (64 cyc idle).
 // MVOL uses a 46-bit signed product before >>> 14 and saturation clamp.
 
@@ -110,7 +110,6 @@ module m3_scsp_voice
     } state_t;
 
     state_t      state;
-    logic        sample_pend;
     logic [31:0] cur_sc;
     logic [31:0] cur_scxc;
     logic [6:0]  init_idx; // 0..127 (clears ringbuf 0..127 and slots 0..63)
@@ -135,7 +134,8 @@ module m3_scsp_voice
     // Active slot working registers
     logic [5:0]  cur_slot;
     logic        cur_chip;
-    logic [2:0]  ld_idx; // 0..6, issue first pair during the preceding STORE
+    logic        prefetched;
+    logic [2:0]  ld_idx; // 0..5, issue first pair during the preceding STORE
     logic [15:0] sr [0:11];
     logic [31:0] cur_addr_r, nxt_addr_r;
     logic        active_r, back_r;
@@ -163,6 +163,35 @@ module m3_scsp_voice
     logic signed [15:0] final_l [0:1];
     logic signed [15:0] final_r [0:1];
     logic [6:0]  active_cnt;
+
+    // Memory latency can vary by more than one sample period. Give
+    // each mix 64 ticks (1.45 ms) to reach the output. An accepted tick
+    // requests one mix and, after priming, plays the result from 64 ticks
+    // ago. Pending mixes include the one in progress. Once primed, the
+    // number of ready samples is QUEUE_DEPTH - pending.
+    localparam int QUEUE_BITS = 6;
+    localparam int QUEUE_DEPTH = 1 << QUEUE_BITS;
+    logic [QUEUE_BITS-1:0] play_index, mix_index;
+    logic [QUEUE_BITS:0] pending;
+    logic primed;
+
+    wire mix_done = state == ST_OUTPUT;
+    wire queue_empty = pending == (QUEUE_BITS+1)'(QUEUE_DEPTH);
+    wire accept_tick = sample_tick && (!queue_empty || mix_done);
+    // sample_cnt includes a tick arriving on this edge. The pending
+    // count still describes the previous edge. When a deadline is
+    // missed, skip that tick and resume with the remaining backlog.
+    wire [31:0] oldest_tick = sample_cnt - 32'(pending) + 32'(!accept_tick);
+
+    wire signed [15:0] mix_l = scsp_clamp16(
+        $signed({{16{final_l[0][15]}}, final_l[0]}) + $signed({{16{final_l[1][15]}}, final_l[1]}));
+    wire signed [15:0] mix_r = scsp_clamp16(
+        $signed({{16{final_r[0][15]}}, final_r[0]}) + $signed({{16{final_r[1][15]}}, final_r[1]}));
+
+    (* ramstyle = "M20K, no_rw_check" *) logic [31:0] results [0:QUEUE_DEPTH-1];
+    always_ff @(posedge clk) begin
+        if (mix_done) results[mix_index] <= {mix_l, mix_r};
+    end
 
     // Per-chip FM delay pipeline (5 slots) & noise LFSR
     logic signed [15:0] delaybuf   [0:1][0:SCSP_FM_DELAY-1];
@@ -350,7 +379,7 @@ module m3_scsp_voice
         // directly to ST_SL_STORE with s_stwinh (sr[6][9]) already loaded.
         unique case (ld_idx)
             3'd0:    sreg_pair_ld = 3'd3; // sr[6], sr[7]
-            3'd1:    sreg_pair_ld = 3'd0; // sr[0], sr[1]
+            3'd1:    sreg_pair_ld = prefetched ? 3'd5 : 3'd0;
             3'd2:    sreg_pair_ld = 3'd1; // sr[2], sr[3]
             3'd3:    sreg_pair_ld = 3'd2; // sr[4], sr[5]
             3'd4:    sreg_pair_ld = 3'd4; // sr[8], sr[9]
@@ -380,6 +409,11 @@ module m3_scsp_voice
                                        att_mul_c = $signed(ef_val_lat) * $signed({1'b0, att_rq});
     end
 
+    // Fetch the next slot a pair at a time. Latch each pair on or
+    // after its last use for the current slot. The first slot and any
+    // slot after a skipped one use the ordinary load sequence.
+    wire [5:0] next_slot = cur_slot + 6'd1;
+
     // Read address muxes (1 read port per M20K)
     always_comb begin
         sreg_e_raddr = {cur_slot, sreg_pair_ld};
@@ -399,10 +433,24 @@ module m3_scsp_voice
                 2'd1:    begin sreg_e_raddr = {kex_chip, kex_slot, 3'd2}; sreg_o_raddr = {kex_chip, kex_slot, 3'd2}; end
                 default: begin sreg_e_raddr = {kex_chip, kex_slot, 3'd4}; sreg_o_raddr = {kex_chip, kex_slot, 3'd4}; end
             endcase
+        end else if (state == ST_SL_FM_RD || state == ST_SL_MEM1 || state == ST_SL_MEM2) begin
+            sreg_e_raddr = {next_slot, 3'd4}; // pitch and LFO for INTERP
+            sreg_o_raddr = sreg_e_raddr;
+        end else if (state == ST_SL_INTERP || state == ST_SL_ATT_EG) begin
+            // Repeat pair 0 if attenuation takes two cycles.
+            sreg_e_raddr = {next_slot, 2'd0, state == ST_SL_ATT_EG && att_wait};
+            sreg_o_raddr = sreg_e_raddr;
+        end else if (state == ST_SL_STACK || state == ST_SL_MIXS ||
+                     state == ST_SL_DIR_L || state == ST_SL_DIR_R) begin
+            // With or without effects and direct output, pair 2 is
+            // ready at STORE, the last use of the current EGHOLD.
+            st_raddr     = next_slot;
+            sreg_e_raddr = {next_slot, 3'd2};
+            sreg_o_raddr = sreg_e_raddr;
         end else if (state == ST_SL_STORE) begin
             // The state RAM write still targets cur_slot. Begin the next
             // slot's state and STWINH reads on the independent read ports.
-            st_raddr     = cur_slot + 6'd1;
+            st_raddr     = next_slot;
             sreg_e_raddr = {st_raddr, 3'd3};
             sreg_o_raddr = {st_raddr, 3'd3};
         end else if (state == ST_EF_RD) begin
@@ -522,7 +570,11 @@ module m3_scsp_voice
         if (rst) begin
             state            <= ST_INIT;
             init_idx         <= 7'd0;
-            sample_pend      <= 1'b0;
+            pending          <= '0;
+            primed           <= 1'b0;
+            prefetched       <= 1'b0;
+            play_index       <= '0;
+            mix_index        <= '0;
             cur_sc           <= 32'd0;
             cur_scxc         <= 32'd0;
             cur_slot         <= 6'd0;
@@ -595,12 +647,24 @@ module m3_scsp_voice
             end
             for (int w = 0; w < 12; w++) sr[w] <= 16'd0;
         end else begin
-            if (sample_tick) begin
-                if (sample_pend && dbg_overruns != 16'hFFFF)
-                    dbg_overruns <= dbg_overruns + 16'd1;
-                sample_pend <= 1'b1;
-                cur_sc      <= sample_cnt;
-                cur_scxc    <= (sample_cnt ^ (sample_cnt - 32'd1)) & (sample_cnt ^ 32'd1);
+            case ({accept_tick, mix_done})
+                2'b10: pending <= pending + 1'b1;
+                2'b01: pending <= pending - 1'b1;
+                default: ;
+            endcase
+            if (mix_done) mix_index <= mix_index + 1'b1;
+            if (accept_tick) begin
+                play_index <= play_index + 1'b1;
+                if (&play_index) primed <= 1'b1;
+                if (primed) begin
+                    // If the last possible completion is on the play
+                    // edge, don't depend on RAM read-during-write mode.
+                    {audio_left, audio_right} <= queue_empty ? {mix_l, mix_r} : results[play_index];
+                    audio_valid <= 1'b1;
+                end
+            end else if (sample_tick && dbg_overruns != 16'hFFFF) begin
+                // Hold the last pair without claiming a fresh sample.
+                dbg_overruns <= dbg_overruns + 16'd1;
             end
 
             unique case (state)
@@ -619,8 +683,10 @@ module m3_scsp_voice
                         cpu_be_l      <= reg_be;
                         cpu_wdata_l   <= reg_wdata;
                         state         <= reg_we ? ST_CPU_WR : ST_CPU_RD;
-                    end else if (sample_pend) begin
-                        sample_pend <= 1'b0;
+                    end else if (pending != 0) begin
+                        // Keep the envelope clock fixed while both chips
+                        // process this sample, even if a later tick arrives.
+                        cur_sc      <= oldest_tick;
                         out_l[0]    <= 32'sd0;
                         out_r[0]    <= 32'sd0;
                         out_l[1]    <= 32'sd0;
@@ -628,6 +694,7 @@ module m3_scsp_voice
                         active_cnt  <= 7'd0;
                         cur_slot    <= 6'd0;
                         cur_chip    <= 1'b0;
+                        prefetched  <= 1'b0;
                         ld_idx      <= 3'd0;
                         state       <= ST_SL_LD;
                     end
@@ -681,6 +748,8 @@ module m3_scsp_voice
                 end
 
                 ST_SL_LD: begin
+                    prefetched <= 1'b0;
+                    cur_scxc <= (cur_sc ^ (cur_sc - 32'd1)) & (cur_sc ^ 32'd1);
                     // Pipelined dual-bank load: sr[6..7] arrives at ld_idx==1 alongside
                     // st_misc_q, letting inactive slots skip straight to ST_SL_STORE.
                     unique case (ld_idx)
@@ -689,7 +758,6 @@ module m3_scsp_voice
                         3'd3: begin sr[2]  <= sreg_e_q; sr[3]  <= sreg_o_q; end
                         3'd4: begin sr[4]  <= sreg_e_q; sr[5]  <= sreg_o_q; end
                         3'd5: begin sr[8]  <= sreg_e_q; sr[9]  <= sreg_o_q; end
-                        3'd6: begin sr[10] <= sreg_e_q; sr[11] <= sreg_o_q; end
                         default: ;
                     endcase
                     if (ld_idx == 3'd1 && !st_misc_q[39]) begin
@@ -704,7 +772,7 @@ module m3_scsp_voice
                         lfsr[cur_chip] <= scsp_lfsr_next(lfsr[cur_chip]);
                         stack_val_r    <= 16'sd0;
                         state          <= ST_SL_STORE;
-                    end else if (ld_idx == 3'd6) begin
+                    end else if (prefetched || ld_idx == 3'd5) begin
                         cur_addr_r <= st_cur_q;
                         nxt_addr_r <= st_nxt_q;
                         active_r   <= st_misc_q[39];
@@ -733,6 +801,10 @@ module m3_scsp_voice
                     logic [7:0]  lcnt_n;
                     logic [15:0] ltcnt_n;
                     logic [16:0] lfsr_n;
+
+                    // MIXS and direct gains are only used after the envelope.
+                    sr[10] <= sreg_e_q;
+                    sr[11] <= sreg_o_q;
 
                     act_n = (eg_att_r >= 10'h3C0) ? 1'b0 : active_r;
 
@@ -856,6 +928,8 @@ module m3_scsp_voice
                 ST_SL_INTERP: begin
                     logic [31:0] ca, na;
                     logic        bk, act;
+                    sr[8] <= sreg_e_q;
+                    sr[9] <= sreg_o_q;
                     if (s_ssctl == 2'd0)
                         smp_raw_r <= $signed(interp_num_c[29:14]);
                     ca  = back_r ? (cur_addr_r - step_c) : (cur_addr_r + step_c);
@@ -880,12 +954,17 @@ module m3_scsp_voice
                         att_wait <= 1'b1;
                     end else begin
                         att_wait <= 1'b0;
+                        sr[0] <= sreg_e_q;
+                        sr[1] <= sreg_o_q;
                         smp_eg_r <= s_sdir ? smp_raw_r : $signed(att_mul_c[27:12]);
                         state    <= ST_SL_STACK;
                     end
                 end
 
                 ST_SL_STACK: begin
+                    sr[2] <= sreg_e_q;
+                    sr[3] <= sreg_o_q;
+                    prefetched <= 1'b1;
                     stack_val_r <= scsp_clamp16(att_mul_c >>> 12);
                     state       <= (s_imxl != 3'd0) ? ST_SL_MIXS :
                                    (s_disdl != 3'd0) ? ST_SL_DIR_L : ST_SL_STORE;
@@ -914,6 +993,12 @@ module m3_scsp_voice
                 end
 
                 ST_SL_STORE: begin
+                    // A skipped slot does not load its envelope. Preserve
+                    // the monitor's held EGHOLD until the next active slot.
+                    if (prefetched && st_misc_q[39] && cur_slot != 6'd63) begin
+                        sr[4] <= sreg_e_q;
+                        sr[5] <= sreg_o_q;
+                    end
                     // st_* / mon / ringbuf writes handled by single-port write muxes
                     delaybuf[cur_chip][delayptr[cur_chip]]   <= stack_val_r;
                     delayvalid[cur_chip][delayptr[cur_chip]] <= !s_stwinh;
@@ -925,7 +1010,7 @@ module m3_scsp_voice
                         dsp_chip  <= 1'b0;
                         state     <= ST_DSP0_WAIT;
                     end else begin
-                        cur_slot <= cur_slot + 6'd1;
+                        cur_slot <= next_slot;
                         cur_chip <= (cur_slot == 6'd31) ? 1'b1 : cur_chip;
                         ld_idx   <= 3'd1;
                         state    <= ST_SL_LD;
@@ -1025,15 +1110,7 @@ module m3_scsp_voice
                 end
 
                 ST_OUTPUT: begin
-                    logic signed [15:0] mix_l, mix_r;
                     logic [15:0] abs_l, abs_r;
-                    mix_l = scsp_clamp16($signed({{16{final_l[0][15]}}, final_l[0]}) +
-                                         $signed({{16{final_l[1][15]}}, final_l[1]}));
-                    mix_r = scsp_clamp16($signed({{16{final_r[0][15]}}, final_r[0]}) +
-                                         $signed({{16{final_r[1][15]}}, final_r[1]}));
-                    audio_left       <= mix_l;
-                    audio_right      <= mix_r;
-                    audio_valid      <= 1'b1;
                     dbg_active_slots <= active_cnt;
 
                     abs_l = mix_l[15] ? (~mix_l + 16'd1) : mix_l;
