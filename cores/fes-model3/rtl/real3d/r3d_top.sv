@@ -467,8 +467,9 @@ module r3d_top
 
     // Geometry can continue walking the display list while the rasterizer
     // draws a large triangle. The output register counts as another entry.
-    // Keep a single viewport in the rasterizer: a viewport change fences the
-    // first triangle of the next viewport until the previous one has drained.
+    // Before the first triangle of a viewport, enqueue the settings
+    // as a separate entry. This fences the rasterizer, while geometry
+    // can continue walking across the viewport boundary.
     logic [9:0] tri_wr, tri_rd;
     logic vp_pending;
     wire tri_empty = tri_wr == tri_rd;
@@ -482,29 +483,33 @@ module r3d_top
         else if (r_clear_ds) clearing <= 1'b1;
         else if (r_done) clearing <= 1'b0;
     end
-    wire no_triangles = tri_empty && !r_tri_valid;
+    logic entry_valid, entry_vp;
+    wire no_triangles = tri_empty && !entry_valid;
     wire tri_drained = no_triangles && !r_busy && !clearing;
-    wire vp_ready = no_triangles && (!r_busy || clearing);
-    assign g_tri_ready = state == ST_RUN_GEOM && !tri_full && (!vp_pending || vp_ready);
-    wire tri_push = g_tri_valid && g_tri_ready;
-    wire tri_fetch = !clearing && !tri_empty && (!r_tri_valid || r_tri_ready);
-
-    r3d_sdpram #(.WIDTH($bits(r3d_tri_t)), .DEPTH(512), .RAM_STYLE("M20K, no_rw_check"))
+    wire push = state == ST_RUN_GEOM && !tri_full;
+    assign g_tri_ready = push && !vp_pending;
+    wire tri_push = g_tri_valid && push;
+    wire entry_ready = entry_vp ? !r_busy : r_tri_ready;
+    wire tri_fetch = !clearing && !tri_empty && (!entry_valid || entry_ready);
+    assign r_tri_valid = entry_valid && !entry_vp;
+    localparam int TRI_BITS = $bits(r3d_tri_t);
+    wire [TRI_BITS-1:0] tri_data = vp_pending ? TRI_BITS'(g_vp_cfg) : g_tri_out;
+    r3d_sdpram #(.WIDTH(TRI_BITS+1), .DEPTH(512), .RAM_STYLE("M20K, no_rw_check"))
     tri_fifo (
-        .clk, .we(tri_push), .waddr(tri_wr[8:0]), .wdata(g_tri_out),
-        .re(tri_fetch), .raddr(tri_rd[8:0]), .rdata(r_tri_in)
+        .clk, .we(tri_push), .waddr(tri_wr[8:0]), .wdata({vp_pending, tri_data}),
+        .re(tri_fetch), .raddr(tri_rd[8:0]), .rdata({entry_vp, r_tri_in})
     );
 
     always_ff @(posedge clk) begin
         if (rst) begin
             tri_wr      <= '0;
             tri_rd      <= '0;
-            r_tri_valid <= 1'b0;
+            entry_valid <= 1'b0;
             vp_pending  <= 1'b1;
         end else begin
             if (tri_push) tri_wr <= tri_wr + 1'b1;
             if (tri_fetch) tri_rd <= tri_rd + 1'b1;
-            if (tri_fetch || r_tri_ready) r_tri_valid <= tri_fetch;
+            if (tri_fetch || entry_ready) entry_valid <= tri_fetch;
             if (g_start || g_vp_valid) vp_pending <= 1'b1;
             else if (tri_push) vp_pending <= 1'b0;
         end
@@ -547,9 +552,9 @@ module r3d_top
             r_vp_load     = 1'b1;
             r_vp_in.los_x = los_x_tbl[r_los_pri];
             r_vp_in.los_y = los_y_tbl[r_los_pri];
-        end else if (tri_push && vp_pending) begin
+        end else if (entry_valid && entry_vp && !r_busy) begin
             r_vp_load = 1'b1;
-            r_vp_in   = g_vp_cfg;
+            r_vp_in   = r3d_vp_t'(r_tri_in);
         end
     end
 
