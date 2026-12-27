@@ -293,28 +293,35 @@ module ppc603e_fpu
         end
     end
 
-    // Place the larger magnitude in acc_b on the same edge that
-    // accepts the terms. A product has at least four trailing zeros
-    // and an addend has 57. Track the low product bits that a
-    // shift by five, six or seven positions can discard.
-    // Normalize zero operands separately to avoid a spurious shift.
-    task automatic align_terms(
-        input logic sx, sy,
-        input logic signed [13:0] ex, ey,
-        input logic [109:0] mx, my,
-        input logic xzero, yzero
-    );
-        logic swap;
-        logic [13:0] distance;
-        logic [109:0] smaller;
+    // Select the source before the magnitude comparison and aligner.
+    // Plain normal adds enter on the issue edge. Subnormal operands
+    // arrive from ST_PRENORM and fused adds use the unrounded product.
+    wire signed [13:0] product_exp = ea + ec + 14'(mul_prod[105]);
+    wire [109:0] product_mag = mul_prod[105] ? {mul_prod, 4'd0} : {mul_prod[104:0], 5'd0};
+    wire issuing = state == ST_IDLE || state == ST_FINISH;
+    wire fusing = state == ST_MUL_WAIT;
+    // On the direct path either exponent zero implies an exact zero.
+    // Nonzero subnormals always take the normalization path.
+    wire xzero = issuing ? (fra[62:52] == 0) : a_zero || (fusing && c_zero);
+    wire yzero = issuing ? (frb[62:52] == 0) : b_zero;
+    wire signed [13:0] ex = issuing ? $signed({3'd0, fra[62:52]}) - 14'sd1023 :
+                             fusing ? product_exp : ea;
+    wire signed [13:0] ey = issuing ? $signed({3'd0, frb[62:52]}) - 14'sd1023 : eb;
+    wire [109:0] mx = xzero ? 110'd0 : issuing ? {1'b1, fra[51:0], 57'd0} :
+                      fusing ? product_mag : {ma, 57'd0};
+    wire [109:0] my = yzero ? 110'd0 : {(issuing ? {1'b1, frb[51:0]} : mb), 57'd0};
+    wire swap = !xzero && (yzero || ex > ey || (ex == ey && mx >= my));
+    wire [13:0] distance = (xzero || yzero) ? 14'd0 : (swap ? ex - ey : ey - ex);
+    wire [109:0] smaller = swap ? my : mx;
+    wire [109:0] aligned = smaller >> distance[2:0];
+    // The product has at least four trailing zeros and an addend
+    // has 57, so only shifts of five to seven can lose low bits.
+    task automatic align_terms(input logic sx, sy);
         begin
-            swap = !xzero && (yzero || ex > ey || (ex == ey && mx >= my));
-            distance = (xzero || yzero) ? 14'd0 : (swap ? ex - ey : ey - ex);
-            smaller = swap ? my : mx;
             sign_b     <= swap ? sx : sy;
             exp_b      <= swap ? ex : ey;
             acc_b      <= {2'd0, swap ? mx : my};
-            acc_a      <= {2'd0, smaller >> distance[2:0]};
+            acc_a      <= {2'd0, aligned};
             acc_sticky <= distance[2] &&
                 ((|distance[1:0] && smaller[4]) ||
                  (distance[1] && smaller[5]) || (&distance[1:0] && smaller[6]));
@@ -801,9 +808,7 @@ module ppc603e_fpu
                                             state <= ST_MUL_WAIT;
                                         else if ((is_add || op == FP_SUB || op == FP_SUBS) &&
                                                  (e_a != 0 || az) && (e_b != 0 || bz)) begin
-                                            align_terms(s_a, s_b ^ is_sub,
-                                                {3'd0, e_a} - 14'sd1023, {3'd0, e_b} - 14'sd1023,
-                                                {|e_a, f_a, 57'd0}, {|e_b, f_b, 57'd0}, az, bz);
+                                            align_terms(s_a, s_b ^ is_sub);
                                         end else
                                             state <= ST_PRENORM;
                                     end
@@ -894,9 +899,7 @@ module ppc603e_fpu
                             end else if (cur_is_mul || cur_is_fma) begin
                                 state     <= ST_MUL_WAIT;
                             end else begin
-                                align_terms(sa, sb ^ cur_is_sub, ea, eb,
-                                    a_zero ? 110'd0 : {ma, 57'd0},
-                                    b_zero ? 110'd0 : {mb, 57'd0}, a_zero, b_zero);
+                                align_terms(sa, sb ^ cur_is_sub);
                             end
                         end
                     endcase
@@ -908,13 +911,8 @@ module ppc603e_fpu
                         logic signed [13:0] pe;
                         logic [109:0] pm;
                         ps = sa ^ sc;
-                        if (mul_prod[105]) begin
-                            pe = ea + ec + 14'sd1;
-                            pm = {mul_prod[105:0], 4'd0};
-                        end else begin
-                            pe = ea + ec;
-                            pm = {mul_prod[104:0], 5'd0};
-                        end
+                        pe = product_exp;
+                        pm = product_mag;
                         // A nonzero product plus signed zero needs just
                         // one rounding, including negated fused forms.
                         if (cur_is_mul || (b_zero && !a_zero && !c_zero)) begin
@@ -936,9 +934,7 @@ module ppc603e_fpu
                                 state <= ST_ROUND;
                             end else state <= ST_NORM;
                         end else begin
-                            align_terms(ps ^ cur_neg_all, sb ^ cur_is_sub ^ cur_neg_all,
-                                pe, eb, (a_zero || c_zero) ? 110'd0 : pm,
-                                b_zero ? 110'd0 : {mb, 57'd0}, a_zero || c_zero, b_zero);
+                            align_terms(ps ^ cur_neg_all, sb ^ cur_is_sub ^ cur_neg_all);
                         end
                     end
                 end
