@@ -340,6 +340,21 @@ module r3d_geom
     end
 
     logic [31:0] vp_raw [0:1];
+
+    // Pixel centres are i + 1/2. The signed centre is in eighths and
+    // the inverse radius is a nonnegative integer. If the nearest
+    // sample is at least one radius away on either axis, every
+    // ellipse weight is zero. Reflecting Y about 384 preserves the
+    // minimum distance. Use the actual rounded scale from the FPU.
+    function automatic logic misses_axis(input logic [2:0] fraction, input logic [31:0] scale);
+        case (fraction)
+            3'd0:       misses_axis = scale[30:23] >= 8'd128;           // 4/8 * 2
+            3'd1, 3'd7: misses_axis = scale[30:22] >= {8'd128, 1'b1}; // 3/8 * 3
+            3'd2, 3'd6: misses_axis = scale[30:23] >= 8'd129;           // 2/8 * 4
+            3'd3, 3'd5: misses_axis = scale[30:23] >= 8'd130;           // 1/8 * 8
+            default:    misses_axis = 1'b0; // 4/8 is on the sample
+        endcase
+    endfunction
     logic [23:0] cur_vp_addr, cur_node_addr, cur_plist_addr;
     logic [11:0] cur_plist_idx;
     logic        node_body_resume;
@@ -1203,6 +1218,12 @@ module r3d_geom
                         6'd18: begin sub_step <= 6'd19; call_fpu(FP32_ITOF, fpu_res, 32'd0, ST_VP_SPOT); end
                         6'd19: begin
                             vp_cfg.spot_ry_inv <= fpu_res;
+                            // Keep the scalar path for exceptional extents,
+                            // including a possible zero reciprocal after FTZ.
+                            if (vp_cfg.spot_extent[30:23] < 8'd252 &&
+                                (misses_axis(vp_raw[1][2:0], vp_cfg.spot_rx_inv) ||
+                                 misses_axis(vp_raw[0][2:0], fpu_res)))
+                                vp_cfg.spot_col <= 3'd0;
                             vp_valid <= 1'b1;
                             if (vp_disabled) begin
                                 state <= ST_VP_NEXT;
