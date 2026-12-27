@@ -76,12 +76,11 @@ class Model3De25ContractTest(unittest.TestCase):
 
     def test_producer_manifest_metadata(self):
         repo_url = "https://github.com/fes-system/fes-model3"
-        assembly_file = ROOT.parents[1] / "native-core-assembly.json"
-        if assembly_file.is_file():
-            repo_url = json.loads(assembly_file.read_text())["repository"]
         with tempfile.TemporaryDirectory() as tmp:
             payload = Path(tmp) / "core.rbf"
             payload.write_bytes(b"test-rbf-bytes")
+            fake_root = Path(tmp) / "sources/misteross"
+            fake_root.mkdir(parents=True)
             record = json.dumps({
                 "repository": repo_url,
                 "revision": "a" * 40,
@@ -95,7 +94,7 @@ class Model3De25ContractTest(unittest.TestCase):
                     "guest_memory": "hps-window",
                 },
             }).encode()
-            raw = producer.manifest(record, payload, root=ROOT)
+            raw = producer.manifest(record, payload, root=fake_root)
             doc = tomllib.loads(raw.decode())
             self.assertEqual(doc["core"]["id"], "fes.model3")
             self.assertEqual(doc["target"]["programming_profile"], "de25-linux-computer-v1")
