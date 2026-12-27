@@ -99,7 +99,8 @@ module ppc603e_fpu
     // significands when a subnormal goes through ST_PRENORM.
     logic [1:0] mul_wait;
     always_ff @(posedge clk) begin
-        if (state != ST_MUL_WAIT) mul_wait <= 2'd2;
+        if (state == ST_PRENORM) mul_wait <= 2'd2;
+        else if (state != ST_MUL_WAIT) mul_wait <= 2'd3;
         else mul_wait <= mul_wait - 2'd1;
     end
     logic [105:0] full_product;
@@ -108,8 +109,8 @@ module ppc603e_fpu
     wire [105:0] mul_prod = short_product ? {upper, 52'd0} : full_product;
     ppc603e_fp_mul u_mul (
         .clk     (clk),
-        .a       (!busy ? {|fra[62:52], fra[51:0]} : ma),
-        .b       (!busy ? {|frc[62:52], frc[51:0]} : mc),
+        .a       (ma),
+        .b       (mc),
         .upper   (upper),
         .product (full_product)
     );
@@ -189,7 +190,7 @@ module ppc603e_fpu
         logic [1:0]         rn;
         logic               oe, ue;
         logic signed [13:0] emin, emax, adj;
-        logic               inc, lsb_bit, inexact, to_inf;
+        logic               inc, lsb_bit, inexact, to_inf, sig_zero;
         logic [52:0]        rnd_sig;
         logic [53:0]        q_inc;
         logic [52:0]        sig_f;
@@ -207,6 +208,7 @@ module ppc603e_fpu
         inexact = 1'b0;
         inc     = 1'b0;
         lsb_bit = 1'b0;
+        sig_zero = 1'b0;
         q_inc   = 54'd0;
         sig_f   = 53'd0;
         exp_f   = 14'd0;
@@ -239,7 +241,8 @@ module ppc603e_fpu
             if (inc)
                 pack_fr = 1'b1;
 
-            q_inc = {1'b0, rnd_sig} + (inc ? (cur_single ? (54'd1 << 29) : 54'd1) : 54'd0);
+            q_inc    = {1'b0, rnd_sig} + (inc ? (cur_single ? (54'd1 << 29) : 54'd1) : 54'd0);
+            sig_zero = (rnd_sig == 53'd0) && !inc;
 
             if (exp_a < emin) begin
                 exp_f = q_inc[52] ? emin : (emin - 14'sd1);
@@ -275,7 +278,7 @@ module ppc603e_fpu
                         pack_res = {sign_a, b_exp, b_frac};
                     end
                 end
-            end else if (sig_f == 53'd0) begin
+            end else if (sig_zero) begin
                 pack_res = {sign_a, 63'd0};
             end else if (exp_f < emin) begin
                 if (cur_single) begin
@@ -932,7 +935,7 @@ module ppc603e_fpu
                 end
 
                 ST_MUL_WAIT: begin
-                    if (short_product || mul_wait == 0) begin
+                    if ((short_product && mul_wait != 2'd3) || mul_wait == 2'd0) begin
                         logic ps;
                         logic signed [13:0] pe;
                         logic [109:0] pm;
@@ -1153,13 +1156,9 @@ module ppc603e_fpu
                     fin_wr_fpr   <= 1'b1;
                     fin_wr_crf   <= 1'b0;
                     fin_is_cmp   <= 1'b0;
-                    if (pack_need_sn) begin
-                        acc_a <= {pack_sn_frac, 60'd0};
-                        exp_a <= 14'sd1022 - 14'sd126;
-                        state <= ST_PACK_SN;
-                    end else begin
-                        state <= ST_FINISH;
-                    end
+                    acc_a <= {pack_sn_frac, 60'd0};
+                    exp_a <= 14'sd1022 - 14'sd126;
+                    state <= pack_need_sn ? ST_PACK_SN : ST_FINISH;
                 end
 
                 ST_PACK_SN: begin

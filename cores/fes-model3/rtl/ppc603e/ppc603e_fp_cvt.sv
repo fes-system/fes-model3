@@ -182,7 +182,7 @@ package ppc603e_fp_pkg;
                 fp_single_to_double_load = {s, ed, fn, 29'd0};
             end
         end else begin
-            ed = {3'd0, e} + 11'd896;
+            ed = {e[7], {3{~e[7]}}, e[6:0]};
             fp_single_to_double_load = {s, ed, f, 29'd0};
         end
     endfunction
