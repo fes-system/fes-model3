@@ -105,16 +105,8 @@ module ppc603e_lsu
     input  logic [63:0] d_rdata
 );
 
-    typedef enum logic [3:0] {
-        ST_IDLE   = 4'd0,
-        ST_REQ    = 4'd1,
-        ST_STR_RD = 4'd2,
-        ST_STR_WR = 4'd3,
-        ST_DCBZ   = 4'd4,
-        ST_MULT   = 4'd5,
-        ST_XLATE  = 4'd6,
-        ST_XLATE2 = 4'd7,
-        ST_CMO    = 4'd8
+    typedef enum logic [2:0] {
+        ST_IDLE, ST_REQ, ST_STR_RD, ST_STR_WR, ST_DCBZ, ST_MULT, ST_XLATE, ST_CMO
     } state_t;
 
     state_t      state;
@@ -208,7 +200,35 @@ module ppc603e_lsu
     assign cur_is_fp_mem  = (cur_op == LSU_FLOAD) || (cur_op == LSU_FSTORE) || (cur_op == LSU_STFIWX);
     assign cur_is_larx_sc = (cur_op == LSU_LWARX) || (cur_op == LSU_STWCX);
 
-    // DTLB compare signals (valid during ST_XLATE2)
+    // Read the first DTLB set on issue, in parallel with the VIPT
+    // probe. A translation within a transfer always advances one
+    // 4 KiB page, including a wrap from set 31 to 0. Preselect that
+    // set only on beats which cannot accept a new scalar instruction.
+    wire [3:0] first_fit = 4'd8 - {1'b0, cur_ea[2:0]};
+    wire continuing = state == ST_MULT || state == ST_STR_RD || state == ST_STR_WR ||
+                      (state == ST_REQ && !split_second && nbytes_single[3:0] > first_fit);
+    assign dtlb_raddr = continuing ? cur_ea[16:12] + 5'd1 : ea[16:12];
+
+    // BAT mappings and segment exceptions take precedence over a
+    // matching TLB entry and must not update its replacement state.
+    logic mixed_segments;
+    always_comb begin
+        logic [31:0] access_len, last_ea;
+        if (cur_op == LSU_LMW || cur_op == LSU_STMW)
+            access_len = {24'd0, (6'd32 - {1'b0, cur_reg}), 2'b00};
+        else if (cur_op == LSU_LSWI || cur_op == LSU_STSWI || cur_op == LSU_LSWX || cur_op == LSU_STSWX)
+            access_len = {25'd0, byte_total};
+        else if (cur_op == LSU_DCBZ || cur_op == LSU_DCBF || cur_op == LSU_DCBST ||
+                 cur_op == LSU_DCBI || cur_op == LSU_ICBI)
+            access_len = 32'd1;
+        else
+            access_len = nbytes_single;
+        last_ea = cur_ea + ((access_len == 32'd0) ? 32'd0 : (access_len - 32'd1));
+        mixed_segments = !rexlating && (cur_ea[31:28] != last_ea[31:28]) &&
+                         (cur_sr_t != sr_direct[last_ea[31:28]]);
+    end
+
+    // DTLB compare signals (valid during ST_XLATE)
     logic        dtlb_m0, dtlb_m1, dtlb_hit;
     logic [63:0] dtlb_ent;
     logic [19:0] dtlb_rpn;
@@ -224,9 +244,9 @@ module ppc603e_lsu
     assign dtlb_wimg = dtlb_ent[5:2];
     assign dtlb_pp   = dtlb_ent[1:0];
 
-    assign dtlb_raddr   = cur_ea[16:12];
     assign dtlb_hit_way = dtlb_m1;
-    assign dtlb_hit_upd = (state == ST_XLATE2) && dtlb_hit &&
+    assign dtlb_hit_upd = (state == ST_XLATE) && !dbat_hit && !mixed_segments &&
+                          !cur_sr_t && dtlb_hit &&
                           !(cur_is_store ? !pte_can_write(cur_key, dtlb_pp) : !pte_can_read(cur_key, dtlb_pp)) &&
                           !(cur_is_store && !dtlb_c);
 
@@ -281,7 +301,6 @@ module ppc603e_lsu
     // Only permitted cacheable BAT translations can use a prior
     // virtual probe. All other accesses wait for a translated ST_REQ.
     // A probe never covers a split or reservation operation.
-    wire [3:0] first_fit = 4'd8 - {1'b0, cur_ea[2:0]};
     wire bat_ok = (dbat_pp == 2'b10) || (dbat_pp[0] && !cur_is_store);
     wire bat_ci = ci_en && ((dbat_pa & ci_mask) == (ci_base & ci_mask));
     wire bat_lookup = state == ST_XLATE && xlate_ret == ST_REQ &&
@@ -621,18 +640,6 @@ module ppc603e_lsu
                 ST_IDLE: begin end
 
                 ST_XLATE: begin
-                    logic [31:0] access_len, last_ea;
-                    if (cur_op == LSU_LMW || cur_op == LSU_STMW)
-                        access_len = {24'd0, (6'd32 - {1'b0, cur_reg}), 2'b00};
-                    else if (cur_op == LSU_LSWI || cur_op == LSU_STSWI || cur_op == LSU_LSWX || cur_op == LSU_STSWX)
-                        access_len = {25'd0, byte_total};
-                    else if (cur_op == LSU_DCBZ || cur_op == LSU_DCBF || cur_op == LSU_DCBST ||
-                             cur_op == LSU_DCBI || cur_op == LSU_ICBI)
-                        access_len = 32'd1;
-                    else
-                        access_len = nbytes_single;
-                    last_ea = cur_ea + ((access_len == 32'd0) ? 32'd0 : (access_len - 32'd1));
-
                     if (dbat_hit) begin
                         if (!bat_ok) begin
                             dsi_exc     <= 1'b1;
@@ -662,8 +669,7 @@ module ppc603e_lsu
                                 state <= xlate_ret;
                             end
                         end
-                    end else if (!rexlating && (cur_ea[31:28] != last_ea[31:28]) &&
-                                 (cur_sr_t != sr_direct[last_ea[31:28]])) begin
+                    end else if (mixed_segments) begin
                         // Segment boundary crossing with T-bit change (MPC603EUM p180).
                         align_exc   <= 1'b1;
                         align_dar   <= cur_ea;
@@ -685,13 +691,7 @@ module ppc603e_lsu
                         end
                         done  <= 1'b1;
                         state <= ST_IDLE;
-                    end else begin
-                        state <= ST_XLATE2;
-                    end
-                end
-
-                ST_XLATE2: begin
-                    if (!dtlb_hit || (cur_is_store && !dtlb_c && pte_can_write(cur_key, dtlb_pp))) begin
+                    end else if (!dtlb_hit || (cur_is_store && !dtlb_c && pte_can_write(cur_key, dtlb_pp))) begin
                         dtlb_miss_exc   <= 1'b1;
                         dtlb_miss_store <= cur_is_store;
                         tlb_miss_ea     <= cur_ea;

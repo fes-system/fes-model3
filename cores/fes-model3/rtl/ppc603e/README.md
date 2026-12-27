@@ -73,8 +73,14 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
 
 - **Pipeline.** Single-issue, in-order IF/ID/EX/MEM/WB with forwarding from
   EX/MEM and MEM/WB into EX, plus operand-register refresh while EX is stalled.
-  The I-cache records nearby relative branch targets on refill. For a
-  conditional branch it predicts backward taken and forward untaken,
+  The I-cache records targets of relative B within the same aligned
+  128 KiB region and relative BC within the same 4 KiB page. A saved
+  target reuses redundant displacement sign bits. Each hit restores
+  the original opcode regardless of predicted direction. A branch to
+  another page needs real mode or a matching instruction BAT. An
+  ordinary `blr` can use LR when older writers have resolved. EX can
+  supply a link from an older branch directly.
+  For a conditional branch the cache predicts backward taken and forward untaken,
   reversing that choice when a two-bit counter records repeated
   disagreement. The 4,096 counters are indexed by PC bits 13..2.
   Branches resolve in EX, including recovery to the fall-through when
@@ -85,9 +91,12 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   A plain scalar transfer can leave EX while it waits for memory. MEM
   keeps its PC and instruction until the last reply or a fault. An
   independent successor can execute on that last reply. A load result
-  is available on the following cycle through the LSU bypass. Update
-  forms, reservations, string operations and single stepping keep the
-  transfer in EX. On a fault, older results and posted writes drain
+  is available on the following cycle through the LSU bypass.
+  Stores and floating loads with update carry the effective address
+  in the pipeline GPR destination. Integer loads with update stay in EX
+  to write the load and address separately. Reservations, string
+  operations and single stepping also keep the transfer in EX.
+  On a fault, older results and posted writes drain
   before the CPU saves the faulting PC and discards the successor.
 - **FPU.** Full IEEE-754 double precision (`fadd`/`fsub`/`fmul`/`fdiv`/`fmadd`/
   `fmsub`/`fnmadd`/`fnmsub`/`fres`/`frsqrte`/`fsel`/`frsp`/`fctiw`/`fctiwz`/
@@ -97,6 +106,8 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   (`VE`, `OE`, `UE`, `ZE`, `XE` with `FE0`/`FE1`).
   A load can feed any of the three FP operands or a store on its write edge.
   If a divide holds the consumer, the LSU keeps its value until issue.
+  Integer conversions use the alignment shifter on issue and a byte
+  shift on the following clock, retaining guard, round and sticky bits.
   Each divider step produces two bits. A single result uses 28 bits and
   the nonzero remainder as sticky. This covers the possible one-bit
   normalization shift, the 24-bit significand and the rounding bits.
@@ -105,17 +116,22 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   magnitude comparator and aligner. The arithmetic unit aligns the
   first seven positions while selecting the larger magnitude. It records any discarded product bits for rounding.
   Common single-precision products and sums round on their final arithmetic
-  edge. After a coarse cancellation shift, a single-precision result
-  can also round as soon as its leading bit enters the same four-bit
-  window. Underflow and overflow still use the full normalizer.
+  edge. After cancellation the normalizer can shift a single-precision
+  result by 4, 8 or 12 bits and round on the same edge once the leading
+  bit reaches the rounding window. Underflow and overflow still use the
+  full normalizer.
 - **MMU.** Separate 4-entry IBAT/DBAT arrays and 64-entry (32 sets × 2 ways)
   software-loaded ITLB/DTLB in M20K, plus a 1-entry instruction micro-TLB.
+  The LSU reads the DTLB set on issue and checks the result alongside
+  the DBATs. A split, string or multiple transfer preselects the next
+  set before crossing a page. A block mapping or segment exception
+  takes priority and leaves the DTLB replacement state alone.
   Populates `DMISS`/`DCMP`/`IMISS`/`ICMP`/`HASH1`/`HASH2`/`RPA` and `SRR1`
   (`CR0`, `KEY`, `D/I`, `WAY`, `S/L`), enters `MSR[TGPR]` on `0x1000`/`0x1100`/
   `0x1200`, supports `tlbld`/`tlbli`/`tlbie`/`tlbsync`, treats `tlbia` as
   illegal (`0x0700`), raises DSI (`0x0300`) / ISI (`0x0400`) on protection,
   `T=1` direct-store, `N=1`, and `G=1` fetch violations, and raises alignment
-  (`0x0600`) on page-crossing or segment-`T`-change accesses.
+  (`0x0600`) on a segment crossing with a change of `T` outside a BAT.
 - **Caches.** 16 KiB 4-way VIPT I-cache and D-cache (32-byte lines, 128 sets,
   PLRU replacement). Tag, data, and `{valid, (dirty), plru}` metadata all live
   in M20K (`u_meta` is `128×7` for I-cache and `128×11` for D-cache), cleared by
@@ -124,10 +140,11 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   write-allocate) and `I` (cache-inhibited), and `CI_*`. Implements real
   `dcbf`, `dcbst`, `dcbi` (privileged, discards without WB), `icbi`, and
   `dcbz` (raises `0x0600` when `DCE=0`, `DLOCK=1`, `W=1`, `I=1`, or `CI_*` hits).
-  A normal hit returns at tag lookup. Instruction hits also read the next
-  word in the same line. A matching physical tag and page offset let the
-  next fetch complete in one clock. A branch to a different word, a
-  bypass or invalidation discards that prediction.
+  A normal hit returns at tag lookup. Instruction hits also read the
+  next sequential word or a predicted branch target, including across
+  cache lines. A matching physical tag and page offset let the next
+  fetch complete in one clock. A request to a different word, a bypass
+  or invalidation discards that prediction.
   In coherent write-through mode, the Model 3 core can post two cacheable
   main RAM stores. The older address, byte mask and data stay on the
   port through acknowledgement. A cache hit can supply updated bytes
@@ -206,10 +223,9 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
 - **`lwarx`/`stwcx.`:** single-core reservation (1 valid bit + 30-bit word
   address), cleared on `stwcx.`; direct-store (`T=1`) checks raise DSI before
   checking reservation.
-- **Misaligned accesses:** single integer and FP loads/stores crossing an
-  8-byte boundary split in hardware; page-crossing or segment-`T`-change
-  accesses under page translation raise `0x0600` (BAT accesses do not). `lmw`,
-  `stmw`, `lwarx`, and `stwcx.` raise `0x0600` when `ea[1:0] != 0`.
+- **Misaligned accesses.** The LSU splits scalar integer and FP transfers
+  at 8-byte boundaries and translates the new page when required.
+  `lmw`, `stmw`, `lwarx` and `stwcx.` raise `0x0600` when `ea[1:0] != 0`.
 
 ## Documented non-goals
 

@@ -312,8 +312,13 @@ module ppc603e_fpu
     wire [109:0] my = yzero ? 110'd0 : {(issuing ? {1'b1, frb[51:0]} : mb), 57'd0};
     wire swap = !xzero && (yzero || ex > ey || (ex == ey && mx >= my));
     wire [13:0] distance = (xzero || yzero) ? 14'd0 : (swap ? ex - ey : ey - ex);
-    wire [109:0] smaller = swap ? my : mx;
-    wire [109:0] aligned = smaller >> distance[2:0];
+    // Integer conversions share the alignment shifter with add/FMA.
+    // The integer part has eb+1 bits, so shift the significand by
+    // (31-eb) mod 8 here, then pick the byte boundary on the next edge.
+    wire converting = issuing && (op == FP_CTIW || op == FP_CTIWZ);
+    wire [109:0] smaller = (converting || swap) ? my : mx;
+    wire [2:0] fine = converting ? ~ey[2:0] : distance[2:0];
+    wire [109:0] aligned = smaller >> fine;
     // The product has at least four trailing zeros and an addend
     // has 57, so only shifts of five to seven can lose low bits.
     task automatic align_terms(input logic sx, sy);
@@ -797,6 +802,11 @@ module ppc603e_fpu
                                         fin_upd_fprf <= s_upd_fprf && !vz_trap;
                                         fin_wr_fpr   <= !vz_trap;
                                         state        <= ST_FINISH;
+                                    end else if (converting) begin
+                                        // All nonzero subnormals round like any
+                                        // nonzero magnitude below one half.
+                                        acc_a <= {2'd0, aligned};
+                                        state <= ST_CTIW_DONE;
                                     end else begin
                                         // Only a nonzero subnormal needs a shift.
                                         // Stage 2 also dispatches the operation.
@@ -877,16 +887,6 @@ module ppc603e_fpu
                                 fin_wr_crf   <= 1'b0;
                                 fin_is_cmp   <= 1'b0;
                                 state        <= ST_FINISH;
-                            end else if (cur_op == FP_CTIW || cur_op == FP_CTIWZ) begin
-                                if (eb > 14'sd31 || eb < -14'sd1) begin
-                                    state <= ST_CTIW_DONE;
-                                end else begin
-                                    acc_a      <= {mb, 59'd0};
-                                    acc_sticky <= 1'b0;
-                                    sh_rem     <= 14'sd52 - eb;
-                                    sh_ret     <= ST_CTIW_DONE;
-                                    state      <= ST_SHIFT_R;
-                                end
                             end else if (cur_is_frsp) begin
                                 sign_a     <= sb;
                                 exp_a      <= eb;
@@ -1056,9 +1056,34 @@ module ppc603e_fpu
                         acc_sticky <= acc_sticky | acc_a[0];
                         acc_a      <= {1'b0, acc_a[111:1]};
                         exp_a      <= exp_a + 14'sd1;
-                    end else if (cur_single && exp_a >= -14'sd123 && exp_a < 14'sd126 &&
-                                 (|acc_a[109:106])) begin
-                        finish_aligned(sign_a, exp_a, acc_a[110:0]);
+                    end else if (cur_single && exp_a < 14'sd126 &&
+                                 ((exp_a >= -14'sd123 && |acc_a[109:106]) ||
+                                  (exp_a >= -14'sd111 && |acc_a[105:94]))) begin
+                        // A close subtraction can cancel several nibbles.
+                        // Only 28 upper bits and a sticky bit need to
+                        // move into the shared single rounding window.
+                        logic [1:0] nibbles;
+                        logic [27:0] window_bits;
+                        logic sticky;
+                        if (|acc_a[109:106]) begin
+                            nibbles = 2'd0;
+                            window_bits = acc_a[109:82];
+                            sticky = |acc_a[81:0];
+                        end else if (|acc_a[105:102]) begin
+                            nibbles = 2'd1;
+                            window_bits = acc_a[105:78];
+                            sticky = |acc_a[77:0];
+                        end else if (|acc_a[101:98]) begin
+                            nibbles = 2'd2;
+                            window_bits = acc_a[101:74];
+                            sticky = |acc_a[73:0];
+                        end else begin
+                            nibbles = 2'd3;
+                            window_bits = acc_a[97:70];
+                            sticky = |acc_a[69:0];
+                        end
+                        finish_aligned(sign_a, exp_a - $signed({10'b0, nibbles, 2'b00}),
+                                       {1'b0, window_bits, sticky, 81'd0});
                     end else if (acc_a[109:94] == 16'd0) begin
                         acc_a <= {acc_a[95:0], 16'd0};
                         exp_a <= exp_a - 14'sd16;
@@ -1148,8 +1173,8 @@ module ppc603e_fpu
                 ST_CTIW_DONE: begin
                     logic [1:0]         rm;
                     logic               g, r, s, inexact, inc, ve_trap;
-                    logic [32:0]        mag;
-                    logic signed [33:0] sval;
+                    logic [31:0]        whole;
+                    logic               overflow;
                     logic [31:0]        ef, ires;
                     rm = (cur_op == FP_CTIWZ) ? 2'd1 : cur_fpscr[1:0];
                     ef = 32'd0;
@@ -1164,32 +1189,34 @@ module ppc603e_fpu
                         inc          = (rm == 2'd2 && !sb) || (rm == 2'd3 && sb);
                         ires         = inc ? (sb ? 32'hFFFF_FFFF : 32'd1) : 32'd0;
                     end else begin
-                        // ST_SHIFT_R produced {mb, 59'd0} >> (52 - eb) in acc_a:
-                        // integer mag sits in acc_a[90:59], G=acc_a[58], R=acc_a[57].
-                        g       = acc_a[58];
-                        r       = acc_a[57];
-                        s       = (|acc_a[56:0]) || acc_sticky;
+                        // The remaining shift is 0, 8, 16, 24 or 32.
+                        // Preserve all low bits through the sticky reduction.
+                        if (eb == -14'sd1)
+                            {whole,g,r,s} = {32'd0, acc_a[109:108], |acc_a[107:0]};
+                        else unique case (eb[4:3])
+                            2'd0: {whole,g,r,s} = {24'd0, acc_a[109:100], |acc_a[99:0]};
+                            2'd1: {whole,g,r,s} = {16'd0, acc_a[109:92],  |acc_a[91:0]};
+                            2'd2: {whole,g,r,s} = { 8'd0, acc_a[109:84],  |acc_a[83:0]};
+                            2'd3: {whole,g,r,s} = {       acc_a[109:76],  |acc_a[75:0]};
+                        endcase
                         inexact = g | r | s;
                         unique case (rm)
-                            2'd0: inc = g && (r || s || acc_a[59]);
+                            2'd0: inc = g && (r || s || whole[0]);
                             2'd1: inc = 1'b0;
                             2'd2: inc = !sb && inexact;
                             2'd3: inc = sb && inexact;
                         endcase
-                        mag  = {1'b0, acc_a[90:59]} + (inc ? 33'd1 : 33'd0);
-                        sval = sb ? -$signed({1'b0, mag}) : $signed({1'b0, mag});
-                        if (sval > 34'sh0_7FFF_FFFF) begin
+                        // A negative integer may have magnitude 2^31.
+                        // Invert the rounding carry for two's complement.
+                        overflow = sb ? (whole[31] && (|whole[30:0] || inc)) :
+                                        (whole[31] || (&whole[30:0] && inc));
+                        if (overflow) begin
                             ef[FPSCR_VXCVI] = 1'b1;
-                            ires    = 32'h7FFF_FFFF;
-                            inc     = 1'b0;
-                            inexact = 1'b0;
-                        end else if (sval < -34'sh0_8000_0000) begin
-                            ef[FPSCR_VXCVI] = 1'b1;
-                            ires    = 32'h8000_0000;
+                            ires    = sb ? 32'h8000_0000 : 32'h7FFF_FFFF;
                             inc     = 1'b0;
                             inexact = 1'b0;
                         end else begin
-                            ires = sval[31:0];
+                            ires = (whole ^ {32{sb}}) + 32'(sb ^ inc);
                             if (inexact) ef[FPSCR_XX] = 1'b1;
                         end
                     end
