@@ -228,8 +228,10 @@ static uint64_t sample_result(Vtex_sample_tb_top* top) {
 
 static bool check_stream(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex_ram,
                          const std::vector<SampleReq>& tests,
-                         const std::vector<uint64_t>& expected, std::mt19937& rng) {
-    int wait = 0;
+                         const std::vector<uint64_t>& expected, std::mt19937& rng,
+                         bool stall_first = false) {
+    // Delay the first refill long enough to wrap the old tap FIFO.
+    int wait = stall_first ? 120 : 0;
     unsigned row = 0;
     size_t tx = 0, rx = 0, pending = 0;
     int anticipated = -1;
@@ -267,7 +269,7 @@ static bool check_stream(Vtex_sample_tb_top* top, const std::vector<uint16_t>& t
         if (++rx == count) {
             std::printf("  stream: %zu ordered results, %zu outstanding, %u hints confirmed\n",
                         count, pending, confirmed);
-            return pending >= 3 && confirmed > 0 && anticipated == -1;
+            return pending >= (stall_first ? 32u : 3u) && confirmed > 0 && anticipated == -1;
         }
     }
     std::fprintf(stderr, "stream timeout after %zu inputs and %zu responses\n", tx, rx);
@@ -372,7 +374,7 @@ int main(int argc, char** argv) {
     std::vector<SampleReq> queued;
     std::vector<uint64_t> colours;
     for (int y : {0, 128, 256, 384, 128, 0, 384, 256}) {
-        for (unsigned i = 0; i < (y == 0 ? 21u : 5u); ++i) {
+        for (unsigned i = 0; i < (y == 0 ? 45u : 5u); ++i) {
             SampleReq q{"queued", 0, 640, y, 0, 0, 7, 0, 0, false, false, true, false,
                         false, 0, 0, float((3*i) % 14 + 1) / 32, float(i % 14 + 1) / 32,
                         1.0f, 1.0f};
@@ -381,7 +383,11 @@ int main(int argc, char** argv) {
             colours.push_back(sample_result(top));
         }
     }
-    if (!check_stream(top, tex_ram, queued, colours, rng)) ++fails;
+    top->flush = 1;
+    top->clk = 0; top->eval();
+    top->clk = 1; top->eval();
+    top->flush = 0;
+    if (!check_stream(top, tex_ram, queued, colours, rng, true)) ++fails;
     // Three different tags in one set. Alternate ways, evict the
     // older tile, then require a fresh fill for it. Repeat after flush.
     for (int pass = 0; pass < 2; ++pass) {

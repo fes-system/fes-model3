@@ -457,10 +457,10 @@ module r3d_tex_sample (
         end
     end
 
-    // The cache can queue 15 lookups plus its lookup and response
+    // The cache can queue 31 lookups plus its lookup and response
     // stages. Keep the matching filter metadata in request order.
-    (* ramstyle = "MLAB, no_rw_check" *) tap_t filters [0:31];
-    logic [4:0] filter_put, filter_get;
+    (* ramstyle = "MLAB, no_rw_check" *) tap_t filters [0:63];
+    logic [5:0] filter_put, filter_get;
     wire tap_t reply = filters[filter_get];
     always_ff @(posedge clk) begin
         if (rst) begin

@@ -72,6 +72,7 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
     top->pass_layered = layered ? 1 : 0;
     top->sun_clamp = 0;
     top->tri_ready = 1;
+    top->vp_hold = 0;
     top->mem_ack = 0;
     top->start = 1;
     top->clk = 0; top->eval();
@@ -81,6 +82,9 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
     int wait = 0;
     unsigned held = 0;
     auto saved = top->tri_out;
+    auto saved_vp = top->vp_cfg;
+    bool first = false;
+    unsigned hold_vp = 0;
     uint64_t cycles = 0;
     while (cycles < 2000000) {
         top->mem_ack = 0;
@@ -100,6 +104,17 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
                 wait--;
             }
         }
+        // Emulate queued work before the first triangle of a viewport.
+        // The second triangle can still issue, but viewport_queue must
+        // not load its other half until the old configuration is free.
+        if (hold_vp && (top->vp_valid ||
+                        std::memcmp(top->vp_cfg.data(), saved_vp.data(), sizeof(saved_vp)) != 0)) {
+            std::fprintf(stderr, "Viewport changed while queued\n");
+            std::exit(2);
+        }
+        if (top->vp_valid) first = true;
+        top->vp_hold = hold_vp != 0;
+        if (hold_vp) --hold_vp;
         // A quad can project its fourth vertex before the rasterizer
         // accepts the first triangle. Hold each side in turn, including
         // across the next header reads, and check every payload bit.
@@ -114,6 +129,11 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
             ++held;
         }
         if (top->tri_valid && top->tri_ready) {
+            if (first) {
+                saved_vp = top->vp_cfg;
+                hold_vp = 512;
+                first = false;
+            }
             held = 0;
             UnpackedTri t = unpack_tri(reinterpret_cast<const uint32_t*>(top->tri_out.data()));
             out_tris.push_back(t);

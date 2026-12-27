@@ -64,11 +64,11 @@ module r3d_tex_cache (
     // the first tap of the outstanding miss. Older hits can drain
     // while the memory is fetching it. Conservatively hold a victim
     // if this group of ways might still have an older reader.
-    (* ramstyle = "MLAB, no_rw_check" *) logic [14:0] taps [0:15];
-    logic [3:0] put, get, barrier;
+    (* ramstyle = "MLAB, no_rw_check" *) logic [14:0] taps [0:31];
+    logic [4:0] put, get, barrier;
     logic [15:0] readers;
     wire empty = put == get;
-    wire full = put + 4'd1 == get;
+    wire full = put + 1'b1 == get;
     wire [3:0] group_idx = {way, set_q[2:0]};
     wire conflict = !empty && readers[group_idx];
     wire submit = lookup && !full && (hit || (!mem_req && !conflict));

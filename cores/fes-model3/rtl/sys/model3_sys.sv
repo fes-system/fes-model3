@@ -996,7 +996,7 @@ module model3_sys #(
     assign raw_valid = vid_state == VID_SCAN_ROW &&
                        (fb_scan_ack || scan_x == 9'd496 || raw_y == 9'd384);
     // The guest raster owns IRQ and draw timing. An external display
-    // can scan the latest completed buffer independently. Coalesce a
+    // can scan completed buffers independently. Coalesce a
     // late request while a previous scan drains, never restart mid-row.
     wire frame_trig = EXTERNAL_SCANOUT ? scanout_tick :
                       (tg_in_active && !tg_in_active_prev);

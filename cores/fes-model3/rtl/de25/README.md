@@ -36,9 +36,11 @@ A depth word in a raw dump stores the line-of-sight bit (stencil bit 7) in bit 3
 
 A depth-only hit uses one synchronous RAM read even when the AXI read channel is busy. Separate tag lookup ports allow a previous pixel to update the cached depth while the next pixel is tested. The bridge serialises accesses to the updated word and read/write collisions on the same RAM beat. It waits for posted writes before refilling a tile.
 
-The posted write FIFO can issue one address/data pair per clock when both channels are ready. The registered head only advances when both halves of the previous write have transferred. An outstanding-response slot is reserved before each issue. PowerPC refill hits use the 32-byte system buffer even during an unrelated AXI read burst.
+The posted write FIFO can issue one address/data pair per clock when both channels are ready. The registered head only advances when both halves of the previous write have transferred. An outstanding-response slot is reserved before each issue. Each grant uses a mask starting after the previous writer, wrapping to client zero if needed. The system bus and Real3D host can release a writable store at FIFO admission. PowerPC refill hits use the 32-byte system buffer even during an unrelated AXI read burst.
 
-A second AXI read can follow a texture burst if the tag pipeline has already identified the next miss. An eligible system or geometry request has priority. The bridge checks the tile against the held request before forwarding data. If the hint expires or is cancelled, the bridge drains the response through RLAST without acknowledging any row.
+A second AXI read can follow a texture burst if the tag pipeline has already identified the next miss. A pending system read takes priority, followed by eligible depth and demand texture or geometry reads. A depth miss can use the address channel during a geometry, texture or ordinary read. The bridge reserves both depth tiles for an aligned pair and holds conflicting writes until the data arrives. Clean tiles still allocate locally. The bridge checks the tile against the held request before forwarding data. If the hint expires or is cancelled, the bridge drains the response through RLAST without acknowledging any row.
+
+A read near the end of a polygon or VROM cache line can start an idle 512-byte fetch of the next line. The hint stops at a 4 MiB boundary. Update log replay looks ahead from the fifth beat of each line and stops at the 2 MiB limit. Writes to separate cull and polygon addresses can continue during a log fill. The destination write can also fetch the next four entries from a resident line. A competing write invalidates a speculative fill even on its last beat.
 
 After the first depth clear, the write engine can clear the unused colour slot between foreground writes. It waits until the current scan uses the latest image and excludes both the scan and render slots. Each issued burst finishes both AXI channels, even if a new frame starts. The next frame can reuse this clear only for a full-width transparent fill of the prepared slot, after all 1,488 bursts and their write responses have drained. A partial preparation still requires the regular clear. The mark planes retain their separate clear operation.
 
@@ -56,9 +58,14 @@ each 60 Hz output raster. The standard shell produces that line marker
 in the machine clock domain even with no monitor attached. This leaves
 time to publish the first FVC1 stripes before the next top of frame.
 
-A scan latches the latest completed 3D buffer and composites Tilegen
-rows over it. If the guest has no new buffer, the display reads the
-previous one again. A late scan finishes before a pending scan starts.
+The compositor owns its 3D buffer from scan start through the final pixel.
+It applies the current Tilegen rows on every scan, including repeats.
+Once that last pixel has left, the three slots can hold two completed
+images and a draw target. Two completions before the next scan are
+shown in order. The second can wait an extra display interval. On a
+third completion, the two newest survive. While a scan is active, only
+the newest waiting image is retained. A late scan finishes before the
+next one starts.
 The standalone system bench uses the guest raster without the shell.
 
 Each Tilegen row page has an 8-bit generation. The compositor treats
@@ -68,7 +75,7 @@ A waiting CPU or DMA access gets the next grant between pattern words.
 
 ## Frame counters
 
-The loader exposes two wrapping 16-bit counters at offset `0x74`. The low half counts Real3D frame completions (`RENDER`). The high half counts scan starts with at least one new completion since the previous scan (`FRESH`), including a completion on the same clock. A repeated 3D layer can still contain new Tilegen pixels. Use the separate FVC1 sequence (`SEQ`) to measure completed composite captures. None of these counters measures physical HDMI output.
+The loader exposes two wrapping 16-bit counters at offset `0x74`. The low half counts Real3D frame completions (`RENDER`). The high half counts scans that select a previously unshown 3D image (`FRESH`). A queued image can count even if no render finished during the preceding scan interval. A render completing on the start clock can also count. A repeated 3D layer can still contain new Tilegen pixels. Use the separate FVC1 sequence (`SEQ`) to measure completed composite captures. None of these counters measures physical HDMI output.
 
 The compositor scans one row while Tilegen fills the next. If a row takes longer than its budget the scanner waits for it, so a slow producer cannot overwrite a row still being scanned.
 

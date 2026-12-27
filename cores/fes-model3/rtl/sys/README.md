@@ -16,7 +16,10 @@ Clean-room full mainboard integration (Milestone M3b) combining:
   and NCR 53C810A DMA; fast 64-bit BE `sys_mem` path (Main RAM, Fixed CROM,
   16×8 MiB Banked CROM, Backup RAM); 64->32->8 splitter and byte-address-invariant
   BE<->LE bridge (with mandatory 1-cycle wait state on `0xF8FF_F000` MPC105
-  direct writes and registered-ack masking in `ST_IDLE`)
+  direct writes and registered-ack masking in `ST_IDLE`). A main RAM store
+  retires from the PPC data port when the bus captures its payload. The bus
+  holds that payload until the memory grant and can accept the next request
+  on the same edge. Reads and DMA keep their registered responses.
 - `model3_sys.sv`: Top-level wiring, timebase/RTC/line-tick dividers,
   `r3d_mem` (4-client) / `tg_vram` (2-client) / `tg_pal` (2-client) arbiters,
   zero-multiplier scanline compositor pipeline, and 496×384 RGB888 video output
