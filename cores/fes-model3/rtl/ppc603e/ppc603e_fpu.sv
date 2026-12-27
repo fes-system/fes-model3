@@ -550,6 +550,21 @@ module ppc603e_fpu
                         cur_is_fres <= is_fres;
                         cur_is_frsp <= is_frsp;
 
+                        // Stage alignment datapath unconditionally on start so the 224-bit
+                        // acc_a/acc_b clock enables depend only on start, not on 52-bit
+                        // zero/NaN special-case detection. Non-add/convert paths ignore or
+                        // overwrite these registers before ST_ADD.
+                        sign_b     <= swap ? s_a : (s_b ^ is_sub);
+                        exp_b      <= swap ? ex : ey;
+                        acc_b      <= {2'd0, swap ? mx : my};
+                        acc_a      <= {2'd0, aligned};
+                        acc_sticky <= distance[2] &&
+                            ((|distance[1:0] && pre_smaller[4]) ||
+                             (distance[1] && pre_smaller[5]) || (&distance[1:0] && pre_smaller[6]));
+                        al_sub     <= s_a != (s_b ^ is_sub);
+                        sh_rem     <= {distance[13:3], 3'b000};
+                        sh_ret     <= ST_ADD;
+
                         fin_move    <= 1'b0;
                         fin_control <= 1'b0;
                         fin_wr_fpr  <= 1'b0;
@@ -817,7 +832,6 @@ module ppc603e_fpu
                                     end else if (converting) begin
                                         // All nonzero subnormals round like any
                                         // nonzero magnitude below one half.
-                                        acc_a <= {2'd0, aligned};
                                         state <= ST_CTIW_DONE;
                                     end else begin
                                         // Only a nonzero subnormal needs a shift.
@@ -830,7 +844,7 @@ module ppc603e_fpu
                                             state <= ST_MUL_WAIT;
                                         else if ((is_add || op == FP_SUB || op == FP_SUBS) &&
                                                  (e_a != 0 || az) && (e_b != 0 || bz)) begin
-                                            align_terms(s_a, s_b ^ is_sub);
+                                            state <= distance < 14'd8 ? ST_ADD : ST_SHIFT_R;
                                         end else
                                             state <= ST_PRENORM;
                                     end

@@ -232,6 +232,29 @@ module ppc603e_icache (
         valid_icbi_next[hit_way]  = 1'b0;
     end
 
+    // Precompute branch hint per way in parallel with tag comparison so
+    // the 32-bit blr compare stays off the hit_way -> M20K portbre path.
+    logic [15:0] way_hint [0:3];
+    always_comb begin
+        for (int i = 0; i < 4; i++) begin
+            logic [7:0]  ht;
+            logic [31:0] dw;
+            {ht, dw} = data_q[i];
+            if (ht != 8'hff) begin
+                way_hint[i] = {
+                    dw[27] || (dw[15] ^ confidence[1]),
+                    dw[27] ? dw[24:18] : {5'd0, dw[14:13]},
+                    ht
+                };
+            end else if (dw == 32'h4e80_0020) begin
+                way_hint[i] = link_hint;
+            end else begin
+                way_hint[i] = 16'd0;
+            end
+        end
+    end
+    wire paddr_spec_ok = (cpu_paddr[31:23] == 9'd0) || (cpu_paddr[31:23] == 9'h1ff);
+
     // Combinational RAM/bus control
     always_comb begin
         peek       = 1'b0;
@@ -339,18 +362,11 @@ module ppc603e_icache (
         // A taken hint only comes from an actual, cacheable hit.
         // A redirect always overrides it. Limit speculation to the
         // Model 3 main RAM and CROM physical windows on that bus.
-        branch_hint = {1'b0, cpu_rdata[27] ? cpu_rdata[24:18] : {5'd0, cpu_rdata[14:13]}, hint_target};
         if (hint_target != 8'hff) begin
             if (cpu_rdata[27]) cpu_rdata[24:18] = {7{cpu_rdata[25]}};
-            else              cpu_rdata[14:13] = {2{cpu_rdata[15]}};
+            else               cpu_rdata[14:13] = {2{cpu_rdata[15]}};
         end
-        if ((cpu_paddr[31:23] == 9'd0 || cpu_paddr[31:23] == 9'h1ff) &&
-            hint_target != 8'hff &&
-            (cpu_rdata[27] || (cpu_rdata[15] ^ confidence[1])))
-            branch_hint[15] = 1'b1;
-        if (cached_word && cpu_rdata == 32'h4e80_0020 &&
-            (cpu_paddr[31:23] == 9'd0 || cpu_paddr[31:23] == 9'h1ff))
-            branch_hint = link_hint;
+        branch_hint = (cached_word && paddr_spec_ok) ? way_hint[hit_way] : 16'd0;
         peek_index = take_hint ? branch_hint[9:0] : next_index;
         if (peek) begin
             ram_re     = 1'b1;

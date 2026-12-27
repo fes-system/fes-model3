@@ -1191,24 +1191,35 @@ module ppc603e
                        (&id_ex_dir ? 2'd3 : id_ex_dir + 2'd1) :
                        (|id_ex_dir ? id_ex_dir - 2'd1 : 2'd0);
 
-    assign ex_br_redir   = br_can_fire && (br_taken != id_ex_pred);
-    assign ex_rfi_redir  = is_rfi && !ex_take_exc && !ex_stall && pipe_drained;
-    assign tlbie_fire = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_SYS) && (id_ex_dec.sys_op == SYS_TLBIE);
-    assign tlbld_fire = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_SYS) && (id_ex_dec.sys_op == SYS_TLBLD);
-    assign tlbli_fire = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_SYS) && (id_ex_dec.sys_op == SYS_TLBLI);
+    wire serial_blocked = mem_ahead || checkstop_r || checkstop_enter ||
+                          (power_halt && !async_irq_ok) ||
+                          trace_pending || iabr_hit ||
+                          (at_exc_boundary && async_irq_any);
+    wire sys_serial_can_fire = id_ex_valid && (id_ex_dec.unit == UNIT_SYS) && !serial_blocked;
+    wire icbi_blocked = mem_ahead || checkstop_r || checkstop_enter ||
+                        (power_halt && !async_irq_ok) ||
+                        (trace_pending && !pipe_drained);
+    wire icbi_can_fire = id_ex_valid && (id_ex_dec.unit == UNIT_LSU) &&
+                         (id_ex_dec.lsu_op == LSU_ICBI) && !icbi_blocked &&
+                         lsu_started && lsu_done && !lsu_fault;
+
+    assign ex_br_redir  = br_can_fire && (br_taken != id_ex_pred);
+    assign ex_rfi_redir = is_rfi && !serial_blocked && pipe_drained;
+    assign tlbie_fire   = sys_serial_can_fire && (id_ex_dec.sys_op == SYS_TLBIE);
+    assign tlbld_fire   = sys_serial_can_fire && (id_ex_dec.sys_op == SYS_TLBLD);
+    assign tlbli_fire   = sys_serial_can_fire && (id_ex_dec.sys_op == SYS_TLBLI);
 
     // Also flush speculative fetches after mtmsr/isync/tlb*/mtsr*/ibat/sdr1 so decoder/MMU sees updates immediately.
-    assign ex_sync_redir = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_SYS) &&
-                           (id_ex_dec.sys_op == SYS_MTMSR || id_ex_dec.sys_op == SYS_SYNC ||
-                            id_ex_dec.sys_op == SYS_TLBIE || id_ex_dec.sys_op == SYS_TLBLD ||
-                            id_ex_dec.sys_op == SYS_TLBLI || id_ex_dec.sys_op == SYS_MTSR ||
-                            id_ex_dec.sys_op == SYS_MTSRIN ||
-                            (id_ex_dec.sys_op == SYS_MTSPR &&
-                             (id_ex_dec.spr == SPR_SDR1 ||
-                              id_ex_dec.spr == SPR_HID0 ||
-                              (id_ex_dec.spr >= SPR_IBAT0U && id_ex_dec.spr <= SPR_IBAT3L)))) ||
-                           (id_ex_valid && !ex_take_exc && !ex_stall &&
-                            (id_ex_dec.unit == UNIT_LSU) && (id_ex_dec.lsu_op == LSU_ICBI));
+    assign ex_sync_redir = (sys_serial_can_fire &&
+                            (id_ex_dec.sys_op == SYS_MTMSR || id_ex_dec.sys_op == SYS_SYNC ||
+                             id_ex_dec.sys_op == SYS_TLBIE || id_ex_dec.sys_op == SYS_TLBLD ||
+                             id_ex_dec.sys_op == SYS_TLBLI || id_ex_dec.sys_op == SYS_MTSR ||
+                             id_ex_dec.sys_op == SYS_MTSRIN ||
+                             (id_ex_dec.sys_op == SYS_MTSPR &&
+                              (id_ex_dec.spr == SPR_SDR1 ||
+                               id_ex_dec.spr == SPR_HID0 ||
+                               (id_ex_dec.spr >= SPR_IBAT0U && id_ex_dec.spr <= SPR_IBAT3L))))) ||
+                           icbi_can_fire;
 
     // Invalidate 1-entry instruction micro-TLB on any context/translation change.
     logic imtlb_inv;
@@ -1647,6 +1658,15 @@ module ppc603e
             if (imtlb_inv)
                 imtlb_valid <= 1'b0;
 
+            // Capture fetch-buffer payload without gating on ex_redirect/id_stall;
+            // payload bits are ignored whenever if_buf_valid == 0.
+            if (!if_buf_valid && i_active && ic_cpu_ack) begin
+                if_buf_pc   <= {i_req_vaddr, 2'b00};
+                if_buf_inst <= ic_cpu_rdata;
+                if_buf_pred <= predict;
+                if_buf_dir  <= confidence;
+            end
+
             // IF / fetch buffer -> ID.
             if (ex_redirect) begin
                 if_id_valid        <= 1'b0;
@@ -1766,10 +1786,6 @@ module ppc603e
                                 end
                             end else if (!if_buf_valid || fed_id) begin
                                 if_buf_valid <= 1'b1;
-                                if_buf_pc    <= {i_req_vaddr, 2'b00};
-                                if_buf_inst  <= ic_cpu_rdata;
-                                if_buf_pred  <= predict;
-                                if_buf_dir   <= confidence;
                                 // Keep the hint with a buffered branch and
                                 // fetch the target when the stall lifts.
                                 if (predict)
