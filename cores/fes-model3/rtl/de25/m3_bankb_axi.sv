@@ -103,6 +103,8 @@ module m3_bankb_axi (
     input  logic         fb_frame_start,
     input  logic         fb_frame_done,
     input  logic         fb_scan_sof,
+    input  logic         fb_scan_eof,
+    output logic         fb_scan_fresh,
 
     input  logic         fb_scan_req,
     input  logic [17:0]  fb_scan_addr,
@@ -254,6 +256,24 @@ module m3_bankb_axi (
     // Triple-buffered FB slot management
     // -------------------------------------------------------------------------
     logic [1:0] scan_slot, latest_slot, work_slot;
+    // Once the last pixel has left the compositor, its slot is free.
+    // If two frames finish between scans, move the older one into
+    // this free position in the queue. No pixels move. Both finished
+    // surfaces stay protected by the same draw-slot exclusion rule.
+    logic between_scans, held_next;
+    wire waiting = latest_slot != scan_slot;
+    wire retain = fb_frame_done && waiting && (between_scans || fb_scan_eof);
+    assign fb_scan_fresh = fb_scan_sof && (waiting || fb_frame_done) &&
+                           !guest_rst && memory_ready && !rst;
+    always_ff @(posedge clk) begin
+        if (rst || guest_rst || !memory_ready || fb_scan_sof) begin
+            between_scans <= 1'b0;
+            held_next <= 1'b0;
+        end else begin
+            if (fb_scan_eof) between_scans <= 1'b1;
+            if (retain) held_next <= 1'b1;
+        end
+    end
 
     // -------------------------------------------------------------------------
     // Region address translation
@@ -568,8 +588,13 @@ module m3_bankb_axi (
                       !ldr_wr_b_pend;
 
     // Masked request signals
-    wire req_sys_rd = sys_mem_req && !sys_mem_we && !sys_mem_ack;
-    wire req_sys_wr = sys_mem_req &&  sys_mem_we && !sys_mem_ack;
+    logic sys_ack_q;
+    // An accepted store owns its FIFO entry immediately. Reads and
+    // discarded ROM writes retain their registered response.
+    wire sys_post = wf_push_c && wf_push_cls_c == CLS_SYS;
+    assign sys_mem_ack = sys_ack_q || sys_post;
+    wire req_sys_rd = sys_mem_req && !sys_mem_we && !sys_ack_q;
+    wire req_sys_wr = sys_mem_req &&  sys_mem_we && !sys_ack_q;
     wire req_r3d_rd = r3d_mem_req && !r3d_mem_we && !geo_ack_q && !geo_forward;
     wire req_r3d_wr = r3d_mem_req &&  r3d_mem_we && !geo_ack_q;
     logic tc_error;
@@ -1329,7 +1354,7 @@ module m3_bankb_axi (
     // Main sequential logic
     // -------------------------------------------------------------------------
     always_ff @(posedge clk) begin
-        sys_mem_ack <= 1'b0;
+        sys_ack_q <= 1'b0;
         geo_ack_q <= 1'b0;
         tex_ack     <= 1'b0;
         tc_mem_ack  <= 1'b0;
@@ -1475,13 +1500,13 @@ module m3_bankb_axi (
             // Buffer hits use no AR bandwidth and can run beside a burst.
             if (req_sys_rd && sys_rd_hit && sys_port_free && !guest_rst && memory_ready &&
                 !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight) begin
-                sys_mem_ack   <= 1'b1;
+                sys_ack_q   <= 1'b1;
             end
             if (pf_can_read && pf_hit) begin
                 sys_buf_v     <= 1'b1;
                 sys_buf_tag   <= sys_byte_addr[27:5];
                 sys_buf_data  <= fbs_buf_q;
-                sys_mem_ack   <= 1'b1;
+                sys_ack_q   <= 1'b1;
             end
             if (geo_re) geo_ack_q <= 1'b1;
             if (snd_fill_busy) begin
@@ -1601,10 +1626,13 @@ module m3_bankb_axi (
                     // Triple-buffer transitions
                     logic [1:0] eff_latest, eff_scan;
                     eff_latest = fb_frame_done ? work_slot : latest_slot;
-                    eff_scan   = fb_scan_sof ? eff_latest : scan_slot;
+                    // On overload retain the two newest completions.
+                    // While a scan is active it always owns its slot.
+                    eff_scan   = retain ? latest_slot :
+                                 fb_scan_sof && !held_next ? eff_latest : scan_slot;
                     if (fb_frame_done) latest_slot <= eff_latest;
-                    if (fb_scan_sof) begin
-                        scan_slot <= eff_latest;
+                    if (fb_scan_sof || retain) begin
+                        scan_slot <= eff_scan;
                         fbs_valid <= 1'b0;
                     end
                     // Start only once geometry has reached its first
@@ -1667,7 +1695,6 @@ module m3_bankb_axi (
                         unique case (wr_pick)
                             3'd0: begin
                                 sys_buf_v   <= 1'b0;
-                                sys_mem_ack <= 1'b1;
                             end
                             3'd1: begin
                                 // A store to another physical line may map to the
@@ -1718,7 +1745,7 @@ module m3_bankb_axi (
                               (wr_pick == 3'd6 && snd_ro))) begin
                     // Drop guest R/O writes or empty FB writes immediately
                     wr_rr_ptr <= (wr_pick == 3'd6) ? 3'd0 : (wr_pick + 3'd1);
-                    if (wr_pick == 3'd0)      sys_mem_ack <= 1'b1;
+                    if (wr_pick == 3'd0)      sys_ack_q <= 1'b1;
                     else if (wr_pick == 3'd1) geo_ack_q <= 1'b1;
                     else if (wr_pick == 3'd3) fb_wr_ack   <= 1'b1;
                     else                      snd_mem_ack <= 1'b1;
@@ -2218,7 +2245,7 @@ module m3_bankb_axi (
                                 sys_buf_v     <= axi_rresp == 2'b00 && axi_rlast == (sys_left == 0);
                                 sys_buf_tag   <= rd_beat;
                                 sys_buf_data  <= axi_rdata;
-                                sys_mem_ack   <= 1'b1;
+                                sys_ack_q   <= 1'b1;
                             end
                             RCL_TGV: begin
                                 tg_vram_rdata <= ext_w32(axi_rdata, rd_sub[2:0]);

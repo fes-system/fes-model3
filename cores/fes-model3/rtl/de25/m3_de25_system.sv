@@ -146,7 +146,7 @@ module m3_de25_system #(
     wire        fb_clr_req, fb_clr_is_fb, fb_clr_ack;
     wire [8:0]  fb_clr_width;
     wire [31:0] fb_clr_rgba;
-    wire        fb_frame_start, fb_frame_done, fb_scan_sof;
+    wire        fb_frame_start, fb_frame_done, fb_scan_sof, fb_scan_fresh;
 
     wire        fb_wr_req, fb_wr_ack, fb_wr_rgba_we, fb_wr_mark, fb_wr_ds_we;
     wire [17:0] fb_wr_addr;
@@ -465,6 +465,8 @@ module m3_de25_system #(
         .fb_frame_start    (fb_frame_start),
         .fb_frame_done     (fb_frame_done),
         .fb_scan_sof       (fb_scan_sof),
+        .fb_scan_eof       (vid_frame_done),
+        .fb_scan_fresh,
         .fb_scan_req    (fb_scan_req),
         .fb_scan_addr   (fb_scan_addr),
         .fb_scan_ack    (fb_scan_ack),
@@ -615,7 +617,7 @@ module m3_de25_system #(
         .cap_dropped       (cap_dropped),
         .checkstop         (checkstop),
         .fb_frame_done     (fb_frame_done),
-        .fb_scan_sof       (fb_scan_sof),
+        .fb_scan_fresh,
         .beacon_valid,
         .beacon_frame      (beacon_word[31:10]),
         .dbg_ic_hit, .dbg_ic_miss, .dbg_dc_hit, .dbg_dc_miss,
