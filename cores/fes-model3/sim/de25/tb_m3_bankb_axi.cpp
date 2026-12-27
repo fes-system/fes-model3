@@ -58,7 +58,7 @@ int main(int argc, char** argv) {
     top->fb_clr_req = 0; top->fb_clr_is_fb = 0;
     top->fb_clr_width = 496; top->fb_clr_rgba = 0;
     top->fb_frame_start = 0; top->fb_frame_done = 0; top->fb_scan_sof = 0;
-    top->fb_scan_req = 0; top->fb_scan_addr = 0;
+    top->fb_scan_req = 0; top->fb_scan_addr = 0; top->fb_scan_eof = 0;
     top->tg_vram_req = 0; top->tg_vram_we = 0; top->tg_vram_addr = 0; top->tg_vram_be = 0; top->tg_vram_wdata = 0;
     top->tg_pal_req = 0; top->tg_pal_we = 0; top->tg_pal_addr = 0; top->tg_pal_be = 0; top->tg_pal_wdata = 0;
     top->snd_mem_req = 0; top->snd_mem_we = 0; top->snd_mem_region = 0; top->snd_mem_addr = 0;
@@ -78,7 +78,11 @@ int main(int argc, char** argv) {
     std::vector<SnoopEv> snoops;
     bool b_fast = false; // true: 1-cycle B latency
 
+    bool scan_fresh = false;
+    uint32_t draw_base = 0, scan_base = 0;
     auto tick = [&]() {
+        top->eval();
+        scan_fresh = top->fb_scan_fresh;
         bool aw_hs = top->axi_awvalid && top->axi_awready;
         uint32_t aw_a = top->axi_awaddr;
         uint32_t aw_l = top->axi_awlen;
@@ -91,6 +95,8 @@ int main(int argc, char** argv) {
 
         if (b_hs && !b_q.empty()) b_q.pop_front();
         if (aw_hs) {
+            if (aw_l == 15 && aw_a >= 0x01C00000 && aw_a < 0x01F00000 && !(aw_a & 0xFFFFF))
+                draw_base = aw_a;
             aw_q.push_back({aw_a, aw_l});
             if (aw_l == 15u) {
                 if (aw_a >= 0x01C00000u && aw_a < 0x02000000u) fb_clr_bursts++;
@@ -1298,6 +1304,7 @@ int main(int argc, char** argv) {
         top->fb_scan_addr = pixel;
         for (int n = 0; n < 80 && !top->fb_scan_ack; ++n) {
             bool ar = top->axi_arvalid;
+            if (ar) scan_base = top->axi_araddr & 0xFFF00000;
             tick();
             if (!ar) continue;
             marks_ok &= top->axi_arlen == 15;
@@ -1396,6 +1403,95 @@ int main(int argc, char** argv) {
     scan(131075, false);
     scan(190463, false);
     chk("marks_follow_front_slot_and_clear", marks_ok && !top->axi_fault, marks_ok);
+
+    // The scan may give its slot back only after the compositor has
+    // consumed the final pixel. Use a distinct marked pixel per frame.
+    // Read through the external port so this checks marks and colours
+    // stay on the same scan slot while the third slot is redrawn.
+    auto finish_scan = [&] {
+        top->fb_scan_eof = 1;
+        tick();
+        top->fb_scan_eof = 0;
+    };
+    auto start_scan = [&](bool fresh, bool done = false) {
+        top->fb_scan_sof = 1;
+        top->fb_frame_done = done;
+        tick();
+        marks_ok &= scan_fresh == fresh;
+        top->fb_scan_sof = top->fb_frame_done = 0;
+        tick();
+        marks_ok &= !scan_fresh;
+    };
+    uint32_t bases[4] = {};
+    auto draw = [&](unsigned pixel) {
+        draw_base = 0;
+        begin();
+        put(pixel, true);
+        marks_ok &= draw_base != 0;
+        bases[pixel] = draw_base;
+    };
+    auto render = [&](unsigned pixel) {
+        draw(pixel);
+        present(false);
+    };
+    auto expect = [&](unsigned pixel) {
+        for (unsigned i = 0; i < 4; ++i) scan(i, i == pixel);
+        if (pixel < 4) marks_ok &= scan_base == bases[pixel];
+    };
+    finish_scan();
+    render(0);
+    render(1);
+    draw(2);
+    start_scan(true);
+    expect(0);
+    finish_scan();
+    start_scan(true);
+    expect(1);
+    present(false);
+    expect(1);
+    finish_scan();
+    start_scan(true);
+    expect(2);
+    finish_scan();
+    start_scan(false);
+    expect(2);
+    chk("scan_two_completions_in_order", marks_ok && !top->axi_fault, marks_ok);
+
+    // All slots occupied during a slow scan. Preserve that scan,
+    // keeping the newest completion for the next one.
+    render(0);
+    render(1);
+    expect(2);
+    finish_scan();
+    start_scan(true);
+    expect(1);
+    finish_scan();
+    // Overflow between scans. Keep the two newest, even when the
+    // latest completion coincides with the next scan.
+    render(1);
+    render(2);
+    draw(3);
+    start_scan(true, true);
+    expect(2);
+    finish_scan();
+    start_scan(true);
+    expect(3);
+    finish_scan();
+    start_scan(false);
+    expect(3);
+    finish_scan();
+    draw(2);
+    start_scan(true, true);
+    expect(2);
+    finish_scan();
+    render(0);
+    render(1);
+    top->guest_rst = 1;
+    tick();
+    top->guest_rst = 0;
+    start_scan(false);
+    expect(4);
+    chk("scan_overload_and_reset", marks_ok && !top->axi_fault, marks_ok);
 
     // From reset the scan owns slot 0 and the draw owns slot 1.
     // Prepare all of slot 2 with independent AW/W stalls. The next
