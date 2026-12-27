@@ -384,8 +384,8 @@ module ppc603e
     // A load presents its registered value in the first EX cycle
     // of a dependent operation. Keep it selected while another FPU
     // result or a pipeline drain holds the consumer. The LSU holds
-    // its data and target until the next successful load, and the
-    // scoreboard excludes a pending FPU write to the same register.
+    // its data and target until the next successful load. mem_issue
+    // below keeps a second load from replacing a held operand.
     logic load_hold_write;
     wire load_bypass = lsu_fp_rf_we || load_hold_write;
     always_ff @(posedge clk) begin
@@ -1085,6 +1085,11 @@ module ppc603e
                      // An integer load with update uses two GPR writes.
                      // Leave a cycle between the data and address writes.
                      !(id_ex_dec.wr_ra && id_ex_dec.lsu_op == LSU_LOAD) &&
+                     // The LSU can hold only one FP result. With a transfer
+                     // already in MEM, keep an FP reader in ID until this
+                     // load completes. The first result then reaches the
+                     // FPR file or its same-cycle write bypass before EX.
+                     !(mem_ahead && id_ex_dec.lsu_op == LSU_FLOAD && id_dec.rd_fpr) &&
                      if_id_valid && !if_id_fault && !id_dec.is_serial && mem_independent &&
                      (id_dec.unit == UNIT_ALU || id_dec.unit == UNIT_BR ||
                       id_dec.unit == UNIT_CR || id_dec.unit == UNIT_MUL ||

@@ -77,6 +77,28 @@ def segments():
             operands.extend([0x3FF00000 | (delta >> 32), delta & 0xFFFFFFFF])
     yield 0x50020, operands
 
+    # Two hot loads can finish on successive clocks while a divide
+    # holds their consumer in EX. f3 must keep 13, even after f4
+    # takes the LSU write port. Exercise each FPU source separately.
+    yield 0x50200, [0x41000000, 0x40800000, 0xC0C00000, 0, 0x41500000, 0, 0x41B80000]
+    boot.extend([*load(9, 0x50200), d(48, 1, 9, 0), d(48, 2, 9, 4)])
+    for op, expected in [
+        (d(59, 5, 3, (6 << 11) | (20 << 1)), 0x41300000),  # fsubs f5,f3,f6 = 11
+        (d(59, 5, 6, (3 << 11) | (20 << 1)), 0xC1300000),  # fsubs f5,f6,f3 = -11
+        (d(59, 5, 6, (3 << 6) | (25 << 1)), 0x41D00000),   # fmuls f5,f6,f3 = 26
+    ]:
+        # Repeat from I-cache so a line refill cannot hide the collision.
+        boot.extend([d(14, 8, 0, 3), mtspr(9, 8)])
+        loop = len(boot)
+        boot.extend([
+            d(48, 3, 9, 8),                               # lfs f3 = -6
+            d(59, 6, 1, (2 << 11) | (18 << 1)),          # fdivs f6,f1,f2 = 2
+            d(48, 3, 9, 16), d(48, 4, 9, 24), op,
+            d(52, 5, 9, 28), d(32, 13, 9, 28),
+            *load(15, expected), 0x7F0D7808,              # twne r13,r15
+        ])
+        boot.append(d(16, 16, 0, (loop - len(boot)) * 4))  # bdnz
+
     boot.extend([
         # With VSID and API zero, fill DTLB sets 31 and 0 with
         # nonadjacent physical pages. The tag changes at the wrap.

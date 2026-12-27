@@ -105,7 +105,11 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   infinities, NaNs, `FPSCR[FPRF]`, `CR1`, and enabled FP program exceptions
   (`VE`, `OE`, `UE`, `ZE`, `XE` with `FE0`/`FE1`).
   A load can feed any of the three FP operands or a store on its write edge.
-  If a divide holds the consumer, the LSU keeps its value until issue.
+  The LSU can hold one load result while a divide delays the consumer.
+  When a transfer is already in MEM and an FP load is in EX, an FP
+  reader waits in ID for the load to complete. Its register read then
+  includes the earlier result even if the second load hits on the next
+  clock.
   Integer conversions use the alignment shifter on issue and a byte
   shift on the following clock, retaining guard, round and sticky bits.
   Each divider step produces two bits. A single result uses 28 bits and
