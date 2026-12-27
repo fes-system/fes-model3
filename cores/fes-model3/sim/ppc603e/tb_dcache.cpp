@@ -103,9 +103,38 @@ int main() {
     };
     for (unsigned beat = 0; beat < 4; ++beat)
         fill(0x1400 + 40 * beat, data + 4 * beat, true);
+    probe(0x16b8);
+    request(0x16b8);
+    check(!d.cpu_ack && !d.mem_req, "speculative load started without a grant");
+    tick();
+    check(d.mem_req && d.mem_fill && d.mem_addr == (0x16b8 >> 3), "probed miss reread tags");
+    fill(0x16b8, data, true);
     // A snoop received after the early response must defeat insertion.
     fill(0x1560, word, false, true);
     fill(0x1560, data, true);
+
+    // An immediately following load has no free probe cycle. Retry the
+    // lookup alongside the post, checking both the updated word and an
+    // alias in another way with the same set and beat.
+    constexpr uint32_t storeLine = 0x1340, aliasLine = storeLine + 4096;
+    fill(storeLine, data);
+    fill(aliasLine, data + 7);
+    for (unsigned i = 0; i < 3; ++i) {
+        store(storeLine);
+        request(i == 0 ? storeLine : i == 1 ? aliasLine : storeLine + 8);
+        held(storeLine);
+        check(!d.cpu_ack, "new load used premature post ack");
+        tick();
+        held(storeLine);
+        const uint64_t expected = i == 0 ? 0xa423456789abcd00ULL : i == 1 ? data + 7 : data + 1;
+        check(d.cpu_ack && d.cpu_rdata == expected, "load after post stalled or stale");
+        tick();
+        d.cpu_req = 0;
+        d.mem_ack = 1;
+        held(storeLine);
+        tick();
+        d.mem_ack = 0;
+    }
 
     fill(a, data);
     fill(b, data + 4);

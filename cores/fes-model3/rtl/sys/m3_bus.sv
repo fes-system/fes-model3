@@ -50,7 +50,8 @@ module m3_bus (
     output logic [7:0]  sys_mem_be,
     output logic [63:0] sys_mem_wdata,
     input  logic        sys_mem_ack,
-    input  logic [63:0] sys_mem_rdata,
+    // Every system read returns the complete aligned line, high
+    // word first. Hold the response until the next read completes.
     input  logic [255:0] sys_mem_line,
 
     // Real3D bus memory port (32-bit LE: 0=cull_lo, 1=cull_hi, 2=poly_ram)
@@ -504,13 +505,13 @@ module m3_bus (
                     if (sys_mem_ack) begin
                         sys_mem_req <= 1'b0;
                         if (owner == 2'd0) begin
-                            d_rdata <= d_fill && !sys_mem_we ? line_beat : sys_mem_rdata;
+                            d_rdata <= line_beat;
                             d_ack   <= 1'b1;
                         end else if (owner == 2'd1) begin
-                            i_rdata_q <= tx_dbe[7] ? sys_mem_rdata[63:32] : sys_mem_rdata[31:0];
+                            i_rdata_q <= tx_dbe[7] ? line_beat[63:32] : line_beat[31:0];
                             i_ack_q   <= 1'b1;
                         end else begin
-                            scsi_dma_rdata <= tx_dbe[7:4] != 4'd0 ? sys_mem_rdata[63:32] : sys_mem_rdata[31:0];
+                            scsi_dma_rdata <= tx_dbe[7:4] != 4'd0 ? line_beat[63:32] : line_beat[31:0];
                             scsi_dma_ack   <= 1'b1;
                         end
                         // A cache fill holds its request even if invalidated

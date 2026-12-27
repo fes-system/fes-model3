@@ -51,7 +51,6 @@ int main(int argc, char** argv) {
                   !dut.sys_mem_we && !dut.d_ack, "critical word not held");
         }
         dut.sys_mem_ack = 1;
-        dut.sys_mem_rdata = beat(0);
         for (unsigned k = 0; k < 4; ++k) {
             tick();
             check(dut.d_ack && !dut.sys_mem_req && dut.d_rdata == beat((first + k) & 3),
@@ -77,7 +76,6 @@ int main(int argc, char** argv) {
               dut.sys_mem_addr == offset, "CROM mapping");
         for (unsigned n = 0; n < 8; ++n)
             dut.sys_mem_line[7-n] = (addr & ~31u) + n * 4;
-        dut.sys_mem_rdata = (uint64_t(addr & ~7u) << 32) | (addr | 4u);
         dut.sys_mem_ack = 1;
         tick();
         check(dut.i_ack && dut.i_rdata == addr, "initial ROM fetch");
@@ -103,7 +101,7 @@ int main(int argc, char** argv) {
     dut.i_req = 0;
     check(dut.sys_mem_req && dut.sys_mem_region == 0 && dut.sys_mem_addr == 0x200,
           "ROM reuse stole data grant");
-    dut.sys_mem_ack = 1; dut.sys_mem_rdata = 0;
+    dut.sys_mem_ack = 1;
     tick();
     dut.sys_mem_ack = dut.d_req = 0;
     tick();
@@ -154,7 +152,11 @@ int main(int argc, char** argv) {
         if (delay) --delay;
         dut.sys_mem_ack = done;
         uint64_t response = (uint64_t(gen()) << 32) | gen();
-        dut.sys_mem_rdata = response;
+        if (done) {
+            unsigned lane = 2 * (bus.addr & 3);
+            dut.sys_mem_line[7-lane] = response >> 32;
+            dut.sys_mem_line[6-lane] = uint32_t(response);
+        }
         bool prior_store = owner == 0 && bus.write;
         bool retire = done && prior_store;
         bool grant = !bus.active || retire;

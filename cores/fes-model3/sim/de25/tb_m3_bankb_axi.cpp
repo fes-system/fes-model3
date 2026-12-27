@@ -771,6 +771,10 @@ int main(int argc, char** argv) {
     chk("scan_fill", burst_ok && top->fb_scan_ack && top->fb_scan_rgba == 1003, top->fb_scan_rgba);
     tick();
 
+    auto cpu_beat = [&]() {
+        const unsigned n = 2 * (top->sys_mem_addr & 3);
+        return (uint64_t(top->sys_mem_line[7-n]) << 32) | top->sys_mem_line[6-n];
+    };
     // A PowerPC refill uses four 64-bit subwords of one 256-bit beat.
     // Let the tag sweeps finish after the preceding guest reset.
     for (unsigned i = 0; i < 1024; ++i) tick();
@@ -783,7 +787,7 @@ int main(int argc, char** argv) {
     for (unsigned j = 0; j < 8; ++j) top->axi_rdata[j] = 0x03020100u + j * 0x04040404u;
     tick();
     top->axi_rvalid = 0;
-    ppc_ok &= top->sys_mem_ack && top->sys_mem_rdata == 0x0001020304050607ull;
+    ppc_ok &= top->sys_mem_ack && cpu_beat() == 0x0001020304050607ull;
     for (unsigned j = 0; j < 8; ++j)
         ppc_ok &= top->sys_mem_line[7-j] == 0x00010203u + j * 0x04040404u;
     top->sys_mem_req = 0;
@@ -812,11 +816,11 @@ int main(int argc, char** argv) {
         top->sys_mem_addr = 0x100 + j;
         tick();
         ppc_ok &= top->sys_mem_ack &&
-                  top->sys_mem_rdata == 0x0001020304050607ull + j * 0x0808080808080808ull;
+                  cpu_beat() == 0x0001020304050607ull + j * 0x0808080808080808ull;
         top->sys_mem_req = 0;
         tick();
     }
-    chk("ppc_refill_during_ar_stall", ppc_ok && top->axi_arvalid, top->sys_mem_rdata);
+    chk("ppc_refill_during_ar_stall", ppc_ok && top->axi_arvalid, cpu_beat());
     for (unsigned n = 1; n < 16; ++n) {
         // The same M20K read port serves scanout first.
         top->sys_mem_req = top->fb_scan_req = 1;
@@ -829,13 +833,13 @@ int main(int argc, char** argv) {
         top->fb_scan_req = 0;
         tick();
         ppc_ok &= top->sys_mem_ack &&
-            top->sys_mem_rdata == __builtin_bswap64((uint64_t(n * 256 + 7) << 32) | (n * 256 + 6));
+            cpu_beat() == __builtin_bswap64((uint64_t(n * 256 + 7) << 32) | (n * 256 + 6));
         for (unsigned j = 0; j < 8; ++j)
             ppc_ok &= top->sys_mem_line[7-j] == __builtin_bswap32(n * 256 + j);
         top->sys_mem_req = 0;
         tick();
     }
-    chk("ppc_prefetch_with_scanout", ppc_ok && top->axi_arvalid, top->sys_mem_rdata);
+    chk("ppc_prefetch_with_scanout", ppc_ok && top->axi_arvalid, cpu_beat());
     unsigned scan_hits = 0, tile_hits = 0;
     for (unsigned x = 0; x < 128; ++x) {
         top->fb_scan_req = 1;
@@ -992,7 +996,7 @@ int main(int argc, char** argv) {
         tail_ok &= top->sys_mem_ack == reply && !top->axi_arvalid;
         if (reply) {
             if (!top->sys_mem_we)
-                tail_ok &= top->sys_mem_rdata == ((top->sys_mem_addr - 0x500) >> 2) * 0x0101010101010101ull;
+                tail_ok &= cpu_beat() == ((top->sys_mem_addr - 0x500) >> 2) * 0x0101010101010101ull;
             top->sys_mem_req = top->sys_mem_we = 0;
         }
     }
@@ -1002,7 +1006,7 @@ int main(int argc, char** argv) {
     // from a single-beat miss. Both partial stores must be visible.
     prefetch(0x121, 1, true);
     prefetch(0x52d, 1, true);
-    chk("ppc_access_during_read_ahead", tail_ok && pf_ok && !top->axi_fault, top->sys_mem_rdata);
+    chk("ppc_access_during_read_ahead", tail_ok && pf_ok && !top->axi_fault, cpu_beat());
 
     // Fill the posted write FIFO, release it at one beat per clock,
     // then stall AW and W independently. Verify the values while stalled
@@ -1089,7 +1093,7 @@ int main(int argc, char** argv) {
         ok &= top->axi_rready && !top->axi_arvalid && accepted == 1;
         tick();
         if (mode == 2) ok &= !top->sys_mem_ack;
-        else ok &= top->sys_mem_ack && top->sys_mem_rdata == 0x18191a1b1c1d1e1full;
+        else ok &= top->sys_mem_ack && cpu_beat() == 0x18191a1b1c1d1e1full;
         top->sys_mem_req = top->axi_rvalid = top->guest_rst = 0;
         tick();
         chk(mode == 0 ? "ppc_follow_early" : mode == 1 ? "ppc_follow_late" : "ppc_follow_reset",
@@ -1206,7 +1210,7 @@ int main(int argc, char** argv) {
             top->axi_rdata[7] = 0x1f1e1d1c + row;
             tick();
             ok &= !top->snd_mem_ack && top->sys_mem_ack == cpu && top->tc_mem_ack == !cpu;
-            if (cpu) ok &= top->sys_mem_rdata == 0x18191a1b1c1d1e1full;
+            if (cpu) ok &= cpu_beat() == 0x18191a1b1c1d1e1full;
             else ok &= top->tc_mem_row == row && top->tc_mem_rdata[7] == 0x1f1e1d1c + row;
         }
         top->sys_mem_req = top->tc_mem_req = top->axi_rvalid = 0;

@@ -60,7 +60,6 @@ module model3_sys #(
     output logic [7:0]  sys_mem_be,
     output logic [63:0] sys_mem_wdata,
     input  logic        sys_mem_ack,
-    input  logic [63:0] sys_mem_rdata,
     input  logic [255:0] sys_mem_line,
 
     // Arbitrated 32-bit LE Real3D memory port
@@ -712,7 +711,6 @@ module model3_sys #(
         .sys_mem_be         (sys_mem_be),
         .sys_mem_wdata      (sys_mem_wdata),
         .sys_mem_ack        (sys_mem_ack),
-        .sys_mem_rdata      (sys_mem_rdata),
         .sys_mem_line       (sys_mem_line),
         .r3d_bus_req        (r3d_bus_req),
         .r3d_bus_we         (r3d_bus_we),

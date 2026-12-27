@@ -283,9 +283,6 @@ int main(int argc, char** argv) {
                         if ((be >> (7 - b)) & 1) (*buf)[(off + b) & mask] = uint8_t(w >> (56 - b * 8));
                     }
                 } else {
-                    uint64_t r = 0;
-                    for (int b = 0; b < 8; b++) r = (r << 8) | (*buf)[(off + b) & mask];
-                    top->sys_mem_rdata = r;
                     for (unsigned j = 0; j < 8; ++j) {
                         uint32_t word = 0;
                         for (unsigned b = 0; b < 4; ++b)

@@ -48,7 +48,6 @@ module m3_bankb_axi (
     input  logic [7:0]   sys_mem_be,
     input  logic [63:0]  sys_mem_wdata,
     output logic         sys_mem_ack,
-    output logic [63:0]  sys_mem_rdata,
     output logic [255:0] sys_mem_line,
 
     // model3_sys: 32-bit LE Real3D memory
@@ -340,10 +339,7 @@ module m3_bankb_axi (
     logic [255:0] sys_buf_data, fbc_buf_data;
     // Register the selected lane with the response. A hit keeps the
     // stored beat and a miss replaces it on the acknowledgement edge.
-    // These two clients each have one data selector across all sources.
-    logic [1:0] sys_return_lane;
     logic [2:0] col_return_lane;
-    assign sys_mem_rdata = ext_sys64(sys_buf_data, sys_return_lane);
     assign fb_rd_rgba = ext_w32(fbc_buf_data, col_return_lane);
 
     // The full line stays stable from the registered read acknowledgement
@@ -1358,7 +1354,6 @@ module m3_bankb_axi (
             axi_arlen         <= 8'd0;
             axi_arvalid       <= 1'b0;
             axi_rready        <= 1'b0;
-            sys_return_lane   <= 2'd0;
             geo_error         <= 1'b0;
             tc_mem_row        <= 4'd0;
             tc_mem_rdata      <= 256'd0;
@@ -1443,14 +1438,12 @@ module m3_bankb_axi (
             // Buffer hits use no AR bandwidth and can run beside a burst.
             if (req_sys_rd && sys_rd_hit && sys_port_free && !guest_rst && memory_ready &&
                 !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight) begin
-                sys_return_lane <= sys_byte_addr[4:3];
                 sys_mem_ack   <= 1'b1;
             end
             if (pf_can_read && pf_hit) begin
                 sys_buf_v     <= 1'b1;
                 sys_buf_tag   <= sys_byte_addr[27:5];
                 sys_buf_data  <= fbs_buf_q;
-                sys_return_lane <= sys_byte_addr[4:3];
                 sys_mem_ack   <= 1'b1;
             end
             if (geo_re) geo_ack_q <= 1'b1;
@@ -2194,7 +2187,6 @@ module m3_bankb_axi (
                                 sys_buf_v     <= axi_rresp == 2'b00 && axi_rlast == (sys_left == 0);
                                 sys_buf_tag   <= rd_beat;
                                 sys_buf_data  <= axi_rdata;
-                                sys_return_lane <= rd_sub[1:0];
                                 sys_mem_ack   <= 1'b1;
                             end
                             RCL_TGV: begin

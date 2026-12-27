@@ -136,11 +136,14 @@ Step 1.0 runs at 66 MHz). This is not a cycle-exact 603e.
   share a set, the cache holds the valid and dirty bits and forwards
   the new PLRU bits. A post can also overlap a probe to a different
   word in the same set. A probe cannot read a word being written.
-  A second post can overlap the first post’s tag update. When both
-  address the same word, the updated way forwards its merged bytes
+  A second post or an immediate load can overlap the first post’s
+  tag update. For the same word the updated way forwards its merged bytes
   and the other ways read normally. For a shared set, the new metadata
   is forwarded. The system bus can grant the next request as a main
   RAM store completes, preserving the rotating port order.
+  A translated probe miss can select a clean victim without a second
+  tag lookup. The next instruction can overlap a scalar load if it
+  uses independent integer or floating-point operands.
   A coherent load miss starts the stream with the requested 64-bit beat,
   then wraps within the line. The rest of the line drains before the next
   access. A snoop or invalidation during the fill prevents installation.

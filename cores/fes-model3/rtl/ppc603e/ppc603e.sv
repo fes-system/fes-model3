@@ -1052,14 +1052,17 @@ module ppc603e
     // instruction can execute on the acknowledgement cycle only when
     // it does not depend on the result. The following instruction
     // receives that result on the normal LSU forwarding path.
+    // D-form offsets and destinations can alias rD without reading it.
+    // FPR sources are a separate namespace and include the C operand.
     wire mem_independent = id_ex_dec.lsu_op != LSU_LOAD ||
-                           (id_dec.ra != id_ex_dec.rd && id_dec.rb != id_ex_dec.rd &&
-                            id_dec.rs != id_ex_dec.rd);
-    // A post consumes the cache read port. Delay a following
-    // load until the tag update so it can probe under the post.
-    wire after_store = id_ex_dec.lsu_op != LSU_LOAD && id_ex_dec.lsu_op != LSU_FLOAD;
+                           ((!id_dec.use_ra || id_dec.ra != id_ex_dec.rd) &&
+                            (!id_dec.use_rb || id_dec.rb != id_ex_dec.rd) &&
+                            (!id_dec.use_rs || id_dec.rs != id_ex_dec.rd));
+    wire next_fp = id_dec.unit == UNIT_FPU &&
+                   (id_ex_dec.lsu_op != LSU_FLOAD ||
+                    (id_dec.ra != id_ex_dec.rd && id_dec.rb != id_ex_dec.rd &&
+                     id_dec.frc != id_ex_dec.rd));
     wire successor_mem = id_dec.unit == UNIT_LSU && !id_dec.is_ext &&
-                         !(after_store && (id_dec.lsu_op == LSU_LOAD || id_dec.lsu_op == LSU_FLOAD)) &&
                          (id_dec.lsu_op == LSU_LOAD || id_dec.lsu_op == LSU_STORE ||
                           id_dec.lsu_op == LSU_FLOAD || id_dec.lsu_op == LSU_FSTORE ||
                           id_dec.lsu_op == LSU_STFIWX) &&
@@ -1070,7 +1073,7 @@ module ppc603e
                      (id_dec.unit == UNIT_ALU || id_dec.unit == UNIT_BR ||
                       id_dec.unit == UNIT_CR || id_dec.unit == UNIT_MUL ||
                       id_dec.unit == UNIT_DIV || successor_mem ||
-                      (id_dec.unit == UNIT_FPU && id_ex_dec.lsu_op != LSU_FLOAD));
+                      next_fp);
     always_ff @(posedge clk) begin
         if (rst || ex_take_exc) mem_ahead <= 1'b0;
         else if (mem_issue) mem_ahead <= 1'b1;

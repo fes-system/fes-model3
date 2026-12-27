@@ -24,6 +24,20 @@ Clean-room full mainboard integration (Milestone M3b) combining:
 All RTL and simulation code is original and licensed under `GPL-3.0-or-later`.
 No ROM data is included.
 
+## System memory reads
+
+Bank B returns the complete aligned 32-byte line on every read, most
+significant word first. It holds the response through writes and until
+the next system read completes. The bus selects the word for the
+instruction, data or DMA client. On a data refill the CPU can request
+any of the four beats first and the bus wraps within the line.
+
+While a read-ahead burst continues, a new access can use indices
+outside the remaining range. A partial write invalidates its index even
+when another index fills on the same clock. A later miss waits for the
+active burst to finish. Peripheral transactions share one registered
+little-endian payload and keep it stable until completion.
+
 ## Raster timing
 
 The DE25 uses 4,100 machine clocks per line and 424 lines per frame at

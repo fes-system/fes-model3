@@ -255,8 +255,9 @@ module ppc603e_dcache #(
                     req_cmo == CMO_NONE && req_we && req_w_bit;
 
     wire post = COHERENT_WT && post_ok && cpu_we && cpu_cmo == CMO_NONE;
-    wire probe_hit = probed && !cpu_we && (cpu_cmo == CMO_NONE) &&
-                     cpu_vaddr[11:3] == probe_q && any_hit;
+    wire load_probe = probed && !cpu_we && (cpu_cmo == CMO_NONE) &&
+                      cpu_vaddr[11:3] == probe_q;
+    wire probe_hit = load_probe && any_hit;
     // A hit leaves the RAM read port free for the next load.
     // On the same set only PLRU changes. Keep the old valid/dirty
     // bits and forward the new PLRU instead of colliding with its write.
@@ -282,7 +283,14 @@ module ppc603e_dcache #(
     wire following_post = state == ST_TAG && store_pending && cpu_req && post &&
                           !op_aborted && !flash_inv && !snoop_due && !cpu_i_eff && dce &&
                           (!older || mem_ack);
-    wire post_same = following_post && any_hit && cpu_vaddr[11:5] == req_set;
+    // If a successor load launched on the previous store's acceptance
+    // cycle its speculative lookup lost the read port. Retry it while
+    // updating the store, using the same collision bypass as a post.
+    wire following_load = state == ST_TAG && store_pending && cpu_req && !cpu_we &&
+                          cpu_cmo == CMO_NONE && !snoop_due && !op_aborted &&
+                          !flash_inv && !cpu_i_eff && dce;
+    wire ahead = following_post || following_load;
+    wire post_same = ahead && any_hit && cpu_vaddr[11:5] == req_set;
     always_ff @(posedge clk) begin
         bypass_write <= !rst && post_same && same_word;
         prior_word <= data_wdata;
@@ -378,8 +386,8 @@ module ppc603e_dcache #(
                         meta_wdata = {v_inv_hit, d_inv_hit, plru_q};
                     end
                 end
-                if (following_post) begin
-                    cpu_ack = 1'b1;
+                if (ahead) begin
+                    cpu_ack = following_post;
                     normal_ram_re = 1'b1;
                     normal_meta_re = !post_same;
                 end
@@ -474,7 +482,7 @@ module ppc603e_dcache #(
         end
     end
 
-    assign hold_written = following_post && same_word;
+    assign hold_written = ahead && same_word;
     assign ram_re = take_probe || normal_ram_re;
     assign meta_re = take_probe ? !same_set : normal_meta_re;
     assign tag_raddr = take_probe ? probe_index[11:5] : normal_tag_raddr;
@@ -489,6 +497,7 @@ module ppc603e_dcache #(
                        cpu_wdata;
     wire read_bus = state == ST_BYPASS || bypass_now || (COHERENT_WT && state == ST_FILL);
     assign cpu_rdata = read_bus ? mem_rdata :
+                       (state == ST_IDLE && bypass_write && hit_way == prior_way) ? prior_word :
                        (COHERENT_WT || state == ST_TAG || state == ST_IDLE) ? data_q[hit_way] : resp_data;
 
     always_ff @(posedge clk) begin
@@ -520,8 +529,9 @@ module ppc603e_dcache #(
             stat_hit   <= 1'b0;
             stat_miss  <= 1'b0;
         end else begin
-            probed    <= take_probe;
+            probed    <= take_probe || following_load;
             if (take_probe) probe_q <= probe_index;
+            else if (following_load) probe_q <= cpu_vaddr[11:3];
             if (mem_ack) older <= 1'b0;
             if (store_pending && final_ack) store_pending <= 1'b0;
             stat_hit  <= 1'b0;
@@ -705,7 +715,17 @@ module ppc603e_dcache #(
                 req_ptag  <= cpu_paddr[31:12];
                 req_be    <= cpu_be;
                 req_wdata <= cpu_wdata;
-                state     <= ST_TAG;
+                // The translated load has already read all four tags.
+                // With forced write-through, a replacement cannot need
+                // write-back. Reuse its victim decision on a probed miss.
+                if (COHERENT_WT && state == ST_IDLE && load_probe && !dlock) begin
+                    stat_miss <= 1'b1;
+                    fill_way  <= victim_way;
+                    fill_beat <= cpu_vaddr[4:3];
+                    state     <= ST_FILL;
+                end else begin
+                    state <= ST_TAG;
+                end
             end
 
         end
