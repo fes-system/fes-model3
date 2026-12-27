@@ -4,11 +4,13 @@
 module ppc603e_spr
     import ppc603e_pkg::*;
 #(
-    parameter logic [31:0] PVR_VAL = DEFAULT_PVR
+    parameter logic [31:0] PVR_VAL        = DEFAULT_PVR,
+    parameter logic [31:0] STEP15_PVR_VAL = STEP15_PVR
 ) (
     input  logic        clk,
     input  logic        rst,
     input  logic        tb_tick,
+    input  logic        step15,
 
     // Read interface
     input  logic [9:0]  r_addr,
@@ -204,7 +206,7 @@ module ppc603e_spr
             SPR_DEC:    r_data = dec_reg;
             SPR_SRR0:   r_data = srr0;
             SPR_SRR1:   r_data = srr1;
-            SPR_PVR:    r_data = PVR_VAL;
+            SPR_PVR:    r_data = step15 ? STEP15_PVR_VAL : PVR_VAL;
             SPR_DMISS:  r_data = dmiss;
             SPR_DCMP:   r_data = dcmp;
             SPR_HASH1:  r_data = hash1;

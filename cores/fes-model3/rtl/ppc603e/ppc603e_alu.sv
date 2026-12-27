@@ -9,12 +9,10 @@ module ppc603e_alu
     input  logic [31:0] op_b,
     input  logic        xer_ca,
     input  logic        xer_so,
-    input  logic [4:0]  to,
     output logic [31:0] result,
     output logic        ca_out,
     output logic        ov_out,
-    output logic [3:0]  cmp_cr,
-    output logic        trap_hit
+    output logic [3:0]  cmp_cr
 );
 
     logic [32:0] sum;
@@ -120,14 +118,5 @@ module ppc603e_alu
         else
             cmp_cr = {s_lt, s_gt, eq, xer_so};
     end
-
-    // Trap condition bits (TO[0..4] in PPC = to[4..0] in Verilog).
-    assign trap_hit = (op == ALU_TRAP) && (
-        (to[4] && s_lt) ||
-        (to[3] && s_gt) ||
-        (to[2] && eq)   ||
-        (to[1] && u_lt) ||
-        (to[0] && u_gt)
-    );
 
 endmodule

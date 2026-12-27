@@ -10,11 +10,12 @@ module ppc603e
     import ppc603e_fp_pkg::*;
     import ppc603e_mmu_pkg::*;
 #(
-    parameter logic [31:0] PVR_VAL = DEFAULT_PVR,
-    parameter logic        CI_EN   = 1'b0,
-    parameter logic [31:0] CI_BASE = 32'h0000_0000,
-    parameter logic [31:0] CI_MASK = 32'h0000_0000,
-    parameter bit          COHERENT_WT = 1'b0
+    parameter logic [31:0] PVR_VAL        = DEFAULT_PVR,
+    parameter logic [31:0] STEP15_PVR_VAL = STEP15_PVR,
+    parameter logic        CI_EN          = 1'b0,
+    parameter logic [31:0] CI_BASE        = 32'h0000_0000,
+    parameter logic [31:0] CI_MASK        = 32'h0000_0000,
+    parameter bit          COHERENT_WT    = 1'b0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -23,6 +24,7 @@ module ppc603e
     input  logic        mcp_n,    // active-low machine check input (falling-edge latched)
     input  logic        sreset_n, // active-low soft reset input (falling-edge latched)
     input  logic        tb_tick,  // timebase & decrementer tick (bus clk / 4)
+    input  logic        step15,   // 0=Step 1.0 PVR, 1=Step 1.5 PVR (MPC603e 1.3)
     output logic        checkstop,    // asserted and held until rst on MCP with ME=0
     output logic        power_halted, // asserted while in DOZE/NAP/SLEEP halt (MSR[POW]=1)
 
@@ -536,13 +538,47 @@ module ppc603e
         .op_b     (ex_op_b),
         .xer_ca   (xer_fwd[29]),
         .xer_so   (xer_fwd[31]),
-        .to       (id_ex_dec.bo),
         .result   (alu_res),
         .ca_out   (alu_ca),
         .ov_out   (alu_ov),
-        .cmp_cr   (alu_cmp_cr),
-        .trap_hit (alu_trap)
+        .cmp_cr   (alu_cmp_cr)
     );
+
+    // 2-cycle registered trap evaluation (tw/twi) keeps the 32-bit compare
+    // off the M20K RF -> ex_exc -> ex_redirect / lsu_start critical path.
+    logic        is_alu_trap;
+    logic        trap_eval_valid;
+    logic [31:0] trap_op_a_q, trap_op_b_q;
+    logic [4:0]  trap_to_q;
+
+    assign is_alu_trap = id_ex_valid && (id_ex_dec.unit == UNIT_ALU) &&
+                         (id_ex_dec.alu_op == ALU_TRAP);
+
+    wire trap_s_lt = ($signed(trap_op_a_q) < $signed(trap_op_b_q));
+    wire trap_s_gt = ($signed(trap_op_a_q) > $signed(trap_op_b_q));
+    wire trap_u_lt = (trap_op_a_q < trap_op_b_q);
+    wire trap_u_gt = (trap_op_a_q > trap_op_b_q);
+    wire trap_eq   = (trap_op_a_q == trap_op_b_q);
+    assign alu_trap = trap_eval_valid && (
+        (trap_to_q[4] && trap_s_lt) ||
+        (trap_to_q[3] && trap_s_gt) ||
+        (trap_to_q[2] && trap_eq)   ||
+        (trap_to_q[1] && trap_u_lt) ||
+        (trap_to_q[0] && trap_u_gt)
+    );
+
+    always_ff @(posedge clk) begin
+        if (rst || ex_redirect || !ex_stall) begin
+            trap_eval_valid <= 1'b0;
+        end else if (is_alu_trap && !trap_eval_valid && !wait_mem && !mem_fault &&
+                     !checkstop_r && !checkstop_enter && !(power_halt && !async_irq_ok) &&
+                     !(at_exc_boundary && (async_irq_any || trace_pending)) && !iabr_hit) begin
+            trap_eval_valid <= 1'b1;
+            trap_op_a_q     <= ex_op_a;
+            trap_op_b_q     <= ex_op_b;
+            trap_to_q       <= id_ex_dec.bo;
+        end
+    end
 
     // Rotate / shift
     logic [31:0] rot_res;
@@ -952,11 +988,13 @@ module ppc603e
     assign exc_tlb_vsid = d_cur_sr[23:0];
 
     ppc603e_spr #(
-        .PVR_VAL (PVR_VAL)
+        .PVR_VAL        (PVR_VAL),
+        .STEP15_PVR_VAL (STEP15_PVR_VAL)
     ) u_spr (
         .clk               (clk),
         .rst               (rst),
         .tb_tick           (tb_tick),
+        .step15            (step15),
         .r_addr            (id_ex_dec.spr),
         .r_data            (spr_rdata),
         .tb_rdata          (tb_rdata),
@@ -1041,7 +1079,7 @@ module ppc603e
                          id_ex_dec.lsu_op == LSU_STFIWX);
     wire fp_may_trap = msr[MSR_FE0] || msr[MSR_FE1];
     logic ex_block_exec;
-    assign ex_block_exec = wait_mem || ex_take_exc || async_irq_ok || trace_pending ||
+    assign ex_block_exec = wait_mem || mem_fault || async_irq_ok || trace_pending ||
                            iabr_hit || power_halt || checkstop_r || checkstop_enter ||
                            (!sreset_pend && mcp_pend && hid0[HID0_EMCP] && !msr[MSR_ME]);
     assign md_start  = is_md  && !md_started  && !ex_block_exec;
@@ -1101,10 +1139,11 @@ module ppc603e
         else if (lsu_last_ack) mem_ahead <= 1'b0;
     end
 
-    // Stall EX while waiting for sync exception drain, POW halt, muldiv, FPU, or LSU completion.
+    // Stall EX while waiting for sync exception drain, POW halt, trap eval, muldiv, FPU, or LSU completion.
     assign ex_stall = (id_ex_valid && !ex_take_exc) && (
         wait_mem || checkstop_r || checkstop_enter ||
         (power_halt && !async_irq_ok) ||
+        (is_alu_trap && !trap_eval_valid) ||
         (((id_ex_dec.unit == UNIT_EXC) || (id_ex_dec.unit == UNIT_ALU && alu_trap) ||
           trace_pending || iabr_hit || lsu_fault) && !pipe_drained) ||
         (is_md  && !md_done) ||
@@ -1138,13 +1177,21 @@ module ppc603e
 
     // Train only resolved conditional branches. Carry the original
     // prediction state with the instruction through stalls and buffering.
-    assign train = id_ex_valid && !ex_take_exc && !ex_stall && id_ex_dec.unit == UNIT_BR &&
+    // Decouple UNIT_BR from ex_take_exc/ex_stall so unrelated unit cones
+    // do not feed branch redirects or I-cache predictions.
+    wire br_blocked = wait_mem || mem_fault || checkstop_r || checkstop_enter ||
+                      (power_halt && !async_irq_ok) ||
+                      trace_pending || iabr_hit ||
+                      (at_exc_boundary && async_irq_any);
+    wire br_can_fire = id_ex_valid && (id_ex_dec.unit == UNIT_BR) && !br_blocked;
+
+    assign train = br_can_fire &&
                    id_ex_dec.br_op == BR_BC && !id_ex_dec.aa;
     assign train_dir = br_taken != id_ex_inst[15] ?
                        (&id_ex_dir ? 2'd3 : id_ex_dir + 2'd1) :
                        (|id_ex_dir ? id_ex_dir - 2'd1 : 2'd0);
 
-    assign ex_br_redir   = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_BR) && (br_taken != id_ex_pred);
+    assign ex_br_redir   = br_can_fire && (br_taken != id_ex_pred);
     assign ex_rfi_redir  = is_rfi && !ex_take_exc && !ex_stall && pipe_drained;
     assign tlbie_fire = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_SYS) && (id_ex_dec.sys_op == SYS_TLBIE);
     assign tlbld_fire = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_SYS) && (id_ex_dec.sys_op == SYS_TLBLD);

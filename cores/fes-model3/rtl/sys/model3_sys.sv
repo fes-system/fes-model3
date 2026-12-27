@@ -393,6 +393,7 @@ module model3_sys #(
         .mcp_n       (1'b1),
         .sreset_n    (1'b1),
         .tb_tick     (tb_tick),
+        .step15      (step15),
         .checkstop    (checkstop),
         .power_halted (ppc_power_halted),
         .i_req       (ppc_i_req),

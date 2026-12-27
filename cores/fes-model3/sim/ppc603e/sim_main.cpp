@@ -188,6 +188,7 @@ int main(int argc, char **argv) {
     dut.mcp_n = 1;
     dut.sreset_n = 1;
     dut.tb_tick = 0;
+    dut.step15 = 0;
     dut.i_ack = 0;
     dut.i_rdata = 0;
     dut.d_ack = 0;

@@ -13,6 +13,7 @@ module ppc603e_ooc_top
     input  logic        mcp_n,
     input  logic        sreset_n,
     input  logic        tb_tick,
+    input  logic        step15,
     output logic        checkstop,
 
     output logic        i_req,
@@ -39,7 +40,7 @@ module ppc603e_ooc_top
     output logic        dbg_dc_miss
 );
 
-    logic        rst_q, int_n_q, smi_n_q, mcp_n_q, sreset_n_q, tb_tick_q;
+    logic        rst_q, int_n_q, smi_n_q, mcp_n_q, sreset_n_q, tb_tick_q, step15_q;
     logic        i_ack_q, d_ack_q;
     logic [31:0] i_rdata_q;
     logic [63:0] d_rdata_q;
@@ -60,6 +61,7 @@ module ppc603e_ooc_top
         mcp_n_q    <= mcp_n;
         sreset_n_q <= sreset_n;
         tb_tick_q  <= tb_tick;
+        step15_q   <= step15;
         i_ack_q    <= i_ack;
         i_rdata_q  <= i_rdata;
         d_ack_q    <= d_ack;
@@ -92,6 +94,7 @@ module ppc603e_ooc_top
         .mcp_n      (mcp_n_q),
         .sreset_n   (sreset_n_q),
         .tb_tick    (tb_tick_q),
+        .step15     (step15_q),
         .checkstop    (checkstop_w),
         .power_halted (),
         .dbg_lsu_stall (),
