@@ -797,24 +797,48 @@ module model3_sys #(
     logic [1:0] rm_owner; // 0=bus, 1=host_fifo, 2=geom, 3=txup
     logic [1:0] rm_rr;
 
-    // Forward an uncontested geometry request on its first clock. If
-    // memory stalls, latch the same grant and address until ack. Every
-    // contested request still goes through the round-robin arbiter.
-    logic [2:0] rm_region;
-    logic [22:0] rm_addr;
-    logic [3:0] rm_be;
-    wire geom_direct = !rst && !rm_busy && geom_mem_req && !host_fifo_req &&
-                       !r3d_bus_direct_req && !txup_vrom_req;
-    assign r3d_mem_req = rm_busy || geom_direct;
-    assign r3d_mem_region = rm_busy ? rm_region : {1'b0, geom_mem_region};
-    assign r3d_mem_addr = rm_busy ? rm_addr : geom_mem_addr;
-    assign r3d_mem_be = rm_busy ? rm_be : 4'hf;
-
-    assign r3d_bus_direct_ack = rm_busy && (rm_owner == 2'd0) && r3d_mem_ack;
+    // Each master holds its entire payload until acknowledgement.
+    // Grant on the first cycle, lock the winner across a stall, and
+    // rotate from the last successful transfer, even on a cache hit.
+    logic [1:0] rm_sel;
+    wire [3:0] rm_requests = {txup_vrom_req, geom_mem_req, host_fifo_req, r3d_bus_direct_req};
+    always_comb begin
+        rm_sel = rm_owner;
+        if (!rm_busy) begin
+            for (int k = 3; k >= 0; k--) begin
+                if (rm_requests[rm_rr + 2'(k)]) rm_sel = rm_rr + 2'(k);
+            end
+        end
+    end
+    assign r3d_mem_req = !rst && (|rm_requests);
+    assign r3d_mem_we = r3d_mem_req && !rm_sel[1] && (rm_sel[0] ? host_fifo_we : r3d_bus_we);
+    assign r3d_mem_be = rm_sel[1] ? 4'hF : (rm_sel[0] ? host_fifo_be : r3d_bus_be);
+    assign r3d_mem_wdata = rm_sel[0] ? host_fifo_wdata : r3d_bus_wdata;
+    always_comb begin
+        case (rm_sel)
+            2'd0: begin
+                r3d_mem_region = {1'b0, r3d_bus_region};
+                r3d_mem_addr   = {3'd0, r3d_bus_addr};
+            end
+            2'd1: begin
+                r3d_mem_region = host_fifo_region;
+                r3d_mem_addr   = host_fifo_addr;
+            end
+            2'd2: begin
+                r3d_mem_region = {1'b0, geom_mem_region};
+                r3d_mem_addr   = geom_mem_addr;
+            end
+            default: begin
+                r3d_mem_region = txup_src_fifo ? 3'd4 : 3'd3;
+                r3d_mem_addr   = txup_vrom_addr_o[22:0];
+            end
+        endcase
+    end
+    assign r3d_bus_direct_ack = r3d_mem_req && rm_sel == 2'd0 && r3d_mem_ack;
     assign r3d_bus_ack        = r3d_bus_buf_sel ? upd_bus_ack : r3d_bus_direct_ack;
-    assign host_fifo_ack      = rm_busy && (rm_owner == 2'd1) && r3d_mem_ack;
-    assign geom_mem_ack       = (geom_direct || (rm_busy && rm_owner == 2'd2)) && r3d_mem_ack;
-    assign txup_vrom_ack      = rm_busy && (rm_owner == 2'd3) && r3d_mem_ack;
+    assign host_fifo_ack      = r3d_mem_req && rm_sel == 2'd1 && r3d_mem_ack;
+    assign geom_mem_ack       = r3d_mem_req && rm_sel == 2'd2 && r3d_mem_ack;
+    assign txup_vrom_ack      = r3d_mem_req && rm_sel == 2'd3 && r3d_mem_ack;
     assign r3d_bus_rdata      = r3d_bus_buf_sel ? upd_bus_rdata : r3d_mem_rdata;
     assign host_fifo_rdata    = r3d_mem_rdata;
     assign geom_mem_rdata     = r3d_mem_rdata;
@@ -822,69 +846,13 @@ module model3_sys #(
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            rm_busy        <= 1'b0;
-            rm_owner       <= 2'd0;
-            rm_rr          <= 2'd0;
-            r3d_mem_we     <= 1'b0;
-            rm_region <= 3'd0;
-            rm_addr   <= 23'd0;
-            rm_be     <= 4'd0;
-            r3d_mem_wdata  <= 32'd0;
-        end else if (rm_busy) begin
-            if (r3d_mem_ack) begin
-                rm_busy     <= 1'b0;
-                r3d_mem_we  <= 1'b0;
-            end
-        end else begin
-            logic       found;
-            logic [1:0] sel;
-            logic [3:0] rvec;
-            found = 1'b0;
-            sel   = 2'd0;
-            rvec  = {txup_vrom_req, geom_mem_req, host_fifo_req, r3d_bus_direct_req};
-            for (int k = 0; k < 4; k++) begin
-                logic [1:0] c;
-                c = rm_rr + 2'(k);
-                if (!found && rvec[c]) begin
-                    found = 1'b1;
-                    sel   = c;
-                end
-            end
-            if (found) begin
-                rm_busy     <= !(geom_direct && r3d_mem_ack);
-                rm_owner    <= sel;
-                rm_rr       <= sel + 2'd1;
-                case (sel)
-                    2'd0: begin
-                        r3d_mem_we     <= r3d_bus_we;
-                        rm_region <= {1'b0, r3d_bus_region};
-                        rm_addr   <= {3'd0, r3d_bus_addr};
-                        rm_be     <= r3d_bus_be;
-                        r3d_mem_wdata  <= r3d_bus_wdata;
-                    end
-                    2'd1: begin
-                        r3d_mem_we     <= host_fifo_we;
-                        rm_region      <= host_fifo_region;
-                        rm_addr        <= host_fifo_addr;
-                        rm_be          <= host_fifo_be;
-                        r3d_mem_wdata  <= host_fifo_wdata;
-                    end
-                    2'd2: begin
-                        r3d_mem_we     <= 1'b0;
-                        rm_region <= {1'b0, geom_mem_region};
-                        rm_addr   <= geom_mem_addr;
-                        rm_be     <= 4'hF;
-                        r3d_mem_wdata  <= 32'd0;
-                    end
-                    default: begin
-                        r3d_mem_we     <= 1'b0;
-                        rm_region <= txup_src_fifo ? 3'd4 : 3'd3;
-                        rm_addr   <= txup_vrom_addr_o[22:0];
-                        rm_be     <= 4'hF;
-                        r3d_mem_wdata  <= 32'd0;
-                    end
-                endcase
-            end
+            rm_busy  <= 1'b0;
+            rm_owner <= 2'd0;
+            rm_rr    <= 2'd0;
+        end else if (r3d_mem_req) begin
+            rm_busy  <= !r3d_mem_ack;
+            rm_owner <= rm_sel;
+            if (r3d_mem_ack) rm_rr <= rm_sel + 2'd1;
         end
     end
 

@@ -883,6 +883,34 @@ int main(int argc, char** argv) {
         tick();
     }
     chk("r3d_read_after_stall", geo_ok && !top->axi_fault, top->r3d_mem_rdata);
+    // The update log and polygon RAM can alias a geometry cache set.
+    // A write to the log must preserve both the current 32-byte beat
+    // and the other 15 beats of the resident physical line.
+    const auto geo_region = top->r3d_mem_region;
+    top->r3d_mem_region = 5;
+    top->r3d_mem_addr = 0xFF;
+    top->r3d_mem_req = top->r3d_mem_we = 1;
+    top->r3d_mem_be = 15;
+    top->r3d_mem_wdata = 0x7BAD0000;
+    top->eval();
+    for (int i = 0; i < 64 && !top->r3d_mem_ack; ++i) tick();
+    bool alias_ok = top->r3d_mem_ack;
+    top->r3d_mem_req = top->r3d_mem_we = 0;
+    tick();
+    top->r3d_mem_region = geo_region;
+    top->r3d_mem_req = 1;
+    top->r3d_mem_addr = 0xFE;
+    top->eval();
+    alias_ok &= top->r3d_mem_ack && top->r3d_mem_rdata == 0x707E;
+    tick();
+    top->r3d_mem_addr = 0x88;
+    top->eval();
+    tick();
+    alias_ok &= top->r3d_mem_ack && top->r3d_mem_rdata == 0x7008 && !top->axi_arvalid;
+    top->r3d_mem_req = 0;
+    tick();
+    chk("log_preserves_aliasing_geo_line", alias_ok, top->r3d_mem_rdata);
+
     top->r3d_mem_addr = 0x88;
     top->r3d_mem_req = 1;
     top->r3d_mem_we = 1;
@@ -1286,11 +1314,20 @@ int main(int argc, char** argv) {
     begin();
     for (unsigned i = 0; i < 8; ++i) put(i, true);
     put(3, false);
+    put(131071, true);
+    put(131072, true);
+    put(131075, true);
+    put(131072, false);
     put(190463, true);
     clear(false);
     present(true);
     for (unsigned i = 0; i < 8; ++i) scan(i, i != 3);
     scan(8, false);
+    scan(131071, true);
+    scan(131072, false);
+    scan(131075, true);
+    scan(0, true);
+    scan(3, false);
     scan(190463, true);
     chk("mark_survives_depth_clear", marks_ok && !top->axi_fault, marks_ok);
     begin();
@@ -1310,6 +1347,8 @@ int main(int argc, char** argv) {
     begin();
     present(true);
     scan(0, false);
+    scan(131071, false);
+    scan(131075, false);
     scan(190463, false);
     chk("marks_follow_front_slot_and_clear", marks_ok && !top->axi_fault, marks_ok);
 

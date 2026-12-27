@@ -639,7 +639,8 @@ module m3_bankb_axi (
             geo_data[{rd_beat[13:9], rd_fill_cnt}] <= axi_rdata;
         if (geo_commit)
             geo_tag[rd_beat[13:9]] <= rd_beat[27:14];
-        if (rst || guest_rst || !memory_ready || req_r3d_wr || (ldr_req && ldr_we))
+        if (rst || guest_rst || !memory_ready || (ldr_req && ldr_we) ||
+            (req_r3d_wr && geo_beat == r3d_byte_addr[27:5]))
             geo_buffered <= 1'b0;
         else if (geo_re)
             geo_buffered <= 1'b1;
@@ -1235,18 +1236,32 @@ module m3_bankb_axi (
         mark_bit_q  <= fb_wr_mark;
     end
     for (genvar i = 0; i < 3; ++i) begin : gen_mark
-        (* ramstyle = "M20K, no_rw_check" *) logic [7:0] bits [0:23807];
+        // The 496 x 384 surface uses 23,808 bytes. Map its first
+        // 16 KiB and its remaining 7,424 bytes separately to avoid
+        // allocating an unused fourth 8 KiB bank in each slot.
+        (* ramstyle = "M20K, no_rw_check" *) logic [7:0] lower [0:16383];
+        (* ramstyle = "M20K, no_rw_check" *) logic [7:0] upper [0:8191];
+        logic [7:0] low_q, high_q;
+        logic high;
         logic update;
         wire patch = mark_write && work_slot == 2'(i);
         wire clear = mark_clear && axi_awaddr[21:20] == 2'(i);
         wire scan = req_fb_scn && scan_slot == 2'(i);
         wire [7:0] changed = (mark_q[i] & ~mark_mask_q) | ({8{mark_bit_q}} & mark_mask_q);
+        wire [14:0] write_word = clear ? clear_word : mark_addr_q;
+        wire [14:0] read_word = patch ? fb_wr_addr[17:3] : fb_scan_addr[17:3];
+        assign mark_q[i] = high ? high_q : low_q;
         always_ff @(posedge clk) begin
             update <= !rst && !guest_rst && memory_ready && patch;
-            if (update || clear)
-                bits[clear ? clear_word : mark_addr_q] <= clear ? 8'd0 : changed;
-            if (patch || scan)
-                mark_q[i] <= bits[patch ? fb_wr_addr[17:3] : fb_scan_addr[17:3]];
+            if (update || clear) begin
+                if (write_word[14]) upper[write_word[12:0]] <= clear ? 8'd0 : changed;
+                else lower[write_word[13:0]] <= clear ? 8'd0 : changed;
+            end
+            if (patch || scan) begin
+                high <= read_word[14];
+                if (read_word[14]) high_q <= upper[read_word[12:0]];
+                else low_q <= lower[read_word[13:0]];
+            end
         end
     end
     always_ff @(posedge clk) begin
@@ -1609,7 +1624,9 @@ module m3_bankb_axi (
                                 sys_mem_ack <= 1'b1;
                             end
                             3'd1: begin
-                                geo_valid[geo_set] <= 1'b0;
+                                // A store to another physical line may map to the
+                                // update log's set. Keep the matching data hot.
+                                if (r3d_rd_hit) geo_valid[geo_set] <= 1'b0;
                                 geo_ack_q <= 1'b1;
                             end
                             3'd2: begin

@@ -3,7 +3,7 @@
 //
 // Datapath sharing for Agilex 5 area:
 //   - Four parallel 27-bit partial products (ppc603e_fp_mul, 3 cycles)
-//   - Single radix-2 restoring divider (ppc603e_fp_div, shared by fdiv/fdivs/fres)
+//   - Single two-bit restoring divider (ppc603e_fp_div, shared by fdiv/fdivs/fres)
 //   - Multi-cycle {16, 4, 1} shifter operating only on acc_a (shared by
 //     alignment, ST_NORM, ST_DENORM, ST_CTIW, and single-subnormal repack)
 //   - Two 112-bit accumulators (acc_a, acc_b) reused across all pipeline stages
@@ -121,6 +121,7 @@ module ppc603e_fpu
         .clk    (clk),
         .rst    (rst),
         .start  (div_start),
+        .single_prec(cur_single),
         .a      (cur_is_fres ? 53'h10_0000_0000_0000 : ma),
         .b      (mb),
         .busy   (div_busy),
