@@ -339,11 +339,11 @@ module r3d_tex_sample (
         filter_t filt;
         logic [3:0] fmt;
         logic [1:0] tap;
-        logic pair_ok, quad_ok;
+        logic pair_ok, column_ok;
     } tap_t;
 
     // Fetch the whole footprint at once inside a tile. At tile
-    // boundaries and wrap seams, split into rows or individual taps.
+    // boundaries and wrap seams, use either axis that still fits.
     // The address and filter metadata advance on the same acceptance.
     logic level_valid, level_pass, level_second;
     logic [3:0] level_fmt;
@@ -355,13 +355,14 @@ module r3d_tex_sample (
     logic [3:0] issue_fmt;
     filter_t issue_filter;
     wire pair_ok = (x1 == x0 + 11'd1) && !(&x0[3:0]);
-    wire quad_ok = pair_ok && (y1 == y0 + 10'd1) && !(&y0[3:0]);
+    wire column_ok = (y1 == y0 + 10'd1) && !(&y0[3:0]);
     assign tc_req_valid = issue_valid;
     assign tc_req_page = issue_page;
     assign tc_req_x = issue_idx[0] ? x1 : x0;
     assign tc_req_y = issue_idx[1] ? y1 : y0;
     wire advance_tap = issue_valid && !tc_busy;
-    wire last_tap = advance_tap && (quad_ok || (issue_idx[1] && (pair_ok || issue_idx[0])));
+    wire last_tap = advance_tap && (column_ok || issue_idx[1]) &&
+                                     (pair_ok || issue_idx[0]);
     wire advance_level = level_valid && (!issue_valid || last_tap);
     wire advance_setup = setup_valid && (!level_valid || advance_level);
     wire do_second = st_frac_l != 0 || (cfg.micro && r_lod_q8[15]);
@@ -467,7 +468,7 @@ module r3d_tex_sample (
             filter_get <= '0;
         end else begin
             if (advance_tap) begin
-                filters[filter_put] <= {issue_filter, issue_fmt, issue_idx, pair_ok, quad_ok};
+                filters[filter_put] <= {issue_filter, issue_fmt, issue_idx, pair_ok, column_ok};
                 filter_put <= filter_put + 1'b1;
             end
             if (tc_resp_valid) filter_get <= filter_get + 1'b1;
@@ -478,15 +479,15 @@ module r3d_tex_sample (
     filter_t group_filter;
     always_ff @(posedge clk) begin
         group_valid <= !rst && tc_resp_valid &&
-                       (reply.quad_ok || (reply.tap[1] && (reply.pair_ok || reply.tap[0])));
+                       (reply.column_ok || reply.tap[1]) && (reply.pair_ok || reply.tap[0]);
         if (tc_resp_valid) begin
             taps[reply.tap] <= decode_texel(reply.fmt, tc_resp_texel);
             if (reply.pair_ok)
                 taps[{reply.tap[1], 1'b1}] <= decode_texel(reply.fmt, tc_resp_texel1);
-            if (reply.quad_ok) begin
-                taps[2] <= decode_texel(reply.fmt, tc_resp_texel2);
+            if (reply.column_ok)
+                taps[{1'b1, reply.tap[0]}] <= decode_texel(reply.fmt, tc_resp_texel2);
+            if (reply.pair_ok && reply.column_ok)
                 taps[3] <= decode_texel(reply.fmt, tc_resp_texel3);
-            end
             group_filter <= reply.filt;
         end
     end

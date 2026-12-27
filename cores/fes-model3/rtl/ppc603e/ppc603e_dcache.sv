@@ -13,6 +13,8 @@ module ppc603e_dcache #(
     parameter bit COHERENT_WT = 1'b0
 ) (
     input  logic        clk,
+    output logic [31:0] detail,
+    output logic [2:0]  meter,
     input  logic        rst,
 
     // Control
@@ -677,4 +679,9 @@ module ppc603e_dcache #(
         end
     end
 
+    assign meter = state;
+    always_ff @(posedge clk) detail <= {
+        cpu_paddr[31:24], state, cpu_cmo, cpu_req, cpu_we, cpu_ack, bypass_now,
+        mem_req,mem_we,mem_ack,older,store_pending,post,may_replace,
+        probed,probe_hit,take_probe,snoop_due,any_hit,flash_inv,post_ok};
 endmodule
