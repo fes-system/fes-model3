@@ -34,9 +34,9 @@ IMAGES := $(BUILD)/images
 FP_COUNT ?= 20000
 FP_SEED  ?= 11
 
-.PHONY: test lint random fprandom except exc2 ckstp fp mmu cache icache dcache fp-div tb-spr prog prog-mmu prog-mmu-cache fptorture fptorture-mmu fpref-selftest images clean
+.PHONY: test lint random fprandom except exc2 ckstp fp mmu cache icache dcache fp-div tb-spr pipeline prog prog-mmu prog-mmu-cache fptorture fptorture-mmu fpref-selftest images clean
 
-test: lint fpref-selftest random fprandom except exc2 ckstp fp mmu cache icache dcache fp-div tb-spr prog prog-mmu prog-mmu-cache fptorture fptorture-mmu
+test: lint fpref-selftest random fprandom except exc2 ckstp fp mmu cache icache dcache fp-div tb-spr pipeline prog prog-mmu prog-mmu-cache fptorture fptorture-mmu
 
 fpref-selftest:
 	$(PYTHON) fpref.py --selftest
@@ -125,6 +125,11 @@ mmu: $(SIM) $(IMAGES)/random.bin
 
 cache: $(SIM) $(IMAGES)/random.bin
 	$(SIM) except $(IMAGES)/cache.fesb --stats --max 1000000
+
+pipeline: $(SIM)
+	$(PYTHON) pipeline.py $(BUILD)/pipeline.fesb
+	$(SIM) prog $(BUILD)/pipeline.fesb --expect 0x123468cf --max 5000 --stats
+	$(SIM) prog $(BUILD)/pipeline.fesb --expect 0x123468cf --max 5000 --waits --tb --seed 13
 
 prog: $(SIM) $(IMAGES)/random.bin
 	$(SIM) prog $(IMAGES)/prog.fesb --expect $$(cat $(IMAGES)/prog.checksum) --max 5000000
