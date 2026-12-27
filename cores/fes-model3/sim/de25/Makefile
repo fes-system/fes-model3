@@ -84,9 +84,17 @@ all: test
 fetch-m68k:
 	@mkdir -p $(M68K_DIR) $(FES_SHR_DIR)
 	@for f in $(M68K_NAMES); do \
-		git -C $(FES_ROOT) show $(FES_REF):$(M68K_PATH)/$$f > $(M68K_DIR)/$$f; \
+		if [ -f "../../../../cores/fes-common/rtl/m68000/$$f" ]; then \
+			cp "../../../../cores/fes-common/rtl/m68000/$$f" "$(M68K_DIR)/$$f"; \
+		else \
+			git -C $(FES_ROOT) show $(FES_REF):$(M68K_PATH)/$$f > "$(M68K_DIR)/$$f"; \
+		fi; \
 	done
-	@git -C $(FES_ROOT) show $(FES_REF):$(PCM_CAP_PATH) > $(PCM_CAP_SRC)
+	@if [ -f "../../../../boards/de25nano/shared-rtl/fes_de25_pcm_capture.v" ]; then \
+		cp "../../../../boards/de25nano/shared-rtl/fes_de25_pcm_capture.v" "$(PCM_CAP_SRC)"; \
+	else \
+		git -C $(FES_ROOT) show $(FES_REF):$(PCM_CAP_PATH) > "$(PCM_CAP_SRC)"; \
+	fi
 
 lint: fetch-m68k
 	@mkdir -p $(BUILD)
