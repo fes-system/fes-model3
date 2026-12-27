@@ -79,6 +79,8 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
     top->start = 0;
 
     int wait = 0;
+    unsigned held = 0;
+    auto saved = top->tri_out;
     uint64_t cycles = 0;
     while (cycles < 2000000) {
         top->mem_ack = 0;
@@ -98,7 +100,21 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
                 wait--;
             }
         }
+        // A quad can project its fourth vertex before the rasterizer
+        // accepts the first triangle. Hold each side in turn, including
+        // across the next header reads, and check every payload bit.
+        if (held && (!top->tri_valid ||
+                     std::memcmp(top->tri_out.data(), saved.data(), sizeof(saved)) != 0)) {
+            std::fprintf(stderr, "Geometry output changed under backpressure\n");
+            std::exit(2);
+        }
+        top->tri_ready = !top->tri_valid || held == (out_tris.size() % 2 ? 3u : 9u);
+        if (top->tri_valid && !top->tri_ready) {
+            saved = top->tri_out;
+            ++held;
+        }
         if (top->tri_valid && top->tri_ready) {
+            held = 0;
             UnpackedTri t = unpack_tri(reinterpret_cast<const uint32_t*>(top->tri_out.data()));
             out_tris.push_back(t);
             if (std::getenv("TRACE_GEOM")) {

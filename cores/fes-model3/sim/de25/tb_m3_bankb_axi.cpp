@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
     top->r3d_mem_req = 0; top->r3d_mem_we = 0; top->r3d_mem_region = 0; top->r3d_mem_addr = 0;
     top->r3d_mem_be = 0; top->r3d_mem_wdata = 0;
     top->tex_req = 0; top->tex_addr = 0; top->tex_wdata = 0; top->tex_be = 0;
-    top->tc_mem_req = 0; top->tc_mem_addr = 0;
+    top->tc_mem_req = 0; top->tc_mem_addr = 0; top->tc_mem_next = 0;
     top->fb_rd_req = 0; top->fb_rd_need_rgba = 0; top->fb_rd_addr = 0;
     top->fb_wr_req = 0; top->fb_wr_addr = 0; top->fb_wr_rgba_we = 0; top->fb_wr_rgba = 0;
     top->fb_wr_mark = 0; top->fb_wr_ds_we = 0; top->fb_wr_depth = 0; top->fb_wr_stencil = 0;
@@ -1313,6 +1313,58 @@ int main(int argc, char** argv) {
     scan(190463, false);
     chk("marks_follow_front_slot_and_clear", marks_ok && !top->axi_fault, marks_ok);
 
+    // From reset the scan owns slot 0 and the draw owns slot 1.
+    // Prepare all of slot 2 with independent AW/W stalls. The next
+    // transparent draw must reuse it without a second sweep.
+    top->guest_rst = 1;
+    tick();
+    top->guest_rst = 0;
+    begin();
+    clear(false);
+    uint32_t first = fb_clr_bursts;
+    unsigned beats = 0;
+    bool spare_ok = true;
+    for (int n = 0; n < 80000 && !top->axi_idle; ++n) {
+        top->axi_awready = n % 23 >= 18;
+        top->axi_wready = n % 5 != 3;
+        if (top->axi_awvalid && top->axi_awready) {
+            spare_ok &= top->axi_awlen == 15 &&
+                        top->axi_awaddr == 0x01E00000u + (fb_clr_bursts - first) * 512u;
+        }
+        if (top->axi_wvalid && top->axi_wready) {
+            spare_ok &= top->axi_wstrb == 0xffffffffu && top->axi_wlast == (beats % 16 == 15);
+            for (int j = 0; j < 8; ++j) spare_ok &= top->axi_wdata[j] == 0;
+            ++beats;
+        }
+        tick();
+    }
+    top->axi_awready = top->axi_wready = 1;
+    chk("spare_complete_in_order", marks_ok && spare_ok && top->axi_idle &&
+        fb_clr_bursts - first == 1488 && beats == 1488 * 16, beats);
+    present(false);
+    first = fb_clr_bursts;
+    begin();
+    clear(false);
+    // The scan hasn't moved to slot 1 yet. Slot 0 is still live.
+    for (int n = 0; n < 256; ++n) tick();
+    chk("spare_reuse_and_scan_fence", marks_ok && top->axi_idle &&
+        fb_clr_bursts == first && !top->axi_fault, fb_clr_bursts - first);
+
+    // Advance the scan, then end the frame with the first spare burst
+    // still waiting for its address. Drain it but never reuse a partial.
+    top->fb_scan_sof = 1;
+    tick();
+    top->fb_scan_sof = 0;
+    top->axi_awready = 0;
+    for (int n = 0; n < 32; ++n) tick();
+    spare_ok = top->axi_awvalid && top->axi_awaddr == 0x01C00000u && !top->axi_wvalid;
+    present(true);
+    top->axi_awready = 1;
+    begin();
+    chk("partial_spare_needs_full_clear", marks_ok && spare_ok && !top->axi_fault &&
+        fb_clr_bursts - first == 1 + 1488 && b_q.empty(), fb_clr_bursts - first);
+    present(true);
+
     // Last texel of page one, high byte only. An immediately following
     // refill must drain this write before reading the tile, including when
     // ARREADY or RVALID deasserts halfway through the transaction.
@@ -1521,6 +1573,72 @@ int main(int argc, char** argv) {
         chk("r3d_region5_upd_log_addr", reg5_ok && saw_reg5_aw && !top->axi_fault, saw_reg5_aw);
         top->axi_arready = 0;
     }
+
+    // The following miss may claim the second AR during a refill,
+    // but no data may escape until the actual demand matches it.
+    // Hold AR beyond the first RLAST, delay the demand, withdraw
+    // it, or reset the guest with the second address in flight.
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        const unsigned tile = 0x2100 + mode;
+        const bool late_ar = mode == 1;
+        const bool correct = mode == 0;
+        top->tc_mem_addr = 0x3fff;
+        top->tc_mem_req = 1;
+        accept_tile();
+        top->tc_mem_next = 0x4000 | tile;
+        tick();
+        tex_ok &= top->axi_arvalid && top->axi_arlen == 15 &&
+                  top->axi_araddr == 0x03000000 + (tile << 9);
+        top->axi_arready = !late_ar;
+        for (unsigned row = 0; row < 16; ++row) {
+            send_row(row, row == 15, false);
+            tex_ok &= top->tc_mem_ack && top->tc_mem_row == row &&
+                      bool(top->axi_arvalid) == late_ar;
+        }
+        top->tc_mem_req = top->tc_mem_next = 0;
+        tick();
+        if (late_ar) {
+            for (int i = 0; i < 10; ++i) {
+                tex_ok &= top->axi_arvalid && top->axi_arlen == 15 &&
+                          top->axi_araddr == 0x03000000 + (tile << 9) && !top->axi_rready;
+                tick();
+            }
+            top->axi_arready = 1;
+            tick();
+        }
+        top->axi_arready = 0;
+        top->axi_rdata[0] = 0;
+        top->axi_rvalid = 1;
+        top->axi_rlast = 0;
+        for (int i = 0; i < 12; ++i) {
+            tick();
+            tex_ok &= !top->axi_rready && !top->tc_mem_ack && !top->axi_idle;
+        }
+        top->guest_rst = mode == 3;
+        top->tc_mem_req = correct || late_ar;
+        top->tc_mem_addr = correct ? tile : 0x3fff;
+        for (int i = 0; i < 40 && !top->axi_rready; ++i) tick();
+        tex_ok &= top->axi_rready && !top->tc_mem_ack;
+        top->guest_rst = 0;
+        for (unsigned row = 0; row < 16; ++row) {
+            send_row(row, row == 15, false);
+            tex_ok &= bool(top->tc_mem_ack) == correct;
+            if (correct)
+                tex_ok &= top->tc_mem_row == row && top->tc_mem_rdata[7] == row * 8 + 7;
+        }
+        if (late_ar) {
+            // The mismatching demand is still waiting. Issue its own AR.
+            accept_tile();
+            for (unsigned row = 0; row < 16; ++row) {
+                send_row(row, row == 15, false);
+                tex_ok &= top->tc_mem_ack && top->tc_mem_row == row;
+            }
+        }
+        top->tc_mem_req = 0;
+        tick();
+        chk("texture_verify_next_tile", tex_ok && !top->axi_fault && top->axi_idle, mode);
+    }
+    top->tc_mem_addr = 0x3fff;
 
     // Interrupted bursts must never qualify the row which commits the tag.
     top->tc_mem_req = 1;

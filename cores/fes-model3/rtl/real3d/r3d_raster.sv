@@ -285,13 +285,14 @@ module r3d_raster
         state     <= ST_FPU_WAIT;
     endtask
 
+    logic [17:0] direct_addr;
     task automatic call_fb_rd(
         input logic [17:0] addr_i,
         input state_t      ret_i,
         input logic        need_rgba_i
     );
         fb_rd_req       <= 1'b1;
-        fb_rd_addr      <= addr_i;
+        direct_addr     <= addr_i;
         fb_rd_need_rgba <= need_rgba_i;
         rd_ret          <= ret_i;
         state           <= ST_FB_RD_WAIT;
@@ -396,6 +397,30 @@ module r3d_raster
         (!prep_blk_in_res[39] && (|prep_blk_in_res[38:19])) ?  20'sd524287 :
         ( prep_blk_in_res[39] && (!(&prep_blk_in_res[38:19]) || (prep_blk_in_res[18:0] == 19'd0))) ? -20'sd524287 :
         prep_blk_in_res[19:0];
+
+    // The sample lattice is (i+1/2, j+1/2) in the same Q8 used by
+    // the edge tests. A triangle strictly between two adjacent rows
+    // or columns cannot cover a sample. Leave ties to the top-left
+    // rule. In [0,512) all vertex and sample differences fit in
+    // 18 signed bits, so the 40-bit edge accumulators cannot wrap.
+    logic signed [31:0] coord;
+    logic [9:0] band_x, band_y;
+    logic narrow_x, narrow_y, bounded;
+    wire [9:0] band = {1'b0, coord[16:8]} + {9'd0, coord[7]};
+    wire between_centers = coord[7:0] != 8'h80;
+    always_ff @(posedge clk) begin
+        coord <= q8_conv_res;
+        if (prep_step == 6'd54) bounded <= !(|coord[31:17]);
+        else if (prep_step >= 6'd55 && prep_step <= 6'd59)
+            bounded <= bounded && !(|coord[31:17]);
+        case (prep_step)
+            6'd54: begin band_x <= band; narrow_x <= between_centers; end
+            6'd55: begin band_y <= band; narrow_y <= between_centers; end
+            6'd56, 6'd58: narrow_x <= narrow_x && between_centers && band == band_x;
+            6'd57, 6'd59: narrow_y <= narrow_y && between_centers && band == band_y;
+            default: ;
+        endcase
+    end
 
     wire signed [39:0] blk_in_res = f32_to_blk(conv_f_r, 10'd151);
     wire signed [19:0] q12_conv_res =
@@ -624,13 +649,29 @@ module r3d_raster
     // Reserve a slot at depth issue, then join the variable-latency
     // response and the fixed-latency perspective results in order.
     // The entire pipe drains before accepting a new triangle or command.
+    // Clamp shade to [-1,1] before queueing. Truncate the unsigned
+    // significand before restoring its sign, as in f32_to_blk at Q12.
+    function automatic logic signed [13:0] shade_q12(input logic [31:0] x);
+        logic [12:0] magnitude;
+        if (x[30:23] >= 8'd127) magnitude = 13'd4096;
+        else if (x[30:23] < 8'd115) magnitude = 0;
+        else magnitude = {1'b1, x[22:11]} >> (4'd15 - x[26:23]);
+        shade_q12 = x[31] ? -$signed({1'b0, magnitude}) : $signed({1'b0, magnitude});
+    endfunction
+
+    // The only consumer of shade needs signed Q12 in [-4096,4096].
+    // Storing that value directly frees one fragment memory block.
     typedef struct packed {
         logic [9:0] x, y;
-        logic [31:0] depth, iw, u, v, lod, shade, vz;
+        logic [31:0] depth, iw, u, v, lod;
+        logic signed [13:0] shade;
+        logic [31:0] vz;
     } fragment_t;
     typedef struct packed {
         logic [9:0] x, y;
-        logic [31:0] depth, shade, vz;
+        logic [31:0] depth;
+        logic signed [13:0] shade;
+        logic [31:0] vz;
     } shade_t;
     logic drawing, walking;
     // Use the unused depth in the existing M20Ks to absorb
@@ -644,8 +685,29 @@ module r3d_raster
     wire face_ok = !blk_cur[0][39] && |blk_cur[0] &&
                    (!tri_need_fd || blk_cur[6][39] || !(|blk_cur[6]));
     wire has_room = (reserved + 1'b1) != consumed;
-    wire issue = walking && &covered && face_ok &&
-                 has_room && (!fb_rd_req || fb_rd_ack);
+    wire issue = walking && &covered && face_ok && has_room;
+    // Buffer each covered address under the same reservation as its
+    // attributes. A busy read port need not stall span traversal.
+    // Bypass an empty queue, including on an acknowledgement edge.
+    // Both the address and selection hold until the reply.
+    logic [FRAG_BITS-1:0] requested;
+    wire waiting = requested != reserved;
+    wire launch_depth = drawing && (!fb_rd_req || fb_rd_ack) && (waiting || issue);
+    logic queued;
+    logic [17:0] queued_addr;
+    r3d_sdpram #(.WIDTH(18), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_addresses (
+        .clk, .we(issue), .waddr(reserved), .wdata(fb_idx_w),
+        .re(launch_depth && waiting), .raddr(requested), .rdata(queued_addr));
+    assign fb_rd_addr = queued ? queued_addr : direct_addr;
+    always_ff @(posedge clk) begin
+        if (rst || !drawing) begin
+            requested <= '0;
+            queued <= 1'b0;
+        end else if (launch_depth) begin
+            requested <= requested + 1'b1;
+            queued <= waiting;
+        end
+    end
     wire advance = walking && (issue || !(&covered) || !face_ok);
 
     // All six lanes now accept consecutive fragments. Coordinates and
@@ -668,10 +730,12 @@ module r3d_raster
     r3d_fp32_mul_pipe mul_z (.clk, .rst, .in_valid(cv_valid[1]), .a(cv[0]), .b(dz_scale_f),
                              .out_valid(depth_valid), .res(depth));
     fragment_t evaluated, head;
+    logic [31:0] shade_f;
+    assign evaluated.shade = shade_q12(shade_f);
     r3d_fp32_lane #(.MUL(1)) mul_u (.clk, .a(delay_cv[1][2]), .b(reciprocal), .q(evaluated.u));
     r3d_fp32_lane #(.MUL(1)) mul_v (.clk, .a(delay_cv[2][2]), .b(reciprocal), .q(evaluated.v));
     r3d_fp32_lane #(.MUL(1)) mul_lb (.clk, .a(delay_cv[3][2]), .b(reciprocal), .q(evaluated.lod));
-    r3d_fp32_lane #(.MUL(1)) mul_sh (.clk, .a(delay_cv[4][2]), .b(reciprocal), .q(evaluated.shade));
+    r3d_fp32_lane #(.MUL(1)) mul_sh (.clk, .a(delay_cv[4][2]), .b(reciprocal), .q(shade_f));
     r3d_fp32_lane #(.MUL(1)) mul_vz (.clk, .a(delay_cv[5][2]), .b(reciprocal), .q(evaluated.vz));
 
     always_ff @(posedge clk) begin
@@ -684,16 +748,6 @@ module r3d_raster
         evaluated.depth <= depth_q;
         result_valid <= !rst && reciprocal_valid;
     end
-
-    // Clamp shade to [-1,1] during dequeue. Truncate the unsigned
-    // significand before restoring its sign, as in f32_to_blk at Q12.
-    function automatic logic signed [19:0] shade_q12(input logic [31:0] x);
-        logic [12:0] magnitude;
-        if (x[30:23] >= 8'd127) magnitude = 13'd4096;
-        else if (x[30:23] < 8'd115) magnitude = 0;
-        else magnitude = {1'b1, x[22:11]} >> (4'd15 - x[26:23]);
-        shade_q12 = x[31] ? -$signed({7'd0, magnitude}) : $signed({7'd0, magnitude});
-    endfunction
 
     logic [31:0] old_depth;
     logic head_valid;
@@ -864,7 +918,7 @@ module r3d_raster
             cmd_done        <= 1'b0;
             fb_rd_req       <= 1'b0;
             fb_rd_need_rgba <= 1'b0;
-            fb_rd_addr      <= 18'd0;
+            direct_addr     <= 18'd0;
             fb_clr_req      <= 1'b0;
             fb_clr_is_fb    <= 1'b0;
             bg_uniform      <= 1'b0;
@@ -915,9 +969,9 @@ module r3d_raster
                     dbg_px_tested <= dbg_px_tested + 32'd1;
                 if (dispatch) dbg_px_passed_z <= dbg_px_passed_z + 32'd1;
                 if (z_ack) fb_rd_req <= 1'b0;
-                if (issue) begin
+                if (launch_depth) begin
                     fb_rd_req <= 1'b1;
-                    fb_rd_addr <= fb_idx_w;
+                    direct_addr <= fb_idx_w;
                     fb_rd_need_rgba <= 1'b0;
                 end
                 if (fb_wr_ack) begin
@@ -1015,7 +1069,7 @@ module r3d_raster
                     prep_amb_int_q <= prep_q12_conv_res;
                     prep_conv_f_r <= vp.fog_start;
                     area_q16 = sm_p0 - sm_p1;
-                    if (area_q16 == 48'sd0) begin
+                    if (area_q16 == 48'sd0 || (bounded && (narrow_x || narrow_y))) begin
                         prep_step <= PREP_SKIP;
                     end else begin
                         if (area_q16 < 48'sd0) begin
@@ -1541,7 +1595,7 @@ module r3d_raster
                     px_depth <= sample_meta.depth;
                     px_vz_f <= sample_meta.vz;
                     tex_colour <= colour;
-                    sh_raw_q <= shade_q12(sample_meta.shade);
+                    sh_raw_q <= {{6{sample_meta.shade[13]}}, sample_meta.shade};
                     sp_lobe_q <= 0;
                     fog_a_q <= 0;
                     spec_q <= 0;

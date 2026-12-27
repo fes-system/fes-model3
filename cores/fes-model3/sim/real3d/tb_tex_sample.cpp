@@ -232,12 +232,30 @@ static bool check_stream(Vtex_sample_tb_top* top, const std::vector<uint16_t>& t
     int wait = 0;
     unsigned row = 0;
     size_t tx = 0, rx = 0, pending = 0;
+    int anticipated = -1;
+    unsigned confirmed = 0;
     const size_t count = tests.size() * 8;
     for (size_t cycle = 0; cycle < 500 * count; ++cycle) {
         top->req_valid = tx != count;
         if (tx < count) present(top, tests[tx % tests.size()]);
         memory(top, tex_ram, wait, row, rng);
         top->clk = 0; top->eval();
+        // A hint identifies the next actual miss, not another tap
+        // in this fill. It stays valid until the current burst ends.
+        if (top->mem_req && row == 1 && top->mem_ack && anticipated >= 0) {
+            if (top->mem_addr != anticipated) {
+                std::fprintf(stderr, "expected tile %d, requested %u\n", anticipated, top->mem_addr);
+                return false;
+            }
+            anticipated = -1;
+            ++confirmed;
+        }
+        if (top->mem_next & 0x4000) {
+            int tile = top->mem_next & 0x3fff;
+            if (!top->mem_req || tile == top->mem_addr ||
+                (anticipated >= 0 && anticipated != tile)) return false;
+            anticipated = tile;
+        }
         if (top->req_valid && !top->busy) ++tx;
         top->clk = 1; top->eval();
         pending = std::max(pending, tx - rx);
@@ -247,8 +265,9 @@ static bool check_stream(Vtex_sample_tb_top* top, const std::vector<uint16_t>& t
             return false;
         }
         if (++rx == count) {
-            std::printf("  stream: %zu ordered results, %zu outstanding at peak\n", count, pending);
-            return pending >= 3;
+            std::printf("  stream: %zu ordered results, %zu outstanding, %u hints confirmed\n",
+                        count, pending, confirmed);
+            return pending >= 3 && confirmed > 0 && anticipated == -1;
         }
     }
     std::fprintf(stderr, "stream timeout after %zu inputs and %zu responses\n", tx, rx);
@@ -337,7 +356,7 @@ int main(int argc, char** argv) {
         if (!run_sample(top, tex_ram, q, rng)) fails++;
         if (expected.size() >= quad_start) {
             unsigned x = unsigned(q.u * 32 - 0.5f), y = unsigned(q.v * 32 - 0.5f);
-            unsigned groups = (x % 16 == 15) ? 4 : (y % 16 == 15) ? 2 : 1;
+            unsigned groups = (1u + (x % 16 == 15)) * (1u + (y % 16 == 15));
             unsigned actual = top->dbg_hits + top->dbg_misses - before;
             if (actual != groups) {
                 std::fprintf(stderr, "footprint (%u,%u) used %u groups, expected %u\n", x, y, actual, groups);
@@ -347,6 +366,22 @@ int main(int argc, char** argv) {
         expected.push_back(sample_result(top));
     }
     if (!check_stream(top, tex_ram, tests, expected, rng)) ++fails;
+    // Fill the queue with hits on the same address during a miss,
+    // alternate the ways and evict a line still needed by older taps.
+    // Every colour is compared with an independently checked request.
+    std::vector<SampleReq> queued;
+    std::vector<uint64_t> colours;
+    for (int y : {0, 128, 256, 384, 128, 0, 384, 256}) {
+        for (unsigned i = 0; i < (y == 0 ? 21u : 5u); ++i) {
+            SampleReq q{"queued", 0, 640, y, 0, 0, 7, 0, 0, false, false, true, false,
+                        false, 0, 0, float((3*i) % 14 + 1) / 32, float(i % 14 + 1) / 32,
+                        1.0f, 1.0f};
+            if (!run_sample(top, tex_ram, q, rng)) ++fails;
+            queued.push_back(q);
+            colours.push_back(sample_result(top));
+        }
+    }
+    if (!check_stream(top, tex_ram, queued, colours, rng)) ++fails;
     // Three different tags in one set. Alternate ways, evict the
     // older tile, then require a fresh fill for it. Repeat after flush.
     for (int pass = 0; pass < 2; ++pass) {
