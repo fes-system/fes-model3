@@ -56,9 +56,9 @@ module m3_bankb_axi (
     input  logic [2:0]   r3d_mem_region,
     input  logic [22:0]  r3d_mem_addr,
     input  logic [3:0]   r3d_mem_be,
-    input  logic [31:0]  r3d_mem_wdata,
+    input  logic [63:0]  r3d_mem_wdata,
     output logic         r3d_mem_ack,
-    output logic [31:0]  r3d_mem_rdata,
+    output logic [63:0]  r3d_mem_rdata,
 
     // model3_sys: Texture RAM write (16b) & refill read (16x256b)
     input  logic         tex_req,
@@ -248,6 +248,7 @@ module m3_bankb_axi (
     localparam logic [3:0] CLS_TGP    = 4'd6;
     localparam logic [3:0] CLS_SND    = 4'd7;
     localparam logic [3:0] CLS_LDR    = 4'd8;
+    localparam logic [3:0] CLS_LOG    = 4'd9;
 
     // -------------------------------------------------------------------------
     // Triple-buffered FB slot management
@@ -412,7 +413,7 @@ module m3_bankb_axi (
     logic [5:0] b_cnt;
 
     // Per-class (0..8) and per-FB-slot (0..3) outstanding write counters
-    logic [5:0] wr_cls_cnt  [0:8];
+    logic [5:0] wr_cls_cnt  [0:9];
     logic [5:0] slot_wr_cnt [0:3];
     // Depth writes carry the low tile bits in the otherwise unused
     // slot field. A miss only needs to drain its own group of tiles.
@@ -569,8 +570,8 @@ module m3_bankb_axi (
     // Masked request signals
     wire req_sys_rd = sys_mem_req && !sys_mem_we && !sys_mem_ack;
     wire req_sys_wr = sys_mem_req &&  sys_mem_we && !sys_mem_ack;
-    wire req_r3d_rd = r3d_mem_req && !r3d_mem_we && !r3d_mem_ack;
-    wire req_r3d_wr = r3d_mem_req &&  r3d_mem_we && !r3d_mem_ack;
+    wire req_r3d_rd = r3d_mem_req && !r3d_mem_we && !geo_ack_q && !geo_forward;
+    wire req_r3d_wr = r3d_mem_req &&  r3d_mem_we && !geo_ack_q;
     logic tc_error;
     logic anticipating, cancelled;
     logic [4:0] verify_limit;
@@ -628,7 +629,10 @@ module m3_bankb_axi (
     wire geo_forward = r3d_mem_req && !r3d_mem_we && !geo_ack_q && geo_buffered &&
                        geo_beat == r3d_byte_addr[27:5] && !guest_rst && memory_ready &&
                        !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
-    assign r3d_mem_ack = geo_ack_q || geo_forward;
+    // A write is complete at the enqueue edge. Never accept a new
+    // one during the registered reply to a read or a discarded ROM write.
+    wire geo_post = wf_push_c && (wf_push_cls_c == CLS_R3D || wf_push_cls_c == CLS_LOG);
+    assign r3d_mem_ack = geo_ack_q || geo_forward || geo_post;
 
     wire [4:0] geo_set = r3d_byte_addr[13:9];
     wire r3d_rd_hit = geo_valid[geo_set] && geo_tag[geo_set] == r3d_byte_addr[27:14];
@@ -653,7 +657,14 @@ module m3_bankb_axi (
         end
         if (geo_re || geo_forward) geo_lane <= r3d_byte_addr[4:2];
     end
-    assign r3d_mem_rdata = ext_w32(geo_q, geo_forward ? r3d_byte_addr[4:2] : geo_lane);
+    // Updates in the private log are aligned {value, metadata} pairs.
+    // All other regions retain the indexed 32-bit lane in the low word.
+    wire [2:0] geo_selected = geo_forward ? r3d_byte_addr[4:2] : geo_lane;
+    assign r3d_mem_rdata = {ext_w32(geo_q, {geo_selected[2:1], 1'b1}), ext_w32(geo_q, geo_selected)};
+    wire log_entry = r3d_mem_region == 3'd5;
+    wire [31:0] geo_mask = log_entry ? (32'hFF << {r3d_byte_addr[4:3], 3'b000}) :
+                           ({28'd0, r3d_mem_be} << {r3d_byte_addr[4:2], 2'b00});
+    wire [31:0] geo_high = log_entry ? r3d_mem_wdata[63:32] : r3d_mem_wdata[31:0];
     // Tile patterns recur across rows. The single VRAM port holds the
     // request (including address) through ack, so a lookup cannot race a
     // CPU write. Invalidate the affected line as soon as the write posts.
@@ -788,7 +799,11 @@ module m3_bankb_axi (
                    sys_safe[line_group(rd_beat)] && axi_rresp == 0 && axi_rlast == (sys_left == 0);
     wire sys_rd_elig = req_sys_rd && !sys_rd_hit && !sys_outstanding &&
                        (!pf_eligible || (pf_checked && !pf_hit)) && safe_now[sys_group];
-    wire r3d_rd_elig  = req_r3d_rd && !r3d_rd_hit && (r3d_ro || (wr_cls_cnt[CLS_R3D] == 6'd0));
+    // Replay reads the disjoint log while posting the resulting writes
+    // to cull or polygon RAM. Fence each region against its own writes
+    // through B, including the last log entry at the start of replay.
+    wire r3d_clear = log_entry ? wr_cls_cnt[CLS_LOG] == 0 : wr_cls_cnt[CLS_R3D] == 0;
+    wire r3d_rd_elig  = req_r3d_rd && !r3d_rd_hit && (r3d_ro || r3d_clear);
     wire tc_rd_elig   = req_tc     && (wr_cls_cnt[CLS_TEX] == 6'd0);
     // Issue a second address while the first reply is in flight.
     // The texture and geometry read ports each hold one request until
@@ -961,10 +976,9 @@ module m3_bankb_axi (
                 3'd1: begin // r3d_wr
                     if (!r3d_ro) begin
                         wf_push_c      = 1'b1;
-                        wf_push_cls_c  = CLS_R3D;
-                        wf_push_data_c = {2'd0, CLS_R3D, r3d_byte_addr[27:5],
-                                          ({28'd0, r3d_mem_be} << {r3d_byte_addr[4:2], 2'b00}),
-                                          {8{r3d_mem_wdata}}};
+                        wf_push_cls_c  = log_entry ? CLS_LOG : CLS_R3D;
+                        wf_push_data_c = {2'd0, wf_push_cls_c, r3d_byte_addr[27:5],
+                                          geo_mask, {4{geo_high, r3d_mem_wdata[31:0]}}};
                     end
                 end
                 3'd2: begin // tex_wr
@@ -1419,7 +1433,7 @@ module m3_bankb_axi (
             for (int i = 0; i < 4; i++) sys_wr_cnt[i] <= 6'd0;
             for (int i = 0; i < 4; i++) snd_wr_cnt[i] <= 6'd0;
             for (int i = 0; i < 4; i++) ds_wr_cnt[i] <= 6'd0;
-            for (int i = 0; i < 9; i++) wr_cls_cnt[i]  <= 6'd0;
+            for (int i = 0; i < 10; i++) wr_cls_cnt[i]  <= 6'd0;
             for (int i = 0; i < 4; i++) slot_wr_cnt[i] <= 6'd0;
             fb_ds_pend        <= 1'b0;
             fb_ds_pend_addr   <= 18'd0;
@@ -1659,7 +1673,6 @@ module m3_bankb_axi (
                                 // A store to another physical line may map to the
                                 // update log's set. Keep the matching data hot.
                                 if (r3d_rd_hit) geo_valid[geo_set] <= 1'b0;
-                                geo_ack_q <= 1'b1;
                             end
                             3'd2: begin
                                 tex_ack <= 1'b1;
@@ -1929,7 +1942,7 @@ module m3_bankb_axi (
                     default: ;
                 endcase
 
-                for (int c = 0; c < 9; c++) begin
+                for (int c = 0; c < 10; c++) begin
                     logic ci, cd;
                     ci = cnt_inc_cls && (inc_cls == 4'(c));
                     cd = cnt_dec_cls && (dec_cls == 4'(c));

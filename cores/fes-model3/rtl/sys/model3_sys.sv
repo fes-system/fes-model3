@@ -69,9 +69,9 @@ module model3_sys #(
     output logic [2:0]  r3d_mem_region,
     output logic [22:0] r3d_mem_addr,
     output logic [3:0]  r3d_mem_be,
-    output logic [31:0] r3d_mem_wdata,
+    output logic [63:0] r3d_mem_wdata,
     input  logic        r3d_mem_ack,
-    input  logic [31:0] r3d_mem_rdata,
+    input  logic [63:0] r3d_mem_rdata,
 
     // Real3D Texture RAM (8 MiB) write and 16-row, 256-bit tile refill ports
     output logic        tex_req,
@@ -351,7 +351,7 @@ module model3_sys #(
     logic [2:0]  host_fifo_region;
     logic [22:0] host_fifo_addr;
     logic [3:0]  host_fifo_be;
-    logic [31:0] host_fifo_wdata, host_fifo_rdata;
+    logic [63:0] host_fifo_wdata, host_fifo_rdata;
 
     logic        geom_mem_req, geom_mem_ack;
     logic [1:0]  geom_mem_region;
@@ -811,7 +811,7 @@ module model3_sys #(
     assign r3d_mem_req = !rst && (|rm_requests);
     assign r3d_mem_we = r3d_mem_req && !rm_sel[1] && (rm_sel[0] ? host_fifo_we : r3d_bus_we);
     assign r3d_mem_be = rm_sel[1] ? 4'hF : (rm_sel[0] ? host_fifo_be : r3d_bus_be);
-    assign r3d_mem_wdata = rm_sel[0] ? host_fifo_wdata : r3d_bus_wdata;
+    assign r3d_mem_wdata = {host_fifo_wdata[63:32], rm_sel[0] ? host_fifo_wdata[31:0] : r3d_bus_wdata};
     always_comb begin
         case (rm_sel)
             2'd0: begin
@@ -837,10 +837,10 @@ module model3_sys #(
     assign host_fifo_ack      = r3d_mem_req && rm_sel == 2'd1 && r3d_mem_ack;
     assign geom_mem_ack       = r3d_mem_req && rm_sel == 2'd2 && r3d_mem_ack;
     assign txup_vrom_ack      = r3d_mem_req && rm_sel == 2'd3 && r3d_mem_ack;
-    assign r3d_bus_rdata      = r3d_bus_buf_sel ? upd_bus_rdata : r3d_mem_rdata;
+    assign r3d_bus_rdata      = r3d_bus_buf_sel ? upd_bus_rdata : r3d_mem_rdata[31:0];
     assign host_fifo_rdata    = r3d_mem_rdata;
-    assign geom_mem_rdata     = r3d_mem_rdata;
-    assign txup_vrom_rdata    = r3d_mem_rdata;
+    assign geom_mem_rdata     = r3d_mem_rdata[31:0];
+    assign txup_vrom_rdata    = r3d_mem_rdata[31:0];
 
     always_ff @(posedge clk) begin
         if (rst) begin

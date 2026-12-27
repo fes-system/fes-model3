@@ -873,7 +873,7 @@ int main(int argc, char** argv) {
         }
         top->axi_rvalid = 0;
         tick();
-        geo_ok &= top->r3d_mem_ack && top->r3d_mem_rdata == base + 8;
+        geo_ok &= top->r3d_mem_ack && uint32_t(top->r3d_mem_rdata) == base + 8;
         top->r3d_mem_req = 0;
         tick();
     };
@@ -882,51 +882,54 @@ int main(int argc, char** argv) {
         top->r3d_mem_addr = 0x80 + i;
         top->r3d_mem_req = 1;
         tick();
-        geo_ok &= top->r3d_mem_ack && top->r3d_mem_rdata == 0x7000 + i && !top->axi_arvalid;
+        geo_ok &= top->r3d_mem_ack && uint32_t(top->r3d_mem_rdata) == 0x7000 + i && !top->axi_arvalid;
         top->r3d_mem_req = 0;
         tick();
     }
-    chk("r3d_read_after_stall", geo_ok && !top->axi_fault, top->r3d_mem_rdata);
+    chk("r3d_read_after_stall", geo_ok && !top->axi_fault, uint32_t(top->r3d_mem_rdata));
     // The update log and polygon RAM can alias a geometry cache set.
     // A write to the log must preserve both the current 32-byte beat
     // and the other 15 beats of the resident physical line.
     const auto geo_region = top->r3d_mem_region;
     top->r3d_mem_region = 5;
-    top->r3d_mem_addr = 0xFF;
+    top->r3d_mem_addr = 0xFE;
     top->r3d_mem_req = top->r3d_mem_we = 1;
     top->r3d_mem_be = 15;
     top->r3d_mem_wdata = 0x7BAD0000;
     top->eval();
     for (int i = 0; i < 64 && !top->r3d_mem_ack; ++i) tick();
     bool alias_ok = top->r3d_mem_ack;
+    tick(); // write commits on the acceptance edge
     top->r3d_mem_req = top->r3d_mem_we = 0;
     tick();
     top->r3d_mem_region = geo_region;
     top->r3d_mem_req = 1;
     top->r3d_mem_addr = 0xFE;
     top->eval();
-    alias_ok &= top->r3d_mem_ack && top->r3d_mem_rdata == 0x707E;
+    alias_ok &= top->r3d_mem_ack && uint32_t(top->r3d_mem_rdata) == 0x707E;
     tick();
     top->r3d_mem_addr = 0x88;
     top->eval();
     tick();
-    alias_ok &= top->r3d_mem_ack && top->r3d_mem_rdata == 0x7008 && !top->axi_arvalid;
+    alias_ok &= top->r3d_mem_ack && uint32_t(top->r3d_mem_rdata) == 0x7008 && !top->axi_arvalid;
     top->r3d_mem_req = 0;
     tick();
-    chk("log_preserves_aliasing_geo_line", alias_ok, top->r3d_mem_rdata);
+    chk("log_preserves_aliasing_geo_line", alias_ok, uint32_t(top->r3d_mem_rdata));
 
     top->r3d_mem_addr = 0x88;
     top->r3d_mem_req = 1;
     top->r3d_mem_we = 1;
     top->r3d_mem_be = 1;
     top->r3d_mem_wdata = 0x48;
+    top->eval();
     for (int i = 0; i < 64 && !top->r3d_mem_ack; ++i) tick();
     geo_ok &= top->r3d_mem_ack;
+    tick();
     top->r3d_mem_req = top->r3d_mem_we = 0;
     tick();
     top->r3d_mem_req = 1;
     geo_burst(0x7040);
-    chk("r3d_posted_write_invalidates", geo_ok && !top->axi_fault, top->r3d_mem_rdata);
+    chk("r3d_posted_write_invalidates", geo_ok && !top->axi_fault, uint32_t(top->r3d_mem_rdata));
 
     // A partial store to one prefetched line invalidates it. A
     // subsequent refill of the previous line can run before its B
@@ -1080,7 +1083,7 @@ int main(int argc, char** argv) {
         top->axi_rvalid = mode != 1;
         for (unsigned k = 0; k < 8; ++k) top->axi_rdata[k] = 0x03020100u + k * 0x04040404u;
         tick();
-        ok &= top->r3d_mem_ack && top->r3d_mem_rdata == 0x1000*mode;
+        ok &= top->r3d_mem_ack && uint32_t(top->r3d_mem_rdata) == 0x1000*mode;
         top->r3d_mem_req = 0;
         if (mode == 1) {
             ok &= !top->axi_rready && top->axi_arvalid && !top->axi_idle;
@@ -1148,7 +1151,7 @@ int main(int argc, char** argv) {
             if (!is_geo) top->tc_mem_req = 0;
             tick();
             if (is_geo && !cancel) {
-                ok &= top->r3d_mem_ack && top->r3d_mem_rdata == geo + 29;
+                ok &= top->r3d_mem_ack && uint32_t(top->r3d_mem_rdata) == geo + 29;
                 top->r3d_mem_req = 0;
             } else ok &= !top->r3d_mem_ack;
         };
@@ -1640,14 +1643,17 @@ int main(int argc, char** argv) {
         // 4. Region 3'd5 (upd_log) maps to 0x02E0_0000..0x02FF_FFFF
         bool reg5_ok = true;
         top->r3d_mem_req = 1; top->r3d_mem_we = 1;
-        top->r3d_mem_region = 5; top->r3d_mem_addr = 0x000001u;
-        top->r3d_mem_be = 0xF; top->r3d_mem_wdata = 0x12345678u;
+        top->r3d_mem_region = 5; top->r3d_mem_addr = 0x000006u;
+        top->r3d_mem_be = 0xF; top->r3d_mem_wdata = 0x12345678ABCD4321ULL;
+        top->eval();
         for (int i = 0; i < 16 && !top->r3d_mem_ack; ++i) tick();
         reg5_ok &= top->r3d_mem_ack;
+        tick();
         top->r3d_mem_req = 0; top->r3d_mem_we = 0;
         bool saw_reg5_aw = false;
         for (int i = 0; i < 24; ++i) {
-            if (top->axi_awvalid && top->axi_awaddr == 0x02E00000u && top->axi_wstrb == 0x000000F0u)
+            if (top->axi_awvalid && top->axi_awaddr == 0x02E00000u && top->axi_wstrb == 0xFF000000u &&
+                top->axi_wdata[6] == 0xABCD4321u && top->axi_wdata[7] == 0x12345678u)
                 saw_reg5_aw = true;
             tick();
         }

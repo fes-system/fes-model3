@@ -46,8 +46,10 @@ struct HostMem {
         uint32_t idx = t->fifo_mem_addr & uint32_t(buf->size() - 1);
         if (t->fifo_mem_we) {
             (*buf)[idx] = apply_be((*buf)[idx], t->fifo_mem_wdata, uint8_t(t->fifo_mem_be));
+            if (t->fifo_mem_region == 5) (*buf)[idx+1] = uint32_t(t->fifo_mem_wdata >> 32);
         } else {
             t->fifo_mem_rdata = (*buf)[idx];
+            if (t->fifo_mem_region == 5) t->fifo_mem_rdata |= uint64_t((*buf)[idx+1]) << 32;
         }
         t->fifo_mem_ack = 1;
     }
@@ -223,8 +225,8 @@ int main(int argc, char** argv) {
         mem.poly[0x30], 0xCAFEBABEu);
 
     // 6. The producer may replace the whole command after an early
-    // acknowledgement. Stall both words of the first log entry and
-    // inject a flip and VBlank while even its meta word is outstanding.
+    // acknowledgement. Stall the first log entry and
+    // inject a flip and VBlank while the pair is outstanding.
     t->rst = 1; tick(t); t->rst = 0;
     t->fifo_mem_ack = 0;
     mem.cull_hi[0x4] = 0xDEADBEEFu;
@@ -239,20 +241,18 @@ int main(int argc, char** argv) {
     t->upd_bus_wdata = 0x87654321; t->upd_bus_be = 0xA;
     t->r3d_frame_busy = 0;
     bool held = true;
-    for (unsigned word = 0; word != 2; ++word) {
-        for (int i = 0; i < 7; ++i) {
-            t->tg_ping_pong_flip = !word && i == 1;
-            t->cmd_flush_pulse = t->tg_draw_frame_pulse = t->tg_vbl = !word && i == 4;
-            t->fifo_mem_ack = 0;
-            tick(t);
-            const uint32_t expected = word ? 0x12345678u : (5u << 22) | (1u << 20) | 4;
-            held &= !t->upd_bus_ack && !t->r3d_frame_start && !pp_bit(t) &&
-                t->fifo_mem_req && t->fifo_mem_we && t->fifo_mem_region == 5 &&
-                t->fifo_mem_addr == word && t->fifo_mem_wdata == expected;
-        }
-        tick(t, &mem);
-        held &= !t->upd_bus_ack && !t->r3d_frame_start;
+    const uint64_t expected = (0x12345678ULL << 32) | (5u << 22) | (1u << 20) | 4;
+    for (int i = 0; i < 14; ++i) {
+        t->tg_ping_pong_flip = i == 1;
+        t->cmd_flush_pulse = t->tg_draw_frame_pulse = t->tg_vbl = i == 4;
+        t->fifo_mem_ack = 0;
+        tick(t);
+        held &= !t->upd_bus_ack && !t->r3d_frame_start && !pp_bit(t) &&
+            t->fifo_mem_req && t->fifo_mem_we && t->fifo_mem_region == 5 &&
+            !t->fifo_mem_addr && t->fifo_mem_wdata == expected;
     }
+    tick(t, &mem);
+    held &= !t->upd_bus_ack && !t->r3d_frame_start;
     chk("log_stable_and_blocks_flip", held, pp_bit(t), 0);
     int acks = 0, stores = 0, frames = 0;
     for (int i = 0; i < 80; ++i) {
