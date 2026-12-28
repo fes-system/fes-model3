@@ -218,7 +218,6 @@ private:
                        bool sixteen_bit, bool write_lsb, bool write_msb);
 
     const uint32_t* translate_cull(uint32_t addr);
-    const uint32_t* translate_model(uint32_t addr, uint32_t& max_words);
     void init_matrix_stack(uint32_t matrix_base, uint32_t env_idx);
     void mult_matrix(uint32_t matrix_offset);
     void mult_inverse_matrix(uint32_t matrix_offset);
