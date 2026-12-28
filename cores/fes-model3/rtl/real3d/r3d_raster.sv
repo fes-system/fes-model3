@@ -330,13 +330,17 @@ module r3d_raster
     wire [31:0] edge_fp;
     r3d_blk_to_f32 edge_cvt (.clk, .b({{8{edge_input[31]}}, edge_input}), .e_max(10'd155), .q(edge_fp));
     logic signed [31:0] sx_q[0:2], sy_q[0:2];
-    logic signed [39:0] e_row[0:2], e_cur[0:2], e_dx[0:2], e_dy[0:2];
+    // Every x or y step is a multiple of 256. The seed's low
+    // byte never changes, so only the signed upper part needs
+    // to move. A zero upper part covers a sample when that byte
+    // is positive or the edge includes its top-left tie.
+    logic signed [39:8] e_row[0:2], e_cur[0:2], e_dx[0:2], e_dy[0:2];
     logic signed [39:0] blk_row[0:6], blk_cur[0:6], blk_dx[0:6], blk_dy[0:6];
     logic [9:0]  blk_exp[0:6];
     logic signed [23:0] sm_a0, sm_b0, sm_a1, sm_b1;
     logic signed [47:0] sm_p0, sm_p1;
     logic signed [31:0] sm_dy;
-    logic        tl[0:2];
+    logic        accept_zero[0:2];
     logic [31:0] z_bias_f, dz_scale_f;
     logic [2:0]  ps_idx;
     logic        tri_need_fd, tri_fog_en, tri_spot_en, tri_orig_a_lt1;
@@ -704,7 +708,7 @@ module r3d_raster
     logic [FRAG_BITS-1:0] reserved, calculated, returned, consumed;
     logic [2:0] covered;
     for (genvar edge_i = 0; edge_i < 3; ++edge_i) begin : gen_inside
-        assign covered[edge_i] = e_cur[edge_i] > 0 || (e_cur[edge_i] == 0 && tl[edge_i]);
+        assign covered[edge_i] = e_cur[edge_i] > 0 || (e_cur[edge_i] == 0 && accept_zero[edge_i]);
     end
     wire face_ok = !blk_cur[0][39] && |blk_cur[0] &&
                    (!tri_need_fd || blk_cur[6][39] || !(|blk_cur[6]));
@@ -975,30 +979,30 @@ module r3d_raster
     logic [24:0] limits [0:5];
     wire [20:0] slope = prep_step < 6'd33 ? prep_e_dx[0][28:8] :
                         prep_step < 6'd35 ? prep_e_dx[1][28:8] : prep_e_dx[2][28:8];
-    wire [24:0] rounded = {4'd0, slope} + 25'd1;
+    wire [24:0] stride = {4'd0, slope};
     always_ff @(posedge clk) begin
         if (prep_step >= 6'd31 && prep_step <= 6'd36) begin
-            limits[5] <= (prep_step[0] ? rounded << 2 : rounded << 4) - rounded;
+            limits[5] <= (prep_step[0] ? stride << 2 : stride << 4) - stride;
             for (int j = 0; j < 5; j++) limits[j] <= limits[j+1];
         end
     end
     for (genvar i = 0; i < 3; ++i) begin : gen_span
         // The current sample may be on the very last covered column.
         // If E is nonnegative but strictly below -dx, do not visit the
-        // next (negative) sample. A strict comparison on high bits
-        // rounds conservatively, including at a top-left tie.
+        // next (negative) sample. Compare against -dx-1 so a
+        // boundary tie still reaches the coverage test.
         wire last_column = !e_cur[i][39] && !(|e_cur[i][38:29]) &&
-                           e_cur[i][28:9] < ~e_dx[i][28:9];
+                           e_cur[i][28:8] <= ~e_dx[i][28:8];
         assign past_span[i] = (&e_cur[i][39:38] || last_column) && &e_dx[i][39:29];
         // To skip four or sixteen samples, one rising edge must
-        // stay negative through E + 3*dx or E + 15*dx. Round dx
-        // up in units of 256. Below 2^29 both bounds fit in 25 bits.
+        // stay negative through E + 3*dx or E + 15*dx. In units
+        // of 256, a 21-bit slope needs at most 25 bits for 15*dx.
         wire [24:0] dist3 = limits[2*i];
         wire [24:0] dist15 = limits[2*i+1];
-        // For E < 0, ~E is -E-1. Round this distance down in the
-        // same units. A tie still needs the ordinary top-left test.
+        // For a negative upper part, ~E is the exact number of
+        // whole units we may add while remaining strictly outside.
         wire rising = e_cur[i][39] && !(|e_dx[i][39:29]);
-        wire [30:0] distance = {~e_cur[i][38:10], 2'b0};
+        wire [30:0] distance = ~e_cur[i][38:8];
         // With E < 0 and dx >= 0 a point to the left cannot be inside
         // this edge. When dy < 0 the same holds for all remaining rows.
         // Keep 40-bit signed arithmetic in range even at the opposite
@@ -1022,7 +1026,7 @@ module r3d_raster
         if (rst || start_preview || (!preview && state == ST_IDLE)) preview_done <= 1'b0;
         else if (preview && advance && !adv_x_lt && !adv_y_lt) preview_done <= 1'b1;
     end
-    wire signed [39:0] e_next[0:2];
+    wire signed [39:8] e_next[0:2];
     wire signed [39:0] blk_next[0:6];
     // U, V, LOD, shade and view Z do not determine coverage. Delay
     // their stepping by one clock to select dx, dy or dx*4 in RAM.
@@ -1054,7 +1058,7 @@ module r3d_raster
     end
     generate
         for (genvar ej = 0; ej < 3; ej++) begin : g_e_add
-            wire signed [39:0] step_x = skip_sixteen ? e_dx[ej] <<< 4 :
+            wire signed [39:8] step_x = skip_sixteen ? e_dx[ej] <<< 4 :
                 skip_four ? e_dx[ej] <<< 2 : e_dx[ej];
             assign e_next[ej] = (adv_x_lt ? e_cur[ej] : e_row[ej]) + (adv_x_lt ? step_x : e_dy[ej]);
         end
@@ -1129,8 +1133,8 @@ module r3d_raster
             end
             for (int i = 0; i < 3; i++) begin
                 sx_q[i] <= 32'sd0; sy_q[i] <= 32'sd0;
-                e_row[i] <= 40'sd0; e_cur[i] <= 40'sd0; e_dx[i] <= 40'sd0; e_dy[i] <= 40'sd0;
-                tl[i] <= 1'b0;
+                e_row[i] <= '0; e_cur[i] <= '0; e_dx[i] <= '0; e_dy[i] <= '0;
+                accept_zero[i] <= 1'b0;
             end
             min_x <= 10'd0; max_x <= 10'd0; min_y <= 10'd0; max_y <= 10'd0;
             cur_x <= 10'd0; cur_y <= 10'd0;
@@ -1447,9 +1451,9 @@ module r3d_raster
                             max_x <= prep_max_x; max_y <= prep_max_y;
                             cur_x <= prep_min_x; cur_y <= prep_min_y;
                             for (int j = 0; j < 3; ++j) begin
-                                e_row[j] <= prep_e_row[j]; e_cur[j] <= prep_e_row[j];
-                                e_dx[j] <= prep_e_dx[j]; e_dy[j] <= prep_e_dy[j];
-                                tl[j] <= prep_tl[j];
+                                e_row[j] <= prep_e_row[j][39:8]; e_cur[j] <= prep_e_row[j][39:8];
+                                e_dx[j] <= prep_e_dx[j][39:8]; e_dy[j] <= prep_e_dy[j][39:8];
+                                accept_zero[j] <= (|prep_e_row[j][7:0]) || prep_tl[j];
                             end
                         end
                         step <= 6'd24;
@@ -1789,9 +1793,9 @@ module r3d_raster
                 max_x <= prep_max_x; max_y <= prep_max_y;
                 cur_x <= prep_min_x; cur_y <= prep_min_y;
                 for (int j = 0; j < 3; ++j) begin
-                    e_row[j] <= prep_e_row[j]; e_cur[j] <= prep_e_row[j];
-                    e_dx[j] <= prep_e_dx[j]; e_dy[j] <= prep_e_dy[j];
-                    tl[j] <= prep_tl[j];
+                    e_row[j] <= prep_e_row[j][39:8]; e_cur[j] <= prep_e_row[j][39:8];
+                    e_dx[j] <= prep_e_dx[j][39:8]; e_dy[j] <= prep_e_dy[j][39:8];
+                    accept_zero[j] <= (|prep_e_row[j][7:0]) || prep_tl[j];
                 end
             end
             if (step_plane) begin
