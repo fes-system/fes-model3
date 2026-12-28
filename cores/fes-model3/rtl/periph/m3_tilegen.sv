@@ -15,7 +15,8 @@
 module m3_tilegen #(
     // The local palette accepts a request every clock, with a registered
     // response one cycle later. The external bus uses held requests.
-    parameter bit STREAM_PALETTE = 1'b0
+    parameter bit STREAM_PALETTE = 1'b0,
+    parameter bit LATCH_DISPLAY = 1'b0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -75,12 +76,25 @@ module m3_tilegen #(
     assign reg_rdata = regs[reg_addr];
 
     wire [8:0] pp_line = regs[5'h02][8:0]; // 0x08
-    wire [3:0] above3d = regs[5'h08][11:8]; // 0x20
-    wire [3:0] is4bit  = regs[5'h08][15:12];
+    // A display scan can cross a guest blank. Keep its layer settings
+    // together with its name tables. The CPU and raster continue to
+    // use the live registers, including the ping-pong line above.
+    logic [31:0] screen_layer [0:3];
+    logic [31:0] screen_color [0:1];
+    logic [7:0] screen_flags;
+    always_ff @(posedge clk) begin
+        if (line_start && line_y == 0) begin
+            screen_flags <= regs[5'h08][15:8];
+            for (int i = 0; i < 4; i++) screen_layer[i] <= regs[24+i];
+            for (int i = 0; i < 2; i++) screen_color[i] <= regs[16+i];
+        end
+    end
+    wire [3:0] above3d = LATCH_DISPLAY ? screen_flags[3:0] : regs[5'h08][11:8];
+    wire [3:0] is4bit  = LATCH_DISPLAY ? screen_flags[7:4] : regs[5'h08][15:12];
 
     function automatic logic [7:0] col_off_chan(input logic pair_b, input logic [1:0] ch);
         logic [31:0] r;
-        r = pair_b ? regs[5'h11] : regs[5'h10]; // 0x44 / 0x40
+        r = LATCH_DISPLAY ? screen_color[pair_b] : (pair_b ? regs[5'h11] : regs[5'h10]); // 0x44 / 0x40
         case (ch)
             2'd0:    col_off_chan = r[7:0];   // R
             2'd1:    col_off_chan = r[15:8];  // G
@@ -89,7 +103,7 @@ module m3_tilegen #(
     endfunction
 
     function automatic logic [31:0] layer_reg(input logic [1:0] l);
-        layer_reg = regs[5'h18 + {3'd0, l}]; // 0x60, 0x64, 0x68, 0x6C
+        layer_reg = LATCH_DISPLAY ? screen_layer[l] : regs[5'h18 + {3'd0, l}]; // 0x60, 0x64, 0x68, 0x6C
     endfunction
 
     function automatic logic [7:0] expand_ch(input logic [4:0] c5, input logic [7:0] off_s8);

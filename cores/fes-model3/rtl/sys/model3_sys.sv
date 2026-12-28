@@ -103,6 +103,7 @@ module model3_sys #(
     output logic [8:0]  fb_clr_width,
     output logic [31:0] fb_clr_rgba,
     input  logic        fb_clr_ack,
+    output logic        fb_flush,
     output logic        fb_frame_start,
     output logic        fb_frame_done,
     output logic        fb_scan_sof,
@@ -125,6 +126,9 @@ module model3_sys #(
     input  logic        fb_scan_mark,
 
     // Arbitrated Tilegen VRAM (1 MiB, 32-bit LE) & Palette RAM (128 KiB, 32-bit LE)
+    output logic        tg_snapshot_req,
+    input  logic        tg_snapshot_ack,
+    output logic        tg_vram_scan,
     output logic        tg_vram_req,
     output logic        tg_vram_we,
     output logic [17:0] tg_vram_addr,
@@ -432,6 +436,7 @@ module model3_sys #(
     // -------------------------------------------------------------------------
     logic        raw_valid;
     logic [8:0]  raw_y;
+    assign fb_flush       = r3d_cmd_flush;
     assign fb_frame_start = r3d_frame_start;
     assign fb_frame_done  = r3d_frame_done;
 
@@ -511,7 +516,8 @@ module model3_sys #(
     // -------------------------------------------------------------------------
     m3_periph_top #(
         .USART_TX_CYCLES(USART_TX_CYCLES),
-        .STREAM_PALETTE(ONCHIP_TG_PAL)
+        .STREAM_PALETTE(ONCHIP_TG_PAL),
+        .LATCH_DISPLAY(EXTERNAL_SCANOUT)
     ) u_periph (
         .clk                 (clk),
         .rst                 (rst),
@@ -862,9 +868,11 @@ module model3_sys #(
     // directly on the first cycle, lock the winner while stalled, and
     // allow a new grant immediately after either client completes.
     logic tv_busy, tv_owner, tv_rr;
+    wire tv_render = tg_vram_rd_req && !tg_snapshot_req;
     wire tv_bus = tv_busy ? tv_owner :
-                  tg_vram_bus_req && (!tg_vram_rd_req || tv_rr);
-    assign tg_vram_req       = !rst && (tv_bus ? tg_vram_bus_req : tg_vram_rd_req);
+                  tg_vram_bus_req && (!tv_render || tv_rr);
+    assign tg_vram_scan = !tv_bus;
+    assign tg_vram_req       = !rst && (tv_bus ? tg_vram_bus_req : tv_render);
     assign tg_vram_we        = tv_bus && tg_vram_bus_we;
     assign tg_vram_addr      = tv_bus ? tg_vram_bus_addr : tg_vram_rd_addr;
     assign tg_vram_be        = tv_bus ? tg_vram_bus_be : 4'hF;
@@ -1012,7 +1020,16 @@ module model3_sys #(
     assign vid_hsync      = (vid_state == VID_WAIT_TG) && (row_ready || tg_line_done);
     assign vid_vsync      = (vid_state == VID_IDLE);
     assign vid_frame_done = comp_re_d2 && (comp_x_d2 == 9'd495) && (scan_y_d2 == 9'd383);
-    assign fb_scan_sof    = (vid_state == VID_IDLE) && (vid_frame_pend || frame_trig) && !tg_line_busy;
+    // Sample a single guest raster. A request close to blank waits
+    // through the register and name table writes in vertical blank.
+    wire capture_window = !EXTERNAL_SCANOUT || (tg_in_active && tg_active_y < 9'd376);
+    assign fb_scan_sof = vid_state == VID_IDLE && (vid_frame_pend || frame_trig) &&
+                         !tg_line_busy && capture_window;
+    always_ff @(posedge clk) begin
+        if (rst || !EXTERNAL_SCANOUT) tg_snapshot_req <= 1'b0;
+        else if (fb_scan_sof)         tg_snapshot_req <= 1'b1;
+        else if (tg_snapshot_ack)     tg_snapshot_req <= 1'b0;
+    end
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -1058,7 +1075,7 @@ module model3_sys #(
             unique case (vid_state)
                 VID_IDLE: begin
                     fb_scan_req <= 1'b0;
-                    if ((vid_frame_pend || frame_trig) && !tg_line_busy) begin
+                    if (fb_scan_sof) begin
                         vid_frame_pend <= 1'b0;
                         scan_y         <= 9'd0;
                         // OpenGL bottom-up, so the first row starts at 383 * 496.

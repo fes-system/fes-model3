@@ -237,6 +237,22 @@ int main(int argc, char** argv) {
     int draw_ok = t->draw_frame_pulse ? 1 : 0;
     t->reg_req = 0; t->reg_we = 0;
 
+#ifdef LATCH_DISPLAY
+    // Capture the layer settings on row zero. The game then prepares the
+    // next field while the external display is still reading this one.
+    t->line_y = 0; t->line_start = 1; tick(t); t->line_start = 0;
+    if (finish_line(t, vram, pal, true) < 0 || !t->line_done) return 1;
+    t->vram_ack = 0; t->pal_ack = 0;
+    for (unsigned i : {0x08, 0x10, 0x11, 0x18, 0x19, 0x1A}) {
+        reg_wr(t, 4 * i, 0);
+        t->eval();
+        if (t->reg_rdata != 0) {
+            std::fprintf(stderr, "FAIL: game cannot see updated register %02x\n", i);
+            return 1;
+        }
+    }
+#endif
+
     // Render line 5
     t->line_y = 5; t->line_start = 1; tick(t); t->line_start = 0;
     int cyc = finish_line(t, vram, pal, true);
@@ -277,6 +293,26 @@ int main(int argc, char** argv) {
     // before replacing VRAM or pulsing line_start for the next row.
     finish_line(t, vram, pal);
     if (!t->line_done) { std::fprintf(stderr, "FAIL: row 6 did not drain\n"); return 1; }
+
+#ifdef LATCH_DISPLAY
+    // The following scan must see the stores that disabled each layer.
+    t->vram_ack = 0; t->pal_ack = 0;
+    t->line_y = 0; t->line_start = 1; tick(t); t->line_start = 0;
+    if (finish_line(t, vram, pal) < 0 || !t->line_done) return 1;
+    t->vram_ack = 0; t->pal_ack = 0;
+    t->line_y = 5; t->line_start = 1; tick(t); t->line_start = 0;
+    if (finish_line(t, vram, pal, true) < 0 || !t->line_done) return 1;
+    for (int x = 0; x < 496; ++x) {
+        t->comp_x = x;
+        t->r3d_rgba = 0;
+        t->comp_re = 1; tick(t);
+        t->comp_re = 0; tick(t);
+        if (t->comp_rgb) {
+            std::fprintf(stderr, "FAIL: previous scan still visible at x=%d\n", x);
+            return 1;
+        }
+    }
+#endif
 
     // Exercise both mask transitions at x=32 and x=64 for all 16
     // sub-tile scroll offsets. Even rows are stored in page 0.

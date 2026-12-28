@@ -470,7 +470,7 @@ module r3d_geom
             assign fresh = attr_word && step == 6'd3;
             assign value = copy_q ? copied : mem_rdata;
         end
-        r3d_sdpram #(.WIDTH(32), .DEPTH(8), .RAM_STYLE("M20K, no_rw_check")) u_bank (
+        r3d_sdpram #(.WIDTH(32), .DEPTH(8), .RAM_STYLE("MLAB, no_rw_check")) u_bank (
             .clk, .we(fresh || copy_q), .waddr({vc_bank, copy_q ? copy_index : (f == 7 ? poly_vidx[1:0] : dst_index[2])}),
             .wdata(value), .re(shared_read || tx_read), .raddr(read_addr), .rdata(vertex[f])
         );
@@ -518,7 +518,7 @@ module r3d_geom
     for (genvar f = 0; f < 9; ++f) begin : gen_clip_ram
         wire put = lerping && cl_f == 4'(f+3);
         wire [31:0] value = f == 2 && cl_plane == 0 ? R3D_NEAR_PLANE : cl_lerp;
-        r3d_sdpram #(.WIDTH(32), .DEPTH(32), .RAM_STYLE("M20K, no_rw_check")) u_bank (
+        r3d_sdpram #(.WIDTH(32), .DEPTH(32), .RAM_STYLE("MLAB, no_rw_check")) u_bank (
             .clk, .we(tx_we[f] || copying || put),
             .waddr(tx_we[f] ? {3'b100, tx_index[f]} : {1'b0, ~cl_bank, cl_nout[2:0]}),
             .wdata(tx_we[f] ? tx_data[f] : (copying ? cl_fields[f] : value)),
@@ -2241,7 +2241,7 @@ module r3d_geom
                     end
                 end
 
-                // 5-plane Sutherland-Hodgman frustum clip using M20K ping-pong buffers
+                // 5-plane Sutherland-Hodgman frustum clip using MLAB ping-pong buffers
                 //   Plane 0: cw >= NEAR_PLANE
                 //   Plane 1: cx >= -cw   (d = cx + cw)
                 //   Plane 2: cx <=  cw   (d = cw - cx)

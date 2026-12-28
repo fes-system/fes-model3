@@ -147,7 +147,27 @@ module m3_de25_system #(
     wire        fb_clr_req, fb_clr_is_fb, fb_clr_ack;
     wire [8:0]  fb_clr_width;
     wire [31:0] fb_clr_rgba;
+    wire        fb_flush;
     wire        fb_frame_start, fb_frame_done, fb_scan_sof, fb_scan_fresh;
+    wire        fb_scan_ready;
+
+    // Give each display raster one opportunity to take a new guest image.
+    // Ask at line 352 if it is ready, or as soon as the layers align. At
+    // line 512 request a scan even for a repeat. This deadline is 238
+    // output lines before the next top of frame. model3_sys defers
+    // the actual start if the guest raster is too close to blanking.
+    wire open_window = beacon_valid && beacon_word[9:0] == 10'd352;
+    wire last_chance = beacon_valid && beacon_word[9:0] == 10'd512;
+    logic scan_pending, scanout_tick;
+    always_ff @(posedge clk) begin
+        if (guest_rst) begin
+            scan_pending <= 1'b0;
+            scanout_tick <= 1'b0;
+        end else begin
+            scan_pending <= (open_window || scan_pending) && !(fb_scan_ready || last_chance);
+            scanout_tick <= (open_window || scan_pending) && (fb_scan_ready || last_chance);
+        end
+    end
 
     wire        fb_wr_req, fb_wr_ack, fb_wr_rgba_we, fb_wr_mark, fb_wr_ds_we;
     wire [17:0] fb_wr_addr;
@@ -159,6 +179,7 @@ module m3_de25_system #(
     wire [31:0] fb_scan_rgba;
     wire        fb_scan_mark;
 
+    wire        tg_snapshot_req, tg_snapshot_ack, tg_vram_scan;
     wire        tg_vram_req, tg_vram_we, tg_vram_ack;
     wire [17:0] tg_vram_addr;
     wire [3:0]  tg_vram_be;
@@ -236,10 +257,7 @@ module m3_de25_system #(
         .clk               (clk),
         .rst               (guest_rst),
         .step15            (cfg_step15),
-        // Start near mid-screen. The presentation worker can process
-        // the first stripes before the next top of frame. Line 352 is
-        // reported once per raster by fes_de25_model3_standard.
-        .scanout_tick      (beacon_valid && beacon_word[9:0] == 10'd352),
+        .scanout_tick,
         .in_sys_b0         (in_sys_b0 & ext_sys_b0),
         .in_sys_b1         (in_sys_b1 & ext_sys_b1),
         .in_p1             (in_p1 & ext_p1),
@@ -297,6 +315,7 @@ module m3_de25_system #(
         .fb_clr_width      (fb_clr_width),
         .fb_clr_rgba       (fb_clr_rgba),
         .fb_clr_ack        (fb_clr_ack),
+        .fb_flush,
         .fb_frame_start    (fb_frame_start),
         .fb_frame_done     (fb_frame_done),
         .fb_scan_sof       (fb_scan_sof),
@@ -314,6 +333,7 @@ module m3_de25_system #(
         .fb_scan_ack       (fb_scan_ack),
         .fb_scan_rgba      (fb_scan_rgba),
         .fb_scan_mark      (fb_scan_mark),
+        .tg_snapshot_req, .tg_snapshot_ack, .tg_vram_scan,
         .tg_vram_req       (tg_vram_req),
         .tg_vram_we        (tg_vram_we),
         .tg_vram_addr      (tg_vram_addr),
@@ -467,13 +487,16 @@ module m3_de25_system #(
         .fb_frame_start    (fb_frame_start),
         .fb_frame_done     (fb_frame_done),
         .fb_scan_sof       (fb_scan_sof),
-        .fb_scan_eof       (vid_frame_done),
+        .fb_flush,
+        .fb_vblank         (dbg_vblank),
+        .fb_scan_ready,
         .fb_scan_fresh,
         .fb_scan_req    (fb_scan_req),
         .fb_scan_addr   (fb_scan_addr),
         .fb_scan_ack    (fb_scan_ack),
         .fb_scan_rgba   (fb_scan_rgba),
         .fb_scan_mark      (fb_scan_mark),
+        .tg_snapshot_req, .tg_snapshot_ack, .tg_vram_scan,
         .tg_vram_req    (tg_vram_req),
         .tg_vram_we     (tg_vram_we),
         .tg_vram_addr   (tg_vram_addr),

@@ -3,7 +3,7 @@
 // M4c-1 upgrades:
 //   - Decoupled AXI4 Read (AR/R) and Write (AW/W/B) engines
 //   - 16-entry posted Write FIFO with per-class & per-slot RAW hazard guards
-//   - Triple-buffered 3D framebuffer (0x01C0_0000..0x01FF_FFFF)
+//   - Four 3D framebuffer slots (0x01C0_0000..0x01FF_FFFF)
 //     plus separate depth/stencil buffer (0x0180_0000..0x019F_FFFF)
 //   - 16-beat 256-bit bulk clear bursts (1,488 fb_col / 1,488 fb_ds bursts)
 //   - 64 aligned 16x8 depth/stencil tiles and 16x16 texture refills
@@ -19,7 +19,7 @@
 //   0x0140_0000 (  1 MiB): Tilegen VRAM (tg_vram, LE32)
 //   0x0150_0000 (128 KiB): Tilegen Palette (tg_pal, LE32)
 //   0x0180_0000 (  2 MiB): Real3D Depth/Stencil (16x8 tiles, 4 B/px)
-//   0x01C0_0000 (  4 MiB): Real3D Color FB (3x1 MiB, 4 B/px, 1 MiB reserved)
+//   0x01C0_0000 (  4 MiB): Real3D Color FB (4x1 MiB, 4 B/px)
 //   0x0200_0000 (  4 MiB): Real3D cull_lo (r3d_mem reg 0, LE32)
 //   0x0240_0000 (  1 MiB): Real3D cull_hi (r3d_mem reg 1, LE32)
 //   0x0280_0000 (  4 MiB): Real3D poly_ram (r3d_mem reg 2, LE32)
@@ -104,7 +104,9 @@ module m3_bankb_axi (
     input  logic         fb_frame_start,
     input  logic         fb_frame_done,
     input  logic         fb_scan_sof,
-    input  logic         fb_scan_eof,
+    input  logic         fb_flush,
+    input  logic         fb_vblank,
+    output logic         fb_scan_ready,
     output logic         fb_scan_fresh,
 
     input  logic         fb_scan_req,
@@ -114,6 +116,9 @@ module m3_bankb_axi (
     output logic         fb_scan_mark,
 
     // model3_sys: Tilegen VRAM (1 MiB) & Palette (128 KiB)
+    input  logic         tg_snapshot_req,
+    output logic         tg_snapshot_ack,
+    input  logic         tg_vram_scan,
     input  logic         tg_vram_req,
     input  logic         tg_vram_we,
     input  logic [17:0]  tg_vram_addr,
@@ -230,13 +235,11 @@ module m3_bankb_axi (
         ext_ds = unpack_ds(beat[lane * 32 +: 32]);
     endfunction
 
-    function automatic logic [1:0] pick_free_slot(
-        input logic [1:0] a,
-        input logic [1:0] b
-    );
-        if (a != 2'd0 && b != 2'd0)      pick_free_slot = 2'd0;
-        else if (a != 2'd1 && b != 2'd1) pick_free_slot = 2'd1;
-        else                              pick_free_slot = 2'd2;
+    function automatic logic [1:0] pick_free_slot(input logic [3:0] used);
+        if (!used[0]) return 2'd0;
+        if (!used[1]) return 2'd1;
+        if (!used[2]) return 2'd2;
+        return 2'd3;
     endfunction
 
     // -------------------------------------------------------------------------
@@ -254,25 +257,76 @@ module m3_bankb_axi (
     localparam logic [3:0] CLS_LOG    = 4'd9;
 
     // -------------------------------------------------------------------------
-    // Triple-buffered FB slot management
-    // -------------------------------------------------------------------------
-    logic [1:0] scan_slot, latest_slot, work_slot;
-    // Once the last pixel has left the compositor, its slot is free.
-    // If two frames finish between scans, move the older one into
-    // this free position in the queue. No pixels move. Both finished
-    // surfaces stay protected by the same draw-slot exclusion rule.
-    logic between_scans, held_next;
-    wire waiting = latest_slot != scan_slot;
-    wire retain = fb_frame_done && waiting && (between_scans || fb_scan_eof);
-    assign fb_scan_fresh = fb_scan_sof && (waiting || fb_frame_done) &&
-                           !guest_rst && memory_ready && !rst;
+    // A draw and the live tile layers for that draw reach the display
+    // at different times. Wait for two starts of active guest video,
+    // counting from the command flush, including time in the renderer.
+    logic [1:0] scan_slot, work_slot;
+    logic [1:0] done_slot [0:2], done_count;
+    logic [2:0] done_wait [0:2], flush_wait, work_wait;
+    logic scan_has_frame, was_blank;
+    wire active_edge = was_blank && !fb_vblank;
+
+    // Bits [2:1] count down two active edges. A slow camera change
+    // can span a second guest tick before its background arrives.
+    // If the next command misses edge two, bit 0 holds the image
+    // through that field. Always release on edge three, even at idle.
+    function automatic logic [2:0] advance(input logic [2:0] wait_bits);
+        if (active_edge)
+            return {1'b0, wait_bits[2], wait_bits[1] && wait_bits[0] && !fb_flush};
+        if (fb_flush && wait_bits[1])
+            return {wait_bits[2:1], 1'b0};
+        return wait_bits;
+    endfunction
+
+    // Newest completion in entry 0. Keep all three until a scan takes
+    // the oldest, or a new draw needs the slot. Neither a completion
+    // nor a guest raster edge may change a scan already in progress.
+    wire [1:0] head_slot = done_count == 3 ? done_slot[2] :
+                           done_count == 2 ? done_slot[1] :
+                           done_count == 1 ? done_slot[0] : work_slot;
+    wire [2:0] head_wait = done_count == 3 ? done_wait[2] :
+                           done_count == 2 ? done_wait[1] :
+                           done_count == 1 ? done_wait[0] : work_wait;
+    // A request may be pending before the head becomes eligible. Report
+    // eligibility continuously, and consume only at the actual scan start.
+    assign fb_scan_ready = (done_count != 0 || fb_frame_done) &&
+                           advance(head_wait) == 0 && !guest_rst && memory_ready && !rst;
+    assign fb_scan_fresh = fb_scan_sof && fb_scan_ready;
+    wire [1:0] next_scan = fb_scan_fresh ? head_slot : scan_slot;
+    wire pop = fb_scan_fresh || (fb_frame_start && done_count == 3);
+    wire [1:0] next_count = done_count + 2'(fb_frame_done) - 2'(pop);
+
+    // At draw start the scan and at most two waiting surfaces are
+    // reserved. A scan on the same clock frees its old slot immediately.
+    wire [3:0] reserved = (4'b1 << next_scan) |
+                          ({3'd0, next_count >= 1} << done_slot[0]) |
+                          ({3'd0, next_count >= 2} << done_slot[1]);
+
     always_ff @(posedge clk) begin
-        if (rst || guest_rst || !memory_ready || fb_scan_sof) begin
-            between_scans <= 1'b0;
-            held_next <= 1'b0;
+        if (rst || guest_rst || !memory_ready) begin
+            was_blank      <= 1'b0;
+            scan_slot      <= 2'd0;
+            scan_has_frame <= 1'b0;
+            done_count     <= 2'd0;
+            flush_wait      <= 3'd0;
+            work_wait       <= 3'd0;
+            for (int i = 0; i < 3; ++i) begin
+                done_slot[i] <= 2'd0;
+                done_wait[i] <= 3'd0;
+            end
         end else begin
-            if (fb_scan_eof) between_scans <= 1'b1;
-            if (retain) held_next <= 1'b1;
+            was_blank  <= fb_vblank;
+            scan_slot  <= next_scan;
+            done_count <= next_count;
+            if (fb_scan_fresh) scan_has_frame <= 1'b1;
+            flush_wait <= fb_flush ? 3'b111 : advance(flush_wait);
+            work_wait <= advance(fb_frame_start ? flush_wait : work_wait);
+            if (fb_frame_done) done_slot[0] <= work_slot;
+            done_wait[0] <= advance(fb_frame_done ? work_wait : done_wait[0]);
+            for (int i = 1; i < 3; ++i) begin
+                if (fb_frame_done) done_slot[i] <= done_slot[i-1];
+                done_wait[i] <= advance(fb_frame_done ? done_wait[i-1] : done_wait[i]);
+            end
         end
     end
 
@@ -485,7 +539,8 @@ module m3_bankb_axi (
         RCL_TGV    = 4'd5,
         RCL_TGP    = 4'd6,
         RCL_SND    = 4'd7,
-        RCL_LDR    = 4'd8
+        RCL_LDR    = 4'd8,
+        RCL_MAP    = 4'd9
     } rclient_t;
 
     rd_state_t  rd_state;
@@ -575,9 +630,8 @@ module m3_bankb_axi (
     logic [2:0]  pal_clr_idx;
     logic        ldr_wr_b_pend;
 
-    // During a frame, prepare the unused third slot for the initial
-    // transparent clear of the next frame. The scan must already be on
-    // the latest frame before any burst can claim the spare slot.
+    // Clear one spare during the draw. Neither the displayed
+    // surface nor any waiting frame may be used for clear bursts.
     logic [1:0] spare_slot;
     logic [10:0] spare_bursts;
     logic frame_open, preparing, prepared, background;
@@ -585,10 +639,12 @@ module m3_bankb_axi (
                        !guest_rst && memory_ready && !axi_fault && !fb_frame_done && !fb_frame_start &&
                        !ldr_req && !ldr_wr_inflight && !ldr_rd_inflight && !pal_clr_active &&
                        !fb_clr_req && !clr_pending && b_cnt < 6'd32 && wf_cnt == 0 &&
-                       !wf_q_valid && !fb_ds_pend && scan_slot == latest_slot &&
-                       spare_slot != latest_slot && spare_slot != work_slot;
+                       !wf_q_valid && !fb_ds_pend && spare_slot != scan_slot &&
+                       (done_count < 2 || spare_slot != done_slot[1]) &&
+                       (done_count < 3 || spare_slot != done_slot[2]) &&
+                       (done_count == 0 || spare_slot != done_slot[0]) && spare_slot != work_slot;
     logic geo_hint;
-    assign axi_idle = !geo_hint && !start_spare && !has_follow && (rd_state == RD_IDLE) &&
+    assign axi_idle = !tg_snapshot_req && !geo_hint && !start_spare && !has_follow && (rd_state == RD_IDLE) &&
                       !fbs_hit_pending && !fbds_checked &&
                       (wr_state == WR_IDLE) &&
                       (wf_cnt == 5'd0) &&
@@ -646,9 +702,65 @@ module m3_bankb_axi (
     // half can overlap a previous depth update even in the same set.
     wire req_fb_wr  = fb_wr_req && !fb_wr_ack && !fb_ds_pend &&
                       (!ds_upd_active || fb_wr_rgba_we) && (!depth_locked || independent_write);
-    wire req_fb_scn = fb_scan_req && !fb_scan_ack;
-    wire req_tgv_rd = tg_vram_req && !tg_vram_we && !tg_vram_ack;
-    wire req_tgv_wr = tg_vram_req &&  tg_vram_we && !tg_vram_ack;
+    // Capture the Tilegen layout before fetching the first row. The 8 KiB
+    // table area and four 8 KiB name tables end at the top of VRAM.
+    // Fetch 80 aligned 512-byte bursts, one scanout arbitration turn
+    // each. CPU reads and scan reads below the tables stay live.
+    logic [6:0] map_block;
+    logic map_aborted, map_valid, map_pending;
+    wire map_busy = tg_snapshot_req && !tg_snapshot_ack;
+    wire map_return = rd_state == RD_FBS_FILL && rd_client == RCL_MAP &&
+                      axi_rready && axi_rvalid && map_busy && !map_aborted;
+    wire map_last = map_return && axi_rlast && rd_fill_cnt == 4'd15;
+    wire map_area = tg_vram_addr >= 18'h3D800;
+    wire map_read = tg_vram_scan && map_area && map_valid;
+    wire map_request = tg_vram_req && !tg_vram_we && !tg_vram_ack && map_read;
+    wire [27:0] map_burst_byte = {12'h14F, map_block, 9'd0};
+
+    (* ramstyle = "M20K, no_rw_check" *) logic [255:0] map_names [0:1023];
+    (* ramstyle = "M20K, no_rw_check" *) logic [255:0] map_rows [0:255];
+    logic [255:0] names_q, rows_q;
+    always_ff @(posedge clk) begin
+        if (map_return && map_block[6])
+            map_names[{map_block[5:0], rd_fill_cnt}] <= axi_rdata;
+        if (map_return && !map_block[6])
+            map_rows[{map_block[3:0], rd_fill_cnt}] <= axi_rdata;
+        if (map_request) begin
+            names_q <= map_names[tg_vram_addr[12:3]];
+            rows_q  <= map_rows[tg_vram_addr[10:3]];
+        end
+    end
+
+    // There is no need to reset the contents. A partial capture can
+    // never make data visible, including when a reset interrupts AXI.
+    always_ff @(posedge clk) begin
+        map_pending <= map_request && !map_pending;
+        if (rd_state == RD_IDLE) map_aborted <= 1'b0;
+        if (rst || guest_rst || !memory_ready || !tg_snapshot_req) begin
+            map_block <= 7'd48;
+            tg_snapshot_ack <= 1'b0;
+            if (rd_state != RD_IDLE) map_aborted <= 1'b1;
+        end else if (map_last) begin
+            map_block <= map_block + 1'd1;
+            if (&map_block) tg_snapshot_ack <= 1'b1;
+        end
+        if (rst || guest_rst || !memory_ready) begin
+            map_pending <= 1'b0;
+            map_aborted <= 1'b1;
+            map_valid   <= 1'b0;
+        end else if (map_busy) begin
+            // The final beat can itself report an error. Retire the
+            // capture but never select damaged data for the renderer.
+            map_valid <= map_last && (&map_block) && !axi_fault && axi_rresp == 0;
+        end
+    end
+
+    wire req_fb_scn = fb_scan_req && !fb_scan_ack && !tg_snapshot_req;
+    wire req_tgv_rd = tg_vram_req && !tg_vram_we && !tg_vram_ack && !map_read;
+    // Drain any preceding VRAM stores before the first burst. Hold
+    // writes to the tables until the last burst, even on a late scan.
+    wire req_tgv_wr = tg_vram_req && tg_vram_we && !tg_vram_ack &&
+                      !(map_busy && (map_area || map_block == 7'd48));
     wire req_tgp_rd = tg_pal_req  && !tg_pal_we  && !tg_pal_ack;
     wire req_tgp_wr = tg_pal_req  &&  tg_pal_we  && !tg_pal_ack;
     wire req_snd_rd = snd_mem_req && !snd_mem_we && !snd_mem_ack;
@@ -1000,7 +1112,8 @@ module m3_bankb_axi (
         if (fbds_rd_en) fbds_prefix_q <= fbds_prefix;
         if (fbds_rd_en) fbds_line_valid <= fbds_valid[depth_index(ds_read)];
     end
-    wire fbs_rd_elig  = req_fb_scn && !fbs_rd_hit && !fbs_hit_pending && (slot_wr_cnt[scan_slot] == 6'd0);
+    wire fbs_rd_elig  = map_busy ? (map_block != 7'd48 || wr_cls_cnt[CLS_TGV] == 0) :
+                         req_fb_scn && !fbs_rd_hit && !fbs_hit_pending && (slot_wr_cnt[scan_slot] == 6'd0);
     wire tgv_rd_elig  = req_tgv_rd && tgv_checked && !tgv_rd_hit && (wr_cls_cnt[CLS_TGV] == 6'd0);
     wire tgp_rd_elig  = req_tgp_rd && (wr_cls_cnt[CLS_TGP] == 6'd0);
     wire snd_outstanding = snd_follow || queued == NEXT_SND || (rd_state != RD_IDLE && rd_client == RCL_SND);
@@ -1284,7 +1397,7 @@ module m3_bankb_axi (
         else if (stage_loader) loader_staged <= 1'b1;
     end
     for (genvar n = 0; n < 8; n++) begin : gen_wf_lane
-        (* ramstyle = "M20K, no_rw_check" *) logic [31:0] data [0:18];
+        (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] data [0:18];
         assign lanes[n] = |next_mask[4*n +: 4];
         assign accumulated[4*n +: 4] = next_mask[4*n +: 4] | {4{prior_lanes[n]}};
         wire [31:0] value = rst ? 32'd0 : stage_clear ? clr_color :
@@ -1401,7 +1514,7 @@ module m3_bankb_axi (
     end
 
     // fb_scan burst buffer RAM control
-    assign fbs_we    = (rd_state == RD_FBS_FILL) && axi_rvalid && axi_rready;
+    assign fbs_we    = rd_state == RD_FBS_FILL && rd_client == RCL_FB_SCN && axi_rvalid && axi_rready;
     assign fbs_waddr = rd_fill_cnt;
     // Hit traffic has its own RAM port and must not wait behind LPDDR
     // reads or consume read-arbiter turns.
@@ -1410,64 +1523,69 @@ module m3_bankb_axi (
     assign fbs_raddr = fb_scan_addr[6:3];
 
     // -------------------------------------------------------------------------
-    // Marks belong to colour. Keep a separate byte per eight pixels in
-    // each slot. A depth clear must preserve earlier viewport priorities.
-    // The scan slot is read-only. The work slot has a cycle between
-    // accepted colour writes (fb_wr_ack or fb_ds_pend), so use that cycle
-    // to commit a read-modify-write with no mixed-port RAM collisions.
-    wire mark_clear = wr_state == WR_CLR_BURST && (background || clr_is_fb_r) && axi_wvalid && axi_wready;
+    // Keep colour and its priority marks in the same slot. A depth
+    // clear must leave both untouched. Each 128-pixel colour burst
+    // fits in thirteen 10-bit words. Bits 0..7 hold pixels 0..103,
+    // bits 8..9 hold the remaining 24 pixels in pairs. A clear can
+    // therefore reset one complete word on each of its first 13 beats.
+    function automatic logic [14:0] mark_word(input logic [17:0] pixel);
+        logic [3:0] group;
+        logic [5:0] base;
+        // Interleave banks in runs of 512 bursts. The three runs use
+        // 39 pages of 512 words, fitting ten 4096 x 5 M20Ks per slot.
+        group = pixel[6:3] < 4'd13 ? pixel[6:3] : {~pixel[4:3], pixel[2:1]};
+        base = pixel[17] ? 6'd26 : pixel[16] ? 6'd13 : 6'd0;
+        return {base + {2'd0, group}, pixel[15:7]};
+    endfunction
+
+    function automatic logic [3:0] mark_lane(input logic [6:0] pixel);
+        return pixel[6:3] < 4'd13 ? {1'b0, pixel[2:0]} : {3'b100, pixel[0]};
+    endfunction
+
+    wire mark_clear = wr_state == WR_CLR_BURST && (background || clr_is_fb_r) &&
+                      axi_wvalid && axi_wready && clr_beat_cnt < 4'd13;
     wire mark_write = wf_push_c && wf_push_cls_c == CLS_FB_COL;
-    wire [14:0] clear_word = {axi_awaddr[19:9], clr_beat_cnt};
+    wire [14:0] clear_word = mark_word({axi_awaddr[19:9], clr_beat_cnt, 3'd0});
+    wire [14:0] colour_word = mark_word(fb_wr_addr);
+    wire [14:0] scan_word = mark_word(fb_scan_addr);
     logic [14:0] mark_addr_q;
-    logic [7:0] mark_mask_q;
+    logic [9:0] mark_mask_q;
     logic mark_bit_q;
-    logic [7:0] mark_q [0:2];
-    logic scan_has_frame, latest_valid;
+    logic [9:0] mark_q [0:3];
 
     always_ff @(posedge clk) begin
-        mark_addr_q <= fb_wr_addr[17:3];
-        mark_mask_q <= 8'b1 << fb_wr_addr[2:0];
+        mark_addr_q <= colour_word;
+        mark_mask_q <= 10'b1 << mark_lane(fb_wr_addr[6:0]);
         mark_bit_q  <= fb_wr_mark;
     end
-    for (genvar i = 0; i < 3; ++i) begin : gen_mark
-        // The 496 x 384 surface uses 23,808 bytes. Map its first
-        // 16 KiB and its remaining 7,424 bytes separately to avoid
-        // allocating an unused fourth 8 KiB bank in each slot.
-        (* ramstyle = "M20K, no_rw_check" *) logic [7:0] lower [0:16383];
-        (* ramstyle = "M20K, no_rw_check" *) logic [7:0] upper [0:8191];
-        logic [7:0] low_q, high_q;
-        logic high;
+    for (genvar i = 0; i < 4; ++i) begin : gen_mark
+        // Colour writes leave at least one cycle between accepts. Use
+        // that cycle for the write half of the read-modify-write.
         logic update;
+        logic [2:0] bank_q;
+        logic [9:0] data_q [0:4];
         wire patch = mark_write && work_slot == 2'(i);
         wire clear = mark_clear && axi_awaddr[21:20] == 2'(i);
         wire scan = req_fb_scn && scan_slot == 2'(i);
-        wire [7:0] changed = (mark_q[i] & ~mark_mask_q) | ({8{mark_bit_q}} & mark_mask_q);
+        wire [9:0] changed = (mark_q[i] & ~mark_mask_q) | ({10{mark_bit_q}} & mark_mask_q);
         wire [14:0] write_word = clear ? clear_word : mark_addr_q;
-        wire [14:0] read_word = patch ? fb_wr_addr[17:3] : fb_scan_addr[17:3];
-        assign mark_q[i] = high ? high_q : low_q;
+        wire [14:0] read_word = patch ? colour_word : scan_word;
+        assign mark_q[i] = data_q[bank_q];
         always_ff @(posedge clk) begin
             update <= !rst && !guest_rst && memory_ready && patch;
-            if (update || clear) begin
-                if (write_word[14]) upper[write_word[12:0]] <= clear ? 8'd0 : changed;
-                else lower[write_word[13:0]] <= clear ? 8'd0 : changed;
-            end
-            if (patch || scan) begin
-                high <= read_word[14];
-                if (read_word[14]) high_q <= upper[read_word[12:0]];
-                else low_q <= lower[read_word[13:0]];
+            if (patch || scan) bank_q <= read_word[14:12];
+        end
+        for (genvar j = 0; j < 5; ++j) begin : gen_bank
+            (* ramstyle = "M20K, no_rw_check" *) logic [9:0] bits [0:4095];
+            always_ff @(posedge clk) begin
+                if ((update || clear) && write_word[14:12] == 3'(j))
+                    bits[write_word[11:0]] <= clear ? '0 : changed;
+                if ((patch || scan) && read_word[14:12] == 3'(j))
+                    data_q[j] <= bits[read_word[11:0]];
             end
         end
     end
-    always_ff @(posedge clk) begin
-        if (rst || guest_rst || !memory_ready) begin
-            latest_valid   <= 1'b0;
-            scan_has_frame <= 1'b0;
-        end else begin
-            if (fb_frame_done) latest_valid <= 1'b1;
-            if (fb_scan_sof) scan_has_frame <= latest_valid || fb_frame_done;
-        end
-    end
-    assign fb_scan_mark = scan_has_frame && mark_q[scan_slot][fb_scan_addr[2:0]];
+    assign fb_scan_mark = scan_has_frame && mark_q[scan_slot][mark_lane(fb_scan_addr[6:0])];
 
     // -------------------------------------------------------------------------
     // Main sequential logic
@@ -1522,8 +1640,6 @@ module m3_bankb_axi (
             ds_fill_error     <= 1'b0;
             fbrd_depth_r      <= 32'd0;
             fbrd_stencil_r    <= 8'd0;
-            scan_slot         <= 2'd0;
-            latest_slot       <= 2'd0;
             work_slot         <= 2'd1;
             axi_fault         <= 1'b0;
             axi_awaddr        <= 28'd0;
@@ -1636,7 +1752,10 @@ module m3_bankb_axi (
                 fb_scan_rgba <= ext_w32(fbs_buf_q, fb_scan_addr[2:0]);
                 fb_scan_ack  <= 1'b1;
             end
-            if (req_tgv_rd && tgv_rd_hit && !tgv_reset && !req_ldr &&
+            if (map_pending && map_request && !tgv_reset) begin
+                tg_vram_rdata <= ext_w32(tg_vram_addr[13] ? names_q : rows_q, tg_vram_addr[2:0]);
+                tg_vram_ack   <= 1'b1;
+            end else if (req_tgv_rd && tgv_rd_hit && !tgv_reset && !req_ldr &&
                 !ldr_wr_inflight && !ldr_rd_inflight) begin
                 tg_vram_rdata <= ext_w32(tgv_q, tg_vram_addr[2:0]);
                 tg_vram_ack   <= 1'b1;
@@ -1721,25 +1840,12 @@ module m3_bankb_axi (
                     preparing    <= 1'b0;
                     prepared     <= 1'b0;
                     spare_bursts <= 11'd0;
-                    scan_slot   <= 2'd0;
-                    latest_slot <= 2'd0;
                     work_slot   <= 2'd1;
                     fb_ds_pend  <= 1'b0;
                     ds_upd_active <= 1'b0;
                     clr_pending <= 1'b0;
                 end else begin
-                    // Triple-buffer transitions
-                    logic [1:0] eff_latest, eff_scan;
-                    eff_latest = fb_frame_done ? work_slot : latest_slot;
-                    // On overload retain the two newest completions.
-                    // While a scan is active it always owns its slot.
-                    eff_scan   = retain ? latest_slot :
-                                 fb_scan_sof && !held_next ? eff_latest : scan_slot;
-                    if (fb_frame_done) latest_slot <= eff_latest;
-                    if (fb_scan_sof || retain) begin
-                        scan_slot <= eff_scan;
-                        fbs_valid <= 1'b0;
-                    end
+                    if (fb_scan_sof) fbs_valid <= 1'b0;
                     // Start only once geometry has reached its first
                     // depth pass. A colour clear alone may be a fill.
                     if (frame_open && fb_clr_ack && !clr_is_fb_r) preparing <= 1'b1;
@@ -1751,13 +1857,16 @@ module m3_bankb_axi (
                     if (fb_frame_start) begin
                         logic [1:0] target;
                         logic ready;
-                        ready = spare_bursts == 11'd1488 && spare_slot != eff_scan && spare_slot != eff_latest;
-                        target = ready ? spare_slot : pick_free_slot(eff_scan, eff_latest);
+                        ready = spare_bursts == 11'd1488 && !reserved[spare_slot];
+                        target = ready ? spare_slot : pick_free_slot(reserved);
                         work_slot <= target;
                         prepared <= ready;
                         frame_open <= 1'b1;
                         preparing <= 1'b0;
-                        spare_slot <= pick_free_slot(target, eff_latest);
+                        // If all four are occupied, the current scan
+                        // becomes the next spare only after a page flip.
+                        spare_slot <= &(reserved | (4'b1 << target)) ?
+                                      next_scan : pick_free_slot(reserved | (4'b1 << target));
                         spare_bursts <= 11'd0;
                         fbc_buf_v <= 1'b0;
                     end
@@ -2296,12 +2405,12 @@ module m3_bankb_axi (
                                     rd_state          <= RD_FBDS_TAG;
                                 end
                                 3'd4: begin // fb_scan
-                                    rd_client      <= RCL_FB_SCN;
+                                    rd_client      <= map_busy ? RCL_MAP : RCL_FB_SCN;
                                     rd_fb_addr_r   <= fb_scan_addr;
                                     rd_scan_slot_r <= scan_slot;
                                     rd_scan_tag_r  <= {scan_slot, fb_scan_addr[17:7]};
                                     rd_fill_cnt <= 4'd0;
-                                    axi_araddr  <= fb_sc_burst_byte;
+                                    axi_araddr  <= map_busy ? map_burst_byte : fb_sc_burst_byte;
                                     axi_arlen   <= 8'd15;
                                     axi_arvalid <= 1'b1;
                                     rd_state    <= RD_AR;
@@ -2380,7 +2489,7 @@ module m3_bankb_axi (
                             rd_state <= RD_FBDS_FILL;
                             ds_replied <= 1'b0;
                             if (guest_rst || !memory_ready) ds_fill_error <= 1'b1;
-                        end else if (rd_client == RCL_FB_SCN) rd_state <= RD_FBS_FILL;
+                        end else if (rd_client == RCL_FB_SCN || rd_client == RCL_MAP) rd_state <= RD_FBS_FILL;
                         else if (rd_client == RCL_R3D)    rd_state <= RD_R3D_FILL;
                         else if (rd_client == RCL_TC)     rd_state <= RD_TC_FILL;
                         else                              rd_state <= RD_R;
@@ -2574,16 +2683,18 @@ module m3_bankb_axi (
 
                 RD_FBS_FILL: begin
                     if (axi_rvalid) begin
-                        if (rd_fill_cnt == rd_fb_addr_r[6:3]) begin
+                        if (rd_client == RCL_FB_SCN && rd_fill_cnt == rd_fb_addr_r[6:3]) begin
                             fb_scan_rgba <= ext_w32(axi_rdata, rd_fb_addr_r[2:0]);
                         end
                         if (axi_rresp != 2'b00) axi_fault <= 1'b1;
                         if (axi_rlast || rd_fill_cnt == 4'd15) begin
                             if (!axi_rlast) axi_fault <= 1'b1;
                             axi_rready  <= 1'b0;
-                            fbs_valid   <= 1'b1;
-                            fbs_tag     <= rd_scan_tag_r;
-                            fb_scan_ack <= 1'b1;
+                            if (rd_client == RCL_FB_SCN) begin
+                                fbs_valid   <= 1'b1;
+                                fbs_tag     <= rd_scan_tag_r;
+                                fb_scan_ack <= 1'b1;
+                            end else if (rd_fill_cnt != 4'd15) axi_fault <= 1'b1;
                             rd_state    <= RD_IDLE;
                         end else begin
                             rd_fill_cnt <= rd_fill_cnt + 4'd1;
