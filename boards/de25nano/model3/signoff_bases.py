@@ -230,6 +230,22 @@ BASES = (
         r"EMIF_Qsys_emif_ddr4a_0_emif_io96b_lpddr4_.*\.sdc:\d+ \(from IP\)",
         "Altera-generated LPDDR4 Bank B EMIF IP SDC partial min-delay constraint.",
     ),
+    {
+        "rule": "LNT-30010",
+        "name": "ppc-bridge-sync-reset",
+        "count": None,
+        "minimum": 0,
+        "sdc": (),
+        "qualifier": (
+            "m3_ppc_bridge.sv: ppc_rst_o is a synchronous reset register on ppc_clk (150 MHz) "
+            "feeding u_cpu synchronous clears (SCLR) and datapath clock enables (ENA) in one clock "
+            "domain with zero asynchronous reset loads."
+        ),
+        "match": {
+            0: re.escape("u_model3|u_sys|u_ppc_bridge|ppc_rst_o") + r"(?:~_Duplicate_\d+|~DUPLICATE\d*)?",
+            1: re.escape("--"),
+        },
+    },
 )
 
 
