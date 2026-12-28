@@ -29,6 +29,8 @@ module m3_tilegen #(
     output logic [31:0] reg_rdata,
 
     // Side-effect pulses from register writes
+    output logic [3:0]  tg_live_order,
+    input  logic [3:0]  tg_scan_order,
     output logic        draw_frame_pulse, // write to reg 0x0C
     output logic        irq_ack_valid,    // write to reg 0x10
     output logic [7:0]  irq_ack_mask,
@@ -74,22 +76,24 @@ module m3_tilegen #(
     logic [31:0] regs [0:31];
 
     assign reg_rdata = regs[reg_addr];
+    assign tg_live_order = regs[5'h08][11:8];
 
     wire [8:0] pp_line = regs[5'h02][8:0]; // 0x08
     // A display scan can cross a guest blank. Keep its layer settings
-    // together with its name tables. The CPU and raster continue to
+    // together with its name tables. DE25 supplies the four plane
+    // priorities for the chosen 3D surface. The CPU and raster continue to
     // use the live registers, including the ping-pong line above.
     logic [31:0] screen_layer [0:3];
     logic [31:0] screen_color [0:1];
     logic [7:0] screen_flags;
     always_ff @(posedge clk) begin
         if (line_start && line_y == 0) begin
-            screen_flags <= regs[5'h08][15:8];
+            screen_flags <= {regs[5'h08][15:12], tg_scan_order};
             for (int i = 0; i < 4; i++) screen_layer[i] <= regs[24+i];
             for (int i = 0; i < 2; i++) screen_color[i] <= regs[16+i];
         end
     end
-    wire [3:0] above3d = LATCH_DISPLAY ? screen_flags[3:0] : regs[5'h08][11:8];
+    wire [3:0] above3d = LATCH_DISPLAY ? screen_flags[3:0] : tg_live_order;
     wire [3:0] is4bit  = LATCH_DISPLAY ? screen_flags[7:4] : regs[5'h08][15:12];
 
     function automatic logic [7:0] col_off_chan(input logic pair_b, input logic [1:0] ch);

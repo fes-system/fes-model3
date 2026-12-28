@@ -76,6 +76,7 @@ int main(int argc, char** argv) {
     top->rst = 1;
     top->scan_valid = 0;
     top->txup_start = 0; top->frame_start = 0; top->sun_clamp = 0;
+    top->block_culling = 0;
     top->geom_mem_ack = 0; top->txup_vrom_ack = 0; top->tc_mem_ack = 0;
     top->fb_rd_ack = 0; top->fb_wr_ack = 0; top->fb_clr_ack = 0;
     for (int i = 0; i < 4; i++) { top->clk = 0; top->eval(); top->clk = 1; top->eval(); }
@@ -114,6 +115,7 @@ int main(int argc, char** argv) {
     };
     auto scenes = r3d_ref::get_all_scenes();
     const auto& flat = base_scene("flat_tri");
+    scenes.push_back({"block_culling", false, true, flat.build});
     // A non-aligned right edge leaves the last column transparent.
     // It must not be rounded to an entire 256-bit write beat.
     scenes.push_back({"fog_prefix", false, false, [](r3d_ref::RefRenderer& r) {
@@ -166,11 +168,17 @@ int main(int argc, char** argv) {
         ref.render_frame(sc.sun_clamp, sc.block_culling);
         fb.reset();
 
+        if (sc.block_culling) {
+            std::fill(fb.rgba.begin(), fb.rgba.end(), 0x12345678u);
+            std::fill(fb.mark.begin(), fb.mark.end(), 1);
+        }
+        top->block_culling = sc.block_culling;
         top->sun_clamp = sc.sun_clamp ? 1 : 0;
         top->frame_start = 1;
         top->clk = 0; top->eval();
         top->clk = 1; top->eval();
         top->frame_start = 0;
+        top->block_culling = !sc.block_culling;  // already sampled at start
 
         // Exercise both early acknowledgements and reads that outlast the
         // depth multiply and reciprocal. Leave normal cycle measurements intact.
@@ -183,6 +191,10 @@ int main(int argc, char** argv) {
         bool done = false;
         const uint64_t max_cyc = (sc.name == "perf_bench" || sc.name == "frustum_clip") ? 100000000ull : 40000000ull;
         while (cycles < max_cyc) {
+            if (sc.block_culling && (top->geom_mem_req || top->tc_mem_req)) {
+                std::fprintf(stderr, "Blocked draw read geometry or texture memory\n");
+                return 1;
+            }
             // Serve geometry read port
             top->geom_mem_ack = 0;
             if (top->geom_mem_req) {
@@ -298,6 +310,15 @@ int main(int argc, char** argv) {
                 if (top->los_val[k] != 0u) los_ok = false;
             }
         }
+        if (sc.block_culling) {
+            for (int k = 0; k < 4; ++k) los_ok &= top->los_val[k] == 0;
+            for (int i = 0; i < W * H; ++i) {
+                if (fb.mark[i] || fb.rgba[i] != 0xffffffffu || fb.res_rgba[i] != 0xffffffffu) {
+                    std::fprintf(stderr, "Stale pixel %d on blocked draw\n", i);
+                    return 1;
+                }
+            }
+        }
         bool ok = (bad_pct <= 0.5) && los_ok;
         if (sc.name == "sample_grid" && bad_px != 0) ok = false;
         if (sc.name == "spot_grid" && max_diff != 0) ok = false;
@@ -313,6 +334,8 @@ int main(int argc, char** argv) {
                     top->dbg_tc_hits, top->dbg_tc_misses,
                     (unsigned long long)cycles);
     }
+
+    top->block_culling = 0;
 
     // P2 regression: VP0 (cull_hi, pri 1, disabled, no fog/LOS) links to VP1 in
     // low culling RAM (0x000400, pri 0, ambient fog=0x80, fog_density=0.05, LOS=(248,192)).

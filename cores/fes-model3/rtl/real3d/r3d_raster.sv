@@ -39,6 +39,7 @@ module r3d_raster
     // Utility commands (from r3d_top sequencer)
     input  logic        cmd_clear_ds,
     input  logic        cmd_clear_fb,
+    input  logic        cmd_clear_white,
     input  logic        cmd_fog_rect,
     input  logic [7:0]  fog_rect_r,
     input  logic [7:0]  fog_rect_g,
@@ -1286,13 +1287,13 @@ module r3d_raster
                     fb_wr_ds_we   <= 1'b0;
                     if (cmd_clear_ds || cmd_clear_fb) begin
                         if (cmd_clear_fb) begin
+                            fb_clr_rgba <= {32{cmd_clear_white}};
                             for (int i = 0; i < 4; i++) los_val[i] <= 32'd0;
                         end
                         if (FAST_CLEAR) begin
                             if (cmd_clear_fb) begin
                                 bg_uniform <= 1'b1;
                                 fb_clr_width <= 9'd496;
-                                fb_clr_rgba <= 32'd0;
                             end
                             fb_clr_req   <= 1'b1;
                             fb_clr_is_fb <= cmd_clear_fb;
@@ -1395,7 +1396,7 @@ module r3d_raster
                         fb_wr_depth   <= F32_ZERO;
                         fb_wr_stencil <= 8'd0;
                         fb_wr_rgba_we <= clr_is_fb;
-                        fb_wr_rgba    <= 32'd0;
+                        fb_wr_rgba    <= fb_clr_rgba;
                         fb_wr_mark    <= 1'b0;
                         clr_addr      <= clr_addr + 18'd1;
                         wr_ret        <= ST_CLEAR_LOOP;

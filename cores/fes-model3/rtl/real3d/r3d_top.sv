@@ -24,6 +24,7 @@ module r3d_top
 
     // Frame render command port
     input  logic         frame_start,
+    input  logic         block_culling,
     input  logic         sun_clamp,
     output logic         frame_busy,
     output logic         frame_done,
@@ -336,6 +337,7 @@ module r3d_top
     r3d_vp_t     r_vp_in;
     r3d_tri_t    r_tri_in;
     logic        r_clear_ds, r_clear_fb, r_fog_rect, r_los;
+    logic        blocked;
     logic [1:0]  r_los_pri;
     logic [7:0]  r_fr, r_fg, r_fb, r_fa, r_fatt, r_famb;
 
@@ -360,6 +362,7 @@ module r3d_top
         .tri_in           (r_tri_in),
         .cmd_clear_ds     (r_clear_ds),
         .cmd_clear_fb     (r_clear_fb),
+        .cmd_clear_white  (blocked),
         .cmd_fog_rect     (r_fog_rect),
         .fog_rect_r       (r_fr),
         .fog_rect_g       (r_fg),
@@ -597,6 +600,7 @@ module r3d_top
             g_lay       <= 1'b0;
             r_clear_ds  <= 1'b0;
             r_clear_fb  <= 1'b0;
+            blocked     <= 1'b0;
             r_fog_rect  <= 1'b0;
             r_los       <= 1'b0;
             r_los_pri   <= 2'd0;
@@ -658,6 +662,9 @@ module r3d_top
                             los_x_tbl[i] <= 16'd0; los_y_tbl[i] <= 16'd0;
                             afog_amb[i]  <= 8'hFF;
                         end
+                        // A blocked draw publishes an opaque white frame
+                        // through the normal completion and scan queue.
+                        blocked    <= block_culling;
                         r_clear_fb <= 1'b1;
                         state      <= ST_CLR_FB;
                     end
@@ -668,7 +675,7 @@ module r3d_top
                         pv_addr <= 24'h80_0000;
                         pv_step <= 6'd0;
                         pv_cnt  <= 7'd0;
-                        state   <= ST_PRE_VP_RD;
+                        state   <= blocked ? ST_DONE : ST_PRE_VP_RD;
                     end
                 end
 

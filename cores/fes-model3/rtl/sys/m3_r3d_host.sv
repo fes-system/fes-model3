@@ -61,6 +61,7 @@ module m3_r3d_host (
     input  logic        tg_draw_frame_pulse,
     input  logic        tg_vbl,
     input  logic        block_culling,
+    input  logic [3:0]  tg_live_order,
 
     // r3d_top control & status interface
     output logic        txup_start,
@@ -70,6 +71,9 @@ module m3_r3d_host (
     input  logic        txup_done,
 
     output logic        r3d_frame_start,
+    output logic        r3d_block_culling,
+    output logic [3:0]  fb_frame_order,
+    output logic        fb_pending,
     input  logic        r3d_frame_busy,
     input  logic [31:0] los_val [0:3],
 
@@ -172,6 +176,8 @@ module m3_r3d_host (
     wire draw_now = tg_draw_frame_seen || tg_draw_frame_pulse;
     wire submit = !tg_ping_pong_flip && (tg_vbl || !pp_flipped) && cmd_now && draw_now;
 
+    assign fb_pending = render_pend || submit;
+
     wire upd_buf_active = r3d_frame_busy || r3d_frame_start ||
                           (pp_flipped && (cfg_pp_upd_size > cfg_pp_size));
 
@@ -212,6 +218,8 @@ module m3_r3d_host (
             txup_vrom_addr     <= 24'd0;
             txup_src_fifo      <= 1'b0;
             r3d_frame_start    <= 1'b0;
+            r3d_block_culling  <= 1'b0;
+            fb_frame_order     <= '0;
             cfg_pp_size        <= 32'd0;
             cfg_flags          <= 32'd0;
             cfg_pp_upd_size    <= 32'd0;
@@ -275,7 +283,13 @@ module m3_r3d_host (
             // that pair now. If another access was already waiting on
             // the bus, close the submission when we acknowledge it.
             // A newer complete submission can replace a pending one.
-            if (submit) render_pend <= 1'b1;
+            // Mercury's mode and the foreground planes belong to this
+            // scene. Both can change while writes are still draining.
+            if (submit) begin
+                render_pend       <= 1'b1;
+                r3d_block_culling <= block_culling;
+                fb_frame_order    <= tg_live_order;
+            end
             if (submit || (upd_waiting && upd_bus_ack)) begin
                 upd_end <= upd_wr_ptr + 19'(upd_logging);
                 upd_waiting <= submit && upd_request;
@@ -367,7 +381,7 @@ module m3_r3d_host (
                     end else if (!flush_pend && render_pend && !txup_busy && !r3d_frame_busy &&
                                  upd_replayed && !upd_waiting && !submit) begin
                         render_pend <= 1'b0;
-                        if (!block_culling) r3d_frame_start <= 1'b1;
+                        r3d_frame_start <= 1'b1;
                     end
                 end
 

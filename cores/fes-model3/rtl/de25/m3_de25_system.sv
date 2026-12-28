@@ -147,6 +147,8 @@ module m3_de25_system #(
     wire        fb_clr_req, fb_clr_is_fb, fb_clr_ack;
     wire [8:0]  fb_clr_width;
     wire [31:0] fb_clr_rgba;
+    wire [3:0]  tg_live_order, tg_scan_order, fb_frame_order;
+    wire        fb_pending;
     wire        fb_flush;
     wire        fb_frame_start, fb_frame_done, fb_scan_sof, fb_scan_fresh;
     wire        fb_scan_ready;
@@ -315,6 +317,7 @@ module m3_de25_system #(
         .fb_clr_width      (fb_clr_width),
         .fb_clr_rgba       (fb_clr_rgba),
         .fb_clr_ack        (fb_clr_ack),
+        .tg_live_order, .tg_scan_order, .fb_frame_order, .fb_pending,
         .fb_flush,
         .fb_frame_start    (fb_frame_start),
         .fb_frame_done     (fb_frame_done),
@@ -487,6 +490,7 @@ module m3_de25_system #(
         .fb_frame_start    (fb_frame_start),
         .fb_frame_done     (fb_frame_done),
         .fb_scan_sof       (fb_scan_sof),
+        .tg_live_order, .tg_scan_order, .fb_frame_order, .fb_pending,
         .fb_flush,
         .fb_vblank         (dbg_vblank),
         .fb_scan_ready,

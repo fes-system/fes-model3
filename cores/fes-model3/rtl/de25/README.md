@@ -81,9 +81,16 @@ is room for two completed images. The third can stay queued until the
 next draw needs a slot. If none has been shown by then the oldest is
 recycled. A late scan finishes before the next one starts.
 
+The four Tilegen plane priority bits travel with each submitted scene.
+A later priority write cannot put an older picture back in front of
+the tiles while its replacement is still drawing or waiting for a scan.
+When no draw is pending or queued, a tile-only change can still take
+effect on a new scan after the next guest field begins. Before the
+first scene, each scan uses the current priority.
+
 On DE25 a request in the last eight active lines or in vertical blank
 waits until the next active line zero. At scan start Tilegen latches the
-layer controls, priority and colour offsets. Bank B takes a copy of the
+layer controls, selected priority and colour offsets. Bank B takes a copy of the
 last 40 KiB of Tilegen VRAM, including the scroll, mask and name tables.
 Each of the 80 bursts takes one scanout arbitration turn. Earlier VRAM
 writes drain before the first burst. Writes to that range wait until
