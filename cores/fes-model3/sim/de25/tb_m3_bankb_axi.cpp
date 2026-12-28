@@ -2263,6 +2263,108 @@ int main(int argc, char** argv) {
         top->snd_mem_req = 0; top->sys_mem_req = 0; tick();
         chk("snd_strict_read_priority", prio_ok, first_ar | (top->axi_fault ? 1u : 0u));
 
+        // Model a memory controller that stays in write service until
+        // both write channels have been quiet for 16 clocks. Also
+        // exercise a slow write path with up to 27 responses in
+        // flight. Here a gap in new issues is only useful if the
+        // existing backlog can drain before the next write.
+        enum class Pressure { data, address, backlog, external, responsive };
+        auto store_pressure = [&](Pressure mode, unsigned sample, const char* name) {
+            unsigned stores = 0, aw = 0, w = 0, quiet = 0;
+            unsigned accepted = 0, returned = 0, answered = 0, delay = 0;
+            bool ok = true;
+            const bool backlog = mode == Pressure::backlog;
+            unsigned peak_pending = 0, at_reply = 0;
+            b_delay = backlog ? 80 : 2;
+            const unsigned start = 32;
+            const unsigned expected = 0x07000000u + sample * 2;
+            top->sys_mem_region = 0;
+            top->sys_mem_we = 1;
+            top->sys_mem_be = 0xff;
+            top->snd_mem_region = 3;
+            top->snd_mem_addr = sample;
+            for (unsigned c = 0; c < 4800; ++c) {
+                top->sys_mem_req = stores < 1024;
+                top->sys_mem_addr = 0x10000 + stores;
+                top->sys_mem_wdata = uint64_t(stores + 1);
+                top->snd_mem_req = c >= start && !answered;
+                top->axi_awready = mode == Pressure::data || c % 5 != 3;
+                top->axi_wready = mode == Pressure::data || c % 7 != 2;
+                if (backlog) {
+                    top->axi_awready = c % 3 == 0;
+                    top->axi_wready = c % 3 == 1;
+                    if (b_q.size() > peak_pending) peak_pending = b_q.size();
+                }
+                // Hold one channel across the point where new writes pause.
+                if (mode == Pressure::address && c >= 155 && c < 169)
+                    top->axi_wready = 0;
+                if (mode == Pressure::external && c >= 154 && c < 170)
+                    top->axi_awready = 0;
+                const bool grant = mode == Pressure::responsive ||
+                                   (quiet >= 16 && (!backlog || b_q.empty()));
+                top->axi_arready = mode != Pressure::address || grant;
+                top->axi_rvalid = top->axi_rlast = accepted && !returned &&
+                    (mode == Pressure::external ? c >= start + 1536 : grant);
+                top->axi_rdata[0] = 0x4000u + sample;
+                top->eval();
+
+                if (top->axi_arvalid) {
+                    ok &= top->axi_araddr == expected && !top->axi_arlen;
+                    if (top->axi_arready) ++accepted;
+                }
+                if (top->axi_awvalid) {
+                    ok &= top->axi_awaddr == 0x80000 + (aw / 4) * 32 &&
+                          !top->axi_awlen && aw < stores;
+                    if (top->axi_awready) ++aw;
+                }
+                if (top->axi_wvalid) {
+                    const unsigned lane = w % 4;
+                    ok &= top->axi_wlast && w < stores &&
+                          top->axi_wstrb == (0xffu << (lane * 8)) &&
+                          top->axi_wdata[lane * 2] == 0 &&
+                          top->axi_wdata[lane * 2 + 1] == __builtin_bswap32(w + 1);
+                    if (top->axi_wready) ++w;
+                }
+                const bool hold_aw = top->axi_awvalid && !top->axi_awready;
+                const bool hold_w = top->axi_wvalid && !top->axi_wready;
+                const bool hold_ar = top->axi_arvalid && !top->axi_arready;
+                quiet = top->axi_awvalid || top->axi_wvalid ? 0 : quiet + 1;
+                if (top->axi_rvalid) {
+                    ok &= top->axi_rready;
+                    if (top->axi_rready) ++returned;
+                }
+                tick();
+                ok &= (!hold_aw || top->axi_awvalid) && (!hold_w || top->axi_wvalid) &&
+                      (!hold_ar || top->axi_arvalid);
+                stores += sys_write;
+                if (top->snd_mem_ack) {
+                    at_reply = aw;
+                    ++answered;
+                    delay = c - start;
+                    ok &= top->snd_mem_rdata == 0x4000u + sample;
+                }
+                // Let new stores issue again promptly once data arrives.
+                if (answered && at_reply < 1024 && c == start + delay + 16)
+                    ok &= aw > at_reply;
+                if (c == start + 1500 && mode == Pressure::external) ok &= aw > 240;
+            }
+            if (backlog) ok &= peak_pending >= 24;
+            b_delay = 2;
+            top->sys_mem_we = 0;
+            top->axi_arready = top->axi_awready = top->axi_wready = 1;
+            const bool drained = stores == 1024 && stores == aw && stores == w &&
+                                 aw_q.empty() && w_q.empty() && b_q.empty() && !top->axi_fault;
+            const bool bounded = mode == Pressure::external ? delay == 1536 :
+                                 mode == Pressure::responsive ? delay == 3 : delay < 256;
+            chk(name, ok && drained && accepted == 1 && returned == 1 &&
+                answered == 1 && bounded, delay);
+        };
+        store_pressure(Pressure::data,       0x3000, "stores_waiting_for_read_data");
+        store_pressure(Pressure::address,    0x3020, "stores_waiting_for_read_address");
+        store_pressure(Pressure::backlog,    0x3080, "drain_posted_writes_for_read_data");
+        store_pressure(Pressure::external,   0x3040, "stores_during_long_read_stall");
+        store_pressure(Pressure::responsive, 0x3060, "stores_with_fast_read");
+
         // 4. Region 3'd5 (upd_log) maps to 0x02E0_0000..0x02FF_FFFF
         bool reg5_ok = true;
         top->r3d_mem_req = 1; top->r3d_mem_we = 1;

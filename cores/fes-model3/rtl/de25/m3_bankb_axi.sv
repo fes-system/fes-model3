@@ -1400,7 +1400,20 @@ module m3_bankb_axi (
     // Each gap ends immediately if the queue runs dry.
     wire gap_issue = wr_state == WR_CLR_BURST && !axi_awvalid && !axi_wvalid &&
                      clear_gap != 0 && clr_burst_rem != 0;
-    wire wf_issue = wf_q_valid && memory_ready &&
+    // A continuous stream of posted writes can keep the memory
+    // controller in write service even after it accepts a read.
+    // After 128 clocks with no data, allow up to 384 clocks for
+    // the posted writes to drain. The counter wraps so a long read
+    // stall cannot block writes. Never withdraw an issued AW or W.
+    logic [8:0] read_wait;
+    always_ff @(posedge clk) begin
+        if (rst || guest_rst || !memory_ready || axi_rvalid ||
+            (!axi_arvalid && !axi_rready))
+            read_wait <= 9'd0;
+        else
+            read_wait <= read_wait + 1'd1;
+    end
+    wire wf_issue = wf_q_valid && memory_ready && !(|read_wait[8:7]) &&
                     (((wr_state == WR_IDLE || gap_issue) && b_cnt < 6'd32) ||
                      (wr_state == WR_ISSUE && !interleaved && !wr_cur_is_ldr &&
                       write_sent && b_cnt < 6'd31));
