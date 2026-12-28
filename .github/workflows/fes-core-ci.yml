@@ -4,4 +4,6 @@ permissions:
   contents: read
 jobs:
   fes:
-    uses: fes-system/fes/.github/workflows/core-ci.yml@core-workflows-v2
+    uses: fes-system/fes/.github/workflows/core-ci.yml@7808a5eaaa390a84a0fa2b84ccb3dcf6d18dbc6f
+    with:
+      tools_ref: 7808a5eaaa390a84a0fa2b84ccb3dcf6d18dbc6f
