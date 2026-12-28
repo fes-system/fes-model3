@@ -100,6 +100,7 @@ RTL_HEADERS = (
     "sound/m3_scsp_att_lut.svh",
 )
 SHELL_FILES = (
+    "fes_de25_computer_transport.v",
     "fes_gp_crossing.v",
     "fes_computer_mailbox.v",
     "fes_menu_control.v",
@@ -129,11 +130,11 @@ SOURCES = (
     {COMMON + "rtl/m68000/" + n for n in M68K_SRCS} |
     {COMMON + "rtl/" + n for n in COMMON_RTL} |
     {BOARD + "shared-rtl/" + n for n in (*SHELL_FILES, "fes_de25_machine_audio.v", "fes_de25_pcm_capture.v",
-                                           "generated/fes_firmware_upload.vh", "generated/fes_de25_hps_window.vh")} |
+                                           "generated/fes_firmware_upload.vh", "generated/fes_de25_hps_window.vh",
+                                           "generated/fes_de25_computer.vh")} |
     {BOARD + "scanout/" + n for n in (*DISPLAY_RTL, "generated/fes_de25_scanout.vh")} |
     {COMMON + "generated/" + n for n in ("fes_computer.vh", "fes_application.vh", "fes_display_plane.vh")} |
-    {BOARD + "zx81-hps/fes_de25_computer.v", BOARD + "zx81-hps/generated/fes_de25_computer.vh",
-     BOARD + "atari-st/derive.py", PLL_IP}
+    {BOARD + "machine/board.py", PLL_IP}
 )
 
 
@@ -489,7 +490,6 @@ def _capture(spec, revision=None, *, model=None) -> dict[str, bytes]:
     sources = scanout.capture(revision, minimal_scanout=True)
     paths = set(spec.SOURCES) | {
         BOARD + "scanout/build.py",
-        BOARD + "zx81-hps/build.py",
         BOARD + "zx81/build.py",
     }
     for path in sorted(paths):
@@ -504,10 +504,7 @@ def _prepare(spec, vendor_archive, output, revision, model, *, package_build_id,
     output = Path(output).resolve()
     sources = _capture(spec, revision, model=model)
     scanout = load(ROOT / "boards/de25nano/scanout/build.py", "model3_prepare_scanout")
-    zx81 = load(ROOT / "boards/de25nano/zx81-hps/build.py", "model3_prepare_zx81")
-    st_derive = types.ModuleType("model3_st_derive")
-    st_derive.__file__ = str(ROOT / "boards/de25nano/atari-st/derive.py")
-    exec(compile(sources[BOARD + "atari-st/derive.py"], st_derive.__file__, "exec"), st_derive.__dict__)
+    machine_board = load(ROOT / "boards/de25nano/machine/board.py", "model3_machine_board")
 
     selected, combined, hps, display = scanout.prepare(
         vendor_archive, output, revision,
@@ -528,8 +525,6 @@ def _prepare(spec, vendor_archive, output, revision, model, *, package_build_id,
     for name in DISPLAY_RTL:
         (local / name).write_bytes(sources[BOARD + "scanout/" + name])
     (local / "fes_de25_machine_audio.v").write_bytes(sources[BOARD + "shared-rtl/fes_de25_machine_audio.v"])
-    transport_bytes, _ = st_derive.transport(sources[BOARD + "zx81-hps/fes_de25_computer.v"])
-    (local / "fes_de25_computer_transport.v").write_bytes(transport_bytes)
 
     gen = local / "generated"
     gen.mkdir(parents=True, exist_ok=True)
@@ -539,7 +534,7 @@ def _prepare(spec, vendor_archive, output, revision, model, *, package_build_id,
         COMMON + "generated/fes_display_plane.vh",
         BOARD + "shared-rtl/generated/fes_firmware_upload.vh",
         BOARD + "shared-rtl/generated/fes_de25_hps_window.vh",
-        BOARD + "zx81-hps/generated/fes_de25_computer.vh",
+        BOARD + "shared-rtl/generated/fes_de25_computer.vh",
         BOARD + "scanout/generated/fes_de25_scanout.vh",
     ):
         (gen / Path(path).name).write_bytes(sources[path])
@@ -794,7 +789,7 @@ qsys_top soc_inst (
         "runtime_admission": "not-qualified",
         "standard_sdc_sha256": sha((local / "machine-clocks.sdc").read_bytes()),
         "machine_pll": {"sha256": sha(machine_ip.read_bytes()), "parameters": dict(PLL_PARAMETERS)},
-        "staged_source_sha256": zx81.standard_staged_sources(project),
+        "staged_source_sha256": machine_board.staged_sources(project),
         "window": {
             "contract": "fes.fabric.de25-hps-window 1.0",
             "control_offset": win_off,
