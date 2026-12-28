@@ -8,6 +8,7 @@ package ppc603e_pkg;
     // Default PVR: MPC603r / "Goldeneye" 2.1 (Model 3 Step 1.0 uses this in Supermodel).
     // MPC603e / "Stretch" 1.3 is 32'h0006_0103.
     localparam logic [31:0] DEFAULT_PVR = 32'h0007_1202;
+    localparam logic [31:0] STEP15_PVR  = 32'h0006_0103;
 
     // MSR bit positions (Verilog bit index = 31 - PPC bit index).
     localparam int MSR_POW = 18; // PPC bit 13

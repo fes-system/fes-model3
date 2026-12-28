@@ -69,6 +69,7 @@ int main(int argc, char** argv) {
     Asm boot(0xFFF00100u);
     boot.li(10, 0); // RAM base = 0x0000_0000
     boot.li(20, 0); // 0x0700 exception count
+    boot.mfspr(4, 287u); boot.stw(4, 0x30, 10); // capture PVR (step15 mux check)
 
     // Supervisor alias writes (268/269) and standard writes (284/285)
     boot.li32(3, 0x12345670u); boot.mtspr(268u, 3); boot.mftb(4, 268u); boot.stw(4, 0x00, 10);
@@ -159,6 +160,7 @@ int main(int argc, char** argv) {
     dut->rst = 1;
     dut->int_n = 1; dut->smi_n = 1; dut->mcp_n = 1; dut->sreset_n = 1;
     dut->tb_tick = 0; // keep TB static so readbacks match written values exactly
+    dut->step15 = 0;
     dut->i_ack = 0; dut->i_rdata = 0;
     dut->d_ack = 0; dut->d_rdata = 0;
     dut->snoop_inv_en = 0; dut->snoop_inv_set = 0;
@@ -238,6 +240,43 @@ int main(int argc, char** argv) {
     chk_mask("usr_mfspr_268_ill",  get_be32(ram, 0x28), 0x00080000u);
     chk("tbl_unmodified",       get_be32(ram, 0x10), 0x11112222u);
     chk("tbu_unmodified",       get_be32(ram, 0x14), 0x33334444u);
+    chk("pvr_step10",           get_be32(ram, 0x30), 0x00071202u);
+
+    // Reset with step15=1 and verify PVR switches to MPC603e 1.3 (0x0006_0103).
+    put_be32(ram, 0x30, 0u);
+    dut->step15 = 1;
+    dut->rst = 1;
+    dut->i_ack = 0;
+    dut->d_ack = 0;
+    for (int i = 0; i < 4; i++) { dut->clk = 0; dut->eval(); dut->clk = 1; dut->eval(); }
+    dut->rst = 0;
+    for (int c15 = 0; c15 < 64; c15++) {
+        dut->i_ack = 0;
+        if (dut->i_req) {
+            uint32_t a = uint32_t(dut->i_addr) << 2;
+            dut->i_rdata = ((a & 0xFFFF0000u) == 0xFFF00000u) ? get_be32(rom, a & 0xFFFFu) : 0u;
+            dut->i_ack = 1;
+        }
+        dut->d_ack = 0;
+        if (dut->d_req) {
+            uint32_t a = uint32_t(dut->d_addr) << 3;
+            if (dut->d_we && (a < ram.size())) {
+                uint8_t be = uint8_t(dut->d_be);
+                uint64_t w = uint64_t(dut->d_wdata);
+                for (int b = 0; b < 8; b++) {
+                    if ((be >> (7 - b)) & 1) ram[(a + b) & 0xFFFFu] = uint8_t(w >> (56 - b * 8));
+                }
+            } else if (!dut->d_we && (a < ram.size())) {
+                dut->d_rdata = get_be64(ram, a & 0xFFFFu);
+            }
+            dut->d_ack = 1;
+        }
+        dut->clk = 0; dut->eval();
+        dut->clk = 1; dut->eval();
+        if (dut->checkstop || get_be32(ram, 0x30) == 0x00060103u) break;
+    }
+    chk("pvr_step15", get_be32(ram, 0x30), 0x00060103u);
+    chk("pvr_step15_no_chkstp", dut->checkstop, 0u);
 
     delete dut;
     std::printf("%s: tb_tb_spr (%d failures, cyc=%d)\n", fails ? "FAIL" : "PASS", fails, cyc);

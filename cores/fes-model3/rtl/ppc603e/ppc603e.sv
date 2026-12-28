@@ -10,11 +10,12 @@ module ppc603e
     import ppc603e_fp_pkg::*;
     import ppc603e_mmu_pkg::*;
 #(
-    parameter logic [31:0] PVR_VAL = DEFAULT_PVR,
-    parameter logic        CI_EN   = 1'b0,
-    parameter logic [31:0] CI_BASE = 32'h0000_0000,
-    parameter logic [31:0] CI_MASK = 32'h0000_0000,
-    parameter bit          COHERENT_WT = 1'b0
+    parameter logic [31:0] PVR_VAL        = DEFAULT_PVR,
+    parameter logic [31:0] STEP15_PVR_VAL = STEP15_PVR,
+    parameter logic        CI_EN          = 1'b0,
+    parameter logic [31:0] CI_BASE        = 32'h0000_0000,
+    parameter logic [31:0] CI_MASK        = 32'h0000_0000,
+    parameter bit          COHERENT_WT    = 1'b0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -23,6 +24,7 @@ module ppc603e
     input  logic        mcp_n,    // active-low machine check input (falling-edge latched)
     input  logic        sreset_n, // active-low soft reset input (falling-edge latched)
     input  logic        tb_tick,  // timebase & decrementer tick (bus clk / 4)
+    input  logic        step15,   // 0=Step 1.0 PVR, 1=Step 1.5 PVR (MPC603e 1.3)
     output logic        checkstop,    // asserted and held until rst on MCP with ME=0
     output logic        power_halted, // asserted while in DOZE/NAP/SLEEP halt (MSR[POW]=1)
 
@@ -73,7 +75,7 @@ module ppc603e
     assign dbg_lr    = lr;
     logic [31:0] hid0, iabr, ear, rpa, sdr1, dcmp, icmp;
     logic [3:0][31:0]  ibat_u, ibat_l, dbat_u, dbat_l;
-    logic [31:0] d_cur_sr;
+    logic [31:0] d_cur_sr, d_lsu_sr;
     logic [3:0] d_sr_idx;
     logic [15:0] sr_direct;
     logic        dec_pending;
@@ -146,6 +148,7 @@ module ppc603e
     logic [31:0] id_ex_pc;
     logic [31:0] id_ex_inst;
     dec_t        id_ex_dec;
+    logic        id_ex_lsu_zero_a;
     logic        id_ex_fault;
     exc_t        id_ex_fault_exc;
     logic [1:0]  id_ex_fault_code;
@@ -219,6 +222,7 @@ module ppc603e
     logic        ex_br_redir, ex_rfi_redir, ex_sync_redir;
     logic        ex_redirect;
     logic [31:0] br_target;
+    logic [31:2] br_target_plus1;
     logic        prior_drained, simple_mem;
 
     // Internal cache-side buses
@@ -350,11 +354,12 @@ module ppc603e
     assign fpr_waddr = lsu_fp_rf_we ? lsu_fp_rf_waddr : fp_dest;
     assign fpr_wdata = lsu_fp_rf_we ? lsu_fp_rf_wdata : fpu_fpr_res;
 
-    // stf*/stfiwx encode frS in inst[25:21] (id_dec.rs); FP ops read frA/frB/frC.
-    // Issue reads only for instructions that use the FPR file.
-    wire [4:0] id_frc = id_dec.unit == UNIT_LSU ? id_dec.rs : id_dec.frc;
+    // FP ops reading frC are primary opcodes 59 (111011) and 63 (111111), both
+    // having inst[31] && inst[29]; FP stores (31 = 011111, 52..55 = 1101xx)
+    // have !(inst[31] && inst[29]) and encode frS in inst[25:21].
+    wire [4:0] id_frc = (if_id_inst[31] && if_id_inst[29]) ? if_id_inst[10:6] : if_id_inst[25:21];
     logic fpr_re;
-    assign fpr_re = !ex_redirect && if_id_valid && !id_stall && id_dec.rd_fpr;
+    assign fpr_re = !ex_redirect && if_id_valid && !id_stall;
 
     ppc603e_fpr u_fpr (
         .clk     (clk),
@@ -536,13 +541,49 @@ module ppc603e
         .op_b     (ex_op_b),
         .xer_ca   (xer_fwd[29]),
         .xer_so   (xer_fwd[31]),
-        .to       (id_ex_dec.bo),
         .result   (alu_res),
         .ca_out   (alu_ca),
         .ov_out   (alu_ov),
-        .cmp_cr   (alu_cmp_cr),
-        .trap_hit (alu_trap)
+        .cmp_cr   (alu_cmp_cr)
     );
+
+    // 2-cycle registered trap evaluation (tw/twi) keeps the 32-bit compare
+    // off the M20K RF -> ex_exc -> ex_redirect / lsu_start critical path.
+    logic        is_alu_trap;
+    logic        trap_eval_valid;
+    logic [31:0] trap_op_a_q, trap_op_b_q;
+    logic [4:0]  trap_to_q;
+
+    assign is_alu_trap = id_ex_valid && (id_ex_dec.unit == UNIT_ALU) &&
+                         (id_ex_dec.alu_op == ALU_TRAP);
+
+    wire trap_s_lt = ($signed(trap_op_a_q) < $signed(trap_op_b_q));
+    wire trap_s_gt = ($signed(trap_op_a_q) > $signed(trap_op_b_q));
+    wire trap_u_lt = (trap_op_a_q < trap_op_b_q);
+    wire trap_u_gt = (trap_op_a_q > trap_op_b_q);
+    wire trap_eq   = (trap_op_a_q == trap_op_b_q);
+    assign alu_trap = trap_eval_valid && (
+        (trap_to_q[4] && trap_s_lt) ||
+        (trap_to_q[3] && trap_s_gt) ||
+        (trap_to_q[2] && trap_eq)   ||
+        (trap_to_q[1] && trap_u_lt) ||
+        (trap_to_q[0] && trap_u_gt)
+    );
+
+    always_ff @(posedge clk) begin
+        if (!trap_eval_valid) begin
+            trap_op_a_q <= ex_op_a;
+            trap_op_b_q <= ex_op_b;
+            trap_to_q   <= id_ex_dec.bo;
+        end
+        if (rst || ex_redirect || !ex_stall) begin
+            trap_eval_valid <= 1'b0;
+        end else if (is_alu_trap && !trap_eval_valid && !wait_mem && !mem_fault &&
+                     !checkstop_r && !checkstop_enter && !(power_halt && !async_irq_ok) &&
+                     !(at_exc_boundary && (async_irq_any || trace_pending)) && !iabr_hit) begin
+            trap_eval_valid <= 1'b1;
+        end
+    end
 
     // Rotate / shift
     logic [31:0] rot_res;
@@ -586,10 +627,8 @@ module ppc603e
     wire mem_fault = mem_ahead && lsu_done &&
                      (lsu_dtlb_miss_exc || lsu_dsi_exc || lsu_align_exc);
     logic [31:0] lsu_ea;
-    logic        lsu_no_offset;
-    assign lsu_no_offset = (id_ex_dec.lsu_op == LSU_LSWI) || (id_ex_dec.lsu_op == LSU_STSWI);
-    assign lsu_ea = (id_ex_dec.ra_zero && id_ex_dec.ra == 5'd0 ? 32'd0 : ex_ra_fwd) +
-                    (lsu_no_offset ? 32'd0 : (id_ex_dec.use_imm ? id_ex_dec.imm : ex_rb_fwd));
+    assign lsu_ea = (id_ex_lsu_zero_a ? 32'd0 : ex_ra_fwd) +
+                    (id_ex_dec.use_imm ? id_ex_dec.imm : ex_rb_fwd);
 
     ppc603e_lsu u_lsu (
         .clk         (clk),
@@ -615,7 +654,7 @@ module ppc603e
         .dbat_u      (dbat_u),
         .dbat_l      (dbat_l),
         .sr_addr     (d_sr_idx),
-        .cur_sr      (d_cur_sr),
+        .cur_sr      (d_lsu_sr),
         .sr_direct   (sr_direct),
         .dtlb_raddr  (dtlb_raddr),
         .dtlb_w0     (dtlb_w0),
@@ -783,14 +822,29 @@ module ppc603e
         br_cond_ok  = id_ex_dec.bo[4] || (cr_fwd[31 - int'(id_ex_dec.bi)] == id_ex_dec.bo[3]);
         br_taken    = (id_ex_dec.br_op == BR_B) || (br_ctr_ok && br_cond_ok);
         unique case (id_ex_dec.br_op)
-            BR_B, BR_BC: br_target = id_ex_dec.aa ? id_ex_dec.imm : (id_ex_pc + id_ex_dec.imm);
-            BR_BCLR:     br_target = {lr_fwd[31:2], 2'b00};
-            BR_BCCTR:    br_target = {ctr_fwd[31:2], 2'b00};
-            default:     br_target = 32'd0;
+            BR_B, BR_BC: begin
+                br_target       = id_ex_dec.aa ? id_ex_dec.imm : (id_ex_pc + id_ex_dec.imm);
+                br_target_plus1 = (id_ex_dec.aa ? 30'd0 : id_ex_pc[31:2]) + id_ex_dec.imm[31:2] + 30'd1;
+            end
+            BR_BCLR: begin
+                br_target       = {lr_fwd[31:2], 2'b00};
+                br_target_plus1 = lr_fwd[31:2] + 30'd1;
+            end
+            BR_BCCTR: begin
+                br_target       = {ctr_fwd[31:2], 2'b00};
+                br_target_plus1 = ctr_fwd[31:2] + 30'd1;
+            end
+            default: begin
+                br_target       = 32'd0;
+                br_target_plus1 = 30'd1;
+            end
         endcase
         // EX still decrements CTR, updates LR and tests the actual
         // condition. Correct a predicted branch to the fall-through.
-        if (id_ex_pred) br_target = id_ex_pc + 32'd4;
+        if (id_ex_pred) begin
+            br_target       = id_ex_pc + 32'd4;
+            br_target_plus1 = id_ex_pc[31:2] + 30'd2;
+        end
     end
 
     // -------------------------------------------------------------------------
@@ -941,22 +995,23 @@ module ppc603e
     // for mfsr, mfsrin and the VSID of either kind of miss.
     logic [3:0] sr_data_index;
     always_comb begin
-        sr_data_index = d_sr_idx;
         if (lsu_dtlb_miss_exc)
             sr_data_index = lsu_tlb_miss_ea[31:28];
         else if (id_ex_fault)
             sr_data_index = id_ex_pc[31:28];
-        else if (id_ex_valid && id_ex_dec.unit == UNIT_SYS)
-            sr_data_index = id_ex_dec.sys_op == SYS_MFSRIN ? ex_rb_fwd[31:28] : id_ex_dec.sr;
+        else
+            sr_data_index = (id_ex_dec.sys_op == SYS_MFSRIN) ? ex_rb_fwd[31:28] : id_ex_dec.sr;
     end
     assign exc_tlb_vsid = d_cur_sr[23:0];
 
     ppc603e_spr #(
-        .PVR_VAL (PVR_VAL)
+        .PVR_VAL        (PVR_VAL),
+        .STEP15_PVR_VAL (STEP15_PVR_VAL)
     ) u_spr (
         .clk               (clk),
         .rst               (rst),
         .tb_tick           (tb_tick),
+        .step15            (step15),
         .r_addr            (id_ex_dec.spr),
         .r_data            (spr_rdata),
         .tb_rdata          (tb_rdata),
@@ -984,6 +1039,8 @@ module ppc603e
         .sr_instr          (i_cur_sr),
         .sr_data_addr      (sr_data_index),
         .sr_data           (d_cur_sr),
+        .sr_lsu_addr       (d_sr_idx),
+        .sr_lsu            (d_lsu_sr),
         .sr_direct         (sr_direct),
         .dec_pending_o     (dec_pending),
         .icfi_pulse_o      (icfi_pulse),
@@ -1040,10 +1097,11 @@ module ppc603e
                          id_ex_dec.lsu_op == LSU_FLOAD || id_ex_dec.lsu_op == LSU_FSTORE ||
                          id_ex_dec.lsu_op == LSU_STFIWX);
     wire fp_may_trap = msr[MSR_FE0] || msr[MSR_FE1];
-    logic ex_block_exec;
-    assign ex_block_exec = wait_mem || ex_take_exc || async_irq_ok || trace_pending ||
-                           iabr_hit || power_halt || checkstop_r || checkstop_enter ||
-                           (!sreset_pend && mcp_pend && hid0[HID0_EMCP] && !msr[MSR_ME]);
+    logic ex_block_no_wmem, ex_block_exec;
+    assign ex_block_no_wmem = mem_fault || async_irq_ok || trace_pending ||
+                              iabr_hit || power_halt || checkstop_r || checkstop_enter ||
+                              (!sreset_pend && mcp_pend && hid0[HID0_EMCP] && !msr[MSR_ME]);
+    assign ex_block_exec = wait_mem || ex_block_no_wmem;
     assign md_start  = is_md  && !md_started  && !ex_block_exec;
     wire store_wait = id_ex_dec.rd_fpr && fp_pending && !fpu_done && fp_dest == id_ex_dec.rs;
     assign lsu_start = is_lsu && !lsu_started && (pipe_drained || simple_mem) &&
@@ -1051,12 +1109,14 @@ module ppc603e
     // A trapping operation may finish on the very next edge. Its
     // exception is a pulse, so launch only at a precise boundary,
     // including the last posted store.
-    assign fpu_start = is_fpu && !fpu_started && (!fp_pending || fpu_done) &&
-                       (!fp_may_trap || pipe_drained) &&
-                       !async_irq_any && !ex_block_exec;
+    wire fpu_ready_no_wmem = is_fpu && !fpu_started && (!fp_pending || fpu_done) &&
+                             (!fp_may_trap || pipe_drained) &&
+                             !async_irq_any && !ex_block_no_wmem;
+    assign fpu_start = fpu_ready_no_wmem && !wait_mem;
 
-    wire fp_issue = fpu_start && !fp_may_trap && !msr[MSR_SE] &&
-                    id_ex_dec.wr_fpr && !id_ex_dec.wr_cr_fld && !id_ex_dec.rc;
+    wire fp_issue_no_wmem = fpu_ready_no_wmem && !fp_may_trap && !msr[MSR_SE] &&
+                            id_ex_dec.wr_fpr && !id_ex_dec.wr_cr_fld && !id_ex_dec.rc;
+    wire fp_issue = fp_issue_no_wmem && !wait_mem;
     wire lsu_fault = lsu_started && lsu_done &&
                      (lsu_dtlb_miss_exc || lsu_dsi_exc || lsu_align_exc);
 
@@ -1091,24 +1151,24 @@ module ppc603e
                      // FPR file or its same-cycle write bypass before EX.
                      !(mem_ahead && id_ex_dec.lsu_op == LSU_FLOAD && id_dec.rd_fpr) &&
                      if_id_valid && !if_id_fault && !id_dec.is_serial && mem_independent &&
-                     (id_dec.unit == UNIT_ALU || id_dec.unit == UNIT_BR ||
-                      id_dec.unit == UNIT_CR || id_dec.unit == UNIT_MUL ||
-                      id_dec.unit == UNIT_DIV || successor_mem ||
-                      next_fp);
+                     (id_dec.unit == UNIT_ALU || id_dec.unit == UNIT_CR ||
+                      id_dec.unit == UNIT_MUL || id_dec.unit == UNIT_DIV ||
+                      successor_mem || next_fp);
     always_ff @(posedge clk) begin
         if (rst || ex_take_exc) mem_ahead <= 1'b0;
         else if (mem_issue) mem_ahead <= 1'b1;
         else if (lsu_last_ack) mem_ahead <= 1'b0;
     end
 
-    // Stall EX while waiting for sync exception drain, POW halt, muldiv, FPU, or LSU completion.
+    // Stall EX while waiting for sync exception drain, POW halt, trap eval, muldiv, FPU, or LSU completion.
     assign ex_stall = (id_ex_valid && !ex_take_exc) && (
         wait_mem || checkstop_r || checkstop_enter ||
         (power_halt && !async_irq_ok) ||
+        (is_alu_trap && !trap_eval_valid) ||
         (((id_ex_dec.unit == UNIT_EXC) || (id_ex_dec.unit == UNIT_ALU && alu_trap) ||
           trace_pending || iabr_hit || lsu_fault) && !pipe_drained) ||
         (is_md  && !md_done) ||
-        (is_fpu && !fp_issue && !(fpu_started && fpu_done)) ||
+        (is_fpu && !fp_issue_no_wmem && !(fpu_started && fpu_done)) ||
         (is_lsu && !mem_issue && !(lsu_started && (lsu_done || (simple_mem && lsu_last_ack))))
     );
 
@@ -1117,7 +1177,9 @@ module ppc603e
     // Stores wait in EX for their source. Keep a load to the pending
     // destination out of EX until the older result is irrevocable.
     // A colliding load gets the write port for one cycle.
-    wire [4:0] fp_out = fp_issue ? id_ex_dec.rd : fp_dest;
+    wire [4:0] fp_out = (fp_pending && !fpu_done) ? fp_dest : id_ex_dec.rd;
+    wire fp_wait_no_wmem = (fp_issue_no_wmem || (fp_pending && !fpu_done)) &&
+                           (id_dec.is_serial || (id_dec.unit == UNIT_LSU && id_dec.wr_fpr && id_dec.rd == fp_out));
     wire fp_wait = (fp_issue || (fp_pending && !fpu_done)) &&
                    (id_dec.is_serial || (id_dec.unit == UNIT_LSU && id_dec.wr_fpr && id_dec.rd == fp_out));
 
@@ -1130,7 +1192,7 @@ module ppc603e
                       (ex_mem.valid && (ex_mem.wr_msr || ex_mem.wr_spr)) ||
                       (mem_wb.valid && (mem_wb.wr_msr || mem_wb.wr_spr)) ||
                       (if_id_valid && id_dec.is_serial && (id_ex_valid || ex_mem.valid || mem_wb.valid || store_pending)) ||
-                      (if_id_valid && fp_wait) ||
+                      (if_id_valid && fp_wait_no_wmem) ||
                       (id_ex_valid && id_ex_dec.is_serial);
 
     // Branch / rfi / exception redirects.
@@ -1138,30 +1200,49 @@ module ppc603e
 
     // Train only resolved conditional branches. Carry the original
     // prediction state with the instruction through stalls and buffering.
-    assign train = id_ex_valid && !ex_take_exc && !ex_stall && id_ex_dec.unit == UNIT_BR &&
+    // Decouple UNIT_BR from ex_take_exc/ex_stall so unrelated unit cones
+    // do not feed branch redirects or I-cache predictions.
+    wire br_blocked = mem_ahead || checkstop_r || checkstop_enter ||
+                      (power_halt && !async_irq_ok) ||
+                      trace_pending || iabr_hit ||
+                      (at_exc_boundary && async_irq_any);
+    wire br_can_fire = id_ex_valid && (id_ex_dec.unit == UNIT_BR) && !br_blocked;
+
+    assign train = br_can_fire &&
                    id_ex_dec.br_op == BR_BC && !id_ex_dec.aa;
     assign train_dir = br_taken != id_ex_inst[15] ?
                        (&id_ex_dir ? 2'd3 : id_ex_dir + 2'd1) :
                        (|id_ex_dir ? id_ex_dir - 2'd1 : 2'd0);
 
-    assign ex_br_redir   = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_BR) && (br_taken != id_ex_pred);
-    assign ex_rfi_redir  = is_rfi && !ex_take_exc && !ex_stall && pipe_drained;
-    assign tlbie_fire = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_SYS) && (id_ex_dec.sys_op == SYS_TLBIE);
-    assign tlbld_fire = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_SYS) && (id_ex_dec.sys_op == SYS_TLBLD);
-    assign tlbli_fire = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_SYS) && (id_ex_dec.sys_op == SYS_TLBLI);
+    wire serial_blocked = mem_ahead || checkstop_r || checkstop_enter ||
+                          (power_halt && !async_irq_ok) ||
+                          trace_pending || iabr_hit ||
+                          (at_exc_boundary && async_irq_any);
+    wire sys_serial_can_fire = id_ex_valid && (id_ex_dec.unit == UNIT_SYS) && !serial_blocked;
+    wire icbi_blocked = mem_ahead || checkstop_r || checkstop_enter ||
+                        (power_halt && !async_irq_ok) ||
+                        (trace_pending && !pipe_drained);
+    wire icbi_can_fire = id_ex_valid && (id_ex_dec.unit == UNIT_LSU) &&
+                         (id_ex_dec.lsu_op == LSU_ICBI) && !icbi_blocked &&
+                         lsu_started && lsu_done && !lsu_fault;
+
+    assign ex_br_redir  = br_can_fire && (br_taken != id_ex_pred);
+    assign ex_rfi_redir = is_rfi && !serial_blocked && pipe_drained;
+    assign tlbie_fire   = sys_serial_can_fire && (id_ex_dec.sys_op == SYS_TLBIE);
+    assign tlbld_fire   = sys_serial_can_fire && (id_ex_dec.sys_op == SYS_TLBLD);
+    assign tlbli_fire   = sys_serial_can_fire && (id_ex_dec.sys_op == SYS_TLBLI);
 
     // Also flush speculative fetches after mtmsr/isync/tlb*/mtsr*/ibat/sdr1 so decoder/MMU sees updates immediately.
-    assign ex_sync_redir = id_ex_valid && !ex_take_exc && !ex_stall && (id_ex_dec.unit == UNIT_SYS) &&
-                           (id_ex_dec.sys_op == SYS_MTMSR || id_ex_dec.sys_op == SYS_SYNC ||
-                            id_ex_dec.sys_op == SYS_TLBIE || id_ex_dec.sys_op == SYS_TLBLD ||
-                            id_ex_dec.sys_op == SYS_TLBLI || id_ex_dec.sys_op == SYS_MTSR ||
-                            id_ex_dec.sys_op == SYS_MTSRIN ||
-                            (id_ex_dec.sys_op == SYS_MTSPR &&
-                             (id_ex_dec.spr == SPR_SDR1 ||
-                              id_ex_dec.spr == SPR_HID0 ||
-                              (id_ex_dec.spr >= SPR_IBAT0U && id_ex_dec.spr <= SPR_IBAT3L)))) ||
-                           (id_ex_valid && !ex_take_exc && !ex_stall &&
-                            (id_ex_dec.unit == UNIT_LSU) && (id_ex_dec.lsu_op == LSU_ICBI));
+    assign ex_sync_redir = (sys_serial_can_fire &&
+                            (id_ex_dec.sys_op == SYS_MTMSR || id_ex_dec.sys_op == SYS_SYNC ||
+                             id_ex_dec.sys_op == SYS_TLBIE || id_ex_dec.sys_op == SYS_TLBLD ||
+                             id_ex_dec.sys_op == SYS_TLBLI || id_ex_dec.sys_op == SYS_MTSR ||
+                             id_ex_dec.sys_op == SYS_MTSRIN ||
+                             (id_ex_dec.sys_op == SYS_MTSPR &&
+                              (id_ex_dec.spr == SPR_SDR1 ||
+                               id_ex_dec.spr == SPR_HID0 ||
+                               (id_ex_dec.spr >= SPR_IBAT0U && id_ex_dec.spr <= SPR_IBAT3L))))) ||
+                           icbi_can_fire;
 
     // Invalidate 1-entry instruction micro-TLB on any context/translation change.
     logic imtlb_inv;
@@ -1169,11 +1250,23 @@ module ppc603e
 
     assign ex_redirect = ex_take_exc || ex_br_redir || ex_rfi_redir || ex_sync_redir;
 
+    logic [31:2] ex_redir_pc_plus1;
+    wire [31:2] srr0_plus1 = srr0[31:2] + 30'd1;
+    wire [31:2] sync_plus1 = id_ex_pc[31:2] + 30'd2;
     always_comb begin
-        if (ex_take_exc)       ex_redir_pc = exc_vec_pc;
-        else if (ex_rfi_redir) ex_redir_pc = {srr0[31:2], 2'b00};
-        else if (ex_br_redir)  ex_redir_pc = {br_target[31:2], 2'b00};
-        else                   ex_redir_pc = id_ex_pc + 32'd4;
+        if (ex_take_exc) begin
+            ex_redir_pc       = exc_vec_pc;
+            ex_redir_pc_plus1 = {exc_vec_pc[31:3], 1'b1};
+        end else if (ex_rfi_redir) begin
+            ex_redir_pc       = {srr0[31:2], 2'b00};
+            ex_redir_pc_plus1 = srr0_plus1;
+        end else if (ex_br_redir) begin
+            ex_redir_pc       = {br_target[31:2], 2'b00};
+            ex_redir_pc_plus1 = br_target_plus1;
+        end else begin
+            ex_redir_pc       = {id_ex_pc[31:2] + 30'd1, 2'b00};
+            ex_redir_pc_plus1 = sync_plus1;
+        end
     end
 
     // Build next ex_mem bundle.
@@ -1439,11 +1532,6 @@ module ppc603e
             if_xlate_wait      <= 1'b0;
             if_fault_hold      <= 1'b0;
             if_fault_buf_valid <= 1'b0;
-            if_fault_buf_pc    <= 32'd0;
-            if_fault_buf_exc   <= EXC_NONE;
-            if_fault_buf_code  <= 2'd0;
-            if_fault_buf_key   <= 1'b0;
-            if_fault_buf_way   <= 1'b0;
             if_id_valid   <= 1'b0;
             if_id_pred    <= 1'b0;
             id_ex_pred    <= 1'b0;
@@ -1457,15 +1545,13 @@ module ppc603e
             id_ex_valid   <= 1'b0;
             id_ex_pc      <= 32'd0;
             id_ex_inst    <= 32'd0;
-            id_ex_dec     <= '0;
+            id_ex_dec        <= '0;
+            id_ex_lsu_zero_a <= 1'b0;
             id_ex_fault      <= 1'b0;
             id_ex_fault_exc  <= EXC_NONE;
             id_ex_fault_code <= 2'd0;
             id_ex_fault_key  <= 1'b0;
             id_ex_fault_way  <= 1'b0;
-            id_ex_ra_val  <= 32'd0;
-            id_ex_rb_val  <= 32'd0;
-            id_ex_rs_val  <= 32'd0;
             ex_hold_valid <= 1'b0;
             fpscr         <= 32'd0;
             ex_mem        <= '0;
@@ -1581,24 +1667,50 @@ module ppc603e
                         id_ex_dec         <= '0;
                         id_ex_dec.unit    <= UNIT_EXC;
                         id_ex_dec.dec_exc <= if_id_fault_exc;
+                        id_ex_lsu_zero_a  <= 1'b0;
                     end else begin
-                        id_ex_dec <= id_dec;
+                        id_ex_dec        <= id_dec;
+                        id_ex_lsu_zero_a <= id_dec.ra_zero && (id_dec.ra == 5'd0);
                     end
                 end else begin
                     id_ex_valid <= 1'b0;
                     id_ex_fault <= 1'b0;
                 end
             end else if (id_ex_valid) begin
-                // Refresh operand registers while EX waits (e.g. LSU drain) so values
+                // Hold operand registers while EX waits (e.g. LSU drain) so values
                 // retiring out of ex_mem/mem_wb are not lost.
                 ex_hold_valid <= 1'b1;
-                id_ex_ra_val  <= ex_ra_fwd;
-                id_ex_rb_val  <= ex_rb_fwd;
-                id_ex_rs_val  <= ex_rs_fwd;
             end
 
             if (imtlb_inv)
                 imtlb_valid <= 1'b0;
+
+            // Capture fetch-buffer payload without gating on ex_redirect/id_stall;
+            // payload bits are ignored whenever if_buf_valid == 0.
+            if (!if_buf_valid && i_active && ic_cpu_ack) begin
+                if_buf_pc   <= {i_req_vaddr, 2'b00};
+                if_buf_inst <= ic_cpu_rdata;
+                if_buf_pred <= predict;
+                if_buf_dir  <= confidence;
+            end
+
+            // Stage fault-buffer payload without gating on itlb_hit / ex_redirect / fed_id;
+            // payload bits are ignored whenever if_fault_buf_valid == 0.
+            if (!if_fault_buf_valid)
+                if_fault_buf_pc <= {fetch_pc, 2'b00};
+            if (!if_fault_buf_valid && !i_active) begin
+                if (if_xlate_wait) begin
+                    if_fault_buf_exc  <= !itlb_hit ? EXC_ITLB : EXC_ISI;
+                    if_fault_buf_code <= !itlb_hit ? 2'd0 : (itlb_wimg[0] ? 2'd2 : 2'd1);
+                    if_fault_buf_key  <= i_cur_key;
+                    if_fault_buf_way  <= itlb_lru_q;
+                end else begin
+                    if_fault_buf_exc  <= EXC_ISI;
+                    if_fault_buf_code <= ibat_hit ? 2'd1 : 2'd2;
+                    if_fault_buf_key  <= ibat_hit ? 1'b0 : i_cur_key;
+                    if_fault_buf_way  <= 1'b0;
+                end
+            end
 
             // IF / fetch buffer -> ID.
             if (ex_redirect) begin
@@ -1621,7 +1733,7 @@ module ppc603e
                     i_req_addr    <= fetch_pa(br_target[31:2]);
                     i_req_vaddr   <= br_target[31:2];
                     i_wimg_r      <= imtlb_wimg;
-                    fetch_pc      <= br_target[31:2] + 30'd1;
+                    fetch_pc      <= br_target_plus1;
                     redir_pending <= 1'b0;
                 end else if (!(ex_rfi_redir ? srr1[MSR_IR] :
                                ((ex_sync_redir && id_ex_dec.sys_op == SYS_MTMSR) ? ex_rs_fwd[MSR_IR] : msr[MSR_IR]))) begin
@@ -1631,7 +1743,7 @@ module ppc603e
                     i_req_addr    <= ex_redir_pc[31:2];
                     i_req_vaddr   <= ex_redir_pc[31:2];
                     i_wimg_r      <= 4'b0001;
-                    fetch_pc      <= ex_redir_pc[31:2] + 30'd1;
+                    fetch_pc      <= ex_redir_pc_plus1;
                     redir_pending <= 1'b0;
                 end else begin
                     // Virtual mode (or rfi/mtmsr entering IR=1): translate target on next cycle.
@@ -1719,10 +1831,6 @@ module ppc603e
                                 end
                             end else if (!if_buf_valid || fed_id) begin
                                 if_buf_valid <= 1'b1;
-                                if_buf_pc    <= {i_req_vaddr, 2'b00};
-                                if_buf_inst  <= ic_cpu_rdata;
-                                if_buf_pred  <= predict;
-                                if_buf_dir   <= confidence;
                                 // Keep the hint with a buffered branch and
                                 // fetch the target when the stall lifts.
                                 if (predict)
@@ -1737,28 +1845,13 @@ module ppc603e
                     if (!itlb_hit) begin
                         if_fault_hold      <= 1'b1;
                         if_fault_buf_valid <= 1'b1;
-                        if_fault_buf_pc    <= {fetch_pc, 2'b00};
-                        if_fault_buf_exc   <= EXC_ITLB;
-                        if_fault_buf_code  <= 2'd0;
-                        if_fault_buf_key   <= i_cur_key;
-                        if_fault_buf_way   <= itlb_lru_q;
                     end else if (itlb_wimg[0]) begin
                         // Guarded instruction fetch raises ISI SRR1[3] (MPC603EUM p179).
                         if_fault_hold      <= 1'b1;
                         if_fault_buf_valid <= 1'b1;
-                        if_fault_buf_pc    <= {fetch_pc, 2'b00};
-                        if_fault_buf_exc   <= EXC_ISI;
-                        if_fault_buf_code  <= 2'd2;
-                        if_fault_buf_key   <= i_cur_key;
-                        if_fault_buf_way   <= itlb_lru_q;
                     end else if (!pte_can_read(i_cur_key, itlb_pp)) begin
                         if_fault_hold      <= 1'b1;
                         if_fault_buf_valid <= 1'b1;
-                        if_fault_buf_pc    <= {fetch_pc, 2'b00};
-                        if_fault_buf_exc   <= EXC_ISI;
-                        if_fault_buf_code  <= 2'd1;
-                        if_fault_buf_key   <= i_cur_key;
-                        if_fault_buf_way   <= itlb_lru_q;
                     end else begin
                         imtlb_valid <= 1'b1;
                         imtlb_vpage <= fetch_pc[31:12];
@@ -1795,11 +1888,6 @@ module ppc603e
                         if (ibat_pp == 2'b00) begin
                             if_fault_hold      <= 1'b1;
                             if_fault_buf_valid <= 1'b1;
-                            if_fault_buf_pc    <= {fetch_pc, 2'b00};
-                            if_fault_buf_exc   <= EXC_ISI;
-                            if_fault_buf_code  <= 2'd1;
-                            if_fault_buf_key   <= 1'b0;
-                            if_fault_buf_way   <= 1'b0;
                         end else begin
                             imtlb_valid <= 1'b1;
                             imtlb_vpage <= fetch_pc[31:12];
@@ -1816,11 +1904,6 @@ module ppc603e
                     end else if (i_cur_t || i_cur_n) begin
                         if_fault_hold      <= 1'b1;
                         if_fault_buf_valid <= 1'b1;
-                        if_fault_buf_pc    <= {fetch_pc, 2'b00};
-                        if_fault_buf_exc   <= EXC_ISI;
-                        if_fault_buf_code  <= 2'd2;
-                        if_fault_buf_key   <= i_cur_key;
-                        if_fault_buf_way   <= 1'b0;
                     end else begin
                         // Start 2-cycle ITLB lookup (RAM reads fetch_pc[16:12] this edge).
                         if_xlate_wait <= 1'b1;
@@ -1828,6 +1911,14 @@ module ppc603e
                 end
             end
             end
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (ex_stall) begin
+            id_ex_ra_val <= ex_ra_fwd;
+            id_ex_rb_val <= ex_rb_fwd;
+            id_ex_rs_val <= ex_rs_fwd;
         end
     end
 

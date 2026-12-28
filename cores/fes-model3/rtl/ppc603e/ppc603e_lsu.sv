@@ -112,6 +112,16 @@ module ppc603e_lsu
     state_t      state;
     state_t      xlate_ret;
     lsu_op_t     cur_op;
+    always_comb begin
+        unique case (cur_op)
+            LSU_LMW, LSU_STMW:                       xlate_ret = ST_MULT;
+            LSU_LSWI, LSU_LSWX:                      xlate_ret = ST_STR_RD;
+            LSU_STSWI, LSU_STSWX:                    xlate_ret = ST_STR_WR;
+            LSU_DCBZ:                                xlate_ret = ST_DCBZ;
+            LSU_DCBF, LSU_DCBST, LSU_DCBI, LSU_ICBI: xlate_ret = ST_CMO;
+            default:                                 xlate_ret = ST_REQ;
+        endcase
+    end
     logic [31:0] cur_ea;
     logic [31:0] cur_pa;
     logic [3:0]  d_wimg_r;
@@ -168,7 +178,7 @@ module ppc603e_lsu
     end
 
 
-    // DBAT match for cur_ea
+    // DBAT match for cur_ea (rexlating) and start-cycle ea (initial lookup)
     logic        dbat_hit;
     logic [31:0] dbat_pa;
     logic [3:0]  dbat_wimg;
@@ -183,6 +193,66 @@ module ppc603e_lsu
         .wimg  (dbat_wimg),
         .pp    (dbat_pp)
     );
+
+    wire start_is_store = (op == LSU_STORE) || (op == LSU_STMW) ||
+                          (op == LSU_STSWI) || (op == LSU_STSWX) ||
+                          (op == LSU_DCBZ)  || (op == LSU_STWCX) ||
+                          (op == LSU_FSTORE)|| (op == LSU_STFIWX)||
+                          (op == LSU_DCBI);
+    wire start_is_simple = (op == LSU_LOAD) || (op == LSU_STORE) ||
+                           (op == LSU_FLOAD) || (op == LSU_FSTORE) ||
+                           (op == LSU_STFIWX);
+
+    logic              start_dbat_hit;
+    logic [3:0]        start_m, start_ent_ok, start_ent_probe;
+    logic [3:0][31:0]  start_ent_pa;
+    always_comb begin
+        for (int i = 0; i < 4; i++) begin
+            logic [14:0] bepi, brpn;
+            logic [10:0] bl;
+            logic        v_ok, e_ok, e_ci;
+            bepi = dbat_u[i][31:17];
+            bl   = dbat_u[i][12:2];
+            brpn = dbat_l[i][31:17];
+            v_ok = (dbat_u[i][1] && !pr_mode) || (dbat_u[i][0] && pr_mode);
+            e_ok = (dbat_l[i][1:0] == 2'b10) || (dbat_l[i][0] && !start_is_store);
+            start_m[i]         = v_ok && (ea[31:28] == bepi[14:11]) &&
+                                 (((ea[27:17] ^ bepi[10:0]) & ~bl) == 11'd0);
+            start_ent_pa[i]    = {brpn[14:11], brpn[10:0] | (ea[27:17] & bl), ea[16:0]};
+            e_ci               = ci_en && ((start_ent_pa[i] & ci_mask) == (ci_base & ci_mask));
+            start_ent_ok[i]    = e_ok;
+            start_ent_probe[i] = e_ok && !dbat_l[i][5] && !e_ci;
+        end
+    end
+    assign start_dbat_hit  = |start_m;
+    logic [31:17] bat_pa_q;
+    logic [3:0]   bat_wimg_q;
+    always_ff @(posedge clk) begin
+        bat_pa_q   <= start_m[0] ? start_ent_pa[0][31:17] :
+                      start_m[1] ? start_ent_pa[1][31:17] :
+                      start_m[2] ? start_ent_pa[2][31:17] :
+                                   start_ent_pa[3][31:17];
+        bat_wimg_q <= start_m[0] ? dbat_l[0][6:3] :
+                      start_m[1] ? dbat_l[1][6:3] :
+                      start_m[2] ? dbat_l[2][6:3] :
+                                   dbat_l[3][6:3];
+    end
+    wire start_bat_ok = start_m[0] ? start_ent_ok[0] :
+                        start_m[1] ? start_ent_ok[1] :
+                        start_m[2] ? start_ent_ok[2] :
+                        start_m[3] ? start_ent_ok[3] : 1'b0;
+    wire start_bat_probe_hit = start_m[0] ? start_ent_probe[0] :
+                               start_m[1] ? start_ent_probe[1] :
+                               start_m[2] ? start_ent_probe[2] :
+                               start_m[3] ? start_ent_probe[3] : 1'b0;
+    wire start_single_beat = (mem_size == 2'd0) ||
+                             (mem_size == 2'd1 && ea[2:0] != 3'd7) ||
+                             (mem_size == 2'd2 && (!ea[2] || ea[1:0] == 2'b00)) ||
+                             (ea[2:0] == 3'd0);
+    wire start_ext_fault = is_ext && (!ear_en || ea[1:0] != 2'b00);
+    wire start_bat_lookup = dr_en && dce && start_is_simple && !start_ext_fault &&
+                            start_single_beat && start_bat_probe_hit;
+    logic start_dbat_hit_q, start_bat_ok_q, bat_lookup_q;
 
     logic        cur_sr_t, cur_key;
     logic [23:0] cur_vsid;
@@ -245,19 +315,20 @@ module ppc603e_lsu
     assign dtlb_pp   = dtlb_ent[1:0];
 
     assign dtlb_hit_way = dtlb_m1;
-    assign dtlb_hit_upd = (state == ST_XLATE) && !dbat_hit && !mixed_segments &&
-                          !cur_sr_t && dtlb_hit &&
+    assign dtlb_hit_upd = (state == ST_XLATE) && !(rexlating ? dbat_hit : start_dbat_hit_q) &&
+                          !mixed_segments && !cur_sr_t && dtlb_hit &&
                           !(cur_is_store ? !pte_can_write(cur_key, dtlb_pp) : !pte_can_read(cur_key, dtlb_pp)) &&
                           !(cur_is_store && !dtlb_c);
 
-    // Single shared 64-bit byte-rotator for ST_REQ load/store alignment.
+    // Separate 64-bit byte-rotators for ST_REQ store and load alignment so
+    // d_rdata never shares mux/barrel logic with store data.
     logic        st_req_we;
     logic [3:0]  sent_bytes;
     logic [2:0]  keep_bytes;
-    logic [2:0]  rot_amt;
-    logic [63:0] st_packed, rot_in, rot_out;
+    logic [2:0]  st_rot_amt, ld_rot_amt;
+    logic [63:0] st_packed, st_rot_out, ld_rot_out;
     logic [7:0]  st_mask, merge_be;
-    logic [63:0] ld_merged, ld_word, ld_fp_single;
+    logic [63:0] ld_word, ld_fp_single;
     logic [31:0] ld_int_raw, ld_int_fmt;
 
     assign st_req_we  = (cur_op == LSU_STORE) || (cur_op == LSU_STWCX) ||
@@ -275,19 +346,19 @@ module ppc603e_lsu
         endcase
     end
 
-    assign rot_in  = st_req_we ? st_packed : d_rdata;
-    assign rot_amt = st_req_we
-                   ? (split_second ? 3'(4'd8 - sent_bytes) : cur_ea[2:0])
-                   : (split_second ? sent_bytes[2:0]       : 3'(4'd8 - {1'b0, cur_ea[2:0]}));
-    wire [127:0] repeated_word = {rot_in, rot_in};
-    assign rot_out = repeated_word[{1'b0, rot_amt, 3'b000} +: 64];
+    assign st_rot_amt = split_second ? 3'(4'd8 - sent_bytes) : cur_ea[2:0];
+    wire [127:0] st_repeated_word = {st_packed, st_packed};
+    assign st_rot_out = st_repeated_word[{1'b0, st_rot_amt, 3'b000} +: 64];
 
+    assign ld_rot_amt = split_second ? sent_bytes[2:0] : 3'(4'd8 - {1'b0, cur_ea[2:0]});
+    wire [127:0] ld_repeated_word = {d_rdata, d_rdata};
+    assign ld_rot_out = ld_repeated_word[{1'b0, ld_rot_amt, 3'b000} +: 64];
+
+    wire [7:0] accum_be = split_second ? merge_be : 8'h00;
     always_comb begin
         for (int i = 0; i < 8; i++)
-            ld_merged[63 - 8*i -: 8] = merge_be[7 - i] ? fp_accum[63 - 8*i -: 8] : rot_out[63 - 8*i -: 8];
+            ld_word[63 - 8*i -: 8] = accum_be[7 - i] ? fp_accum[63 - 8*i -: 8] : ld_rot_out[63 - 8*i -: 8];
     end
-
-    assign ld_word      = split_second ? ld_merged : rot_out;
     assign ld_fp_single = fp_single_to_double_load(ld_word[63:32]);
     assign ld_int_raw   = (cur_size == 2'd0) ? {24'd0, ld_word[63:56]} :
                           (cur_size == 2'd1) ? {16'd0, ld_word[63:48]} :
@@ -302,12 +373,7 @@ module ppc603e_lsu
     // virtual probe. All other accesses wait for a translated ST_REQ.
     // A probe never covers a split or reservation operation.
     wire bat_ok = (dbat_pp == 2'b10) || (dbat_pp[0] && !cur_is_store);
-    wire bat_ci = ci_en && ((dbat_pa & ci_mask) == (ci_base & ci_mask));
-    wire bat_lookup = state == ST_XLATE && xlate_ret == ST_REQ &&
-                      dbat_hit && bat_ok && !cur_is_larx_sc &&
-                      !split_second && nbytes_single[3:0] <= first_fit &&
-                      dce && !dbat_wimg[2] && !bat_ci;
-    assign d_wimg = bat_lookup ? dbat_wimg : d_wimg_r;
+    assign d_wimg = bat_lookup_q ? bat_wimg_q : d_wimg_r;
 
     // Compute bus signals from current state.
     always_comb begin
@@ -332,10 +398,10 @@ module ppc603e_lsu
 
         unique case (state)
             ST_REQ, ST_XLATE: begin
-                d_req   = state == ST_REQ || bat_lookup;
+                d_req   = (state == ST_REQ) || bat_lookup_q;
                 d_we    = st_req_we;
-                d_addr  = bat_lookup ? dbat_pa[31:3] : cur_pa[31:3];
-                d_wdata = rot_out;
+                d_addr  = {bat_lookup_q ? bat_pa_q : cur_pa[31:17], cur_pa[16:3]};
+                d_wdata = st_rot_out;
                 d_be    = split_second ? (8'hFF << 3'(4'd8 - {1'b0, byte_off})) : (st_mask >> cur_ea[2:0]);
             end
 
@@ -372,7 +438,6 @@ module ppc603e_lsu
                     d_req   = 1'b1;
                     d_we    = 1'b1;
                     d_cmo   = 3'd4;
-                    d_vaddr = {cur_ea[31:5], 2'b00};
                     d_addr  = {cur_pa[31:5], 2'b00};
                     d_be    = 8'hFF;
                     d_wdata = 64'd0;
@@ -388,7 +453,6 @@ module ppc603e_lsu
                     d_req   = 1'b1;
                     d_cmo   = (cur_op == LSU_DCBF)  ? 3'd1 :
                               (cur_op == LSU_DCBST) ? 3'd2 : 3'd3;
-                    d_vaddr = {cur_ea[31:5], 2'b00};
                     d_addr  = {cur_pa[31:5], 2'b00};
                 end
             end
@@ -427,7 +491,7 @@ module ppc603e_lsu
 
     // On the last beat of a regular load/store only the registered
     // writeback remains. Permission checks are already complete.
-    assign last_ack = (state == ST_REQ || bat_lookup) && d_ack &&
+    assign last_ack = ((state == ST_REQ) || bat_lookup_q) && d_ack &&
                       (split_second || nbytes_single[3:0] <= first_fit);
 
     task automatic finish_word();
@@ -449,12 +513,14 @@ module ppc603e_lsu
     always_ff @(posedge clk) begin
         if (rst) begin
             state        <= ST_IDLE;
-            xlate_ret    <= ST_REQ;
             cur_op       <= LSU_LOAD;
             cur_ea       <= 32'd0;
-            cur_pa       <= 32'd0;
-            d_wimg_r     <= 4'b0011;
-            rexlating    <= 1'b0;
+            cur_pa           <= 32'd0;
+            d_wimg_r         <= 4'b0011;
+            start_dbat_hit_q <= 1'b0;
+            start_bat_ok_q   <= 1'b0;
+            bat_lookup_q     <= 1'b0;
+            rexlating        <= 1'b0;
             cur_size     <= 2'd0;
             cur_sign     <= 1'b0;
             cur_rev      <= 1'b0;
@@ -473,10 +539,8 @@ module ppc603e_lsu
             res_addr     <= 30'd0;
             rf_we        <= 1'b0;
             rf_waddr     <= 5'd0;
-            rf_wdata     <= 32'd0;
             fp_rf_we     <= 1'b0;
             fp_rf_waddr  <= 5'd0;
-            fp_rf_wdata  <= 64'd0;
             done            <= 1'b0;
             align_exc       <= 1'b0;
             dsi_exc         <= 1'b0;
@@ -510,11 +574,14 @@ module ppc603e_lsu
                     finish_word();
                     done <= 1'b0;
                 end
-                cur_op       <= op;
-                cur_ea       <= ea;
-                cur_pa       <= ea;
-                d_wimg_r     <= 4'b0011;
-                rexlating    <= 1'b0;
+                cur_op           <= op;
+                cur_ea           <= ea;
+                cur_pa           <= ea;
+                d_wimg_r         <= 4'b0011;
+                start_dbat_hit_q <= start_dbat_hit;
+                start_bat_ok_q   <= start_bat_ok;
+                bat_lookup_q     <= start_bat_lookup;
+                rexlating        <= 1'b0;
                 cur_size     <= mem_size;
                 cur_sign     <= mem_sign;
                 cur_rev      <= mem_rev;
@@ -542,7 +609,6 @@ module ppc603e_lsu
                             align_dsisr <= align_dsisr_from_inst(inst);
                             done        <= 1'b1;
                         end else if (dr_en) begin
-                            xlate_ret <= ST_REQ;
                             state     <= ST_XLATE;
                         end else begin
                             state <= ST_REQ;
@@ -555,7 +621,6 @@ module ppc603e_lsu
                             align_dsisr <= align_dsisr_from_inst(inst);
                             done        <= 1'b1;
                         end else if (dr_en) begin
-                            xlate_ret <= ST_REQ;
                             state     <= ST_XLATE;
                         end else begin
                             res_valid <= 1'b1;
@@ -572,7 +637,6 @@ module ppc603e_lsu
                             done        <= 1'b1;
                         end else if (dr_en) begin
                             // Translate first so DSI fires before checking reservation (p178).
-                            xlate_ret <= ST_REQ;
                             state     <= ST_XLATE;
                         end else if (res_valid && res_addr == ea[31:2]) begin
                             res_valid <= 1'b0;
@@ -590,7 +654,6 @@ module ppc603e_lsu
                             align_dsisr <= align_dsisr_from_inst(inst);
                             done        <= 1'b1;
                         end else if (dr_en) begin
-                            xlate_ret <= ST_MULT;
                             state     <= ST_XLATE;
                         end else begin
                             state <= ST_MULT;
@@ -599,7 +662,6 @@ module ppc603e_lsu
                     LSU_LSWI, LSU_STSWI: begin
                         byte_total <= (nb_field == 5'd0) ? 7'd32 : {2'd0, nb_field};
                         if (dr_en) begin
-                            xlate_ret <= (op == LSU_LSWI) ? ST_STR_RD : ST_STR_WR;
                             state     <= ST_XLATE;
                         end else begin
                             state <= (op == LSU_LSWI) ? ST_STR_RD : ST_STR_WR;
@@ -611,7 +673,6 @@ module ppc603e_lsu
                         end else begin
                             byte_total <= xer_cnt;
                             if (dr_en) begin
-                                xlate_ret <= (op == LSU_LSWX) ? ST_STR_RD : ST_STR_WR;
                                 state     <= ST_XLATE;
                             end else begin
                                 state <= (op == LSU_LSWX) ? ST_STR_RD : ST_STR_WR;
@@ -620,7 +681,6 @@ module ppc603e_lsu
                     end
                     LSU_DCBZ: begin
                         if (dr_en) begin
-                            xlate_ret <= ST_DCBZ;
                             state     <= ST_XLATE;
                         end else begin
                             state <= ST_DCBZ;
@@ -628,7 +688,6 @@ module ppc603e_lsu
                     end
                     LSU_DCBF, LSU_DCBST, LSU_DCBI, LSU_ICBI: begin
                         if (dr_en) begin
-                            xlate_ret <= ST_CMO;
                             state     <= ST_XLATE;
                         end else begin
                             state <= ST_CMO;
@@ -636,29 +695,38 @@ module ppc603e_lsu
                     end
                     default: done <= 1'b1;
                 endcase
-            end else unique case (state)
+            end else begin
+                bat_lookup_q <= 1'b0;
+                unique case (state)
                 ST_IDLE: begin end
 
                 ST_XLATE: begin
-                    if (dbat_hit) begin
-                        if (!bat_ok) begin
+                    logic        xlate_bat_hit, xlate_bat_ok;
+                    logic [31:0] xlate_bat_pa;
+                    logic [3:0]  xlate_bat_wimg;
+                    xlate_bat_hit  = rexlating ? dbat_hit  : start_dbat_hit_q;
+                    xlate_bat_ok   = rexlating ? bat_ok    : start_bat_ok_q;
+                    xlate_bat_pa   = rexlating ? dbat_pa   : {bat_pa_q, cur_ea[16:0]};
+                    xlate_bat_wimg = rexlating ? dbat_wimg : bat_wimg_q;
+                    if (xlate_bat_hit) begin
+                        if (!xlate_bat_ok) begin
                             dsi_exc     <= 1'b1;
                             align_dar   <= cur_ea;
                             align_dsisr <= DSISR_PROT | (cur_is_store ? DSISR_STORE : 32'd0);
                             done        <= 1'b1;
                             state       <= ST_IDLE;
                         end else begin
-                            cur_pa   <= dbat_pa;
-                            d_wimg_r <= dbat_wimg;
-                            if (bat_lookup && d_ack) begin
+                            cur_pa   <= xlate_bat_pa;
+                            d_wimg_r <= xlate_bat_wimg;
+                            if (bat_lookup_q && d_ack) begin
                                 finish_word();
                             end else if (cur_op == LSU_LWARX && !rexlating) begin
                                 res_valid <= 1'b1;
-                                res_addr  <= dbat_pa[31:2];
+                                res_addr  <= xlate_bat_pa[31:2];
                                 state     <= xlate_ret;
                             end else if (cur_op == LSU_STWCX && !rexlating) begin
                                 res_valid <= 1'b0;
-                                if (res_valid && res_addr == dbat_pa[31:2]) begin
+                                if (res_valid && res_addr == xlate_bat_pa[31:2]) begin
                                     state <= xlate_ret;
                                 end else begin
                                     stwcx_ok <= 1'b0;
@@ -737,13 +805,12 @@ module ppc603e_lsu
                                 // Crosses 8-byte boundary: save left-aligned first beat.
                                 logic [31:0] next_ea;
                                 next_ea      = {cur_ea[31:3] + 29'd1, 3'b000};
-                                fp_accum     <= rot_out;
+                                fp_accum     <= ld_rot_out;
                                 byte_off     <= 3'(int'(nbytes_single) - int'(first_fit));
                                 cur_ea       <= next_ea;
                                 split_second <= 1'b1;
                                 if (dr_en && (next_ea[31:12] != cur_ea[31:12])) begin
                                     rexlating <= 1'b1;
-                                    xlate_ret <= ST_REQ;
                                     state     <= ST_XLATE;
                                 end else begin
                                     cur_pa <= {cur_pa[31:3] + 29'd1, 3'b000};
@@ -787,7 +854,6 @@ module ppc603e_lsu
                             cur_ea  <= next_ea;
                             if (dr_en && (next_ea[31:12] != cur_ea[31:12])) begin
                                 rexlating <= 1'b1;
-                                xlate_ret <= ST_MULT;
                                 state     <= ST_XLATE;
                             end else begin
                                 cur_pa <= cur_pa + 32'd4;
@@ -828,7 +894,6 @@ module ppc603e_lsu
                             cur_ea   <= next_ea;
                             if (dr_en && (next_ea[31:12] != cur_ea[31:12])) begin
                                 rexlating <= 1'b1;
-                                xlate_ret <= ST_STR_RD;
                                 state     <= ST_XLATE;
                             end else begin
                                 cur_pa <= cur_pa + 32'd1;
@@ -851,7 +916,6 @@ module ppc603e_lsu
                             cur_ea   <= next_ea;
                             if (dr_en && (next_ea[31:12] != cur_ea[31:12])) begin
                                 rexlating <= 1'b1;
-                                xlate_ret <= ST_STR_WR;
                                 state     <= ST_XLATE;
                             end else begin
                                 cur_pa <= cur_pa + 32'd1;
@@ -881,7 +945,8 @@ module ppc603e_lsu
                 end
 
                 default: state <= ST_IDLE;
-            endcase
+                endcase
+            end
         end
     end
 

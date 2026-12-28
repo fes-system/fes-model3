@@ -116,8 +116,8 @@ module ppc603e_icache (
     logic [12:0] clear_ptr;
     logic [1:0] dir_q, bypass_dir;
     logic use_dir;
-    wire [1:0] dir_page = cpu_vaddr[13:12] ^ (branch_hint[15] ? branch_hint[11:10] : 2'b0);
-    wire [11:0] dir_index = {dir_page, data_raddr};
+    logic [11:0] dir_index;
+    logic        dir_eq_wr;
     wire [11:0] write_index = clear_ptr[12] ? train_pc : clear_ptr[11:0];
     wire [1:0] write_value = clear_ptr[12] ? train_value : 2'd1;
     wire update = !clear_ptr[12] || train;
@@ -126,14 +126,13 @@ module ppc603e_icache (
         else if (!clear_ptr[12]) clear_ptr <= clear_ptr + 13'd1;
         if (update && !rst) directions[write_index] <= write_value;
         if (ram_re) begin
-            use_dir <= !clear_ptr[12] || (train && dir_index == train_pc);
+            use_dir <= !clear_ptr[12] || (train && dir_eq_wr);
             bypass_dir <= write_value;
-            if (!update || dir_index != write_index) dir_q <= directions[dir_index];
+            if (!update || !dir_eq_wr) dir_q <= directions[dir_index];
         end
     end
     assign confidence = !clear_ptr[12] ? 2'd1 : use_dir ? bypass_dir : dir_q;
     logic [7:0] hint_target;
-    logic cached_word;
 
     genvar w;
     generate
@@ -231,6 +230,47 @@ module ppc603e_icache (
         valid_icbi_next[hit_way]  = 1'b0;
     end
 
+    // Precompute branch hint per way in parallel with tag comparison and
+    // pre-gate with hit eligibility so the 32-bit blr compare and paddr
+    // window check stay off the hit_vec -> M20K portbre path.
+    wire paddr_spec_ok = (cpu_paddr[31:23] == 9'd0) || (cpu_paddr[31:23] == 9'h1ff);
+    wire cached_hit_en = (state == ST_IDLE)
+                       ? (!inv_active && !flash_inv && !icbi_req && !bypass_now && cpu_req && match_next)
+                       : ((state == ST_TAG) && !op_aborted && !flash_inv);
+    wire hint_en = cached_hit_en && paddr_spec_ok;
+    logic [15:0] way_hint      [0:3];
+    logic [9:0]  way_peek_idx  [0:3];
+    logic [11:0] way_dir_idx   [0:3];
+    logic [3:0]  way_dir_eq_wr;
+    wire [11:0]  miss_dir_idx    = {cpu_vaddr[13:12], next_index};
+    wire         miss_dir_eq_wr  = (miss_dir_idx == write_index);
+    wire         npeek_dir_eq_wr = (cpu_vaddr[13:2] == write_index);
+    always_comb begin
+        for (int i = 0; i < 4; i++) begin
+            logic [7:0]  ht;
+            logic [31:0] dw;
+            logic [15:0] raw_hint;
+            logic        w_take;
+            {ht, dw} = data_q[i];
+            if (ht != 8'hff) begin
+                raw_hint = {
+                    dw[27] || (dw[15] ^ confidence[1]),
+                    dw[27] ? dw[24:18] : {5'd0, dw[14:13]},
+                    ht
+                };
+            end else if (dw == 32'h4e80_0020) begin
+                raw_hint = link_hint;
+            end else begin
+                raw_hint = 16'd0;
+            end
+            way_hint[i]      = hint_en ? raw_hint : 16'd0;
+            w_take           = !discard && way_hint[i][15];
+            way_peek_idx[i]  = w_take ? way_hint[i][9:0] : next_index;
+            way_dir_idx[i]   = {cpu_vaddr[13:12] ^ (w_take ? way_hint[i][11:10] : 2'b00), way_peek_idx[i]};
+            way_dir_eq_wr[i] = (way_dir_idx[i] == write_index);
+        end
+    end
+
     // Combinational RAM/bus control
     always_comb begin
         peek       = 1'b0;
@@ -250,7 +290,6 @@ module ppc603e_icache (
         cpu_ack    = 1'b0;
         cpu_rdata  = resp_data;
         hint_target = 8'hff;
-        cached_word = 1'b0;
         icbi_ack   = (state == ST_ICBI_DONE);
 
         if (state == ST_IDLE) begin
@@ -264,12 +303,14 @@ module ppc603e_icache (
                 tag_raddr  = icbi_vidx;
                 meta_raddr = icbi_vidx;
             end else if (!flash_inv && !bypass_now) begin
+                if (cpu_req && match_next && any_hit) begin
+                    {hint_target, cpu_rdata} = data_q[hit_way];
+                end
                 if (discard) begin
                     cpu_ack = cpu_req;
                     peek    = 1'b1;
                 end else if (cpu_req && match_next && any_hit) begin
                     cpu_ack    = 1'b1;
-                    {hint_target, cpu_rdata} = data_q[hit_way]; cached_word = 1'b1;
                     meta_we    = 1'b1;
                     meta_wdata = {valid_q, next_plru(plru_q, hit_way)};
                     peek       = 1'b1;
@@ -285,12 +326,14 @@ module ppc603e_icache (
                 cpu_rdata = mem_rdata;
             end
         end else if (state == ST_TAG) begin
+            if (any_hit && !op_aborted && !flash_inv) begin
+                {hint_target, cpu_rdata} = data_q[hit_way];
+            end
             if (discard && !op_aborted && !flash_inv) begin
                 cpu_ack    = 1'b1;
                 peek       = !icbi_req;
             end else if (any_hit && !op_aborted && !flash_inv) begin
                 cpu_ack    = 1'b1;
-                {hint_target, cpu_rdata} = data_q[hit_way]; cached_word = 1'b1;
                 peek       = !icbi_req;
                 meta_we    = 1'b1;
                 meta_wdata = {valid_q, next_plru(plru_q, hit_way)};
@@ -332,19 +375,28 @@ module ppc603e_icache (
         // A taken hint only comes from an actual, cacheable hit.
         // A redirect always overrides it. Limit speculation to the
         // Model 3 main RAM and CROM physical windows on that bus.
-        branch_hint = {1'b0, cpu_rdata[27] ? cpu_rdata[24:18] : {5'd0, cpu_rdata[14:13]}, hint_target};
         if (hint_target != 8'hff) begin
             if (cpu_rdata[27]) cpu_rdata[24:18] = {7{cpu_rdata[25]}};
-            else              cpu_rdata[14:13] = {2{cpu_rdata[15]}};
+            else               cpu_rdata[14:13] = {2{cpu_rdata[15]}};
         end
-        if ((cpu_paddr[31:23] == 9'd0 || cpu_paddr[31:23] == 9'h1ff) &&
-            hint_target != 8'hff &&
-            (cpu_rdata[27] || (cpu_rdata[15] ^ confidence[1])))
-            branch_hint[15] = 1'b1;
-        if (cached_word && cpu_rdata == 32'h4e80_0020 &&
-            (cpu_paddr[31:23] == 9'd0 || cpu_paddr[31:23] == 9'h1ff))
-            branch_hint = link_hint;
-        peek_index = branch_hint[15] ? branch_hint[9:0] : next_index;
+        branch_hint = hit_vec[0] ? way_hint[0] :
+                      hit_vec[1] ? way_hint[1] :
+                      hit_vec[2] ? way_hint[2] :
+                      hit_vec[3] ? way_hint[3] : 16'd0;
+        peek_index  = hit_vec[0] ? way_peek_idx[0] :
+                      hit_vec[1] ? way_peek_idx[1] :
+                      hit_vec[2] ? way_peek_idx[2] :
+                      hit_vec[3] ? way_peek_idx[3] : next_index;
+        dir_index   = !peek      ? cpu_vaddr[13:2] :
+                      hit_vec[0] ? way_dir_idx[0] :
+                      hit_vec[1] ? way_dir_idx[1] :
+                      hit_vec[2] ? way_dir_idx[2] :
+                      hit_vec[3] ? way_dir_idx[3] : miss_dir_idx;
+        dir_eq_wr   = !peek      ? npeek_dir_eq_wr :
+                      hit_vec[0] ? way_dir_eq_wr[0] :
+                      hit_vec[1] ? way_dir_eq_wr[1] :
+                      hit_vec[2] ? way_dir_eq_wr[2] :
+                      hit_vec[3] ? way_dir_eq_wr[3] : miss_dir_eq_wr;
         if (peek) begin
             ram_re     = 1'b1;
             data_raddr = peek_index;

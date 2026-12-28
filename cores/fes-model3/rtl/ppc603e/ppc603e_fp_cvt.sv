@@ -139,32 +139,55 @@ package ppc603e_fp_pkg;
     function automatic logic [63:0] fp_single_to_double_load(input logic [31:0] w);
         logic        s;
         logic [7:0]  e;
-        logic [22:0] f;
-        logic [22:0] fn;
+        logic [22:0] f, s1, s2, fn, f_out;
+        logic        hi8_z, hi16_z, z4_b2, z4_b1, z4_b0, z4, f_zero;
+        logic [1:0]  c_hi, lz_low;
         logic [4:0]  lz;
         logic [10:0] ed;
-        int          i;
+
         s = w[31];
         e = w[30:23];
         f = w[22:0];
-        if (e == 8'hFF) begin
-            fp_single_to_double_load = {s, 11'h7FF, f, 29'd0};
-        end else if (e == 8'd0) begin
-            if (f == 23'd0) begin
-                fp_single_to_double_load = {s, 63'd0};
-            end else begin
-                lz = 5'd22;
-                for (i = 0; i < 23; i = i + 1) begin
-                    if (f[i]) lz = 5'(22 - i);
-                end
-                fn = f << (lz + 5'd1);
-                ed = 11'd896 - {6'd0, lz};
-                fp_single_to_double_load = {s, ed, fn, 29'd0};
-            end
+
+        hi8_z  = (f[22:15] == 8'd0);
+        hi16_z = hi8_z && (f[14:7] == 8'd0);
+        z4_b2  = (f[22:19] == 4'd0);
+        z4_b1  = (f[14:11] == 4'd0);
+        z4_b0  = (f[6:3]   == 4'd0);
+        f_zero = hi16_z && z4_b0 && (f[2:0] == 3'd0);
+
+        if (hi16_z) begin
+            s1   = {f[6:0], 16'd0};
+            c_hi = 2'd2;
+            z4   = z4_b0;
+        end else if (hi8_z) begin
+            s1   = {f[14:0], 8'd0};
+            c_hi = 2'd1;
+            z4   = z4_b1;
         end else begin
-            ed = {3'd0, e} + 11'd896;
-            fp_single_to_double_load = {s, ed, f, 29'd0};
+            s1   = f;
+            c_hi = 2'd0;
+            z4   = z4_b2;
         end
+
+        s2 = z4 ? {s1[18:0], 4'd0} : s1;
+        casez (s2[22:19])
+            4'b1???: begin lz_low = 2'd0; fn = {s2[21:0], 1'd0}; end
+            4'b01??: begin lz_low = 2'd1; fn = {s2[20:0], 2'd0}; end
+            4'b001?: begin lz_low = 2'd2; fn = {s2[19:0], 3'd0}; end
+            default: begin lz_low = 2'd3; fn = {s2[18:0], 4'd0}; end
+        endcase
+
+        lz = {c_hi, z4, lz_low};
+        if (e == 8'hFF) begin
+            ed = 11'h7FF;
+        end else if (e == 8'd0) begin
+            ed = f_zero ? 11'd0 : ((lz == 5'd0) ? 11'd896 : {6'b011_011, (5'd0 - lz)});
+        end else begin
+            ed = {e[7], {3{~e[7]}}, e[6:0]};
+        end
+        f_out = (e == 8'd0) ? fn : f;
+        fp_single_to_double_load = {s, ed, f_out, 29'd0};
     endfunction
 
 endpackage
