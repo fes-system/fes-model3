@@ -490,8 +490,8 @@ module model3_sys #(
         .CI_BASE     (CI_BASE),
         .CI_MASK     (CI_MASK),
         .COHERENT_WT (1'b1),
-        // The FPU runs at 3/2 of the machine rate. Use the short
-        // schedule only for ppc_clk frequencies up to 100 MHz.
+        // The FPU runs at 3/2 of the machine rate. Start the multiplier
+        // on the input edge only when ppc_clk is at most 100 MHz.
         .FOLD_SINGLE (3 * CYCLES_PER_SEC <= 2 * 100_000_000)
     ) u_cpu (
         .clk         (ppc_clk),

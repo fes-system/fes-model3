@@ -16,7 +16,11 @@ SIGN = 1 << 63
 
 def case(name, a, b, c, fpscr, cycles=0):
     result, status = fp_op(name, a, b, c, fpscr)
-    print(*(format(n, "x") for n in (OPS[name], a, b, c, fpscr, result, status, cycles)))
+    # The 150 MHz schedule registers the multiplier operands before issue.
+    product = name in ("fmuls", "fmadds", "fmsubs", "fnmadds", "fnmsubs")
+    staged = cycles + 1 if cycles and product else cycles
+    fields = (OPS[name], a, b, c, fpscr, result, status, cycles, staged)
+    print(*(format(n, "x") for n in fields))
 
 
 def operand(rand):
@@ -28,7 +32,7 @@ def operand(rand):
 
 def main():
     rand = Random(623)
-    # Folded latency bounds include the edge which accepts the inputs.
+    # Latency bounds for both schedules include the edge which accepts the inputs.
     case("fadds", ONE, ONE, 0, 0, 2)
     case("fsubs", ONE + (1 << 43), ONE, 0, 0, 3)
     case("fmuls", ONE, 0, ONE, 0, 2)

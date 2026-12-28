@@ -23,7 +23,7 @@ out-of-context Quartus Pro 26.3 fit across all four Agilex 5 corners
     `32'h0006_0103`, the MPC603e / "Stretch" 1.3 PVR for Model 3 Step 1.5).
   - `step15` input port selects `STEP15_PVR_VAL` (`1`) or `PVR_VAL` (`0`).
   - `FOLD_SINGLE` defaults to 0 for the 150 MHz CPU target. The Model 3
-    system selects the shorter single-precision schedule only when
+    system folds single-precision multiply issue into acceptance only when
     `ppc_clk` is at most 100 MHz. DE25 uses 0 in both modes. Within
     the CPU, `step15` controls only the PVR.
   - `CI_EN`, `CI_BASE`, `CI_MASK` (default `0`, `0`, `0`) define an optional
@@ -140,12 +140,12 @@ for the configuration of each fit.
   Normal adds, normalized subnormals and fused products share the
   magnitude comparator and aligner. The arithmetic unit aligns the first
   seven positions while selecting the larger magnitude and records any
-  discarded product bits for rounding. The staged schedule captures
-  operands before `ST_ISSUE` and uses `ST_ROUND` for arithmetic results.
-  With `FOLD_SINGLE=1`, single-precision adds and subtracts can align
-  normal inputs on the acceptance edge. A multiply can start the same
-  way, including a fused operation with a normal or zero addend. A
-  product of two `lfs` values needs only the upper partial product.
+  discarded product bits for rounding. Single-precision adds and subtracts
+  can align normal inputs on the acceptance edge in both schedules.
+  The 150 MHz schedule registers operands before multiplication.
+  With `FOLD_SINGLE=1`, a normal single-precision multiply can start
+  on acceptance, including a fused operation with a normal or zero
+  addend. A product of two `lfs` values needs only the upper partial product.
   The unit can round a normal result directly from the product, the
   exact sum or the cancellation normalizer. It keeps the guard bit and
   sticky bits through the final rounding and retains the full path at
@@ -155,7 +155,7 @@ for the configuration of each fit.
   range after adjustment. Only gradual underflow shifts the significand.
   The `fpu` test checks results, flags, traps, stalls and back-to-back
   acceptance in both configurations against `fpref.py`. It also bounds
-  latency in the folded configuration.
+  latency in both configurations.
 - **MMU.** Separate 4-entry IBAT/DBAT arrays and 64-entry (32 sets × 2 ways)
   software-loaded ITLB/DTLB in M20K, plus a 1-entry instruction micro-TLB.
   The LSU reads the DTLB set on issue and checks the result alongside
