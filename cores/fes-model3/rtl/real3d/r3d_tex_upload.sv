@@ -11,6 +11,8 @@ module r3d_tex_upload (
 
     input  logic        start,
     input  logic [23:0] vrom_word_addr,
+    input  logic        direct_en,
+    input  logic [31:0] direct_hdr,
     output logic        busy,
     output logic        done,
 
@@ -43,6 +45,7 @@ module r3d_tex_upload (
     assign busy = (state != ST_IDLE);
 
     // Packet metadata
+    logic        direct_mode;
     logic [23:0] pkt_base;
     logic [23:0] pkt_num_words;
     logic [23:0] pkt_max_u16;
@@ -148,7 +151,7 @@ module r3d_tex_upload (
             sidx   = swizzle_idx(tile_x, lx_eff, ly_eff);
             cur_sidx_u16 = tile_u16_off + {19'd0, sidx[5:1]};
         end
-        cur_vrom_word = pkt_base + 24'd2 + cur_sidx_u16[23:1];
+        cur_vrom_word = pkt_base + (direct_mode ? 24'd0 : 24'd2) + cur_sidx_u16[23:1];
         cur_half_hi   = cur_sidx_u16[0];
         cur_dst_x     = lvl_x + tx_base[10:0] + {7'd0, xx};
         cur_dst_y     = lvl_y + ty_base[9:0]  + {6'd0, yy};
@@ -180,6 +183,7 @@ module r3d_tex_upload (
             tex_addr      <= 22'd0;
             tex_be        <= 2'b00;
             tex_wdata     <= 16'd0;
+            direct_mode   <= 1'b0;
             pkt_base      <= 24'd0;
             pkt_num_words <= 24'd0;
             pkt_max_u16   <= 24'd0;
@@ -216,11 +220,48 @@ module r3d_tex_upload (
                     vrom_req <= 1'b0;
                     tex_req  <= 1'b0;
                     if (start) begin
+                        direct_mode <= direct_en;
                         pkt_base    <= vrom_word_addr;
                         cache_valid <= 1'b0;
-                        vrom_req    <= 1'b1;
-                        vrom_addr   <= vrom_word_addr;
-                        state       <= ST_RD_LEN;
+                        if (direct_en) begin
+                            logic [7:0]  tcode;
+                            logic [11:0] w0, h0;
+                            pkt_num_words <= 24'd0;
+                            pkt_max_u16   <= 24'hFF_FFFF;
+                            hdr_x         <= {direct_hdr[5:0], 5'b00000};
+                            hdr_y         <= {direct_hdr[11:7], 5'b00000};
+                            w0            = 12'd32 << direct_hdr[16:14];
+                            h0            = 12'd32 << direct_hdr[19:17];
+                            hdr_w         <= w0;
+                            hdr_h         <= h0;
+                            hdr_page      <= direct_hdr[20];
+                            hdr_wr_lsb    <= direct_hdr[21];
+                            hdr_wr_msb    <= direct_hdr[22];
+                            hdr_16bit     <= direct_hdr[23];
+                            tcode         = direct_hdr[31:24];
+                            hdr_type      <= tcode;
+                            cur_u16_base  <= 24'd0;
+                            if (tcode == 8'h00 || tcode == 8'h01) begin
+                                lvl   <= 4'd0;
+                                lvl_x <= {direct_hdr[5:0], 5'b00000};
+                                lvl_y <= {direct_hdr[11:7], 5'b00000};
+                                lvl_w <= w0;
+                                lvl_h <= h0;
+                                state <= ST_LVL_INIT;
+                            end else if (tcode == 8'h02) begin
+                                lvl   <= 4'd0;
+                                lvl_w <= w0;
+                                lvl_h <= h0;
+                                state <= ST_LVL_NEXT;
+                            end else begin
+                                done  <= 1'b1;
+                                state <= ST_IDLE;
+                            end
+                        end else begin
+                            vrom_req  <= 1'b1;
+                            vrom_addr <= vrom_word_addr;
+                            state     <= ST_RD_LEN;
+                        end
                     end
                 end
 

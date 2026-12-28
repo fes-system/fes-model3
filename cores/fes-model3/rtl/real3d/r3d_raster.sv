@@ -16,6 +16,7 @@ module r3d_raster
 ) (
     input  logic         clk,
     input  logic         rst,
+    input  logic         step15,
 
     // Optional external shared FP32 ALU client port (active when EXT_FPU=1)
     output logic         ext_fpu_req,
@@ -552,25 +553,45 @@ module r3d_raster
     end
 
     // Decouple mq4_a from mq3_res (breaks cascaded mq3->mq4 DSP chain in ST_PX_COMB1)
-    wire signed [19:0] comb1_sf_w = (sh_raw_q[19] && vp.sun_clamp) ? 20'sd0 : sh_raw_q;
+    // Supermodel R3DShaderTriangles.h:208 clamps sunFactor to [-1.0, +1.0] before lighting & specular.
+    wire signed [19:0] sh_sun_q = (sh_raw_q > 20'sd4096)  ?  20'sd4096 :
+                                  (sh_raw_q < -20'sd4096) ? -20'sd4096 : sh_raw_q;
+    wire signed [19:0] comb1_sf_w = (sh_sun_q[19] && vp.sun_clamp) ? 20'sd0 : sh_sun_q;
     always_comb begin
         mq4_a = comb1_sf_w;
         mq4_b = sun_int_q;
     end
 
-    // Apply translucent negative-shade clamp in ST_PX_COMB2 on registered col_a_q
-    wire comb2_clamp_neg = sh_raw_q[19] && !vp.sun_clamp && (col_a_q < 20'sd4092);
-    wire signed [19:0] lr_eff = comb2_clamp_neg ? clamp01_q12(amb_int_q + (vp.spot_col[2] ? sp_lobe_q : 20'sd0)) : lr_q;
-    wire signed [19:0] lg_eff = comb2_clamp_neg ? clamp01_q12(amb_int_q + (vp.spot_col[1] ? sp_lobe_q : 20'sd0)) : lg_q;
-    wire signed [19:0] lb_eff = comb2_clamp_neg ? clamp01_q12(amb_int_q + (vp.spot_col[0] ? sp_lobe_q : 20'sd0)) : lb_q;
+    // Apply translucent negative-shade clamp in ST_PX_COMB2 on registered col_a_q.
+    // On Step 1.5, intensityClamp is disabled so lightIntensity can exceed 1.0 before final RGB clamp.
+    // For Step 1.5 luminous (!lighting) polys (R3DShaderCommon.h:276):
+    //   fixed_shading -> colour.rgb *= (1.0 + fsFixedShade + ambient)
+    //   otherwise     -> colour.rgb *= 1.5
+    wire comb2_clamp_neg = sh_sun_q[19] && !vp.sun_clamp && (col_a_q < 20'sd4092);
+    wire signed [19:0] comb2_amb_spot_r = amb_int_q + (vp.spot_col[2] ? sp_lobe_q : 20'sd0);
+    wire signed [19:0] comb2_amb_spot_g = amb_int_q + (vp.spot_col[1] ? sp_lobe_q : 20'sd0);
+    wire signed [19:0] comb2_amb_spot_b = amb_int_q + (vp.spot_col[0] ? sp_lobe_q : 20'sd0);
+    wire signed [19:0] step15_lum_raw   = 20'sd4096 + sh_raw_q + amb_int_q;
+    wire signed [19:0] step15_lum_f     = tri_r.fixed_shading
+                                          ? (step15_lum_raw[19] ? 20'sd0 : step15_lum_raw)
+                                          : 20'sd6144;
+    wire signed [19:0] lr_eff = !tri_r.lighting ? step15_lum_f :
+                                comb2_clamp_neg ? (step15 ? (comb2_amb_spot_r[19] ? 20'sd0 : comb2_amb_spot_r)
+                                                          : clamp01_q12(comb2_amb_spot_r)) : lr_q;
+    wire signed [19:0] lg_eff = !tri_r.lighting ? step15_lum_f :
+                                comb2_clamp_neg ? (step15 ? (comb2_amb_spot_g[19] ? 20'sd0 : comb2_amb_spot_g)
+                                                          : clamp01_q12(comb2_amb_spot_g)) : lg_q;
+    wire signed [19:0] lb_eff = !tri_r.lighting ? step15_lum_f :
+                                comb2_clamp_neg ? (step15 ? (comb2_amb_spot_b[19] ? 20'sd0 : comb2_amb_spot_b)
+                                                          : clamp01_q12(comb2_amb_spot_b)) : lb_q;
 
     // Plane zero (1/w) is mandatory. The walker never uses the
     // other planes without their enable, so skip their setup entirely.
     // Code 7 ends the sequence. The triangle and its enables are stable
     // from starting setup through the FIFO handshake.
     function automatic logic [2:0] next_plane(input logic [2:0] idx);
-        if (idx < 3 && tri_in.textured)      next_plane = idx + 3'd1;
-        else if (idx < 4 && tri_in.lighting) next_plane = 3'd4;
+        if (idx < 3 && tri_in.textured)                                    next_plane = idx + 3'd1;
+        else if (idx < 4 && (tri_in.lighting || (step15 && tri_in.fixed_shading))) next_plane = 3'd4;
         else if (idx < 5 && prep_need_vz) next_plane = 3'd5;
         else if (idx < 6 && prep_need_fd) next_plane = 3'd6;
         else                              next_plane = 3'd7;
@@ -1464,7 +1485,7 @@ module r3d_raster
                     step <= 6'd2;
                     spec_cnt <= 0;
                     if (tri_r.lighting && tri_r.specular && tri_r.smooth_shading) begin
-                        spec_sq_q <= sh_raw_q[19] ? 13'd0 : sh_raw_q[12:0];
+                        spec_sq_q <= sh_sun_q[19] ? 13'd0 : sh_sun_q[12:0];
                         spec_cnt <= 3'd3 + {1'b0, tri_r.shininess};
                         state <= ST_PX_LIGHT;
                     end else begin
@@ -1540,9 +1561,19 @@ module r3d_raster
                     end
                     col_r_q <= cr; col_g_q <= cg; col_b_q <= cb; col_a_q <= ca;
                     base_l = mq4_res + amb_int_q;
-                    lr_q <= clamp01_q12(base_l + (vp.spot_col[2] ? sp_lobe_q : 20'sd0));
-                    lg_q <= clamp01_q12(base_l + (vp.spot_col[1] ? sp_lobe_q : 20'sd0));
-                    lb_q <= clamp01_q12(base_l + (vp.spot_col[0] ? sp_lobe_q : 20'sd0));
+                    if (step15) begin
+                        logic signed [19:0] tmp_r, tmp_g, tmp_b;
+                        tmp_r = base_l + (vp.spot_col[2] ? sp_lobe_q : 20'sd0);
+                        tmp_g = base_l + (vp.spot_col[1] ? sp_lobe_q : 20'sd0);
+                        tmp_b = base_l + (vp.spot_col[0] ? sp_lobe_q : 20'sd0);
+                        lr_q <= tmp_r[19] ? 20'sd0 : tmp_r;
+                        lg_q <= tmp_g[19] ? 20'sd0 : tmp_g;
+                        lb_q <= tmp_b[19] ? 20'sd0 : tmp_b;
+                    end else begin
+                        lr_q <= clamp01_q12(base_l + (vp.spot_col[2] ? sp_lobe_q : 20'sd0));
+                        lg_q <= clamp01_q12(base_l + (vp.spot_col[1] ? sp_lobe_q : 20'sd0));
+                        lb_q <= clamp01_q12(base_l + (vp.spot_col[0] ? sp_lobe_q : 20'sd0));
+                    end
                     state <= ST_PX_COMB2;
                 end
 
@@ -1554,15 +1585,15 @@ module r3d_raster
                     if (col_a_q < 20'sd128) begin // alpha < 1/32 (on registered col_a_q)
                         state <= ST_TRI_PX;
                     end else begin
-                        if (tri_r.lighting) begin
+                        if (tri_r.lighting || step15) begin
                             logic signed [19:0] dr, dg, db;
-                            dr = mq0_res + spec_q;
-                            dg = mq1_res + spec_q;
-                            db = mq2_res + spec_q;
+                            dr = mq0_res + (tri_r.lighting ? spec_q : 20'sd0);
+                            dg = mq1_res + (tri_r.lighting ? spec_q : 20'sd0);
+                            db = mq2_res + (tri_r.lighting ? spec_q : 20'sd0);
                             col_r_q <= clamp01_q12(dr);
                             col_g_q <= clamp01_q12(dg);
                             col_b_q <= clamp01_q12(db);
-                            if (tri_orig_a_lt1 && !spec_q[19] && (spec_q > col_a_q))
+                            if (tri_r.lighting && tri_orig_a_lt1 && !spec_q[19] && (spec_q > col_a_q))
                                 col_a_q <= spec_q;
                         end else begin
                             col_r_q <= clamp01_q12(col_r_q);

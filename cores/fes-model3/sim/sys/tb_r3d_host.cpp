@@ -93,6 +93,7 @@ int main(int argc, char** argv) {
     auto* t = new Vm3_r3d_host;
     HostMem mem;
     t->rst = 1;
+    t->step15 = 0;
     t->stat_addr = 0;
     t->cmd_flush_pulse = 0;
     t->tex_port_we = 0;
@@ -395,6 +396,37 @@ int main(int argc, char** argv) {
         ok &= !t->r3d_frame_start;
     }
     chk("resubmit_at_launch", ok && mem.cull_hi[1] == 2, mem.cull_hi[1], 2);
+
+    // 11. Step 1.5 3-word texture port (0x9000_0000): word0=addr, word1=header, word2=trigger.
+    t->rst = 1; t->step15 = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 0;
+    t->txup_busy = 0;
+    t->tex_port_we = 1; t->tex_port_wdata = 0x00012345u; tick(t, &mem); // addr (<0x100000 -> poly_ram)
+    t->tex_port_we = 1; t->tex_port_wdata = 0x01802003u; tick(t, &mem); // 32-bit header
+    t->tex_port_we = 1; t->tex_port_wdata = 0xDEADBEEFu; tick(t, &mem); // third word trigger
+    t->tex_port_we = 0;
+    // Also queue a VROM upload (>=0x100000)
+    t->tex_port_we = 1; t->tex_port_wdata = 0x00234567u; tick(t, &mem);
+    t->tex_port_we = 1; t->tex_port_wdata = 0x00E04107u; tick(t, &mem);
+    t->tex_port_we = 1; t->tex_port_wdata = 0x00000001u; tick(t, &mem);
+    t->tex_port_we = 0;
+    t->cmd_flush_pulse = 1; tick(t, &mem); t->cmd_flush_pulse = 0;
+    bool got1 = false, got2 = false;
+    uint32_t a1 = 0, h1 = 0, a2 = 0, h2 = 0;
+    bool d1 = false, d2 = false;
+    bool pend_done = false;
+    for (int i = 0; i < 64; ++i) {
+        t->txup_done = pend_done ? 1 : 0;
+        pend_done = false;
+        tick(t, &mem);
+        if (t->txup_start) {
+            if (!got1) { got1 = true; a1 = t->txup_vrom_addr; h1 = t->txup_direct_hdr; d1 = t->txup_direct_en; }
+            else if (!got2) { got2 = true; a2 = t->txup_vrom_addr; h2 = t->txup_direct_hdr; d2 = t->txup_direct_en; }
+            pend_done = true;
+        }
+    }
+    chk("step15_texport_poly_entry", got1 && d1 && a1 == 0x00012345u && h1 == 0x01802003u, h1, 0x01802003u);
+    chk("step15_texport_vrom_entry", got2 && d2 && a2 == 0x00234567u && h2 == 0x00E04107u, h2, 0x00E04107u);
 
     delete t;
     std::printf("%s: tb_r3d_host (%d failures)\n", fails ? "FAIL" : "PASS", fails);

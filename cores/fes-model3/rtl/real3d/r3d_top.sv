@@ -15,10 +15,13 @@ module r3d_top
 ) (
     input  logic         clk,
     input  logic         rst,
+    input  logic         step15,
 
     // Texture upload command port
     input  logic         txup_start,
     input  logic [23:0]  txup_vrom_addr,
+    input  logic         txup_direct_en,
+    input  logic [31:0]  txup_direct_hdr,
     output logic         txup_busy,
     output logic         txup_done,
 
@@ -113,6 +116,8 @@ module r3d_top
         .rst            (rst),
         .start          (txup_start),
         .vrom_word_addr (txup_vrom_addr),
+        .direct_en      (txup_direct_en),
+        .direct_hdr     (txup_direct_hdr),
         .busy           (txup_busy),
         .done           (txup_done),
         .vrom_req       (txup_vrom_req),
@@ -193,6 +198,7 @@ module r3d_top
     r3d_geom #(.EXT_FPU(1'b1)) u_geom (
         .clk               (clk),
         .rst               (rst),
+        .step15            (step15),
         .start             (g_start),
         .sun_clamp         (sun_clamp),
         .pass_pri          (g_pri),
@@ -345,6 +351,7 @@ module r3d_top
     ) u_rast (
         .clk              (clk),
         .rst              (rst),
+        .step15           (step15),
         .ext_fpu_req      (r_fpu_req),
         .ext_fpu_op       (r_fpu_op),
         .ext_fpu_a        (r_fpu_a),

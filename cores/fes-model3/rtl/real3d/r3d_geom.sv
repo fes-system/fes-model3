@@ -10,6 +10,7 @@ module r3d_geom
 ) (
     input  logic         clk,
     input  logic         rst,
+    input  logic         step15,
 
     input  logic         start,
     input  logic         sun_clamp,
@@ -111,12 +112,31 @@ module r3d_geom
     endgenerate
 
     // -------------------------------------------------------------------------
-    // M20K Matrix Stack (64 deep x 16 x 32b = 2 M20K)
+    // M20K Matrix Stack (64 deep x 16 x 32b = 2 M20K) + Step 1.5 NodeAttr Stack
     // -------------------------------------------------------------------------
     logic        mstk_we, mstk_re;
     logic [9:0]  mstk_waddr, mstk_raddr;
     logic [31:0] mstk_wdata, mstk_rdata;
     logic [6:0]  mat_sp; // 0..64
+
+    logic [31:0] cur_model_scale, inv_model_scale;
+    logic [31:0] sun_eff_x, sun_eff_y, sun_eff_z;
+    logic        cur_disable_cull, cur_tex_page;
+    logic [5:0]  cur_tex_off_x;
+    logic [4:0]  cur_tex_off_y;
+    logic [31:0] node_ext1, node_ext2;
+    logic [42:0] nastk_rdata;
+    wire  [42:0] nastk_wdata = {cur_model_scale[31:2], cur_disable_cull, cur_tex_page,
+                                cur_tex_off_x, cur_tex_off_y};
+    r3d_sdpram #(.WIDTH(43), .DEPTH(64)) u_nastk (
+        .clk   (clk),
+        .we    (mstk_we && (step == 6'd15)),
+        .waddr (mat_sp[5:0]),
+        .wdata (nastk_wdata),
+        .re    (state == ST_POP_MAT),
+        .raddr (mat_sp[5:0]),
+        .rdata (nastk_rdata)
+    );
 
     r3d_sdpram #(.WIDTH(32), .DEPTH(1024)) u_mat_stk (
         .clk   (clk),
@@ -401,7 +421,9 @@ module r3d_geom
     logic [31:0] fraction, attr_raw, attr_scaled, alpha_scaled, position;
     r3d_fixed_float position_or_header (
         .clk, .data(mem_rdata[31:8]), .is_signed(!tex_word),
-        .fractional_bits(tex_word ? 5'd12 : hdr_word ? 5'd22 : 5'd7),
+        .fractional_bits(tex_word ? (step15 ? 5'd14 : 5'd12)
+                        : hdr_word ? 5'd22
+                                   : (step15 ? 5'd11 : 5'd7)),
         .q(fraction));
     r3d_fixed_float #(.W(9)) normal_or_alpha (
         .clk, .data(attr_byte), .is_signed(1'b1), .fractional_bits(5'd0), .q(attr_raw));
@@ -652,9 +674,14 @@ module r3d_geom
     end
 
     logic [31:0] sun, spec_z, spec_twice, spec_rz;
-    r3d_dot3 dot_sun (.clk, .ax(vp_cfg.sun_dir_x), .ay(vp_cfg.sun_dir_y), .az(vp_cfg.sun_dir_z),
+    r3d_dot3 dot_sun (.clk, .ax(sun_eff_x), .ay(sun_eff_y), .az(sun_eff_z),
                       .bx(rotated[0]), .by(rotated[1]), .bz(rotated[2]), .q(sun));
-    r3d_fp32_lane #(.MUL(1)) spec_mul (.clk, .a(sun), .b(poly_vfnorm[2]), .q(spec_z));
+    // For Step 1.5 scaled models, fsViewNormal = rotated / modelScale.
+    // sun = dot(sun_dir / modelScale, rotated) already carries one 1/modelScale factor;
+    // multiply poly_vfnorm[2] by inv_model_scale to get the second factor for R.z.
+    logic [31:0] vfnorm_z_scaled;
+    r3d_fp32_lane #(.MUL(1)) scale_vfnz (.clk, .a(poly_vfnorm[2]), .b(inv_model_scale), .q(vfnorm_z_scaled));
+    r3d_fp32_lane #(.MUL(1)) spec_mul (.clk, .a(sun), .b(vfnorm_z_scaled), .q(spec_z));
     r3d_fp32_lane #(.MUL(1)) spec_scale (.clk, .a(spec_z), .b(F32_TWO), .q(spec_twice));
     r3d_fp32_lane spec_sub (.clk, .a(spec_twice), .b({~vp_cfg.sun_dir_z[31], vp_cfg.sun_dir_z[30:0]}), .q(spec_rz));
 
@@ -906,6 +933,17 @@ module r3d_geom
             dbg_tris_out      <= 32'd0;
             color_table_addr  <= 24'h000400;
             cur_alpha         <= F32_ONE;
+            cur_model_scale   <= F32_ONE;
+            inv_model_scale   <= F32_ONE;
+            sun_eff_x         <= F32_ZERO;
+            sun_eff_y         <= F32_ZERO;
+            sun_eff_z         <= F32_ZERO;
+            cur_disable_cull  <= 1'b0;
+            cur_tex_page      <= 1'b0;
+            cur_tex_off_x     <= 6'd0;
+            cur_tex_off_y     <= 5'd0;
+            node_ext1         <= 32'd0;
+            node_ext2         <= 32'd0;
             step              <= 6'd0;
             sub_step          <= 6'd0;
             mm_i              <= 2'd0;
@@ -1021,6 +1059,12 @@ module r3d_geom
                     if ((cur_vp_addr == 24'd0) || !cull_addr_ok(cur_vp_addr)) begin
                         state <= ST_DONE;
                     end else begin
+                        cur_model_scale  <= F32_ONE;
+                        inv_model_scale  <= F32_ONE;
+                        cur_disable_cull <= 1'b0;
+                        cur_tex_page     <= 1'b0;
+                        cur_tex_off_x    <= 6'd0;
+                        cur_tex_off_y    <= 5'd0;
                         step <= 6'd0;
                         call_mem(cull_region(cur_vp_addr), cull_offset(cur_vp_addr), ST_VP_RD);
                     end
@@ -1301,6 +1345,7 @@ module r3d_geom
                             step <= 6'd0;
                             if (!is_inv_mat) begin
                                 mm_i <= 2'd0; mm_cycle <= 7'd0; acc <= F32_ZERO;
+                                step <= 6'd0;
                                 sub_step <= 6'd0;
                                 mm_ret <= mat_is_env ? ST_VP_NEXT : (mat_to_reset ? ST_RESET_MAT : ST_FRUST_CALC);
                                 state  <= ST_MM_STEP;
@@ -1425,7 +1470,7 @@ module r3d_geom
                         // Callers place 3-bit pointer mode in sub_step[2:0] (0=node, 1=model, 4=plist).
                         case (sub_step[2:0])
                             3'd0: state <= ST_NODE_ENTER;
-                            3'd1: begin model_addr <= cur_node_addr; state <= ST_MODEL_START; end
+                            3'd1: begin model_addr <= cur_node_addr; step <= 6'd0; sub_step <= 6'd0; state <= ST_MODEL_START; end
                             3'd4: begin cur_plist_addr <= cur_node_addr; cur_plist_idx <= 12'd0; state <= ST_PLIST_RD; end
                             default: state <= ST_TRAV_POP;
                         endcase
@@ -1469,13 +1514,34 @@ module r3d_geom
 
                 ST_NODE_RD: if (mem_ack) begin
                     mem_req <= 1'b0;
-                    node_w[step[2:0]] <= mem_rdata;
-                    if (step == 6'd7) begin
-                        state <= ST_NODE_DISPATCH;
+                    if (!step15) begin
+                        node_w[step[2:0]] <= mem_rdata;
+                        if (step == 6'd7) begin
+                            node_ext1 <= 32'd0;
+                            node_ext2 <= 32'd0;
+                            state     <= ST_NODE_DISPATCH;
+                        end else begin
+                            step <= step + 6'd1;
+                            call_mem(cull_region(cur_node_addr + {18'd0, step + 6'd1}),
+                                     cull_offset(cur_node_addr + {18'd0, step + 6'd1}), ST_NODE_RD);
+                        end
                     end else begin
-                        step <= step + 6'd1;
-                        call_mem(cull_region(cur_node_addr + {18'd0, step + 6'd1}),
-                                 cull_offset(cur_node_addr + {18'd0, step + 6'd1}), ST_NODE_RD);
+                        // Step 1.5 10-word culling node:
+                        //   raw[0]    -> node_w[0]
+                        //   raw[1]    -> node_ext1 (modelScale / disableCulling)
+                        //   raw[2]    -> node_ext2 (texOffsetX/Y / page)
+                        //   raw[3..9] -> node_w[1..7]
+                        if (step == 6'd0)      node_w[0] <= mem_rdata;
+                        else if (step == 6'd1) node_ext1 <= mem_rdata;
+                        else if (step == 6'd2) node_ext2 <= mem_rdata;
+                        else                   node_w[step[2:0] - 3'd2] <= mem_rdata;
+                        if (step == 6'd9) begin
+                            state <= ST_NODE_DISPATCH;
+                        end else begin
+                            step <= step + 6'd1;
+                            call_mem(cull_region(cur_node_addr + {18'd0, step + 6'd1}),
+                                     cull_offset(cur_node_addr + {18'd0, step + 6'd1}), ST_NODE_RD);
+                        end
                     end
                 end
 
@@ -1540,6 +1606,18 @@ module r3d_geom
                             mram_a_re    <= 1'b0;
                             mat_sp       <= mat_sp + 7'd1;
                             tstk_push({1'b0, 24'd0, cur_alpha, 12'd0, 24'd0, FRM_POP_MAT});
+                            // Apply Step 1.5 node attributes AFTER saving parent attrs in u_nastk.
+                            if (step15) begin
+                                if (node_ext1[0])
+                                    cur_model_scale <= {node_ext1[31:2], 2'b00};
+                                if (node_ext1[1])
+                                    cur_disable_cull <= 1'b1;
+                                if (node_ext2[15]) begin
+                                    cur_tex_off_x <= node_ext2[12:7];
+                                    cur_tex_off_y <= node_ext2[4:0];
+                                    cur_tex_page  <= node_ext2[14];
+                                end
+                            end
                             mat_to_reset <= node_w[0][7];
                             step         <= 6'd0;
                             sub_step     <= 6'd0;
@@ -1696,36 +1774,58 @@ module r3d_geom
                 end
 
                 ST_FRUST_CALC: begin
-                    // Fetch the translation then the eight plane coefficients.
-                    // RAM reads take two clocks. Products at 6..13 yield
-                    // distances at 8, 10, 12 and 14. The radius is a
-                    // positive ProFloat, so positive ordered FP32 bit
-                    // patterns can be compared directly.
-                    sub_step <= sub_step + 6'd1;
-                    mram_a_re <= sub_step <= 6'd10;
-                    mram_a_raddr <= sub_step < 3 ? {1'b0, mat_bank, 2'b11, sub_step[1:0]} :
-                                                   6'd45 + sub_step;
-                    if (sub_step == 2) reg_a <= mram_a_rdata;
-                    if (sub_step == 3) reg_b <= mram_a_rdata;
-                    if (sub_step == 4) begin
-                        reg_c      <= mram_a_rdata;
-                        cull_r     <= r3d_pf16_to_f32(node_w[7][15:0]);
-                        blend_r    <= r3d_pf16_to_f32(node_w[7][31:16]);
-                        no_lod_tbl <= node_w[1][18:12] == 7'h7F;
-                    end
-                    if (sub_step >= 8 && !sub_step[0] && !mm_sum[31] &&
-                        !r3d_float::fp32_is_nan(mm_sum) && mm_sum[30:0] > cull_r[30:0]) begin
+                    // On Step 1.5 with non-unit modelScale, pre-scale cull_r and blend_r
+                    // using step=0..2 before launching the unmodified sub_step=0..14 pipeline.
+                    if (step15 && cur_model_scale != F32_ONE && step < 6'd3) begin
                         mram_a_re <= 1'b0;
-                        dbg_nodes_culled <= dbg_nodes_culled + 32'd1;
-                        state <= ST_TRAV_POP;
-                    end else if (sub_step == 14) begin
-                        if (no_lod_tbl) begin
-                            lod_scale <= F32_BIG;
-                            state     <= ST_LOD_EVAL;
+                        if (step == 6'd0) begin
+                            step <= 6'd1;
+                            call_fpu(FP32_MUL, r3d_pf16_to_f32(node_w[7][15:0]), cur_model_scale, ST_FRUST_CALC);
+                        end else if (step == 6'd1) begin
+                            cull_r <= fpu_res;
+                            step   <= 6'd2;
+                            call_fpu(FP32_MUL, r3d_pf16_to_f32(node_w[7][31:16]), cur_model_scale, ST_FRUST_CALC);
                         end else begin
-                            step <= 6'd0;
-                            call_mem(cull_region(vp_lod_base + {14'd0, node_w[1][18:12], 3'b000}),
-                                     cull_offset(vp_lod_base + {14'd0, node_w[1][18:12], 3'b000}), ST_LOD_RD);
+                            blend_r  <= fpu_res;
+                            step     <= 6'd3;
+                            sub_step <= 6'd0;
+                        end
+                    end else begin
+                        // Fetch the translation then the eight plane coefficients.
+                        // RAM reads take two clocks. Products at 6..13 yield
+                        // distances at 8, 10, 12 and 14. The radius is a
+                        // positive ProFloat, so positive ordered FP32 bit
+                        // patterns can be compared directly.
+                        sub_step <= sub_step + 6'd1;
+                        mram_a_re <= sub_step <= 6'd10;
+                        mram_a_raddr <= sub_step < 3 ? {1'b0, mat_bank, 2'b11, sub_step[1:0]} :
+                                                       6'd45 + sub_step;
+                        if (sub_step == 2) reg_a <= mram_a_rdata;
+                        if (sub_step == 3) reg_b <= mram_a_rdata;
+                        if (sub_step == 4) begin
+                            reg_c      <= mram_a_rdata;
+                            if (!(step15 && cur_model_scale != F32_ONE)) begin
+                                cull_r  <= r3d_pf16_to_f32(node_w[7][15:0]);
+                                blend_r <= r3d_pf16_to_f32(node_w[7][31:16]);
+                            end
+                            no_lod_tbl <= node_w[1][18:12] == 7'h7F;
+                        end
+                        if (sub_step >= 8 && !sub_step[0] &&
+                            !(step15 && cur_disable_cull) &&
+                            !mm_sum[31] &&
+                            !r3d_float::fp32_is_nan(mm_sum) && mm_sum[30:0] > cull_r[30:0]) begin
+                            mram_a_re <= 1'b0;
+                            dbg_nodes_culled <= dbg_nodes_culled + 32'd1;
+                            state <= ST_TRAV_POP;
+                        end else if (sub_step == 14) begin
+                            if (no_lod_tbl || (step15 && cur_disable_cull)) begin
+                                lod_scale <= F32_BIG;
+                                state     <= ST_LOD_EVAL;
+                            end else begin
+                                step <= 6'd0;
+                                call_mem(cull_region(vp_lod_base + {14'd0, node_w[1][18:12], 3'b000}),
+                                         cull_offset(vp_lod_base + {14'd0, node_w[1][18:12], 3'b000}), ST_LOD_RD);
+                            end
                         end
                     end
                 end
@@ -1771,7 +1871,7 @@ module r3d_geom
                 end
 
                 ST_LOD_EVAL: begin
-                    if (no_lod_tbl) begin
+                    if (no_lod_tbl || (step15 && cur_disable_cull)) begin
                         if (node_w[0][3]) begin
                             step <= 6'd0;
                             lod_child_ptr <= node_w[5][23:0];
@@ -1837,7 +1937,7 @@ module r3d_geom
                         end
                         // 4-element LOD selection
                         6'd10: begin
-                            if (no_lod_tbl) begin
+                            if (no_lod_tbl || (step15 && cur_disable_cull)) begin
                                 mlod <= 2'd0;
                                 saved_alpha_tmp <= cur_alpha;
                                 node_alpha_val  <= F32_ONE;
@@ -1970,6 +2070,13 @@ module r3d_geom
                 end
 
                 ST_POP_MAT_WAIT: begin
+                    if (step == 6'd0) begin
+                        cur_model_scale  <= {nastk_rdata[42:13], 2'b00};
+                        cur_disable_cull <= nastk_rdata[12];
+                        cur_tex_page     <= nastk_rdata[11];
+                        cur_tex_off_x    <= nastk_rdata[10:5];
+                        cur_tex_off_y    <= nastk_rdata[4:0];
+                    end
                     mram_a_we    <= 1'b1;
                     mram_a_waddr <= {1'b0, mat_bank, step[3:0]};
                     mram_a_wdata <= mstk_rdata;
@@ -1986,8 +2093,36 @@ module r3d_geom
                     model_max_words <= (model_addr >= 24'h10_0000) ? (24'd0 - model_addr) : (24'h10_0000 - model_addr);
                     poly_pos        <= 24'd0;
                     step            <= 6'd0;
-                    sub_step     <= 6'd0;
-                    state        <= ST_TX_MATRIX;
+                    if (step15 && cur_model_scale != F32_ONE && cur_model_scale[30:23] != 8'd0) begin
+                        // Compute inv_model_scale and sun_eff_{x,y,z} = sun_dir * inv_model_scale once per model.
+                        if (sub_step == 6'd0) begin
+                            sub_step <= 6'd1;
+                            call_fpu(FP32_RCP, cur_model_scale, F32_ZERO, ST_MODEL_START);
+                        end else if (sub_step == 6'd1) begin
+                            inv_model_scale <= fpu_res;
+                            sub_step <= 6'd2;
+                            call_fpu(FP32_MUL, vp_cfg.sun_dir_x, fpu_res, ST_MODEL_START);
+                        end else if (sub_step == 6'd2) begin
+                            sun_eff_x <= fpu_res;
+                            sub_step <= 6'd3;
+                            call_fpu(FP32_MUL, vp_cfg.sun_dir_y, inv_model_scale, ST_MODEL_START);
+                        end else if (sub_step == 6'd3) begin
+                            sun_eff_y <= fpu_res;
+                            sub_step <= 6'd4;
+                            call_fpu(FP32_MUL, vp_cfg.sun_dir_z, inv_model_scale, ST_MODEL_START);
+                        end else begin
+                            sun_eff_z <= fpu_res;
+                            sub_step  <= 6'd0;
+                            state     <= ST_TX_MATRIX;
+                        end
+                    end else begin
+                        inv_model_scale <= F32_ONE;
+                        sun_eff_x       <= vp_cfg.sun_dir_x;
+                        sun_eff_y       <= vp_cfg.sun_dir_y;
+                        sun_eff_z       <= vp_cfg.sun_dir_z;
+                        sub_step        <= 6'd0;
+                        state           <= ST_TX_MATRIX;
+                    end
                 end
 
                 ST_TX_MATRIX: begin
@@ -2130,11 +2265,13 @@ module r3d_geom
                     tri_out.micro_id       <= poly_hdr[2][7:5];
                     tri_out.micro_min_lod  <= poly_hdr[2][3:2];
                     tri_out.tex_fmt        <= orig_f;
-                    tri_out.tex_x          <= {poly_hdr[4][4:0], poly_hdr[5][7], 5'b00000};
-                    tri_out.tex_y          <= {poly_hdr[5][4:0], 5'b00000};
+                    tri_out.tex_x          <= step15 ? {({poly_hdr[4][4:0], poly_hdr[5][7]} + cur_tex_off_x), 5'b00000}
+                                                     : {poly_hdr[4][4:0], poly_hdr[5][7], 5'b00000};
+                    tri_out.tex_y          <= step15 ? {(poly_hdr[5][4:0] + cur_tex_off_y), 5'b00000}
+                                                     : {poly_hdr[5][4:0], 5'b00000};
                     tri_out.tex_w_code     <= twc;
                     tri_out.tex_h_code     <= thc;
-                    tri_out.tex_page       <= poly_hdr[4][6];
+                    tri_out.tex_page       <= step15 ? (poly_hdr[4][6] ^ cur_tex_page) : poly_hdr[4][6];
                     tri_out.wrap_u         <= poly_hdr[2][1] ? 2'd2 : (smu ? 2'd0 : 2'd1);
                     tri_out.wrap_v         <= poly_hdr[2][0] ? 2'd2 : (smv ? 2'd0 : 2'd1);
                     tri_out.shininess      <= poly_hdr[6][6:5];

@@ -52,6 +52,7 @@ PERIPH_SRCS := \
 	$(PERIPH_DIR)/m3_periph_top.sv
 
 SYS_SRCS := \
+	$(SYS_DIR)/m3_ppc_bridge.sv \
 	$(SYS_DIR)/m3_r3d_host.sv \
 	$(SYS_DIR)/m3_bus.sv \
 	$(SYS_DIR)/model3_sys.sv

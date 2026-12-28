@@ -32,17 +32,16 @@ WINDOW = True
 MINIMAL_SCANOUT = True
 STEREO_AUDIO = True
 MACHINE_HZ = 100_000_000
-PLL_IP = BOARD + "pcxt/machine_pll.ip"
+PPC_HZ = 150_000_000
+PLL_IP = LOCAL + "machine_pll.ip"
 PLL_PARAMETERS = {
-    "gui_number_of_clocks": "5",
+    "gui_number_of_clocks": "3",
     "gui_output_clock_frequency0": "100.0",
     "gui_output_clock_frequency1": "12.295082",
-    "gui_output_clock_frequency2": "100.0",
-    "gui_phase_shift2": "1250.0",
-    "gui_output_clock_frequency3": "100.0",
-    "gui_phase_shift3": "9250.0",
-    "gui_output_clock_frequency4": "100.0",
-    "gui_phase_shift4": "1500.0",
+    "gui_output_clock_frequency2": "150.0",
+    "gui_phase_shift0": "0.0",
+    "gui_phase_shift1": "0.0",
+    "gui_phase_shift2": "0.0",
 }
 COMPUTER_OFFSET = 0x10300
 LOADER_OFFSET = 0x10440
@@ -81,7 +80,7 @@ PERIPH_SRCS = (
     "m3_jtag.sv", "m3_io_5649.sv", "m3_rtc_72421.sv", "m3_usart_8251.sv",
     "m3_sys_regs.sv", "m3_periph_top.sv",
 )
-SYS_SRCS = ("m3_r3d_host.sv", "m3_bus.sv", "model3_sys.sv")
+SYS_SRCS = ("m3_ppc_bridge.sv", "m3_r3d_host.sv", "m3_bus.sv", "model3_sys.sv")
 M68K_SRCS = (
     "m68000_pkg.sv", "m68000_ucode.sv", "m68000_decode.sv",
     "m68000_alu.sv", "m68000_muldiv.sv", "m68000_bus.sv", "m68000.sv",
@@ -119,7 +118,7 @@ WINDOW_BRIDGE = {
 WINDOW_MAX_ADDITIONAL_LATENCY = 0
 
 SOURCES = (
-    {LOCAL + name for name in ("build.py", "emif-b-hps.tcl", "model3-clocks.sdc", "signoff_bases.py")} |
+    {LOCAL + name for name in ("build.py", "emif-b-hps.tcl", "model3-clocks.sdc", "model_clocks.py", "signoff_bases.py")} |
     {CORE_RTL + "ppc603e/" + n for n in PPC_SRCS} |
     {CORE_RTL + "real3d/" + n for n in R3D_SRCS} |
     {CORE_RTL + "periph/" + n for n in PERIPH_SRCS} |
@@ -162,6 +161,7 @@ def record_parameters(_root) -> dict:
     return {
         "signoff_findings_review_policy": machine_findings.POLICY,
         "emif_lpddr4_bankb": True,
+        "ppc_clock_hz": PPC_HZ,
     }
 
 
@@ -412,6 +412,7 @@ def _build_sidecar_sv(lpddr_map: dict[str, str]) -> str:
         "",
         "    m3_de25_system u_model3 (",
         "        .clk                (machine_clk),",
+        "        .ppc_clk            (ppc_clk),",
         "        .rst                (!m3_fabric_reset_n),",
         "        .memory_ready       (m3_memory_ready),",
         "        .memory_reset       (!m3_emif_ok_sync[1]),",
@@ -692,7 +693,7 @@ def _prepare(spec, vendor_archive, output, revision, model, *, package_build_id,
     pre_soc = """wire [15:0]  standard_audio_sample;
 wire signed [15:0] standard_audio_left, standard_audio_right;
 wire         standard_exec_reset;
-wire         machine_clk, machine_audio_clk, machine_pll_locked;
+wire         machine_clk, machine_audio_clk, ppc_clk, machine_pll_locked;
 wire         m3_cap_rst, m3_cap_write, m3_cap_waitrequest;
 wire [27:0]  m3_cap_address;
 wire [7:0]   m3_cap_burstcount;
@@ -710,6 +711,7 @@ wire [1:0]   m3_ldr_response;
 
 machine_pll fes_machine_pll (
     .refclk(CLOCK1_50), .rst(!top_reset_n), .outclk_0(machine_clk), .outclk_1(machine_audio_clk),
+    .outclk_2(ppc_clk),
     .locked(machine_pll_locked) );
 fes_de25_machine_audio fes_audio_inst (
     .source_clk(machine_clk), .audio_clk(machine_audio_clk), .locked(machine_pll_locked),

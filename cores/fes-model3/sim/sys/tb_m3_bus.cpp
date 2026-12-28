@@ -236,7 +236,6 @@ int main(int argc, char** argv) {
                               unsigned addr = 0, unsigned mask = 0, unsigned be = 0) {
                 if (!active) return;
                 unsigned expected = beats ? 0x21436587 : 0x78563412;
-                if (port == 4) expected &= 0xffffff;
                 check(port == target && beats < 2 && data == expected, "wrong MMIO data");
                 check(addr == (((targets[target] >> 2) + beats) & mask), "wrong MMIO address");
                 if (port < 3 || port == 6 || port == 7 || port == 10)

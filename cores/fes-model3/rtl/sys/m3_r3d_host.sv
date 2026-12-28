@@ -11,6 +11,7 @@
 module m3_r3d_host (
     input  logic        clk,
     input  logic        rst,
+    input  logic        step15,
 
     // Register reads (0x8400_0000..0x8400_003F, LE32)
     input  logic [3:0]  stat_addr,
@@ -19,9 +20,9 @@ module m3_r3d_host (
     // Command port flush pulse (0x8800_0000 write)
     input  logic        cmd_flush_pulse,
 
-    // VROM texture port (0x9000_0000 write, LE32 word address)
+    // VROM / poly_ram texture port (0x9000_0000 write: 1-word Step 1.0, 3-word Step 1.5)
     input  logic        tex_port_we,
-    input  logic [23:0] tex_port_wdata,
+    input  logic [31:0] tex_port_wdata,
     output logic        tex_port_full,
 
     // CPU Texture FIFO write (0x9400_0000 write, LE32, hold req until ack)
@@ -66,6 +67,8 @@ module m3_r3d_host (
     output logic        txup_start,
     output logic [23:0] txup_vrom_addr,
     output logic        txup_src_fifo,
+    output logic        txup_direct_en,
+    output logic [31:0] txup_direct_hdr,
     input  logic        txup_busy,
     input  logic        txup_done,
 
@@ -103,21 +106,30 @@ module m3_r3d_host (
     end
 
     // -------------------------------------------------------------------------
-    // 64-entry x 24-bit VROM Texture Port upload queue (1 M20K)
+    // 64-entry x 57-bit VROM / poly_ram Texture Port upload queue
+    //   Entry format: {direct_hdr_en, direct_hdr[31:0], word_addr[23:0]}
+    //   Step 1.0: 1 write pushes {0, 32'd0, {1'b0, wdata[22:0]}}
+    //   Step 1.5: 3 writes (addr, hdr, third) push {1, hdr, addr[23:0]}
+    //             (raw addr < 24'h10_0000 selects poly_ram, else VROM)
     // -------------------------------------------------------------------------
     logic [5:0]  q_rd, q_wr;
     logic [6:0]  q_cnt;
     logic        q_re;
-    logic [23:0] q_rdata;
+    logic [56:0] q_rdata;
+    logic [1:0]  vrom_port_idx;
+    logic [23:0] vrom_port_w0;
+    logic [31:0] vrom_port_w1;
 
-    wire q_push = tex_port_we && (q_cnt < 7'd64);
+    wire q_push = tex_port_we && (q_cnt < 7'd64) && (!step15 || vrom_port_idx == 2'd2);
+    wire [56:0] q_wdata = step15 ? {1'b1, vrom_port_w1, vrom_port_w0}
+                                 : {1'b0, 32'd0, 1'b0, tex_port_wdata[22:0]};
     assign tex_port_full = (q_cnt == 7'd64);
 
-    m3_sdpram #(.WIDTH(24), .DEPTH(64)) u_tx_q (
+    m3_sdpram #(.WIDTH(57), .DEPTH(64)) u_tx_q (
         .clk   (clk),
         .we    (q_push),
         .waddr (q_wr),
-        .wdata ({1'b0, tex_port_wdata[22:0]}),
+        .wdata (q_wdata),
         .re    (q_re),
         .raddr (q_rd),
         .rdata (q_rdata)
@@ -190,6 +202,9 @@ module m3_r3d_host (
             q_wr               <= 6'd0;
             q_cnt              <= 7'd0;
             q_re               <= 1'b0;
+            vrom_port_idx      <= 2'd0;
+            vrom_port_w0       <= 24'd0;
+            vrom_port_w1       <= 32'd0;
             fifo_wr_ptr        <= 19'd0;
             fifo_rd_ptr        <= 19'd0;
             cur_pkt_words      <= 24'd0;
@@ -211,6 +226,8 @@ module m3_r3d_host (
             txup_start         <= 1'b0;
             txup_vrom_addr     <= 24'd0;
             txup_src_fifo      <= 1'b0;
+            txup_direct_en     <= 1'b0;
+            txup_direct_hdr    <= 32'd0;
             r3d_frame_start    <= 1'b0;
             cfg_pp_size        <= 32'd0;
             cfg_flags          <= 32'd0;
@@ -243,7 +260,20 @@ module m3_r3d_host (
                     tot_clks <= tot_clks + 23'd1;
             end
 
-            // Queue pointer/count accounting
+            // Queue pointer/count accounting and Step 1.5 3-word accumulation
+            if (!step15) begin
+                vrom_port_idx <= 2'd0;
+            end else if (tex_port_we && !tex_port_full) begin
+                if (vrom_port_idx == 2'd0) begin
+                    vrom_port_w0  <= tex_port_wdata[23:0];
+                    vrom_port_idx <= 2'd1;
+                end else if (vrom_port_idx == 2'd1) begin
+                    vrom_port_w1  <= tex_port_wdata;
+                    vrom_port_idx <= 2'd2;
+                end else begin
+                    vrom_port_idx <= 2'd0;
+                end
+            end
             if (q_push) q_wr <= q_wr + 6'd1;
             if (q_pop)  q_rd <= q_rd + 6'd1;
             case ({q_push, q_pop})
@@ -437,11 +467,13 @@ module m3_r3d_host (
                 end
 
                 ST_Q_RD: begin
-                    // q_rdata now holds the popped VROM word address
-                    txup_vrom_addr <= {1'b0, q_rdata[22:0]};
-                    txup_src_fifo  <= 1'b0;
-                    txup_start     <= 1'b1;
-                    state          <= ST_Q_WAIT;
+                    // q_rdata = {direct_hdr_en, direct_hdr[31:0], word_addr[23:0]}
+                    txup_direct_en  <= q_rdata[56];
+                    txup_direct_hdr <= q_rdata[55:24];
+                    txup_vrom_addr  <= q_rdata[56] ? q_rdata[23:0] : {1'b0, q_rdata[22:0]};
+                    txup_src_fifo   <= 1'b0;
+                    txup_start      <= 1'b1;
+                    state           <= ST_Q_WAIT;
                 end
 
                 ST_Q_WAIT: begin
@@ -481,11 +513,13 @@ module m3_r3d_host (
                         flush_pend  <= 1'b0;
                         state       <= ST_IDLE;
                     end else begin
-                        cur_pkt_words  <= pkt_words;
-                        txup_vrom_addr <= {6'd0, fifo_rd_ptr[17:0]};
-                        txup_src_fifo  <= 1'b1;
-                        txup_start     <= 1'b1;
-                        state          <= ST_FIFO_WAIT;
+                        cur_pkt_words   <= pkt_words;
+                        txup_direct_en  <= 1'b0;
+                        txup_direct_hdr <= 32'd0;
+                        txup_vrom_addr  <= {6'd0, fifo_rd_ptr[17:0]};
+                        txup_src_fifo   <= 1'b1;
+                        txup_start      <= 1'b1;
+                        state           <= ST_FIFO_WAIT;
                     end
                 end
 

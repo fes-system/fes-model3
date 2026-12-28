@@ -242,15 +242,18 @@ int main(int argc, char** argv) {
     chk("tbu_unmodified",       get_be32(ram, 0x14), 0x33334444u);
     chk("pvr_step10",           get_be32(ram, 0x30), 0x00071202u);
 
-    // Reset with step15=1 and verify PVR switches to MPC603e 1.3 (0x0006_0103).
+    // Reset with step15=1 and verify PVR switches to MPC603e 1.3 (0x0006_0103)
+    // and HID1 (SPR 1009) reports 0xC000_0000 (PLL_CFG=4'hC, 1.5x bus).
     put_be32(ram, 0x30, 0u);
+    put_be32(ram, 0x100 + 4 * 1009u, 0u);
+    put_be32(ram, 0x1100 + 4 * 1009u, 0u);
     dut->step15 = 1;
     dut->rst = 1;
     dut->i_ack = 0;
     dut->d_ack = 0;
     for (int i = 0; i < 4; i++) { dut->clk = 0; dut->eval(); dut->clk = 1; dut->eval(); }
     dut->rst = 0;
-    for (int c15 = 0; c15 < 64; c15++) {
+    for (int c15 = 0; c15 < 5000; c15++) {
         dut->i_ack = 0;
         if (dut->i_req) {
             uint32_t a = uint32_t(dut->i_addr) << 2;
@@ -273,9 +276,11 @@ int main(int argc, char** argv) {
         }
         dut->clk = 0; dut->eval();
         dut->clk = 1; dut->eval();
-        if (dut->checkstop || get_be32(ram, 0x30) == 0x00060103u) break;
+        if (dut->checkstop || get_be32(ram, 0x1100 + 4 * 1009u) == pattern(1009u)) break;
     }
-    chk("pvr_step15", get_be32(ram, 0x30), 0x00060103u);
+    chk("pvr_step15",           get_be32(ram, 0x30), 0x00060103u);
+    chk("hid1_step15_default",  get_be32(ram, 0x100 + 4 * 1009u), 0xC0000000u);
+    chk("hid1_step15_override", get_be32(ram, 0x1100 + 4 * 1009u), pattern(1009u));
     chk("pvr_step15_no_chkstp", dut->checkstop, 0u);
 
     delete dut;

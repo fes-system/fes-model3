@@ -23,6 +23,7 @@ module m3_de25_system #(
     parameter logic [31:0] PVR_VAL          = 32'h0007_1202
 ) (
     input  logic         clk,
+    input  logic         ppc_clk,
     input  logic         rst,
     input  logic         memory_ready,
     input  logic         memory_reset,
@@ -234,6 +235,7 @@ module m3_de25_system #(
         .ONCHIP_TG_PAL       (1'b1)
     ) u_sys (
         .clk               (clk),
+        .ppc_clk           (ppc_clk),
         .rst               (guest_rst),
         .step15            (cfg_step15),
         // Start near mid-screen. The presentation worker can process

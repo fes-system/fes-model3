@@ -827,6 +827,60 @@ static bool load_vf3_zip(const std::string& path, SysMem& m) {
     return true;
 }
 
+static bool load_vs215_zip(const std::string& path, SysMem& m) {
+    auto load_interleave_be = [&](const char* files[4], std::vector<uint8_t>& dst, uint32_t base_off) {
+        for (int f = 0; f < 4; f++) {
+            std::vector<uint8_t> d;
+            std::string alt = std::string("vs215/") + files[f];
+            if (!zip_extract_file(path, alt, d) && !zip_extract_file(path, files[f], d)) {
+                std::fprintf(stderr, "Failed to extract %s from %s\n", files[f], path.c_str());
+                return false;
+            }
+            for (size_t i = 0; i + 1 < d.size(); i += 2) {
+                uint32_t o = base_off + uint32_t((i / 2) * 8 + f * 2);
+                dst[o + 0] = d[i + 1];
+                dst[o + 1] = d[i + 0];
+            }
+        }
+        return true;
+    };
+    const char* crom_files[4] = {"epr-19897.20", "epr-19898.19", "epr-19899.18", "epr-19900.17"};
+    if (!load_interleave_be(crom_files, m.fixed_crom, 0x600000u)) return false;
+    const char* bank0[4] = {"mpr-19772.4", "mpr-19771.3", "mpr-19770.2", "mpr-19769.1"};
+    const char* bank1[4] = {"mpr-19776.8", "mpr-19775.7", "mpr-19774.6", "mpr-19773.5"};
+    const char* bank2[4] = {"mpr-19780.12", "mpr-19779.11", "mpr-19778.10", "mpr-19777.9"};
+    const char* bank3[4] = {"mpr-19784.16", "mpr-19783.15", "mpr-19782.14", "mpr-19781.13"};
+    if (!load_interleave_be(bank0, m.banked_crom, 0x0000000u)) return false;
+    if (!load_interleave_be(bank1, m.banked_crom, 0x1000000u)) return false;
+    if (!load_interleave_be(bank2, m.banked_crom, 0x2000000u)) return false;
+    if (!load_interleave_be(bank3, m.banked_crom, 0x3000000u)) return false;
+    std::memcpy(&m.fixed_crom[0], &m.banked_crom[0], 0x600000u);
+    std::memcpy(&m.banked_crom[0x4000000u], &m.banked_crom[0], 0x4000000u);
+
+    std::vector<uint8_t> vbytes(32u * 1024 * 1024, 0);
+    for (int f = 0; f < 16; f++) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "mpr-%d.%d", 19787 + f, 26 + f);
+        std::vector<uint8_t> d;
+        if (!zip_extract_file(path, name, d)) {
+            std::fprintf(stderr, "Failed to extract %s\n", name);
+            return false;
+        }
+        for (size_t i = 0; i + 1 < d.size(); i += 2) {
+            size_t o = (i / 2) * 32 + size_t(f) * 2;
+            vbytes[o + 0] = d[i + 0];
+            vbytes[o + 1] = d[i + 1];
+        }
+    }
+    for (size_t i = 0; i < m.vrom.size(); i++) {
+        m.vrom[i] = uint32_t(vbytes[i * 4 + 0]) | (uint32_t(vbytes[i * 4 + 1]) << 8) |
+                    (uint32_t(vbytes[i * 4 + 2]) << 16) | (uint32_t(vbytes[i * 4 + 3]) << 24);
+    }
+    std::printf("Loaded VS215 ROM set from %s (first insn @ 0xFFF00100 = 0x%08X)\n",
+                path.c_str(), SysMem::get_be32(m.fixed_crom, 0x700100u));
+    return true;
+}
+
 static void save_ppm(const std::string& path, const std::vector<uint8_t>& rgb) {
     FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return;
@@ -839,20 +893,25 @@ static void save_ppm(const std::string& path, const std::vector<uint8_t>& rgb) {
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     std::string vf3_zip;
+    std::string vs215_zip;
     std::string ppm_path;
     uint64_t max_cycles = 16000000ull;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--vf3-zip" && i + 1 < argc) vf3_zip = argv[++i];
+        else if (a == "--vs215-zip" && i + 1 < argc) vs215_zip = argv[++i];
         else if (a == "--cycles" && i + 1 < argc) max_cycles = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--ppm" && i + 1 < argc) ppm_path = argv[++i];
     }
 
     SysMem m;
     m.init();
-    bool vf3_mode = !vf3_zip.empty();
+    bool vs215_mode = !vs215_zip.empty();
+    bool vf3_mode = !vf3_zip.empty() || vs215_mode;
     uint32_t fault_pc = 0, trap_pc = 0, store_pc = 0;
-    if (vf3_mode) {
+    if (vs215_mode) {
+        if (!load_vs215_zip(vs215_zip, m)) return 2;
+    } else if (vf3_mode) {
         if (!load_vf3_zip(vf3_zip, m)) return 2;
     } else {
         fault_pc = build_synthetic_boot(m, trap_pc, store_pc);
@@ -860,6 +919,26 @@ int main(int argc, char** argv) {
 
     auto* top = new Vmodel3_sys;
     top->rst = 1;
+    top->step15 = vs215_mode ? 1 : 0;
+    top->clk = 0; top->ppc_clk = 0;
+    int clk_ph = 0;
+    auto step_clk = [&]() {
+        if (clk_ph == 0) {
+            top->ppc_clk = 0; top->clk = 0; top->eval();
+            top->ppc_clk = 1; top->clk = 1; top->eval(); // t=0: P0 + M0
+            top->ppc_clk = 0; top->eval();               // t=2
+            top->clk = 0;     top->eval();               // t=3
+            top->ppc_clk = 1; top->eval();               // t=4: P1
+            top->ppc_clk = 0; top->eval();               // t=6 falling
+            clk_ph = 1;
+        } else {
+            top->clk = 1;     top->eval();               // t=6: M1
+            top->ppc_clk = 1; top->eval();               // t=8: P2
+            top->clk = 0;     top->eval();               // t=9
+            top->ppc_clk = 0; top->eval();               // t=10
+            clk_ph = 0;
+        }
+    };
     top->in_sys_b0 = 0xFF; top->in_sys_b1 = 0xFF;
     top->in_p1 = 0xFF; top->in_p2 = 0xFF; top->in_dsw = 0xFF; top->in_adc = 0x8080808080808080ULL;
     top->eep_host_en = 0; top->eep_host_we = 0; top->eep_host_addr = 0; top->eep_host_wdata = 0;
@@ -870,7 +949,7 @@ int main(int argc, char** argv) {
     top->tg_pal_snoop_we = 0; top->tg_pal_snoop_addr = 0; top->tg_pal_snoop_be = 0; top->tg_pal_snoop_wdata = 0;
     top->tg_vram_ack = 0; top->tg_pal_ack = 0;
 
-    for (int i = 0; i < 6; i++) { top->clk = 0; top->eval(); top->clk = 1; top->eval(); }
+    for (int i = 0; i < 12; i++) step_clk();
     top->rst = 0;
 
     std::vector<uint8_t> midi_rx;
@@ -1052,8 +1131,7 @@ int main(int argc, char** argv) {
             top->tg_pal_ack = 1;
         }
 
-        top->clk = 0; top->eval();
-        top->clk = 1; top->eval();
+        step_clk();
 
         if (top->midi_tx_valid && top->midi_tx_ready) midi_rx.push_back(uint8_t(top->midi_tx_data));
         if (top->dbg_retire) { retired++; last_pc = top->dbg_pc; }
@@ -1112,7 +1190,7 @@ int main(int argc, char** argv) {
 
     // Read back EEPROM addr 3 via host port
     top->eep_host_en = 1; top->eep_host_we = 0; top->eep_host_addr = 3;
-    top->clk = 0; top->eval(); top->clk = 1; top->eval();
+    step_clk();
     uint16_t eep3 = top->eep_host_rdata;
     top->eep_host_en = 0;
 

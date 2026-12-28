@@ -210,6 +210,8 @@ module ppc603e_spr
             SPR_SRR0:   r_data = srr0;
             SPR_SRR1:   r_data = srr1;
             SPR_PVR:    r_data = step15 ? STEP15_PVR_VAL : PVR_VAL;
+            SPR_HID1:   r_data = (rslot[5] && written[rslot[4:0]]) ? slot_value :
+                                 (step15 ? 32'hC000_0000 : 32'h0000_0000);
             SPR_DMISS:  r_data = dmiss;
             SPR_DCMP:   r_data = dcmp;
             SPR_HASH1:  r_data = hash1;

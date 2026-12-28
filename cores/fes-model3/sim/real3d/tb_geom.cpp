@@ -68,6 +68,7 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
                               uint32_t& nodes_vis, uint32_t& nodes_cull,
                               bool& found_ov, bool& found_lay, std::mt19937& rng) {
     top->pass_pri = pri;
+    top->step15 = 0;
     top->pass_overlay = overlay ? 1 : 0;
     top->pass_layered = layered ? 1 : 0;
     top->sun_clamp = 0;
