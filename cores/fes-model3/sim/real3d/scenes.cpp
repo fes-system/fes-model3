@@ -438,6 +438,64 @@ bool check_sample_grid(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// Cover the same pixels at two depths. Rotate the far quad by two
+// vertices so that its first triangle lies behind the one just drawn.
+// There are both shorter and longer strips than the fragment queue.
+constexpr int depth_pair_heights[] = {1, 4, 8, 16, 32};
+
+void build_depth_pairs(RefRenderer& r) {
+    uint32_t addr = 0x100;
+    int y = 16;
+    for (int h : depth_pair_heights) {
+        for (int z : {8, 16}) {
+            auto pos = [z](int x) { return (x - 128) * z / 128.f; };
+            PolyCfg p;
+            p.is_quad = true;
+            p.r = z == 8 ? 255 : 0;
+            p.g = z == 16 ? 255 : 0;
+            p.b = 0;
+            p.last = h == 32 && z == 16;
+            p.v[0] = {pos(32), pos(y), -float(z)};
+            p.v[1] = {pos(64), pos(y), -float(z)};
+            p.v[2] = {pos(64), pos(y + h), -float(z)};
+            p.v[3] = {pos(32), pos(y + h), -float(z)};
+            if (z == 16) {
+                std::swap(p.v[0], p.v[2]);
+                std::swap(p.v[1], p.v[3]);
+            }
+            addr = write_poly(r, addr, p);
+        }
+        y += 40;
+    }
+    write_cull_node(r, 0x100, 0x01000100u);
+    VpCfg vp;
+    vp.w = vp.h = 256;
+    vp.y = SCREEN_H - vp.h;
+    vp.b = -1;
+    vp.t = 1;
+    setup_basic_vp(r, vp, 0x100);
+}
+
+bool check_depth_pairs(const RefRenderer& r, std::string& msg) {
+    for (int y = 0; y < SCREEN_H; ++y) {
+        bool on_strip = false;
+        int start = 16;
+        for (int h : depth_pair_heights) {
+            if (y >= start && y < start + h) on_strip = true;
+            start += 40;
+        }
+        for (int x = 0; x < SCREEN_W; ++x) {
+            bool inside = on_strip && x >= 32 && x < 64;
+            uint32_t c = r.get_resolved_pixel(x, SCREEN_H - 1 - y);
+            if ((pr(c) > 127) != inside || pg(c) > 127) {
+                msg = "overlapping depth mismatch at " + std::to_string(x) + "," + std::to_string(y);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // Centre-aligned diagonal edges run in both directions. Each row has
 // strips one, four and sixteen pixels wide with a gap between them.
 void build_span_grid(RefRenderer& r) {
@@ -1080,6 +1138,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "frustum_clip",  false, false, build_frustum_clip,  check_frustum_clip },
         { "viewport_queue", false, false, build_viewport_queue, check_viewport_queue },
         { "sample_grid", false, false, build_sample_grid, check_sample_grid },
+        { "depth_pairs", false, false, build_depth_pairs, check_depth_pairs },
         { "span_grid", false, false, build_span_grid, check_span_grid },
         { "vrom_alias",    false, false, build_vrom_tri<0x800100>, check_flat_tri },
         { "vrom_header",   false, false, build_vrom_tri<0x7FFFFD>, check_flat_tri },

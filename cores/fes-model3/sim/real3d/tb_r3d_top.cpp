@@ -186,6 +186,8 @@ int main(int argc, char** argv) {
         // Exercise both early acknowledgements and reads that outlast the
         // depth multiply and reciprocal. Leave normal cycle measurements intact.
         const bool stall_depth = std::getenv("R3D_STALL_DEPTH") != nullptr;
+        std::vector<uint8_t> visits;
+        if (sc.name == "depth_pairs") visits.resize(W * H);
         unsigned depth_wait = 0, write_wait = 0;
         uint32_t held_read = 0;
         uint32_t held_addr = 0, held_colour = 0, held_depth = 0;
@@ -234,6 +236,14 @@ int main(int argc, char** argv) {
                     top->fb_rd_rgba = fb.rgba[a];
                     top->fb_rd_depth = fb.depth[a];
                     top->fb_rd_stencil = fb.stencil[a];
+                    if (!visits.empty() && !top->fb_rd_need_rgba) {
+                        // Only the first layer should see clear depth.
+                        if (visits[a] >= 2 || (visits[a] == 0) != (fb.depth[a] == 0)) {
+                            std::fprintf(stderr, "depth ordering error at %u, visit %d\n", a, visits[a]);
+                            return 1;
+                        }
+                        ++visits[a];
+                    }
                 }
                 top->fb_rd_ack = 1;
             }
@@ -323,6 +333,11 @@ int main(int argc, char** argv) {
             }
         }
         bool ok = (bad_pct <= 0.5) && los_ok;
+        if (!visits.empty()) {
+            auto pairs = std::count(visits.begin(), visits.end(), 2);
+            if (max_diff != 0 || uint64_t(pairs) != ref.stats.pixels_shaded ||
+                std::count(visits.begin(), visits.end(), 1) != 0) ok = false;
+        }
         if (sc.name == "sample_grid" && bad_px != 0) ok = false;
         if ((sc.name == "spot_grid" || sc.name == "span_grid") && max_diff != 0) ok = false;
         if (!stall_depth && sc.name == "perf_bench" && cycles > 1738400) {
