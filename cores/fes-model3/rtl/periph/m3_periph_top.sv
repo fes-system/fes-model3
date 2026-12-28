@@ -4,7 +4,8 @@
 
 module m3_periph_top #(
     parameter int USART_TX_CYCLES = 21120,
-    parameter bit STREAM_PALETTE = 1'b0
+    parameter bit STREAM_PALETTE = 1'b0,
+    parameter bit LATCH_DISPLAY = 1'b0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -134,7 +135,10 @@ module m3_periph_top #(
     logic       scsi_irq, usart_irq;
     logic       jtag_trst_n, jtag_tck, jtag_tdi, jtag_tms, jtag_tdo;
 
-    m3_tilegen #(.STREAM_PALETTE(STREAM_PALETTE)) u_tilegen (
+    m3_tilegen #(
+        .STREAM_PALETTE(STREAM_PALETTE),
+        .LATCH_DISPLAY (LATCH_DISPLAY)
+    ) u_tilegen (
         .clk              (clk),
         .rst              (rst),
         .reg_req          (tg_reg_req),

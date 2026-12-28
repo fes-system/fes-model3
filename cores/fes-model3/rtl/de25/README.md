@@ -21,7 +21,7 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 | `0x0140_0000` | 1 MiB | Tilegen VRAM (`tg_vram`) | R/W |
 | `0x0150_0000` | 128 KiB | Tilegen Palette (`tg_pal`) | R/W |
 | `0x0180_0000` | 2 MiB | Real3D depth/stencil, 16×8 tiles, 4 bytes per pixel | R/W |
-| `0x01C0_0000` | 4 MiB | Real3D colour, three linear 1 MiB slots and one reserved | R/W |
+| `0x01C0_0000` | 4 MiB | Real3D colour, four linear 1 MiB slots | R/W |
 | `0x0200_0000` | 4 MiB | Real3D `cull_lo` (`r3d_mem` reg 0) | R/W |
 | `0x0240_0000` | 1 MiB | Real3D `cull_hi` (`r3d_mem` reg 1) | R/W |
 | `0x0280_0000` | 4 MiB | Real3D `poly_ram` (`r3d_mem` reg 2) | R/W |
@@ -30,7 +30,7 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 | `0x0400_0000` | 32 MiB | Real3D VROM (`r3d_mem` reg 3) | R/O |
 | `0x0800_0000` | 128 MiB | Banked CROM (`sys_mem` reg 2) | R/O |
 
-Depth/stencil and texture tiles both fit in one aligned 512-byte AXI burst. Tiles are stored left to right, then top to bottom, as are the pixels within each tile. There are 31 depth tiles per row and 128 texture tiles per row. The guest and renderer continue to issue linear writes. A raw Bank B dump sees the tiled order. The three colour slots have separate on-chip checkerboard marks, so a depth clear preserves already rendered translucent layers.
+Depth/stencil and texture tiles both fit in one aligned 512-byte AXI burst. Tiles are stored left to right, then top to bottom, as are the pixels within each tile. There are 31 depth tiles per row and 128 texture tiles per row. The guest and renderer continue to issue linear writes. A raw Bank B dump sees the tiled order. All four colour slots have separate on-chip checkerboard marks, so a depth clear preserves already rendered translucent layers.
 
 A depth word in a raw dump stores the line-of-sight bit (stencil bit 7) in bit 31 and the FP32 depth magnitude in bits 30 to 0. Depth testing rejects negative values other than minus zero. The multiplier flushes subnormals, so magnitude code 1 represents minus zero. The bridge restores the original depth and stencil on reads. The surface occupies the first 761,856 bytes of the reserved window. A full clear takes 1,488 bursts.
 
@@ -44,7 +44,7 @@ A depth miss can follow a scan burst because its return lane comes from the tile
 
 A read near the end of a polygon or VROM cache line can start an idle 512-byte fetch of the next line. The hint stops at a 4 MiB boundary. Update log replay looks ahead from the fifth beat of each line and stops at the 2 MiB limit. Writes to separate cull and polygon addresses can continue during a log fill. The destination write can also fetch the next four entries from a resident line. A competing write invalidates a speculative fill even on its last beat.
 
-After the first depth clear, the write engine can clear the unused colour slot between foreground writes. It waits until the current scan uses the latest image and excludes both the scan and render slots. Each issued burst finishes both AXI channels, even if a new frame starts. The next frame can reuse this clear only for a full-width transparent fill of the prepared slot, after all 1,488 bursts and their write responses have drained. A partial preparation still requires the regular clear. The mark planes retain their separate clear operation.
+After the first depth clear, the write engine can clear the unused colour slot between foreground writes. It excludes the scan slot, the render slot and all completed images waiting for display. Each issued burst finishes both AXI channels, even if a new frame starts. The next frame can reuse this clear only for a full-width transparent fill of the prepared slot, after all 1,488 bursts and their write responses have drained. A partial preparation still requires the regular clear. The first 13 data beats of each clear burst also clear the corresponding 13 ten-bit words of checkerboard marks.
 
 ## Avalon-MM Host Map (`host_address[28:0]`)
 
@@ -60,14 +60,28 @@ each 60 Hz output raster. The standard shell produces that line marker
 in the machine clock domain even with no monitor attached. This leaves
 time to publish the first FVC1 stripes before the next top of frame.
 
-The compositor owns its 3D buffer from scan start through the final pixel.
-It applies the current Tilegen rows on every scan, including repeats.
-Once that last pixel has left, the three slots can hold two completed
-images and a draw target. Two completions before the next scan are
-shown in order. The second can wait an extra display interval. On a
-third completion, the two newest survive. While a scan is active, only
-the newest waiting image is retained. A late scan finishes before the
-next one starts.
+VF3 can submit new geometry before the corresponding sky changes. The
+DE25 waits for two starts of active guest video after the Real3D command
+flush before showing that image. Rendering time counts toward the wait.
+This adds presentation latency when the renderer finishes early. It does
+not delay the start of rendering or change the guest timer settings.
+
+The compositor keeps its slot until a later scan takes a completed image.
+It takes the oldest eligible image or repeats the current one. An image
+that finishes on the scan start clock can be shown immediately if it is
+eligible and no older image is waiting. With a draw in progress there
+is room for two completed images. The third can stay queued until the
+next draw needs a slot. If none has been shown by then the oldest is
+recycled. A late scan finishes before the next one starts.
+
+On DE25 a request in the last eight active lines or in vertical blank
+waits until the next active line zero. At scan start Tilegen latches the
+layer controls, priority and colour offsets. Bank B takes a copy of the
+last 40 KiB of Tilegen VRAM, including the scroll, mask and name tables.
+Each of the 80 bursts takes one scanout arbitration turn. Earlier VRAM
+writes drain before the first burst. Writes to that range wait until
+the copy finishes. CPU reads use live data. The scan uses the copy only
+for that range, so palettes and pattern data outside it remain live.
 The standalone system bench uses the guest raster without the shell.
 
 Each Tilegen row page has an 8-bit generation. The compositor treats
@@ -77,7 +91,7 @@ A waiting CPU or DMA access gets the next grant between pattern words.
 
 ## Frame counters
 
-The loader exposes two wrapping 16-bit counters at offset `0x74`. The low half counts Real3D frame completions (`RENDER`). The high half counts scans that select a previously unshown 3D image (`FRESH`). A queued image can count even if no render finished during the preceding scan interval. A render completing on the start clock can also count. A repeated 3D layer can still contain new Tilegen pixels. Use the separate FVC1 sequence (`SEQ`) to measure completed composite captures. None of these counters measures physical HDMI output.
+The loader exposes two wrapping 16-bit counters at offset `0x74`. The low half counts Real3D frame completions (`RENDER`). The high half counts scans that select a previously unshown 3D image (`FRESH`). A queued image can count even if no render finished during the preceding scan interval. An eligible render completing on the start clock can also count. A repeated 3D layer can still contain new Tilegen pixels. Use the separate FVC1 sequence (`SEQ`) to measure completed composite captures. None of these counters measures physical HDMI output.
 
 The compositor scans one row while Tilegen fills the next. If a row takes longer than its budget the scanner waits for it, so a slow producer cannot overwrite a row still being scanned.
 

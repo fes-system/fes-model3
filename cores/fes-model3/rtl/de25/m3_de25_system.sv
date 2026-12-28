@@ -147,6 +147,7 @@ module m3_de25_system #(
     wire        fb_clr_req, fb_clr_is_fb, fb_clr_ack;
     wire [8:0]  fb_clr_width;
     wire [31:0] fb_clr_rgba;
+    wire        fb_flush;
     wire        fb_frame_start, fb_frame_done, fb_scan_sof, fb_scan_fresh;
 
     wire        fb_wr_req, fb_wr_ack, fb_wr_rgba_we, fb_wr_mark, fb_wr_ds_we;
@@ -159,6 +160,7 @@ module m3_de25_system #(
     wire [31:0] fb_scan_rgba;
     wire        fb_scan_mark;
 
+    wire        tg_snapshot_req, tg_snapshot_ack, tg_vram_scan;
     wire        tg_vram_req, tg_vram_we, tg_vram_ack;
     wire [17:0] tg_vram_addr;
     wire [3:0]  tg_vram_be;
@@ -297,6 +299,7 @@ module m3_de25_system #(
         .fb_clr_width      (fb_clr_width),
         .fb_clr_rgba       (fb_clr_rgba),
         .fb_clr_ack        (fb_clr_ack),
+        .fb_flush,
         .fb_frame_start    (fb_frame_start),
         .fb_frame_done     (fb_frame_done),
         .fb_scan_sof       (fb_scan_sof),
@@ -314,6 +317,7 @@ module m3_de25_system #(
         .fb_scan_ack       (fb_scan_ack),
         .fb_scan_rgba      (fb_scan_rgba),
         .fb_scan_mark      (fb_scan_mark),
+        .tg_snapshot_req, .tg_snapshot_ack, .tg_vram_scan,
         .tg_vram_req       (tg_vram_req),
         .tg_vram_we        (tg_vram_we),
         .tg_vram_addr      (tg_vram_addr),
@@ -467,13 +471,15 @@ module m3_de25_system #(
         .fb_frame_start    (fb_frame_start),
         .fb_frame_done     (fb_frame_done),
         .fb_scan_sof       (fb_scan_sof),
-        .fb_scan_eof       (vid_frame_done),
+        .fb_flush,
+        .fb_vblank         (dbg_vblank),
         .fb_scan_fresh,
         .fb_scan_req    (fb_scan_req),
         .fb_scan_addr   (fb_scan_addr),
         .fb_scan_ack    (fb_scan_ack),
         .fb_scan_rgba   (fb_scan_rgba),
         .fb_scan_mark      (fb_scan_mark),
+        .tg_snapshot_req, .tg_snapshot_ack, .tg_vram_scan,
         .tg_vram_req    (tg_vram_req),
         .tg_vram_we     (tg_vram_we),
         .tg_vram_addr   (tg_vram_addr),

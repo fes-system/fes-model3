@@ -58,7 +58,9 @@ int main(int argc, char** argv) {
     top->fb_clr_req = 0; top->fb_clr_is_fb = 0;
     top->fb_clr_width = 496; top->fb_clr_rgba = 0;
     top->fb_frame_start = 0; top->fb_frame_done = 0; top->fb_scan_sof = 0;
-    top->fb_scan_req = 0; top->fb_scan_addr = 0; top->fb_scan_eof = 0;
+    top->fb_scan_req = 0; top->fb_scan_addr = 0;
+    top->fb_flush = 0; top->fb_vblank = 0;
+    top->tg_vram_scan = 0; top->tg_snapshot_req = 0;
     top->tg_vram_req = 0; top->tg_vram_we = 0; top->tg_vram_addr = 0; top->tg_vram_be = 0; top->tg_vram_wdata = 0;
     top->tg_pal_req = 0; top->tg_pal_we = 0; top->tg_pal_addr = 0; top->tg_pal_be = 0; top->tg_pal_wdata = 0;
     top->snd_mem_req = 0; top->snd_mem_we = 0; top->snd_mem_region = 0; top->snd_mem_addr = 0;
@@ -97,7 +99,7 @@ int main(int argc, char** argv) {
 
         if (b_hs && !b_q.empty()) b_q.pop_front();
         if (aw_hs) {
-            if (aw_l == 15 && aw_a >= 0x01C00000 && aw_a < 0x01F00000 && !(aw_a & 0xFFFFF))
+            if (aw_l == 15 && aw_a >= 0x01C00000 && aw_a < 0x02000000 && !(aw_a & 0xFFFFF))
                 draw_base = aw_a;
             aw_q.push_back({aw_a, aw_l});
             if (aw_l == 15u) {
@@ -736,6 +738,119 @@ int main(int argc, char** argv) {
         top->tg_vram_req = 0;
         tick();
     };
+    // Publish one immutable layout per scan. CPU reads follow the live
+    // path even for a word that is already in the display's copy.
+    bool map_ok = true;
+    auto layout_word = [](unsigned w, unsigned seq) {
+        return (w * 0xbea75b9du) ^ (seq * 0xad7412b3u);
+    };
+    auto fetch_layout = [&](unsigned seq, bool interrupt, bool fault = false) {
+        top->tg_snapshot_req = 1;
+        for (unsigned block = 0; block < 80; ++block) {
+            top->axi_arready = 0;
+            for (unsigned n = 0; n < 128 && !top->axi_arvalid; ++n) tick();
+            map_ok &= top->axi_arvalid && top->axi_arlen == 15;
+            for (unsigned k = 0; k < (block & 3); ++k) tick();
+            map_ok &= top->axi_arvalid && top->axi_araddr == 0x014F6000 + block * 512;
+            top->axi_arready = 1;
+            tick();
+            for (unsigned i = 0; i < 16; ++i) {
+                if ((i + block) % 7 == 4) tick();
+                if (block == 2 && i == 3) {
+                    if (interrupt) {
+                        top->tg_snapshot_req = 0;
+                        top->guest_rst = 1;
+                    } else if (seq == 1) {
+                        top->tg_vram_req = top->tg_vram_we = 1;
+                        top->tg_vram_addr = 0x3e000;
+                        top->tg_vram_be = 0xf;
+                        top->tg_vram_wdata = layout_word(0x3e000, 2);
+                    }
+                }
+                if (interrupt && block == 2 && i == 6) {
+                    top->guest_rst = 0;
+                    top->tg_snapshot_req = 1;
+                }
+                map_ok &= top->axi_rready && !top->tg_snapshot_ack &&
+                          !top->fb_scan_ack && !top->tg_vram_ack;
+                for (unsigned k = 0; k < 8; ++k)
+                    top->axi_rdata[k] = layout_word(0x3d800 + block*128 + i*8 + k, seq);
+                top->axi_rresp = fault && block == 79 && i == 15 ? 2 : 0;
+                top->axi_rvalid = 1;
+                top->axi_rlast = i == 15;
+                tick();
+                top->axi_rresp = 0;
+                top->axi_rvalid = 0;
+            }
+            if (interrupt && block == 2) {
+                map_ok &= !top->tg_snapshot_ack;
+                return;
+            }
+        }
+        map_ok &= top->tg_snapshot_ack && !top->tg_vram_ack && !top->fb_scan_ack;
+        top->tg_snapshot_req = 0;
+        if (seq == 1) {
+            for (unsigned i = 0; i < 64 && !top->tg_vram_ack; ++i) tick();
+            map_ok &= top->tg_vram_ack;
+            top->tg_vram_req = top->tg_vram_we = 0;
+        }
+        tick();
+    };
+    auto check_layout = [&](unsigned seq) {
+        top->tg_vram_scan = 1;
+        for (unsigned i = 0x3d800; i < 0x40000; ++i) {
+            top->tg_vram_req = 1;
+            top->tg_vram_addr = i;
+            for (int n = 0; n < 6 && !top->tg_vram_ack; ++n) tick();
+            map_ok &= top->tg_vram_ack && !top->axi_arvalid;
+            map_ok &= top->tg_vram_rdata == layout_word(i, seq);
+            top->tg_vram_req = 0;
+            tick();
+        }
+        top->tg_vram_scan = 0;
+    };
+    // The guest already received its write acknowledgement. Capture
+    // must wait for the data to reach DDR, including the B response.
+    top->axi_awready = top->axi_wready = 0;
+    top->tg_vram_req = top->tg_vram_we = 1;
+    top->tg_vram_addr = 0x3d807;
+    top->tg_vram_wdata = layout_word(0x3d807, 1);
+    top->tg_vram_be = 15;
+    for (int i = 0; i < 80 && !top->tg_vram_ack; ++i) tick();
+    map_ok &= top->tg_vram_ack;
+    top->tg_vram_req = top->tg_vram_we = 0;
+    top->tg_snapshot_req = 1;
+    b_delay = 48;
+    bool address_seen = false, data_seen = false, response_seen = false;
+    for (int i = 0; i < 128 && !response_seen; ++i) {
+        top->axi_wready = i >= 10;
+        top->axi_awready = i >= 25;
+        if (top->axi_awvalid && top->axi_awready) {
+            address_seen = top->axi_awlen == 0 && top->axi_awaddr == 0x014f6000;
+        }
+        if (top->axi_wvalid && top->axi_wready) {
+            data_seen = top->axi_wlast && top->axi_wstrb == 0xf0000000u &&
+                        top->axi_wdata[7] == layout_word(0x3d807, 1);
+        }
+        response_seen = top->axi_bvalid && top->axi_bready;
+        map_ok &= !top->axi_arvalid && !top->tg_snapshot_ack && !top->axi_idle;
+        tick();
+    }
+    b_delay = 2;
+    map_ok &= address_seen && data_seen && response_seen;
+    chk("map_snapshot_write_drain", map_ok && !top->axi_fault,
+        (unsigned(address_seen) << 2) | (unsigned(data_seen) << 1) | unsigned(response_seen));
+    fetch_layout(1, false);
+    check_layout(1);
+    read_tile(0x3e000, layout_word(0x3e000, 2), true);
+    check_layout(1);
+    chk("map_snapshot_cpu_isolation", map_ok && tile_ok && !top->axi_fault, vram_reads);
+    fetch_layout(2, true);
+    fetch_layout(3, false);
+    check_layout(3);
+    chk("map_snapshot_abort_restart", map_ok && !top->axi_fault, top->axi_fault);
+
+    vram_reads = 0;
     read_tile(0x350, 0x350, true);
     read_tile(0x3e000, 0x3e000, true);
     for (unsigned i = 0x350; i < 0x358; ++i) read_tile(i, i, false);
@@ -1446,7 +1561,7 @@ int main(int argc, char** argv) {
 
     // A translucent colour written before the next priority's depth clear
     // must keep its mark. Exercise the last lane of the final clear beat,
-    // a colour-only overwrite (fog), W stalls, and all three frame slots.
+    // a colour-only overwrite (fog), W stalls, and all four frame slots.
     bool marks_ok = true;
     auto clear = [&](bool color) {
         top->fb_clr_req = 1;
@@ -1577,6 +1692,13 @@ int main(int argc, char** argv) {
     scan(190463, true);
     present(true);
     scan(0, false);
+    scan(3, true);
+    scan(4, false);
+    top->fb_scan_sof = 1;
+    tick();
+    top->fb_scan_sof = 0;
+    tick();
+    scan(0, false);
     scan(3, false);
     scan(4, true);
     begin();
@@ -1589,15 +1711,8 @@ int main(int argc, char** argv) {
     scan(190463, false);
     chk("marks_follow_front_slot_and_clear", marks_ok && !top->axi_fault, marks_ok);
 
-    // The scan may give its slot back only after the compositor has
-    // consumed the final pixel. Use a distinct marked pixel per frame.
-    // Read through the external port so this checks marks and colours
-    // stay on the same scan slot while the third slot is redrawn.
-    auto finish_scan = [&] {
-        top->fb_scan_eof = 1;
-        tick();
-        top->fb_scan_eof = 0;
-    };
+    // Check both the colour address and a distinct marked pixel for
+    // each queued frame while the previous scan still owns its slot.
     auto start_scan = [&](bool fresh, bool done = false) {
         top->fb_scan_sof = 1;
         top->fb_frame_done = done;
@@ -1623,52 +1738,58 @@ int main(int argc, char** argv) {
         for (unsigned i = 0; i < 4; ++i) scan(i, i == pixel);
         if (pixel < 4) marks_ok &= scan_base == bases[pixel];
     };
-    finish_scan();
     render(0);
     render(1);
     draw(2);
     start_scan(true);
     expect(0);
-    finish_scan();
     start_scan(true);
     expect(1);
     present(false);
     expect(1);
-    finish_scan();
     start_scan(true);
     expect(2);
-    finish_scan();
     start_scan(false);
     expect(2);
     chk("scan_two_completions_in_order", marks_ok && !top->axi_fault, marks_ok);
 
-    // All slots occupied during a slow scan. Preserve that scan,
-    // keeping the newest completion for the next one.
+    // A slow scan still protects its front slot as two frames finish.
     render(0);
     render(1);
     expect(2);
-    finish_scan();
+    start_scan(true);
+    expect(0);
     start_scan(true);
     expect(1);
-    finish_scan();
-    // Overflow between scans. Keep the two newest, even when the
-    // latest completion coincides with the next scan.
+    // A completion on SOF keeps all three. If a fourth frame
+    // needs storage before SOF, drop the oldest waiting one.
     render(1);
     render(2);
     draw(3);
     start_scan(true, true);
+    expect(1);
+    start_scan(true);
     expect(2);
-    finish_scan();
     start_scan(true);
     expect(3);
-    finish_scan();
     start_scan(false);
     expect(3);
-    finish_scan();
+    render(0);
+    render(1);
+    render(2);
+    expect(3);
+    draw(3);
+    start_scan(true, true);
+    expect(1);
+    start_scan(true);
+    expect(2);
+    start_scan(true);
+    expect(3);
+    start_scan(false);
+    expect(3);
     draw(2);
     start_scan(true, true);
     expect(2);
-    finish_scan();
     render(0);
     render(1);
     top->guest_rst = 1;
@@ -1677,6 +1798,94 @@ int main(int argc, char** argv) {
     start_scan(false);
     expect(4);
     chk("scan_overload_and_reset", marks_ok && !top->axi_fault, marks_ok);
+
+    auto submit_frame = [&] {
+        top->fb_flush = 1;
+        tick();
+        top->fb_flush = 0;
+    };
+    auto field = [&] {
+        top->fb_vblank = 1;
+        tick();
+        top->fb_vblank = 0;
+        tick();
+    };
+    // Two guest frame boundaries, independent of how often the HDMI
+    // side requests a scan. Show an old frame while the tiles catch up.
+    render(0);
+    start_scan(true);
+    submit_frame();
+    render(1);
+    start_scan(false);
+    expect(0);
+    field();
+    start_scan(false);
+    submit_frame();
+    render(2);
+    draw(3);
+    expect(0);
+    marks_ok &= bases[0] != bases[1] && bases[0] != bases[2] &&
+                bases[0] != bases[3] && bases[1] != bases[2] &&
+                bases[1] != bases[3] && bases[2] != bases[3];
+    field();
+    expect(0);
+    start_scan(true);
+    expect(1);
+    start_scan(false);
+    expect(1);
+    present(false);
+    field();
+    start_scan(true);
+    expect(2);
+    start_scan(true);
+    expect(3);
+    chk("scan_waits_for_guest_fields", marks_ok && !top->axi_fault, marks_ok);
+
+    // Time waiting in the renderer counts. On the first eligible SOF,
+    // a completion and the start of active video may coincide.
+    submit_frame();
+    field();
+    draw(0);
+    top->fb_vblank = 1;
+    tick();
+    top->fb_vblank = 0;
+    start_scan(true, true);
+    expect(0);
+    submit_frame();
+    field();
+    field();
+    draw(1);
+    start_scan(true, true);
+    expect(1);
+    top->fb_vblank = 1;
+    submit_frame();
+    top->fb_vblank = 0;
+    tick();
+    render(2);
+    start_scan(false);
+    expect(1);
+    field();
+    start_scan(true);
+    expect(2);
+    chk("scan_guest_edge_and_late_frame", marks_ok && !top->axi_fault, marks_ok);
+
+    // Every 128-pixel burst includes 12 words with additional high
+    // lanes. Cross all clear and mark RAM boundaries, then reclear.
+    begin();
+    for (unsigned base : {0u, 65408u, 65536u, 130944u, 131072u, 190336u})
+        for (unsigned x = 0; x < 128; ++x)
+            put(base+x, ((x * 3 + base / 128) % 7) < 3);
+    clear(false);
+    present(true);
+    for (unsigned base : {0u, 65408u, 65536u, 130944u, 131072u, 190336u})
+        for (unsigned x = 0; x < 128; ++x)
+            scan(base+x, ((x * 3 + base / 128) % 7) < 3);
+    for (int k = 0; k < 2; ++k) {
+        begin();
+        present(true);
+        for (unsigned x = 0; x < 128; ++x) scan(190336+x, false);
+    }
+    chk("scan_packed_mark_boundaries", marks_ok && !top->axi_fault, marks_ok);
 
     // From reset the scan owns slot 0 and the draw owns slot 1.
     // Prepare all of slot 2 with independent AW/W stalls. The next
@@ -1710,19 +1919,17 @@ int main(int argc, char** argv) {
     first = fb_clr_bursts;
     begin();
     clear(false);
-    // The scan hasn't moved to slot 1 yet. Slot 0 is still live.
-    for (int n = 0; n < 256; ++n) tick();
-    chk("spare_reuse_and_scan_fence", marks_ok && top->axi_idle &&
-        fb_clr_bursts == first && !top->axi_fault, fb_clr_bursts - first);
-
-    // Advance the scan, then end the frame with the first spare burst
-    // still waiting for its address. Drain it but never reuse a partial.
-    top->fb_scan_sof = 1;
-    tick();
-    top->fb_scan_sof = 0;
+    // The old scan and the queued frame occupy slots 0 and 1.
+    // The draw reused 2, leaving only 3 safe for a background clear.
     top->axi_awready = 0;
     for (int n = 0; n < 32; ++n) tick();
-    spare_ok = top->axi_awvalid && top->axi_awaddr == 0x01C00000u && !top->axi_wvalid;
+    spare_ok = top->axi_awvalid && top->axi_awaddr == 0x01F00000u && !top->axi_wvalid;
+    chk("spare_reuse_and_scan_fence", marks_ok && spare_ok &&
+        fb_clr_bursts == first && !top->axi_fault, fb_clr_bursts - first);
+
+    // Finish while the first spare burst is still waiting for its
+    // address. Drain it but never reuse a partial.
+    start_scan(true);
     present(true);
     top->axi_awready = 1;
     begin();
@@ -2271,6 +2478,18 @@ int main(int argc, char** argv) {
     top->tc_mem_req = 0;
     tick();
     chk("texture_error_blocks_publication", tex_ok && top->axi_idle, tex_ok);
+
+    // A read error on the last beat must not publish the partial copy.
+    // The next lookup must read VRAM, even at a valid name address.
+    top->rst = 1;
+    tick();
+    top->rst = 0;
+    tick();
+    fetch_layout(4, false, true);
+    top->tg_vram_scan = 1;
+    read_tile(0x3ffff, 0x4becc19d, true);
+    top->tg_vram_scan = 0;
+    chk("map_snapshot_reject_error", map_ok && tile_ok && top->axi_fault, top->tg_vram_rdata);
 
     std::printf("%s: m3_bankb_axi (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     delete top;
