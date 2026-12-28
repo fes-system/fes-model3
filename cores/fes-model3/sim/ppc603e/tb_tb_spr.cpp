@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Directed unit test for PowerPC 603e Time Base SPR write aliases (268/269):
+// Directed tests for 603e interrupt delivery and Time Base SPR write aliases (268/269):
 //   - Supervisor (MSR[PR]=0): mtspr 268/269 write TBL/TBU (used by bassdx),
 //     and standard mtspr 284/285 continue to write TBL/TBU.
 //   - User (MSR[PR]=1): mtspr 268/269 raise Program Privilege (0x0700,
@@ -168,8 +168,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 8; i++) { dut->clk = 0; dut->eval(); dut->clk = 1; dut->eval(); }
     dut->rst = 0;
 
-    int cyc = 0;
-    for (; cyc < 5000; cyc++) {
+    auto tick = [&]() {
         dut->i_ack = 0;
         if (dut->i_req) {
             uint32_t a = uint32_t(dut->i_addr) << 2;
@@ -193,6 +192,11 @@ int main(int argc, char** argv) {
         }
         dut->clk = 0; dut->eval();
         dut->clk = 1; dut->eval();
+    };
+
+    int cyc = 0;
+    for (; cyc < 5000; cyc++) {
+        tick();
         if (dut->checkstop) {
             std::fprintf(stderr, "CHECKSTOP at cyc=%d pc=0x%08X\n", cyc, dut->dbg_pc);
             delete dut;
@@ -254,34 +258,92 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 4; i++) { dut->clk = 0; dut->eval(); dut->clk = 1; dut->eval(); }
     dut->rst = 0;
     for (int c15 = 0; c15 < 5000; c15++) {
-        dut->i_ack = 0;
-        if (dut->i_req) {
-            uint32_t a = uint32_t(dut->i_addr) << 2;
-            dut->i_rdata = ((a & 0xFFFF0000u) == 0xFFF00000u) ? get_be32(rom, a & 0xFFFFu) : 0u;
-            dut->i_ack = 1;
-        }
-        dut->d_ack = 0;
-        if (dut->d_req) {
-            uint32_t a = uint32_t(dut->d_addr) << 3;
-            if (dut->d_we && (a < ram.size())) {
-                uint8_t be = uint8_t(dut->d_be);
-                uint64_t w = uint64_t(dut->d_wdata);
-                for (int b = 0; b < 8; b++) {
-                    if ((be >> (7 - b)) & 1) ram[(a + b) & 0xFFFFu] = uint8_t(w >> (56 - b * 8));
-                }
-            } else if (!dut->d_we && (a < ram.size())) {
-                dut->d_rdata = get_be64(ram, a & 0xFFFFu);
-            }
-            dut->d_ack = 1;
-        }
-        dut->clk = 0; dut->eval();
-        dut->clk = 1; dut->eval();
+        tick();
         if (dut->checkstop || get_be32(ram, 0x1100 + 4 * 1009u) == pattern(1009u)) break;
     }
     chk("pvr_step15",           get_be32(ram, 0x30), 0x00060103u);
     chk("hid1_step15_default",  get_be32(ram, 0x100 + 4 * 1009u), 0xC0000000u);
     chk("hid1_step15_override", get_be32(ram, 0x1100 + 4 * 1009u), pattern(1009u));
     chk("pvr_step15_no_chkstp", dut->checkstop, 0u);
+
+    // With no load, mispredict or serial instruction to empty the pipe,
+    // a pending interrupt must create its own precise boundary.
+    auto cached_irq = [&](uint32_t vector, bool enabled, unsigned phase) {
+        constexpr uint32_t base = 0xfff00000u;
+        Asm loop(base + 0x100);
+        loop.li(10, 0);
+        loop.li(21, 0);
+        loop.mtspr(22, 10); // DEC = 0, the first tick causes underflow
+        const bool mcp = vector == 0x200;
+        loop.li32(3, mcp ? 0x80008000u : 0x8000u); // HID0[ICE] and optionally EMCP
+        loop.mtspr(1008, 3);
+        loop.li32(3, 0x40u | (enabled ? (mcp ? 0x1000u : 0x8000u) : 0u)); // IP, ME or EE
+        loop.emit((31u << 26) | (3u << 21) | (146u << 1)); // mtmsr r3
+        const uint32_t start = loop.pc();
+        for (int j = 0; j < 15; ++j) loop.addi(21, 21, 1);
+        const uint32_t branch = loop.pc();
+        loop.emit((18u << 26) | ((start - branch) & 0x03fffffcu));
+        Asm handler(base + vector);
+        handler.stw(21, 0, 10); // all and only the increments before SRR0
+        handler.rfi();
+        for (auto program : {&loop, &handler})
+            for (size_t j = 0; j < program->words.size(); ++j)
+                put_be32(rom, program->base_pc - base + 4*j, program->words[j]);
+        put_be32(ram, 0, 0);
+        dut->rst = 1;
+        dut->step15 = phase & 1;
+        dut->int_n = dut->smi_n = dut->mcp_n = 1;
+        dut->tb_tick = dut->i_ack = dut->d_ack = 0;
+        for (int j = 0; j < 8; ++j) { dut->clk = 0; dut->eval(); dut->clk = 1; dut->eval(); }
+        dut->rst = 0;
+
+        uint32_t next = start, adds = 0, saved = 0;
+        unsigned retired = 0, entries = 0;
+        const unsigned trigger = 256 + phase;
+        unsigned resume = trigger;
+        bool sent = false;
+        for (int j = 0; j < 1600; ++j) {
+            dut->tb_tick = 0;
+            if (!sent && retired == trigger) {
+                sent = true;
+                if (mcp) dut->mcp_n = 0;
+                if (vector == 0x500) dut->int_n = 0;
+                if (vector == 0x900) dut->tb_tick = 1;
+                if (vector == 0x1400) dut->smi_n = 0;
+            }
+            tick();
+            if (dut->checkstop) return mcp && !enabled && sent && !entries;
+            if (sent && !entries && (mcp || enabled) && retired > trigger + 16) return false;
+            if (!dut->dbg_retire) continue;
+            uint32_t pc = dut->dbg_pc;
+            if (pc == base + vector) {
+                if (!sent || !enabled || ++entries != 1 || dut->dbg_srr0 != next ||
+                    !(dut->dbg_srr1 & (mcp ? 0x1000 : 0x8000))) return false;
+                saved = adds;
+                resume = retired;
+                dut->int_n = dut->smi_n = dut->mcp_n = 1;
+            } else if (pc >= start && pc <= branch) {
+                if (pc != next) return false; // no skipped or replayed instructions across rfi
+                next = pc == branch ? start : pc + 4;
+                if (pc != branch) ++adds;
+                ++retired;
+                if (retired == resume + 64)
+                    return (!mcp || enabled) && entries == unsigned(enabled) && get_be32(ram, 0) == saved;
+            }
+        }
+        return false;
+    };
+    for (uint32_t vector : {0x200u, 0x500u, 0x900u, 0x1400u}) {
+        for (bool enabled : {false, true}) {
+            unsigned passed = 0;
+            for (unsigned phase = 0; phase < 16; ++phase)
+                passed += cached_irq(vector, enabled, phase);
+            char label[32];
+            const char *mode = enabled ? "enabled" : (vector == 0x200 ? "checkstop" : "masked");
+            std::snprintf(label, sizeof label, "cached_%04x_%s", vector, mode);
+            chk(label, passed, 16u);
+        }
+    }
 
     delete dut;
     std::printf("%s: tb_tb_spr (%d failures, cyc=%d)\n", fails ? "FAIL" : "PASS", fails, cyc);

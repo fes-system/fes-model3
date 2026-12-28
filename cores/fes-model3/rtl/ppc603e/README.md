@@ -22,22 +22,26 @@ out-of-context Quartus Pro 26.3 fit across all four Agilex 5 corners
   - `STEP15_PVR_VAL` sets the read-only PVR when `step15=1` (default
     `32'h0006_0103`, the MPC603e / "Stretch" 1.3 PVR for Model 3 Step 1.5).
   - `step15` input port selects `STEP15_PVR_VAL` (`1`) or `PVR_VAL` (`0`).
-  - `FOLD_SINGLE` defaults to 0 for the 150 MHz CPU target. The current
-    single-clock Model 3 system selects 1 at up to 100 MHz. This changes
-    the latency of single-precision arithmetic. The `step15` input still
-    controls only the PVR.
+  - `FOLD_SINGLE` defaults to 0 for the 150 MHz CPU target. The Model 3
+    system selects the shorter single-precision schedule only when
+    `ppc_clk` is at most 100 MHz. DE25 uses 0 in both modes. Within
+    the CPU, `step15` controls only the PVR.
   - `CI_EN`, `CI_BASE`, `CI_MASK` (default `0`, `0`, `0`) define an optional
     physical address window forced cache-inhibited (`(pa & CI_MASK) == CI_BASE`
     when `CI_EN=1`), bypassing both caches and raising alignment (`0x0600`) on
     `dcbz` even when translation is off.
 - **Clock, reset, and interrupts.** Single rising-edge `clk`, synchronous
-  active-high `rst`. `tb_tick` advances the 64-bit timebase (`TBL`/`TBU`) and
-  decrementer (`DEC`); on real hardware it pulses at bus clock / 4. `int_n`
-  (external interrupt) and `smi_n` (system management interrupt) are active-low
-  levels; `mcp_n` (machine check) and `sreset_n` (soft reset) are falling-edge
-  latched active-low inputs. `checkstop` asserts and holds until `rst` when
-  `mcp_n` fires with `MSR[ME]=0` (or when `HID0[EMCP]=1` permits machine check
-  and `ME=0`).
+  active-high `rst`. Each `tb_tick` advances the 64-bit timebase
+  (`TBL`/`TBU`) and decrementer (`DEC`) at one quarter of the guest bus
+  frequency. External (`int_n`) and system management (`smi_n`) requests
+  are active-low levels. Machine check (`mcp_n`) and soft reset
+  (`sreset_n`) latch on falling edges. `HID0[EMCP]` enables the machine
+  check input. A machine check with `MSR[ME]=0` enters `checkstop`
+  until reset.
+  A pending enabled interrupt holds younger instructions in decode
+  while older work drains. If EX is then empty, it admits the next
+  instruction to provide the precise resume PC. This also handles a
+  fully cached loop with no natural gaps in retirement.
 - **Instruction port.** 32-bit word-aligned (`i_req`, `i_addr[31:2]`, `i_ack`,
   `i_rdata[31:0]`). `i_req` and `i_addr` stay stable until `i_ack`. Any number
   of wait cycles is allowed. If a branch, `rfi`, or exception redirects while a
@@ -51,11 +55,12 @@ out-of-context Quartus Pro 26.3 fit across all four Agilex 5 corners
   instructions). `dbg_ic_hit`, `dbg_ic_miss`, `dbg_dc_hit`, and `dbg_dc_miss`
   pulse for one cycle on each cache lookup outcome.
 
-Out-of-context timing is closed at **150.0 MHz** across all four Agilex 5
-corners in Quartus Pro 26.3 (supporting synchronous `3:2` `ppc_clk : machine_clk`
-operation at `150/100 MHz` for Model 3 Step 1.5 alongside `100 MHz` Step 1.0
-operation; original Phase 1–4 hard gate was `66.67 MHz`). This is not a
-cycle-exact 603e.
+DE25 uses synchronous `3:2` `ppc_clk : machine_clk` operation at
+`150/100 MHz` for both Step 1.0 and Step 1.5. The
+[system timing controls](../sys/README.md#clocking-and-raster-timing)
+set the guest timebase and line pacing. The 603e is not cycle-exact.
+See the [isolated CPU measurements](../../fit/ppc603e/RESULTS.md)
+for the configuration of each fit.
 
 ## How it works
 

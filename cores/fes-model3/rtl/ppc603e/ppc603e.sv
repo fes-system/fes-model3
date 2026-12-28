@@ -882,11 +882,11 @@ module ppc603e
     assign prior_drained = (!ex_mem.valid || mem_ahead) && !mem_wb.valid && !fp_pending && !store_pending;
     assign pipe_drained = prior_drained && !mem_ahead;
 
-    logic mcp_irq_pend;
-    assign mcp_irq_pend = mcp_pend && hid0[HID0_EMCP] && msr[MSR_ME];
+    wire mcp_request = mcp_pend && hid0[HID0_EMCP];
+    wire mcp_irq_pend = mcp_request && msr[MSR_ME];
     logic checkstop_enter;
     assign checkstop_enter = id_ex_valid && pipe_drained && !lsu_started && !md_started && !fpu_started &&
-                             !checkstop_r && !sreset_pend && mcp_pend && hid0[HID0_EMCP] && !msr[MSR_ME];
+                             !checkstop_r && !sreset_pend && mcp_request && !msr[MSR_ME];
     logic smi_irq_pend;
     assign smi_irq_pend = (!smi_n) && msr[MSR_EE];
     logic ext_irq_pend;
@@ -1101,7 +1101,7 @@ module ppc603e
     logic ex_block_no_wmem, ex_block_exec;
     assign ex_block_no_wmem = mem_fault || async_irq_ok || trace_pending ||
                               iabr_hit || power_halt || checkstop_r || checkstop_enter ||
-                              (!sreset_pend && mcp_pend && hid0[HID0_EMCP] && !msr[MSR_ME]);
+                              (!sreset_pend && mcp_request && !msr[MSR_ME]);
     assign ex_block_exec = wait_mem || ex_block_no_wmem;
     assign md_start  = is_md  && !md_started  && !ex_block_exec;
     wire store_wait = id_ex_dec.rd_fpr && fp_pending && !fpu_done && fp_dest == id_ex_dec.rs;
@@ -1189,7 +1189,12 @@ module ppc603e
     // Serialising instructions wait in ID until EX, MEM, WB are all empty.
     // Also hold ID while an MSR/SPR write is still propagating through MEM/WB so
     // decode observes the updated MSR and DEC/SPR state immediately.
-    assign id_stall = ex_stall || wait_mem ||
+    // A cached integer loop can keep MEM or WB busy forever. Finish
+    // older work, then allow one instruction into empty EX to supply
+    // the precise resume PC. Leave operations already in flight alone.
+    // Machine check also needs this boundary to enter checkstop with ME=0.
+    wire irq_drain = (async_irq_any || mcp_request) && (id_ex_valid || !pipe_drained);
+    assign id_stall = ex_stall || wait_mem || irq_drain ||
                       (ex_mem.valid && (ex_mem.wr_msr || ex_mem.wr_spr)) ||
                       (mem_wb.valid && (mem_wb.wr_msr || mem_wb.wr_spr)) ||
                       (if_id_valid && id_dec.is_serial && (id_ex_valid || ex_mem.valid || mem_wb.valid || store_pending)) ||
