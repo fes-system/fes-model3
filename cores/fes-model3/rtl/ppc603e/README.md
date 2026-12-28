@@ -22,6 +22,10 @@ out-of-context Quartus Pro 26.3 fit across all four Agilex 5 corners
   - `STEP15_PVR_VAL` sets the read-only PVR when `step15=1` (default
     `32'h0006_0103`, the MPC603e / "Stretch" 1.3 PVR for Model 3 Step 1.5).
   - `step15` input port selects `STEP15_PVR_VAL` (`1`) or `PVR_VAL` (`0`).
+  - `FOLD_SINGLE` defaults to 0 for the 150 MHz CPU target. The current
+    single-clock Model 3 system selects 1 at up to 100 MHz. This changes
+    the latency of single-precision arithmetic. The `step15` input still
+    controls only the PVR.
   - `CI_EN`, `CI_BASE`, `CI_MASK` (default `0`, `0`, `0`) define an optional
     physical address window forced cache-inhibited (`(pa & CI_MASK) == CI_BASE`
     when `CI_EN=1`), bypassing both caches and raising alignment (`0x0600`) on
@@ -69,7 +73,7 @@ cycle-exact 603e.
 | `ppc603e_fp_mul.sv` | Pipelined 53×53 significand multiplier (1 DSP) |
 | `ppc603e_fp_div.sv` | Two-bit restoring significand divider |
 | `ppc603e_fp_rsqrte.sv` | Reciprocal square-root estimate LUT (`frsqrte`) |
-| `ppc603e_fpu.sv` | Area-folded IEEE FP64 FPU (2× 112-bit accumulators, multi-cycle `{16, 8, 4, 1}` right shifter, FMA, rounding modes, FPSCR, FPRF/CR1, FP exceptions) |
+| `ppc603e_fpu.sv` | Area-folded IEEE FP64 FPU (2× 112-bit accumulators, multi-cycle `{16, 8, 1}` right shifter, FMA, rounding modes, FPSCR, FPRF/CR1, FP exceptions) |
 | `ppc603e_mmu.sv` | 4-entry BAT matcher, `ppc603e_tlb` (64-entry 2-way M20K), primary/secondary PTEG hash |
 | `ppc603e_icache.sv` | 16 KiB 4-way VIPT I-cache (`u_meta` M20K for valid+PLRU, 128-cycle clear loop, `ICFI`/`ILOCK`/`icbi`) |
 | `ppc603e_dcache.sv` | 16 KiB 4-way VIPT D-cache (WB/WT, `u_meta` M20K for valid+dirty+PLRU, 128-cycle clear loop, `DCFI`/`DLOCK`/`dcbf`/`dcbst`/`dcbi`/`dcbz`) |
@@ -127,17 +131,26 @@ cycle-exact 603e.
   the nonzero remainder as sticky. This covers the possible one-bit
   normalization shift, the 24-bit significand and the rounding bits.
   Double results use all 56 quotient bits.
+  Nonzero subnormal operands normalize in parallel at one bit per clock.
   Normal adds, normalized subnormals and fused products share the
-  magnitude comparator and aligner. An `ST_ISSUE` capture stage latches
-  all FPU inputs before arithmetic so `fpu_start` only advances the FSM.
-  The arithmetic unit aligns the first seven positions while selecting
-  the larger magnitude. It records any discarded product bits for rounding.
-  Single-precision products and sums use a registered `ST_ROUND` stage
-  for rounding (removing combinational completion shortcuts), and `lfs`
-  uses a logarithmic `{16/8, 4, 0..3}` subnormal normalizer. After
-  cancellation the normalizer can shift a single-precision result by 4,
-  8 or 12 bits and round on the same edge once the leading bit reaches
-  the rounding window. Underflow and overflow still use the full normalizer.
+  magnitude comparator and aligner. The arithmetic unit aligns the first
+  seven positions while selecting the larger magnitude and records any
+  discarded product bits for rounding. The staged schedule captures
+  operands before `ST_ISSUE` and uses `ST_ROUND` for arithmetic results.
+  With `FOLD_SINGLE=1`, single-precision adds and subtracts can align
+  normal inputs on the acceptance edge. A multiply can start the same
+  way, including a fused operation with a normal or zero addend. A
+  product of two `lfs` values needs only the upper partial product.
+  The unit can round a normal result directly from the product, the
+  exact sum or the cancellation normalizer. It keeps the guard bit and
+  sticky bits through the final rounding and retains the full path at
+  the exponent limits. Both schedules commit through `ST_FINISH`.
+  Enabling underflow uses a normalized significand and an adjusted
+  exponent, even if a wide input still falls below the single-precision
+  range after adjustment. Only gradual underflow shifts the significand.
+  The `fpu` test checks results, flags, traps, stalls and back-to-back
+  acceptance in both configurations against `fpref.py`. It also bounds
+  latency in the folded configuration.
 - **MMU.** Separate 4-entry IBAT/DBAT arrays and 64-entry (32 sets × 2 ways)
   software-loaded ITLB/DTLB in M20K, plus a 1-entry instruction micro-TLB.
   The LSU reads the DTLB set on issue and checks the result alongside
