@@ -25,8 +25,11 @@ static uint32_t encode_hdr(int x_px, int y_px, int page, int wc, int hc,
 }
 
 static uint64_t run_upload(Vr3d_tex_upload* top, const std::vector<uint32_t>& vrom,
-                           std::vector<uint16_t>& tex_ram, uint32_t addr, std::mt19937& rng) {
+                           std::vector<uint16_t>& tex_ram, uint32_t addr, std::mt19937& rng,
+                           bool direct_en = false, uint32_t direct_hdr = 0) {
     top->vrom_word_addr = addr;
+    top->direct_en = direct_en ? 1 : 0;
+    top->direct_hdr = direct_hdr;
     top->start = 1;
     top->clk = 0; top->eval();
     top->clk = 1; top->eval();
@@ -86,7 +89,7 @@ static void write_pkt(std::vector<uint32_t>& vrom, uint32_t base, uint32_t hdr,
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     auto* top = new Vr3d_tex_upload;
-    top->rst = 1; top->start = 0; top->vrom_ack = 0; top->tex_ack = 0;
+    top->rst = 1; top->start = 0; top->direct_en = 0; top->direct_hdr = 0; top->vrom_ack = 0; top->tex_ack = 0;
     for (int i = 0; i < 3; i++) { top->clk = 0; top->eval(); top->clk = 1; top->eval(); }
     top->rst = 0;
 
@@ -131,6 +134,25 @@ int main(int argc, char** argv) {
             }
         }
         std::printf("  %-24s %s  (%llu cycles)\n", c.name, mismatches == 0 ? "PASS" : "FAIL",
+                    (unsigned long long)cyc);
+        if (mismatches) return 1;
+    }
+
+    // Step 1.5 direct headerless upload test (no 2-word [len, hdr] prefix).
+    {
+        uint32_t base = 0xB000;
+        uint32_t hdr = encode_hdr(320, 64, 1, 0, 0, 0x01, true, false, false);
+        auto payload = make_payload(32 * 32);
+        for (size_t i = 0; i < payload.size() / 2; i++) {
+            ref.vrom[base + i] = uint32_t(payload[i * 2]) | (uint32_t(payload[i * 2 + 1]) << 16);
+        }
+        ref.upload_texture(hdr, payload.data(), payload.size());
+        uint64_t cyc = run_upload(top, ref.vrom, dut_tex, base, rng, true, hdr);
+        int mismatches = 0;
+        for (size_t i = 0; i < r3d_ref::TEX_RAM_TEXELS; i++) {
+            if (dut_tex[i] != ref.tex_ram[i]) mismatches++;
+        }
+        std::printf("  %-24s %s  (%llu cycles)\n", "step15_direct_16b_p1", mismatches == 0 ? "PASS" : "FAIL",
                     (unsigned long long)cyc);
         if (mismatches) return 1;
     }

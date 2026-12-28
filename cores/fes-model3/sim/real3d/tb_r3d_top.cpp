@@ -74,6 +74,9 @@ int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     auto* top = new Vr3d_top;
     top->rst = 1;
+    top->step15 = 0;
+    top->txup_direct_en = 0;
+    top->txup_direct_hdr = 0;
     top->scan_valid = 0;
     top->txup_start = 0; top->frame_start = 0; top->sun_clamp = 0;
     top->block_culling = 0;
@@ -640,6 +643,231 @@ int main(int argc, char** argv) {
         std::printf("  %-14s %s  nodes=%u  tris=%u  cyc=%llu\n",
                     "deep_sib_150", ok ? "PASS" : "FAIL",
                     top->dbg_nodes_visited, top->dbg_tris_out, (unsigned long long)cycles);
+    }
+
+    // Step 1.5 end-to-end verification:
+    //   - 10-word culling node (modelScale=2.0, disableCulling=1, texOffsetX=32, texOffsetY=32, page XOR=1)
+    //   - Child push/pop restoring NodeAttributes (second sibling uses default scale/tex offset)
+    //   - 13.11 fixed-point vertices (1<<11 = 1.0) & 10.14 textureNP
+    //   - Lit polygon with lightIntensity > 1.0 (intensityClamp disabled) + sunFactor clamp [-1,1]
+    //   - Unlit luminous polygon (*1.5) & unlit fixedShading polygon (*(1.0 + fsFixedShade + ambient))
+    {
+        auto f2b = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; };
+        auto f32_to_pf16 = [&](float f) -> uint16_t {
+            if (f <= 0.0f) return 0x8000u;
+            uint32_t b = f2b(f);
+            int e = int((b >> 23) & 0xFFu) - 127;
+            if (e < -32) e = -32;
+            if (e > 31)  e = 31;
+            uint32_t pe = (e >= 0) ? uint32_t(e) : uint32_t(e + 64);
+            return uint16_t((pe << 10) | ((b >> 13) & 0x3FFu));
+        };
+        auto pack_v11 = [](float v, uint8_t low) -> uint32_t {
+            int32_t iv = int32_t(std::lround(v * 2048.0f));
+            return (uint32_t(iv) << 8) | low;
+        };
+        auto pack_fnorm = [](float f) -> uint32_t {
+            int32_t iv = int32_t(std::lround(std::clamp(f, -1.0f, 1.0f) * 4194304.0f));
+            return uint32_t(iv) << 8;
+        };
+        auto write_10w_node = [&](std::vector<uint32_t>& mem, uint32_t addr, uint32_t w0, uint32_t ext1,
+                                  uint32_t ext2, uint32_t w3, float tx, float ty, float tz,
+                                  uint32_t child, uint32_t sib, float cull_r, float blend_r) {
+            mem[addr + 0] = w0;
+            mem[addr + 1] = ext1;
+            mem[addr + 2] = ext2;
+            mem[addr + 3] = w3;
+            mem[addr + 4] = f2b(tx);
+            mem[addr + 5] = f2b(ty);
+            mem[addr + 6] = f2b(tz);
+            mem[addr + 7] = child;
+            mem[addr + 8] = sib;
+            mem[addr + 9] = uint32_t(f32_to_pf16(cull_r)) | (uint32_t(f32_to_pf16(blend_r)) << 16);
+        };
+        auto write_poly15 = [&](uint32_t addr, bool last, bool lit, bool fixed_sh, bool textured,
+                                uint8_t r, uint8_t g, uint8_t b, float x0, float y0, float x1, float y1,
+                                float x2, float y2, float z, float fnx, float fny, float fnz,
+                                uint8_t fx_u8, uint16_t u0, uint16_t v0, uint16_t u1, uint16_t v1,
+                                uint16_t u2, uint16_t v2) -> uint32_t {
+            uint32_t h0 = 0; // triangle, 0 shared
+            uint32_t h1 = pack_fnorm(fnx) | (fixed_sh ? 0x20u : 0u) | 0x10u /*double-sided*/ |
+                          (last ? 0x04u : 0u) | 0x02u /*RGB*/;
+            uint32_t h2 = pack_fnorm(fny);
+            uint32_t h3 = pack_fnorm(fnz) | 0x80u /*smooth_u*/ | 0x40u /*smooth_v*/;
+            uint32_t h4 = (uint32_t(r) << 24) | (uint32_t(g) << 16) | (uint32_t(b) << 8);
+            uint32_t h5 = (0x4000u << 8); // texNP = 1.0 in 10.14
+            uint32_t h6 = 0x00800000u |             // bit 23 = 1: opaque
+                          (lit ? 0u : 0x00010000u) | // bit 16 = 1: unlit
+                          (16u << 11) |              // fog_mod = 1.0
+                          (textured ? 0x400u : 0u);  // bit 10 = 1: textured (fmt=0: T1RGB5)
+            ref.poly_ram[addr + 0] = h0;
+            ref.poly_ram[addr + 1] = h1;
+            ref.poly_ram[addr + 2] = h2;
+            ref.poly_ram[addr + 3] = h3;
+            ref.poly_ram[addr + 4] = h4;
+            ref.poly_ram[addr + 5] = h5;
+            ref.poly_ram[addr + 6] = h6;
+            // 3 vertices (13.11 coords; fixed_shade byte is packed in x[7:0])
+            ref.poly_ram[addr + 7]  = pack_v11(x0, fixed_sh ? fx_u8 : 0);
+            ref.poly_ram[addr + 8]  = pack_v11(y0, 0);
+            ref.poly_ram[addr + 9]  = pack_v11(z,  127);
+            ref.poly_ram[addr + 10] = (uint32_t(u0) << 16) | v0;
+            ref.poly_ram[addr + 11] = pack_v11(x1, fixed_sh ? fx_u8 : 0);
+            ref.poly_ram[addr + 12] = pack_v11(y1, 0);
+            ref.poly_ram[addr + 13] = pack_v11(z,  127);
+            ref.poly_ram[addr + 14] = (uint32_t(u1) << 16) | v1;
+            ref.poly_ram[addr + 15] = pack_v11(x2, fixed_sh ? fx_u8 : 0);
+            ref.poly_ram[addr + 16] = pack_v11(y2, 0);
+            ref.poly_ram[addr + 17] = pack_v11(z,  127);
+            ref.poly_ram[addr + 18] = (uint32_t(u2) << 16) | v2;
+            return addr + 19;
+        };
+
+        // Invalidate tile cache before replacing tex_ram
+        auto clock = [&] { top->clk = 0; top->eval(); top->clk = 1; top->eval(); };
+        top->step15 = 1;
+        top->txup_start = 1;
+        top->txup_vrom_addr = 0;
+        clock();
+        top->txup_start = 0;
+        top->txup_vrom_ack = top->txup_vrom_req;
+        top->txup_vrom_rdata = 0;
+        clock();
+        top->txup_vrom_ack = 0;
+        clock();
+
+        ref.step15 = true;
+        ref.reset_memory();
+        // Reuse flat_tri's viewport node in cull_hi[0..0x25]
+        flat.build(ref);
+        // Set ambient=0.5 (128/255), sun_int=1.0, sun_dir=(0, 0, +1) -> lit intensity = 1.5 > 1.0!
+        ref.cull_hi[0x04] = f2b(-1.0f);
+        ref.cull_hi[0x05] = f2b(0.0f);
+        ref.cull_hi[0x06] = f2b(0.0f);
+        ref.cull_hi[0x07] = f2b(1.0f);
+        ref.cull_hi[0x24] = (128u << 8); // amb = 0.502
+        // Clear cull_lo and poly_ram and write fresh Step 1.5 10-word hierarchy
+        std::fill(ref.cull_lo.begin(), ref.cull_lo.end(), 0u);
+        std::fill(ref.poly_ram.begin(), ref.poly_ram.end(), 0u);
+        // Restore slot-0 base matrix M0 at cull_hi[0x16] so fix * M0 = Identity
+        {
+            uint32_t mb = ref.cull_hi[0x16] & 0xFFFFFu;
+            ref.cull_lo[mb + 5]  = f2b(-1.0f);
+            ref.cull_lo[mb + 6]  = f2b(1.0f);
+            ref.cull_lo[mb + 10] = f2b(-1.0f);
+        }
+        // Fill texture at page 1, (32, 32) with solid green (T1RGB5: A=1(bit15=0), R=0, G=31, B=0 -> 0x03E0)
+        // and page 0, (0, 0) with solid blue (0x001F).
+        for (int yy = 0; yy < 32; ++yy) {
+            for (int xx = 0; xx < 32; ++xx) {
+                ref.tex_ram[(32 + yy) * 2048 + 1024 + (32 + xx)] = 0x03E0u; // page 1, (32,32): green
+                ref.tex_ram[yy * 2048 + xx] = 0x001Fu;                      // page 0, (0,0): blue
+            }
+        }
+        // Root node (10-word) at cull_lo[0x100]: sets modelScale=2.0, disableCulling=1, texOffset=(32,32), page XOR=1
+        // Note: modelScale=2.0 scales cull_r=0.01 up so without disableCulling or scale it behaves per Step 1.5;
+        // set cull_r=0.001 + disableCulling=1 at z=-4 so node MUST survive!
+        // ext2 bit 15 = 1 (enable tex offset), bit 14 = 1 (page XOR 1), bits[12:7]=1 (x=32), bits[4:0]=1 (y=32)
+        uint32_t ext1_s2_dc = (f2b(2.0f) & ~3u) | 3u;
+        uint32_t ext2_t32_p1 = 0x8000u | 0x4000u | (1u << 7) | 1u;
+        // Point viewport cull_hi[2] to 0x100
+        ref.cull_hi[1] = 0x01000000u;
+        ref.cull_hi[2] = 0x00000100u;
+        // Child1 (0x100 -> direct model in poly_ram[0x100])
+        write_10w_node(ref.cull_lo, 0x100, 0x02u, ext1_s2_dc, ext2_t32_p1,
+                       0x0007F000u /*no LOD, mat_off=0*/, 0.0f, 0.0f, 0.0f,
+                       0x01000100u, 0x300u /*sibling*/, 0.001f, 10.0f);
+        // Sibling node at 0x300: proves NodeAttributes pop restored tex_off=(0,0), page=0 (uses page 0 blue tex)
+        write_10w_node(ref.cull_lo, 0x300, 0x02u, 0u, 0u,
+                       0x0007F000u, 0.0f, 0.0f, 0.0f,
+                       0x01000200u, 0x01000000u /*end*/, 100.0f, 100.0f);
+
+        // Model 1 (at 0x100, inside ext1/ext2 node):
+        //   Poly A: textured (picks up page1 @ 32,32 green via ext2!), lit (sun_int+amb > 1.0)
+        //   Poly B: untextured, unlit luminous (*1.5), base color (128, 64, 32) -> (192, 96, 48)
+        //   Poly C: untextured, unlit fixed_shading (+0.25 -> 1.0+0.25+0.5=1.75)
+        uint32_t p = 0x100u;
+        p = write_poly15(p, false, true,  false, true,  255, 255, 255,
+                         -1.6f, 0.6f, -0.6f, 0.6f, -1.1f, -0.4f, -4.0f, 0, 0, 1, 0,
+                         0, 0, 32, 0, 16, 32);
+        p = write_poly15(p, false, false, false, false, 128, 64, 32,
+                         -0.3f, 0.6f, 0.7f, 0.6f, 0.2f, -0.4f, -4.0f, 0, 0, 1, 0,
+                         0, 0, 0, 0, 0, 0);
+        write_poly15(p, true,  false, true,  false, 120, 120, 120,
+                     0.9f, 0.6f, 1.9f, 0.6f, 1.4f, -0.4f, -4.0f, 0, 0, 1, 0x20,
+                     0, 0, 0, 0, 0, 0);
+        // Model 2 (at 0x200, sibling after pop): textured -> must sample page0 @ (0,0) blue!
+        // Also use normalScale / lit > 1.0: RGB=(150,150,150) * (1.0 + 0.5) = 225!
+        write_poly15(0x200u, true, true, false, true, 150, 150, 150,
+                     -0.5f, -0.6f, 0.5f, -0.6f, 0.0f, -1.4f, -4.0f, 0, 0, 1, 0,
+                     0, 0, 32, 0, 16, 32);
+
+        ref.render_frame(false, false);
+        fb.reset();
+        top->sun_clamp = 0;
+        top->frame_start = 1;
+        top->clk = 0; top->eval();
+        top->clk = 1; top->eval();
+        top->frame_start = 0;
+        uint64_t cycles = 0;
+        bool done = false;
+        while (cycles < 40000000ull) {
+            top->geom_mem_ack = 0;
+            if (top->geom_mem_req) {
+                uint32_t a = top->geom_mem_addr, reg = top->geom_mem_region, w = 0;
+                if (reg == 0 && a < ref.cull_lo.size()) w = ref.cull_lo[a];
+                else if (reg == 1 && a < ref.cull_hi.size()) w = ref.cull_hi[a];
+                else if (reg == 2 && a < ref.poly_ram.size()) w = ref.poly_ram[a];
+                else if (reg == 3 && a < ref.vrom.size()) w = ref.vrom[a];
+                top->geom_mem_rdata = w;
+                top->geom_mem_ack = 1;
+            }
+            serve_tile();
+            serve_clear();
+            top->fb_rd_ack = 0;
+            if (top->fb_rd_req) {
+                uint32_t a = top->fb_rd_addr;
+                if (a < uint32_t(W * H)) {
+                    top->fb_rd_rgba = fb.rgba[a];
+                    top->fb_rd_depth = fb.depth[a]; top->fb_rd_stencil = fb.stencil[a];
+                }
+                top->fb_rd_ack = 1;
+            }
+            top->fb_wr_ack = 0;
+            if (top->fb_wr_req) {
+                uint32_t a = top->fb_wr_addr;
+                if (a < uint32_t(W * H)) {
+                    if (top->fb_wr_rgba_we) { fb.rgba[a] = top->fb_wr_rgba; fb.mark[a] = top->fb_wr_mark ? 1u : 0u; }
+                    if (top->fb_wr_ds_we) { fb.depth[a] = top->fb_wr_depth; fb.stencil[a] = uint8_t(top->fb_wr_stencil); }
+                }
+                top->fb_wr_ack = 1;
+            }
+            top->clk = 0; top->eval();
+            top->clk = 1; top->eval();
+            cycles++;
+            if (top->frame_done) { done = true; break; }
+        }
+        bool scan_ok = done && scan_frame(top, fb);
+        int max_diff = 0, bad_px = 0, lit_px = 0;
+        for (int i = 0; i < W * H; i++) {
+            uint32_t gp = fb.res_rgba[i], ep = ref.resolved_rgba[i];
+            if ((ep & 0xFFFFFF00u) != 0u) lit_px++;
+            int dm = std::max({
+                std::abs(int((gp >> 24) & 0xFF) - int((ep >> 24) & 0xFF)),
+                std::abs(int((gp >> 16) & 0xFF) - int((ep >> 16) & 0xFF)),
+                std::abs(int((gp >> 8)  & 0xFF) - int((ep >> 8)  & 0xFF)),
+                std::abs(int((gp)       & 0xFF) - int((ep)       & 0xFF))
+            });
+            if (dm > max_diff) max_diff = dm;
+            if (dm > 3) bad_px++;
+        }
+        bool ok = scan_ok && (bad_px == 0) && (lit_px > 500) && (top->dbg_tris_out == 4u);
+        if (!ok) ++fails;
+        std::printf("  %-14s %s  bad_px=%d  max_d=%d  lit_px=%d  tris=%u  cyc=%llu\n",
+                    "step15_real3d", ok ? "PASS" : "FAIL", bad_px, max_diff, lit_px,
+                    top->dbg_tris_out, (unsigned long long)cycles);
+        top->step15 = 0;
+        ref.step15 = false;
     }
 
     delete top;

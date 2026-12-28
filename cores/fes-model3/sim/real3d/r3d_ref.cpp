@@ -618,7 +618,7 @@ void RefRenderer::render_viewport(uint32_t addr, bool sun_clamp) {
     vp.sun_int = clamp01(bits_to_f32(vn[0x07]));
     vp.ambient_int = float((vn[0x24] >> 8) & 0xFFu) * (1.0f / 255.0f);
     vp.sun_clamp = sun_clamp;
-    vp.intensity_clamp = true; // Step 1.0
+    vp.intensity_clamp = !step15;
 
     int spot_idx = int((vn[0x20] >> 11) & 7u);
     int spot_fog_idx = int((vn[0x20] >> 8) & 7u);
@@ -701,10 +701,10 @@ void RefRenderer::descend_culling_node(uint32_t addr) {
     if (attrib_stack_.size() >= 64) return;
     const uint32_t* node = translate_cull(addr);
     if (!node) return;
-    stats.bytes_geom_read += 8 * 4; // Step 1.0: 8-word node (m_offset = 2)
+    const uint32_t m_off = step15 ? 0u : 2u;
+    stats.bytes_geom_read += (step15 ? 10 : 8) * 4;
     stats.nodes_visited++;
 
-    // Step 1.0 field offsets (m_offset = 2).
     uint32_t w0 = node[0];
     uint32_t node_type = w0 & 3u;
     if (node_type == 0) return; // viewport node
@@ -713,10 +713,10 @@ void RefRenderer::descend_culling_node(uint32_t addr) {
         return;
     }
 
-    uint32_t w3 = node[1];
-    uint32_t w7 = node[5];
-    uint32_t w8 = node[6];
-    uint32_t w9 = node[7];
+    uint32_t w3 = node[3u - m_off];
+    uint32_t w7 = node[7u - m_off];
+    uint32_t w8 = node[8u - m_off];
+    uint32_t w9 = node[9u - m_off];
 
     uint32_t matrix_offset = w3 & 0xFFFu;
     uint32_t lod_ptr_idx = (w3 >> 12) & 0x7Fu;
@@ -737,10 +737,19 @@ void RefRenderer::descend_culling_node(uint32_t addr) {
     }
 
     attrib_stack_.push_back(cur_attribs_);
+    if (step15) {
+        if (node[1] & 1u) cur_attribs_.model_scale = bits_to_f32(node[1] & ~3u);
+        if (node[1] & 2u) cur_attribs_.disable_cull = true;
+        if (node[2] & 0x8000u) {
+            cur_attribs_.tex_off_x = 32 * int((node[2] >> 7) & 0x3Fu);
+            cur_attribs_.tex_off_y = 32 * int(node[2] & 0x1Fu);
+            cur_attribs_.tex_page  = int((node[2] >> 14) & 1u);
+        }
+    }
     mat_stack_.push_back(cur_mat_);
 
     if (w0 & 0x10u) {
-        translate_matrix(bits_to_f32(node[2]), bits_to_f32(node[3]), bits_to_f32(node[4]));
+        translate_matrix(bits_to_f32(node[4u - m_off]), bits_to_f32(node[5u - m_off]), bits_to_f32(node[6u - m_off]));
     } else if (matrix_offset != 0) {
         mult_matrix(matrix_offset);
     }
@@ -749,8 +758,8 @@ void RefRenderer::descend_culling_node(uint32_t addr) {
     float tx = cur_mat_.m[12];
     float ty = cur_mat_.m[13];
     float tz = cur_mat_.m[14];
-    float cull_r = pf16_to_f32(uint16_t(w9 & 0xFFFFu));
-    float blend_r = pf16_to_f32(uint16_t(w9 >> 16));
+    float cull_r = pf16_to_f32(uint16_t(w9 & 0xFFFFu)) * (step15 ? cur_attribs_.model_scale : 1.0f);
+    float blend_r = pf16_to_f32(uint16_t(w9 >> 16)) * (step15 ? cur_attribs_.model_scale : 1.0f);
 
     bool outside =
         ((tz * cur_planes_.bnlu - tx * cur_planes_.bnlv) > cull_r) ||
@@ -760,7 +769,7 @@ void RefRenderer::descend_culling_node(uint32_t addr) {
 
     bool no_lod_table = (lod_ptr_idx == 0x7Fu);
     float dist = std::sqrt(tx * tx + ty * ty + tz * tz);
-    float lod_scale = no_lod_table ? std::numeric_limits<float>::max()
+    float lod_scale = (no_lod_table || (step15 && cur_attribs_.disable_cull)) ? std::numeric_limits<float>::max()
                                    : ((dist > 0.0f) ? (blend_r / dist) : std::numeric_limits<float>::max());
     if (lod_scale < 0.0f) lod_scale = 0.0f;
 
@@ -777,7 +786,7 @@ void RefRenderer::descend_culling_node(uint32_t addr) {
         }
     }
 
-    if (!outside && (no_lod_table || lod_scale >= lod[3].del_sz)) {
+    if ((step15 && cur_attribs_.disable_cull) || (!outside && (no_lod_table || lod_scale >= lod[3].del_sz))) {
         if (w0 & 0x08u) {
             const uint32_t* lptr = translate_cull(child1_ptr);
             if (lptr) {
@@ -842,9 +851,9 @@ void RefRenderer::emit_poly(const uint32_t* hdr, const CachedVert verts[4], int 
     uint32_t th_code = hdr[3] & 7u;
     int tex_w = 32 << (tw_code >= 6 ? 0 : tw_code);
     int tex_h = 32 << (th_code >= 6 ? 0 : th_code);
-    int tex_x = (32 * int(((hdr[4] & 0x1Fu) << 1) | ((hdr[5] >> 7) & 1u))) & 2047;
-    int tex_y = (32 * int(hdr[5] & 0x1Fu)) & 2047;
-    int page = int((hdr[4] >> 6) & 1u);
+    int tex_x = (32 * int(((hdr[4] & 0x1Fu) << 1) | ((hdr[5] >> 7) & 1u)) + (step15 ? cur_attribs_.tex_off_x : 0)) & 2047;
+    int tex_y = (32 * int(hdr[5] & 0x1Fu) + (step15 ? cur_attribs_.tex_off_y : 0)) & 1023;
+    int page = int((hdr[4] >> 6) & 1u) ^ (step15 ? cur_attribs_.tex_page : 0);
     bool smooth_u = (hdr[3] & 0x80u) != 0;
     bool smooth_v = (hdr[3] & 0x40u) != 0;
     if (alpha_test) { smooth_u = false; smooth_v = false; }
@@ -872,7 +881,8 @@ void RefRenderer::emit_poly(const uint32_t* hdr, const CachedVert verts[4], int 
         };
         float n_out[3];
         mul_mat3_vec3(cur_mat_, n_in, n_out);
-        mv.view_norm = { n_out[0], n_out[1], n_out[2] };
+        float inv_s = (step15 && cur_attribs_.model_scale != 0.0f) ? (1.0f / cur_attribs_.model_scale) : 1.0f;
+        mv.view_norm = { n_out[0] * inv_s, n_out[1] * inv_s, n_out[2] * inv_s };
         float fn_v[3];
         mul_mat3_vec3(cur_mat_, fn, fn_v);
         mv.face_dot = vpos[0] * fn_v[0] + vpos[1] * fn_v[1] + vpos[2] * fn_v[2];
@@ -1005,15 +1015,16 @@ void RefRenderer::draw_model(uint32_t model_addr) {
             r8 * (1.0f / 255.0f), g8 * (1.0f / 255.0f),
             b8 * (1.0f / 255.0f), a8 * (1.0f / 255.0f)
         };
-        float tex_np = float(h[5] >> 8) * (1.0f / 4096.0f);
+        float tex_np = float(h[5] >> 8) * (step15 ? (1.0f / 16384.0f) : (1.0f / 4096.0f));
 
         const uint32_t* vd = h + 7;
+        const float v_scale = step15 ? (1.0f / 2048.0f) : (1.0f / 128.0f);
         for (; j < num_verts; j++) {
             uint32_t ix = vd[0], iy = vd[1], iz = vd[2], it = vd[3];
             stats.bytes_geom_read += 16;
-            verts[j].pos[0] = float(int32_t(ix) >> 8) * (1.0f / 128.0f);
-            verts[j].pos[1] = float(int32_t(iy) >> 8) * (1.0f / 128.0f);
-            verts[j].pos[2] = float(int32_t(iz) >> 8) * (1.0f / 128.0f);
+            verts[j].pos[0] = float(int32_t(ix) >> 8) * v_scale;
+            verts[j].pos[1] = float(int32_t(iy) >> 8) * v_scale;
+            verts[j].pos[2] = float(int32_t(iz) >> 8) * v_scale;
             if (smooth) {
                 verts[j].norm[0] = byte_to_float_s8(int8_t(ix & 0xFFu));
                 verts[j].norm[1] = byte_to_float_s8(int8_t(iy & 0xFFu));
@@ -1226,6 +1237,11 @@ void RefRenderer::shade_fragment(const TriState& tri, const ViewportState& vp,
     }
     float lobe_eff = sp_range * ell;
     float lobe_fog_eff = sp_en * ell;
+
+    if (step15 && !tri.lighting) {
+        float lum = tri.fixed_shading ? std::max(0.0f, 1.0f + fixed_shade + vp.ambient_int) : 1.5f;
+        col.r *= lum; col.g *= lum; col.b *= lum;
+    }
 
     if (tri.lighting) {
         float sun_f = tri.fixed_shading

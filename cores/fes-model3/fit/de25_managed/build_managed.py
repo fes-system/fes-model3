@@ -65,7 +65,7 @@ PERIPH_SRCS = (
     "m3_jtag.sv", "m3_io_5649.sv", "m3_rtc_72421.sv", "m3_usart_8251.sv",
     "m3_sys_regs.sv", "m3_periph_top.sv",
 )
-SYS_SRCS = ("m3_r3d_host.sv", "m3_bus.sv", "model3_sys.sv")
+SYS_SRCS = ("m3_ppc_bridge.sv", "m3_r3d_host.sv", "m3_bus.sv", "model3_sys.sv")
 M68K_SRCS = (
     "m68000_pkg.sv", "m68000_ucode.sv", "m68000_decode.sv",
     "m68000_alu.sv", "m68000_muldiv.sv", "m68000_bus.sv", "m68000.sv",

@@ -239,96 +239,26 @@ int main(int argc, char** argv) {
 
     auto* top = new Vmodel3_sys;
     top->rst = 1;
-    top->in_sys_b0 = 0xFF; top->in_sys_b1 = 0xFF;
-    top->in_p1 = 0xFF; top->in_p2 = 0xFF; top->in_dsw = 0xFF; top->in_adc = 0x8080808080808080ULL;
-    top->eep_host_en = 0; top->eep_host_we = 0;
-    top->midi_tx_ready = 1; top->midi_rx_valid = 0;
-    top->sys_mem_ack = 0; top->r3d_mem_ack = 0; top->tex_ack = 0; top->tc_mem_ack = 0;
-    top->fb_rd_ack = 0; top->fb_wr_ack = 0; top->fb_clr_ack = 0; top->fb_scan_ack = 0;
-    top->tg_vram_ack = 0; top->tg_pal_ack = 0;
-    top->tg_pal_snoop_we = 0;
-
-    for (int i = 0; i < 8; i++) { top->clk = 0; top->eval(); top->clk = 1; top->eval(); }
-    top->rst = 0;
-
-    uint64_t retired = 0;
-    uint64_t cyc = 0;
-    uint32_t stall_cnt = 0;
-    std::vector<uint64_t> vbl_ret;
-    std::vector<uint64_t> vbl_cyc;
-    uint32_t prev_irq_cnt = 0;
-    uint64_t cur_idle_gap = 0;
-    uint64_t max_idle_gap = 0;
-
-    // Varying memory stall pattern to prove zero TB-per-frame drift under variable CPI!
-    const uint64_t max_cycles = 500000ull;
-    for (; cyc < max_cycles; cyc++) {
-        top->sys_mem_ack = 0;
-        if (top->sys_mem_req) {
-            // Alternate 0..4 cycle memory stalls depending on frame index
-            uint32_t target_stall = (prev_irq_cnt == 1) ? 3u : ((prev_irq_cnt == 2) ? 0u : 2u);
-            if (stall_cnt < target_stall) {
-                stall_cnt++;
-            } else {
-                stall_cnt = 0;
-                uint32_t reg = top->sys_mem_region;
-                uint32_t off = top->sys_mem_addr << 3;
-                std::vector<uint8_t>* buf = (reg == 0) ? &main_ram :
-                                            (reg == 1) ? &fixed_crom : &backup_ram;
-                uint32_t mask = uint32_t(buf->size() - 1);
-                if (top->sys_mem_we && (reg == 0 || reg == 3)) {
-                    uint8_t be = uint8_t(top->sys_mem_be);
-                    uint64_t w = uint64_t(top->sys_mem_wdata);
-                    for (int b = 0; b < 8; b++) {
-                        if ((be >> (7 - b)) & 1) (*buf)[(off + b) & mask] = uint8_t(w >> (56 - b * 8));
-                    }
-                } else {
-                    for (unsigned j = 0; j < 8; ++j) {
-                        uint32_t word = 0;
-                        for (unsigned b = 0; b < 4; ++b)
-                            word = (word << 8) | (*buf)[((off & ~31u) + 4*j + b) & mask];
-                        top->sys_mem_line[7-j] = word;
-                    }
-                }
-                top->sys_mem_ack = 1;
-            }
+    top->step15 = 0;
+    top->clk = 0; top->ppc_clk = 0;
+    int clk_ph = 0;
+    auto step_clk = [&]() {
+        if (clk_ph == 0) {
+            top->ppc_clk = 0; top->clk = 0; top->eval();
+            top->ppc_clk = 1; top->clk = 1; top->eval(); // t=0: P0 + M0
+            top->ppc_clk = 0; top->eval();               // t=2
+            top->clk = 0;     top->eval();               // t=3
+            top->ppc_clk = 1; top->eval();               // t=4: P1
+            top->ppc_clk = 0; top->eval();               // t=6 falling
+            clk_ph = 1;
         } else {
-            stall_cnt = 0;
+            top->clk = 1;     top->eval();               // t=6: M1
+            top->ppc_clk = 1; top->eval();               // t=8: P2
+            top->clk = 0;     top->eval();               // t=9
+            top->ppc_clk = 0; top->eval();               // t=10
+            clk_ph = 0;
         }
-
-        top->fb_clr_ack  = top->fb_clr_req;
-        top->fb_scan_ack = top->fb_scan_req;
-        top->fb_scan_rgba = 0;
-        top->tg_vram_ack = top->tg_vram_req;
-        top->tg_vram_rdata = 0;
-        top->tg_pal_ack = top->tg_pal_req;
-        top->tg_pal_rdata = 0;
-
-        top->clk = 0; top->eval();
-        top->clk = 1; top->eval();
-
-        if (top->dbg_retire) {
-            retired++;
-            cur_idle_gap = 0;
-        } else if (prev_irq_cnt >= 4) {
-            cur_idle_gap++;
-            if (cur_idle_gap > max_idle_gap) max_idle_gap = cur_idle_gap;
-        }
-        uint32_t cur_cnt = get_be32(main_ram, 0x1014);
-        if (cur_cnt > prev_irq_cnt) {
-            vbl_ret.push_back(retired);
-            vbl_cyc.push_back(cyc);
-            prev_irq_cnt = cur_cnt;
-        }
-        if (get_be32(main_ram, 0x1050) == 0xD02E0500u) break;
-        if (top->checkstop) {
-            std::fprintf(stderr, "CHECKSTOP at cyc=%llu pc=0x%08X\n",
-                         (unsigned long long)cyc, top->dbg_pc);
-            delete top;
-            return 1;
-        }
-    }
-
+    };
     int fails = 0;
     auto chk = [&](const char* name, bool ok, uint32_t got, uint32_t exp) {
         std::printf("  %-30s %s (got=%u / 0x%08X, exp=%u / 0x%08X)\n",
@@ -336,47 +266,155 @@ int main(int argc, char** argv) {
         if (!ok) fails++;
     };
 
-    uint32_t rd_08 = get_be32(main_ram, 0x1000);
-    uint32_t rd_88 = get_be32(main_ram, 0x1004);
-    chk("tg_reg_0x08_not_aliased", rd_08 == bswap32(0x000000EFu), rd_08, bswap32(0x000000EFu));
-    chk("tg_reg_0x88_no_decode",   rd_88 != rd_08 && rd_88 != bswap32(0x00000099u), rd_88, 0);
+    auto run_mode = [&](bool s15) {
+        const char* pfx = s15 ? "s15_" : "s10_";
+        const uint32_t cyc_per_line = s15 ? ((CYC_PER_LINE * 3u) / 2u) : CYC_PER_LINE;
+        const uint32_t ret_per_line = s15 ? ((RET_PER_LINE * 3u) / 2u) : RET_PER_LINE;
+        std::fill(main_ram.begin(), main_ram.end(), 0);
+        std::fill(backup_ram.begin(), backup_ram.end(), 0);
 
-    chk("vbl_4_irqs_seen", prev_irq_cnt >= 4, prev_irq_cnt, 4);
-    if (prev_irq_cnt >= 4) {
-        uint32_t tb1 = get_be32(main_ram, 0x1020);
-        uint32_t tb2 = get_be32(main_ram, 0x1024);
-        uint32_t tb3 = get_be32(main_ram, 0x1028);
-        uint32_t tb4 = get_be32(main_ram, 0x102C);
-        uint32_t d12 = tb2 - tb1;
-        uint32_t d23 = tb3 - tb2;
-        uint32_t d34 = tb4 - tb3;
-        // Exact RETIRE_PER_LINE/4 * 424 TB ticks between consecutive VBL IRQs (allow +/-2 for ISR entry latency)
-        chk("tb_delta_frame_1_2", d12 >= EXP_TB_PER_FRAME - 2 && d12 <= EXP_TB_PER_FRAME + 2, d12, EXP_TB_PER_FRAME);
-        chk("tb_delta_frame_2_3", d23 >= EXP_TB_PER_FRAME - 2 && d23 <= EXP_TB_PER_FRAME + 2, d23, EXP_TB_PER_FRAME);
-        chk("tb_delta_frame_3_4", d34 >= EXP_TB_PER_FRAME - 2 && d34 <= EXP_TB_PER_FRAME + 2, d34, EXP_TB_PER_FRAME);
+        top->rst = 1;
+        top->step15 = s15 ? 1 : 0;
+        top->clk = 0; top->ppc_clk = 0;
+        clk_ph = 0;
+        top->in_sys_b0 = 0xFF; top->in_sys_b1 = 0xFF;
+        top->in_p1 = 0xFF; top->in_p2 = 0xFF; top->in_dsw = 0xFF; top->in_adc = 0x8080808080808080ULL;
+        top->eep_host_en = 0; top->eep_host_we = 0;
+        top->midi_tx_ready = 1; top->midi_rx_valid = 0;
+        top->sys_mem_ack = 0; top->r3d_mem_ack = 0; top->tex_ack = 0; top->tc_mem_ack = 0;
+        top->fb_rd_ack = 0; top->fb_wr_ack = 0; top->fb_clr_ack = 0; top->fb_scan_ack = 0;
+        top->tg_vram_ack = 0; top->tg_pal_ack = 0;
+        top->tg_pal_snoop_we = 0;
 
-        // Verify real-time floor (>= 424 * CYCLES_PER_LINE clocks) & retire floor (>= 424 * RETIRE_PER_LINE insts)
-        uint64_t min_cyc = uint64_t(LINES_PER_FRAME) * CYC_PER_LINE;
-        uint64_t min_ret = uint64_t(LINES_PER_FRAME) * RET_PER_LINE;
-        chk("vbl_cyc_floor_1_2", (vbl_cyc[1] - vbl_cyc[0]) + 16 >= min_cyc, uint32_t(vbl_cyc[1] - vbl_cyc[0]), uint32_t(min_cyc));
-        chk("vbl_ret_floor_1_2", (vbl_ret[1] - vbl_ret[0]) + 16 >= min_ret, uint32_t(vbl_ret[1] - vbl_ret[0]), uint32_t(min_ret));
-        chk("vbl_ret_floor_2_3", (vbl_ret[2] - vbl_ret[1]) + 16 >= min_ret, uint32_t(vbl_ret[2] - vbl_ret[1]), uint32_t(min_ret));
-        chk("vbl_ret_floor_3_4", (vbl_ret[3] - vbl_ret[2]) + 16 >= min_ret, uint32_t(vbl_ret[3] - vbl_ret[2]), uint32_t(min_ret));
-    }
+        for (int i = 0; i < 12; i++) step_clk();
+        top->rst = 0;
 
-    uint32_t dec_vec      = get_be32(main_ram, 0x1040);
-    uint32_t dec_srr0     = get_be32(main_ram, 0x1044);
-    uint32_t dec_sentinel = get_be32(main_ram, 0x104C);
-    uint32_t vbl_sentinel = get_be32(main_ram, 0x1050);
-    chk("pow_dec_vec",      dec_vec == 0x0900u, dec_vec, 0x0900u);
-    chk("pow_dec_srr0",     dec_srr0 == boot.labels["pow_dec_wake_pc"], dec_srr0, boot.labels["pow_dec_wake_pc"]);
-    chk("pow_dec_sentinel", dec_sentinel == 0xD02E0900u, dec_sentinel, 0xD02E0900u);
-    chk("pow_vbl_irq_seen", prev_irq_cnt >= 5, prev_irq_cnt, 5);
-    chk("pow_vbl_sentinel", vbl_sentinel == 0xD02E0500u, vbl_sentinel, 0xD02E0500u);
-    chk("pow_halted_gap",   max_idle_gap >= 50, uint32_t(max_idle_gap), 50);
+        uint64_t retired = 0;
+        uint64_t cyc = 0;
+        uint32_t stall_cnt = 0;
+        std::vector<uint64_t> vbl_ret;
+        std::vector<uint64_t> vbl_cyc;
+        uint32_t prev_irq_cnt = 0;
+        uint64_t cur_idle_gap = 0;
+        uint64_t max_idle_gap = 0;
+
+        // Varying memory stall pattern to prove zero TB-per-frame drift under variable CPI!
+        const uint64_t max_cycles = 500000ull;
+        for (; cyc < max_cycles; cyc++) {
+            top->sys_mem_ack = 0;
+            if (top->sys_mem_req) {
+                uint32_t target_stall = (prev_irq_cnt == 1) ? 3u : ((prev_irq_cnt == 2) ? 0u : 2u);
+                if (stall_cnt < target_stall) {
+                    stall_cnt++;
+                } else {
+                    stall_cnt = 0;
+                    uint32_t reg = top->sys_mem_region;
+                    uint32_t off = top->sys_mem_addr << 3;
+                    std::vector<uint8_t>* buf = (reg == 0) ? &main_ram :
+                                                (reg == 1) ? &fixed_crom : &backup_ram;
+                    uint32_t mask = uint32_t(buf->size() - 1);
+                    if (top->sys_mem_we && (reg == 0 || reg == 3)) {
+                        uint8_t be = uint8_t(top->sys_mem_be);
+                        uint64_t w = uint64_t(top->sys_mem_wdata);
+                        for (int b = 0; b < 8; b++) {
+                            if ((be >> (7 - b)) & 1) (*buf)[(off + b) & mask] = uint8_t(w >> (56 - b * 8));
+                        }
+                    } else {
+                        for (unsigned j = 0; j < 8; ++j) {
+                            uint32_t word = 0;
+                            for (unsigned b = 0; b < 4; ++b)
+                                word = (word << 8) | (*buf)[((off & ~31u) + 4*j + b) & mask];
+                            top->sys_mem_line[7-j] = word;
+                        }
+                    }
+                    top->sys_mem_ack = 1;
+                }
+            } else {
+                stall_cnt = 0;
+            }
+
+            top->fb_clr_ack  = top->fb_clr_req;
+            top->fb_scan_ack = top->fb_scan_req;
+            top->fb_scan_rgba = 0;
+            top->tg_vram_ack = top->tg_vram_req;
+            top->tg_vram_rdata = 0;
+            top->tg_pal_ack = top->tg_pal_req;
+            top->tg_pal_rdata = 0;
+
+            step_clk();
+
+            if (top->dbg_retire) {
+                retired += top->dbg_retire;
+                cur_idle_gap = 0;
+            } else if (prev_irq_cnt >= 4) {
+                cur_idle_gap++;
+                if (cur_idle_gap > max_idle_gap) max_idle_gap = cur_idle_gap;
+            }
+            uint32_t cur_cnt = get_be32(main_ram, 0x1014);
+            if (cur_cnt > prev_irq_cnt) {
+                vbl_ret.push_back(retired);
+                vbl_cyc.push_back(cyc);
+                prev_irq_cnt = cur_cnt;
+            }
+            if (get_be32(main_ram, 0x1050) == 0xD02E0500u) break;
+            if (top->checkstop) {
+                std::fprintf(stderr, "CHECKSTOP (%s) at cyc=%llu pc=0x%08X\n",
+                             pfx, (unsigned long long)cyc, top->dbg_pc);
+                fails++;
+                return;
+            }
+        }
+
+        auto cname = [&](const char* base) {
+            return std::string(pfx) + base;
+        };
+        uint32_t rd_08 = get_be32(main_ram, 0x1000);
+        uint32_t rd_88 = get_be32(main_ram, 0x1004);
+        chk(cname("tg_reg_0x08_not_aliased").c_str(), rd_08 == bswap32(0x000000EFu), rd_08, bswap32(0x000000EFu));
+        chk(cname("tg_reg_0x88_no_decode").c_str(),   rd_88 != rd_08 && rd_88 != bswap32(0x00000099u), rd_88, 0);
+
+        chk(cname("vbl_4_irqs_seen").c_str(), prev_irq_cnt >= 4, prev_irq_cnt, 4);
+        if (prev_irq_cnt >= 4) {
+            uint32_t tb1 = get_be32(main_ram, 0x1020);
+            uint32_t tb2 = get_be32(main_ram, 0x1024);
+            uint32_t tb3 = get_be32(main_ram, 0x1028);
+            uint32_t tb4 = get_be32(main_ram, 0x102C);
+            uint32_t d12 = tb2 - tb1;
+            uint32_t d23 = tb3 - tb2;
+            uint32_t d34 = tb4 - tb3;
+            chk(cname("tb_delta_frame_1_2").c_str(), d12 >= EXP_TB_PER_FRAME - 2 && d12 <= EXP_TB_PER_FRAME + 2, d12, EXP_TB_PER_FRAME);
+            chk(cname("tb_delta_frame_2_3").c_str(), d23 >= EXP_TB_PER_FRAME - 2 && d23 <= EXP_TB_PER_FRAME + 2, d23, EXP_TB_PER_FRAME);
+            chk(cname("tb_delta_frame_3_4").c_str(), d34 >= EXP_TB_PER_FRAME - 2 && d34 <= EXP_TB_PER_FRAME + 2, d34, EXP_TB_PER_FRAME);
+
+            uint64_t min_cyc = uint64_t(LINES_PER_FRAME) * cyc_per_line;
+            uint64_t min_ret = uint64_t(LINES_PER_FRAME) * ret_per_line;
+            // vbl_cyc tracks 100 MHz step_clk() calls (half of 2-clk_ph cycle -> 1.5 ppc_clk per step_clk?
+            // Each step_clk() emits 1.5 ppc_clk edges: 3 ppc_clk edges per 2 step_clk() calls).
+            uint64_t ppc_cyc_1_2 = ((vbl_cyc[1] - vbl_cyc[0]) * 3ull) / 2ull;
+            chk(cname("vbl_cyc_floor_1_2").c_str(), ppc_cyc_1_2 + 24 >= min_cyc, uint32_t(ppc_cyc_1_2), uint32_t(min_cyc));
+            chk(cname("vbl_ret_floor_1_2").c_str(), (vbl_ret[1] - vbl_ret[0]) + 16 >= min_ret, uint32_t(vbl_ret[1] - vbl_ret[0]), uint32_t(min_ret));
+            chk(cname("vbl_ret_floor_2_3").c_str(), (vbl_ret[2] - vbl_ret[1]) + 16 >= min_ret, uint32_t(vbl_ret[2] - vbl_ret[1]), uint32_t(min_ret));
+            chk(cname("vbl_ret_floor_3_4").c_str(), (vbl_ret[3] - vbl_ret[2]) + 16 >= min_ret, uint32_t(vbl_ret[3] - vbl_ret[2]), uint32_t(min_ret));
+        }
+
+        uint32_t dec_vec      = get_be32(main_ram, 0x1040);
+        uint32_t dec_srr0     = get_be32(main_ram, 0x1044);
+        uint32_t dec_sentinel = get_be32(main_ram, 0x104C);
+        uint32_t vbl_sentinel = get_be32(main_ram, 0x1050);
+        chk(cname("pow_dec_vec").c_str(),      dec_vec == 0x0900u, dec_vec, 0x0900u);
+        chk(cname("pow_dec_srr0").c_str(),     dec_srr0 == boot.labels["pow_dec_wake_pc"], dec_srr0, boot.labels["pow_dec_wake_pc"]);
+        chk(cname("pow_dec_sentinel").c_str(), dec_sentinel == 0xD02E0900u, dec_sentinel, 0xD02E0900u);
+        chk(cname("pow_vbl_irq_seen").c_str(), prev_irq_cnt >= 5, prev_irq_cnt, 5);
+        chk(cname("pow_vbl_sentinel").c_str(), vbl_sentinel == 0xD02E0500u, vbl_sentinel, 0xD02E0500u);
+        chk(cname("pow_halted_gap").c_str(),   max_idle_gap >= 50, uint32_t(max_idle_gap), 50);
+        std::printf("  [mode %s] cyc=%llu retired=%llu\n", s15 ? "step15" : "step10",
+                    (unsigned long long)cyc, (unsigned long long)retired);
+    };
+
+    run_mode(false);
+    run_mode(true);
 
     delete top;
-    std::printf("%s: tb_retire_pace (%d failures, cyc=%llu, retired=%llu)\n",
-                fails ? "FAIL" : "PASS", fails, (unsigned long long)cyc, (unsigned long long)retired);
+    std::printf("%s: tb_retire_pace (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;
 }

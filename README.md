@@ -3,17 +3,25 @@
 A from-scratch Sega Model 3 core for [FES](https://github.com/fes-system/fes).
 It is not a fork or a port.
 
-Step 1.0 runs on DE25-Nano (`A5EB013BB23BE4SCS`) as a native core family
-repository with a sealed package (`fes.model3`) running *Virtua Fighter 3*
-(`vf3`), *Virtua Fighter 3 Team Battle* (`vf3tb`), and *Sega Bass Fishing
-Deluxe* (`bassdx`) at 60 fps with live dual-SCSP + shared `m68000` audio
-(44.1→48 kHz), 93C46 EEPROM and Backup RAM persistence, and 8-channel ADC
-controls. Step 1.0 is staged for DE25 nightly qualification, with a held-back
-pin in draft
-[fes-distribution#43](https://github.com/fes-system/fes-distribution/pull/43).
+Step 1.0 and Step 1.5 run on DE25-Nano (`A5EB013BB23BE4SCS`) as a native core
+family repository with a sealed package (`fes.model3`). A single 3-output
+DE25 IOPLL (`boards/de25nano/model3/model_clocks.py`, `1500 MHz` VCO from
+`CLOCK1_50`) drives `100.0 MHz` `machine_clk`, `12.295082 MHz`
+`machine_audio_clk`, and `150.0 MHz` `ppc_clk` through the synchronous `3:2`
+FF-to-FF `m3_ppc_bridge.sv` bridge with zero false paths.
 
-Step 1.5 bring-up is in progress: the `M3L1` `CFG` `0xA8` `step15` bit and
-Step 1.5 JTAG IDCODEs are on `main` (#42).
+Supported titles on DE25-Nano:
+- Step 1.0: *Virtua Fighter 3* (`vf3`), *Virtua Fighter 3 Team Battle*
+  (`vf3tb`), and *Sega Bass Fishing Deluxe* (`bassdx`) at 60 fps with live
+  dual-SCSP + shared `m68000` audio (44.1→48 kHz), 93C46 EEPROM and Backup RAM
+  persistence, and 8-channel ADC controls.
+- Step 1.5: *Virtua Striker 2* (`vs215`) via dynamic `M3L1` `CFG` `0xA8`
+  `step15` selection (`HID1` default `0xC000_0000`, `2400` retires/line with
+  `1:6` TB pacing, and Step 1.5 Real3D hardware switches).
+
+Step 1.0 is staged for DE25 nightly qualification, with a held-back pin in
+draft
+[fes-distribution#43](https://github.com/fes-system/fes-distribution/pull/43).
 
 | Directory | Contents |
 | --- | --- |

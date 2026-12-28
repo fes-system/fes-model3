@@ -2,13 +2,16 @@
 
 Clean-room full mainboard integration (Milestone M3b) combining:
 
-- `ppc603e` (M1): PowerPC 603e integer + IEEE FP64 FPU + MMU + L1 caches
-- `r3d_top` (M2): Real3D Mercury Step 1.0 renderer
+- `ppc603e` (M1): PowerPC 603e integer + IEEE FP64 FPU + MMU + L1 caches (`150.0 MHz` `ppc_clk` on DE25; `step15` selects `PVR=0x00060103` and default `HID1=0xC000_0000`)
+- `m3_ppc_bridge.sv`: Self-aligning synchronous `3:2` (`150.0 MHz` `ppc_clk` ↔ `100.0 MHz` `clk`) FF-to-FF bridge with 0 combinational LUTs across the `3.333 ns` cross-domain edge pair, 0 false paths, streaming 8-beat I-cache and 4-beat D-cache refills, `snoop_inv_*`, `int_n`, `step15`, `line_tick`, and 4-bit delta-accumulated telemetry counters
+- `r3d_top` (M2): Real3D Mercury Step 1.0 / Step 1.5 renderer
 - `m3_periph_top` (M3a): Tilegen + compositor, NCR 53C810A SCRIPTS DMA, MPC105
   PCI bridge, 10-device Step 1.0 JTAG chain, `315-5649` I/O + `93C46` EEPROM,
   RTC-72421, i8251 MIDI USART, and system/IRQ registers
 - `m3_r3d_host.sv`: Real3D status/LOS registers (`0x8400_0000`), command port
-  flush (`0x8800_0000`), 64-entry M20K VROM texture upload queue (`0x9000_0000`),
+  flush (`0x8800_0000`), 64-entry M20K VROM/Poly-RAM texture upload queue (`0x9000_0000`;
+  2-word packet mode on Step 1.0, 3-word direct headerless mode on Step 1.5 routing
+  addresses `< 0x10_0000` to `poly_ram` and `>= 0x10_0000` to `vrom`),
   CPU Texture FIFO writer & packet drainer (`0x9400_0000` -> `r3d_mem` region 4
   via dedicated `txup_src_fifo` select), config regs (`0x9C00_0000`), and
   ping-pong / draw-frame / VBlank synchronization
@@ -83,12 +86,25 @@ outputs drive AXI W, including when W and AW stall independently.
 Separate rows hold zero, the clear colour and the loader word. A
 loader write waits one cycle for its row before issue.
 
-## Raster timing
+## Clocking and raster timing
 
-The DE25 uses 4,100 machine clocks per line and 424 lines per frame at
-100 MHz. The pacer requires 1,600 retired instructions and emits 400
-timebase ticks on each line. Power-saving modes count a halted clock as
-one step so a decrementer interrupt can wake the CPU.
+On DE25-Nano, a single 3-output IOPLL (`boards/de25nano/model3/machine_pll.ip`,
+registered in `boards/de25nano/model3/model_clocks.py`, `1500 MHz` VCO from
+`CLOCK1_50`) produces `100.0 MHz` `machine_clk`, `12.295082 MHz`
+`machine_audio_clk`, and `150.0 MHz` `ppc_clk`. `u_cpu` and `m3_retire_pacer`
+run on `ppc_clk`; `m3_ppc_bridge.sv` connects them synchronously to the `100 MHz`
+system bus with no `set_false_path` or clock-group cuts.
+
+The DE25 uses 4,100 machine clocks (6,150 `ppc_clk` clocks) per line and 424
+lines per frame. Dynamic `step15` pacing keeps the timebase rate constant at
+400 TB ticks per line (1,696 TB ticks per frame):
+- Step 1.0 (`step15=0`): 1,600 retired instructions per line, 1 TB tick per 4
+  retires.
+- Step 1.5 (`step15=1`): 2,400 retired instructions per line, 1 TB tick per 6
+  retires.
+
+Power-saving modes count a halted clock as one step so a decrementer interrupt
+can wake the CPU.
 
 A slow line leaves its excess clocks available to subsequent lines in
 the same VBlank interval. The next interval starts with zero credit.

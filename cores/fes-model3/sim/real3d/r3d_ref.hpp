@@ -65,7 +65,8 @@ public:
 
     void reset_memory();
 
-    // Real3D memory pools (Step 1.0 sizes).
+    // Real3D memory pools (Step 1.0/1.5 sizes).
+    bool step15 = false;
     std::vector<uint32_t> cull_lo;
     std::vector<uint32_t> cull_hi;
     std::vector<uint32_t> poly_ram;
@@ -205,6 +206,11 @@ private:
 
     struct NodeAttribs {
         float model_alpha = 1.0f;
+        float model_scale = 1.0f;
+        bool  disable_cull = false;
+        int   tex_off_x = 0;
+        int   tex_off_y = 0;
+        int   tex_page = 0;
     };
 
     void store_texture(int level, int x_pos, int y_pos, int width, int height,

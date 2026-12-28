@@ -75,6 +75,20 @@ class Model3De25ContractTest(unittest.TestCase):
             self.assertIn("match", basis)
             self.assertIn("qualifier", basis)
 
+    def test_lnt_30010_ppc_bridge_sync_reset_basis(self):
+        matches = [b for b in self.bases_mod.BASES if b["name"] == "ppc-bridge-sync-reset"]
+        self.assertEqual(len(matches), 1)
+        basis = matches[0]
+        self.assertEqual(basis["rule"], "LNT-30010")
+        self.assertIsNone(basis["count"])
+        self.assertEqual(basis["minimum"], 0)
+        self.assertEqual(basis["sdc"], ())
+        self.assertIsNotNone(re.fullmatch(basis["match"][0], "u_model3|u_sys|u_ppc_bridge|ppc_rst_o~_Duplicate_1"))
+        self.assertIsNotNone(re.fullmatch(basis["match"][0], "u_model3|u_sys|u_ppc_bridge|ppc_rst_o"))
+        self.assertIsNone(re.fullmatch(basis["match"][0], "u_model3|u_sys|u_cpu|other_rst"))
+        self.assertIsNotNone(re.fullmatch(basis["match"][1], "--"))
+        self.assertIsNone(re.fullmatch(basis["match"][1], "u_model3|u_sys|u_cpu|some_reg|ACLR"))
+
     def test_producer_manifest_metadata(self):
         repo_url = "https://github.com/fes-system/fes-model3"
         with tempfile.TemporaryDirectory() as tmp:

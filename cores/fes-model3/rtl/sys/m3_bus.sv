@@ -69,7 +69,7 @@ module m3_bus (
     input  logic [31:0] r3d_stat_rdata,
     output logic        r3d_cmd_flush,
     output logic        r3d_tex_port_we,
-    output logic [23:0] r3d_tex_port_wdata,
+    output logic [31:0] r3d_tex_port_wdata,
     input  logic        r3d_tex_port_full,
     output logic        r3d_tex_fifo_req,
     output logic [31:0] r3d_tex_fifo_wdata,
@@ -298,7 +298,7 @@ module m3_bus (
     assign tg_vram_bus_wdata   = beat_data;
     assign tg_pal_bus_wdata    = beat_data;
     assign tg_reg_wdata        = beat_data;
-    assign r3d_tex_port_wdata  = beat_data[23:0];
+    assign r3d_tex_port_wdata  = beat_data;
     assign r3d_bus_be          = beat_be;
     assign pci_data_be         = beat_be;
     assign tg_vram_bus_be      = beat_be;
@@ -618,7 +618,7 @@ module m3_bus (
                         wt_src         <= WT_R3D;
                         state          <= ST_BEAT_WT;
                     end else if (a[31:24] == 8'h90) begin
-                        // VROM texture port (single-word Step 1.0)
+                        // VROM / poly_ram texture port (1-word Step 1.0, 3-word Step 1.5)
                         if (tx_we) begin
                             if (!r3d_tex_port_full) begin
                                 r3d_tex_port_we    <= 1'b1;
