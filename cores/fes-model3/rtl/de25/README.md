@@ -9,7 +9,7 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 - `m3_bankb_axi.sv`: Unified 256-bit AXI4 bridge & arbiter targeting FPGA LPDDR4 Bank B (256 MiB window zero-extended to 30-bit EMIF address). Serves all 9 `model3_sys` memory ports with rotating round-robin arbitration, BE64↔LE64 swapping on `sys_mem`, guest ROM write protection, a 32-byte system read buffer, a 16 KiB geometry and upload read cache, a write-through depth/stencil cache holding 64 tiles, and the host loader. Scanout uses 128-pixel bursts and Tilegen uses a 32 KiB direct-mapped VRAM cache. Both can return hits while DDR serves another client. Posted VRAM writes invalidate their line. Reset and loader writes trigger a 1,024-cycle tag scrub before guest VRAM reads resume.
 - `m3_fvc1_capture.sv`: Synchronous 100 MHz `FVC1` (`BGRX8888`) raw-frame DDR capture writer (`496×384`, 3×2 MiB slots at word offset `0x000A_0000` / byte `0x00A0_0000`, stride `200` 128-bit words = `3,200` B/row, 4 KiB burst boundary splitting, `TRAILER+3` stripe watermark every 16 lines, slot-0 `TRAILER+4` `"RAST"` beacon).
 - `m3_de25_loader.sv`: 32-bit Avalon-MM host loader, hardware zero-clear FSM (`CLR!` over Main RAM + GFX RAM while preserving ROMs and Backup RAM), board input/EEPROM registers, and live telemetry.
-- `m3_de25_system.sv`: Single-clock (100 MHz) top-level wrapper integrating `model3_sys`, `m3_bankb_axi`, `m3_fvc1_capture`, and `m3_de25_loader`.
+- `m3_de25_system.sv`: Top-level wrapper (100 MHz machine, 150 MHz CPU) integrating `model3_sys`, `m3_bankb_axi`, `m3_fvc1_capture`, and `m3_de25_loader`.
 
 ## LPDDR4 Bank B Memory Map (256 MiB)
 
@@ -54,8 +54,9 @@ After the first depth clear, the write engine can clear the unused colour slot b
 ## Display timing
 
 At 100 MHz the guest takes at least 4,100 × 424 clocks per frame, or
-57.52 Hz at full speed. Its interrupts, timebase and Real3D commands
-stay on this schedule. Each 60 Hz output raster opens a window at line
+57.52 Hz at full speed. VBlank and Real3D submissions follow the guest
+raster. The [PowerPC timebase](../sys/README.md#clocking-and-raster-timing)
+runs independently at 16.5 MHz. Each 60 Hz output raster opens a window at line
 352. If a completed image is eligible the DE25 requests a scan right
 away. Otherwise it waits for an eligible image until line 512, then
 requests a scan even for a repeat. The window gives the guest another

@@ -2,8 +2,8 @@
 // 16 KiB, 4-way set-associative VIPT data cache for PowerPC 603e.
 //   - 128 sets x 4 ways x 32-byte lines (4 x 64-bit beats per line)
 //   - Index from effective address [11:5]; physical tag [31:12]
-//   - {valid[3:0], dirty[3:0], plru[2:0]} metadata packed in one 128x11 M20K
-//     (ppc603e_sdpram), cleared by a 128-cycle background loop on reset/DCFI
+//   - {valid[3:0], dirty[3:0], plru[2:0]} metadata stored in a 128x11 MLAB array
+//     and cleared by a 128-cycle background loop on reset/DCFI
 //   - Write-back / write-allocate (W=0, I=0), write-through (W=1, no WA),
 //     uncached bypass (I=1 or CI_* window or DLOCK miss).
 //   - Supports dcbf (1), dcbst (2), dcbi (3), dcbz (4).
@@ -104,7 +104,7 @@ module ppc603e_dcache #(
     wire snoop_due = COHERENT_WT && cpu_req && (snoop_pend[snoop_pick] || snoop_conflict);
     logic probed;
 
-    // Tag, data, and metadata ({valid[3:0], dirty[3:0], plru[2:0]}) block RAMs
+    // Tag, data, and metadata ({valid[3:0], dirty[3:0], plru[2:0]}) RAMs
     logic [6:0]  tag_raddr, meta_raddr, meta_waddr;
     logic [8:0]  data_raddr;
     logic        ram_re, meta_re, meta_we;
@@ -142,15 +142,14 @@ module ppc603e_dcache #(
         end
     endgenerate
 
-    ppc603e_sdpram #(.WIDTH(11), .DEPTH(128)) u_meta (
-        .clk   (clk),
-        .we    (meta_we),
-        .waddr (meta_waddr),
-        .wdata (meta_wdata),
-        .re    (meta_re),
-        .raddr (meta_raddr),
-        .rdata (meta_q)
-    );
+    // The validity bits gate both the returning load and instruction
+    // issue. Keep the 128-entry metadata close to the tag comparators.
+    // Same-set updates use the existing bypass and suppress the read.
+    (* ramstyle = "MLAB" *) logic [10:0] meta [0:127];
+    always_ff @(posedge clk) begin
+        if (meta_we) meta[meta_waddr] <= meta_wdata;
+        if (meta_re) meta_q <= meta[meta_raddr];
+    end
 
     logic [3:0] valid_q, dirty_q;
     logic [2:0] plru_q;

@@ -95,16 +95,21 @@ registered in `boards/de25nano/model3/model_clocks.py`, `1500 MHz` VCO from
 run on `ppc_clk`; `m3_ppc_bridge.sv` connects them synchronously to the `100 MHz`
 system bus with no `set_false_path` or clock-group cuts.
 
-The DE25 uses 4,100 machine clocks (6,150 `ppc_clk` clocks) per line and 424
-lines per frame. Dynamic `step15` pacing keeps the timebase rate constant at
-400 TB ticks per line (1,696 TB ticks per frame):
-- Step 1.0 (`step15=0`): 1,600 retired instructions per line, 1 TB tick per 4
-  retires.
-- Step 1.5 (`step15=1`): 2,400 retired instructions per line, 1 TB tick per 6
-  retires.
+The DE25 uses 4,100 machine clocks (6,150 `ppc_clk` clocks) per line and
+424 lines per frame. A line must also account for at least 1,600 retired
+instructions on Step 1.0 or 2,400 on Step 1.5. The CPU may keep working
+after reaching this minimum. During power saving, each halted CPU clock
+counts toward the minimum so a raster interrupt can wake the CPU.
 
-Power-saving modes count a halted clock as one step so a decrementer interrupt
-can wake the CPU.
+The PowerPC timebase and decrementer run at a quarter of the 66 MHz
+guest bus clock in both modes. `m3_ppc_timebase` generates 11 enables
+per 100 CPU clocks on DE25, giving 16.5 MHz or 286,836 ticks in a
+nominal frame. The fractional count persists across scanlines and
+frames. Time also advances through memory stalls, power saving and
+late frames. The VF3 arcade experiment in `trzy/model3` reads TBL at
+frame flips in `experiments/vf3/src/patch_flush.S`. Successive flip
+timestamps in `experiments/vf3/results/flush/results.txt` differ by
+286,831 and 286,844 ticks on that Step 1.0 board.
 
 A slow line leaves its excess clocks available to subsequent lines in
 the same VBlank interval. The next interval starts with zero credit.
@@ -119,11 +124,15 @@ cd cores/fes-model3/sim/sys
 make test
 ```
 
-Runs Verilator `--lint-only -Wall` across all 45 modules (0 warnings) and
+Runs Verilator `--lint-only -Wall` across the full system (0 warnings) and
 executes `tb_model3_sys.cpp` (clean-room synthetic PPC 603e boot ROM testing all
 mainboard subsystems end-to-end, including 53C810A DMA, external interrupts,
 Real3D texture uploads + triangle render + LOS, Tilegen 2D foreground/background
 compositing, and 496×384 frame capture).
+
+`test-native-pace` checks the DE25 line deadlines and accumulated ticks
+in both modes. `test-retire-pace` reads TBL from a synthetic interrupt
+handler under varying memory stalls and checks DEC and VBlank wakeups.
 
 Optional local-only ROM-zip smoke mode (not invoked by `make test`):
 

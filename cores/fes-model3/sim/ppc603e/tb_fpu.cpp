@@ -18,11 +18,13 @@ int main(int argc, char **argv) {
     d.rst = 1;
     edge();
     d.rst = 0;
-    unsigned op, status, limit, count = 0, traps = 0;
+    unsigned op, status, folded, staged, count = 0, traps = 0;
     uint64_t expected;
     while (std::cin >> std::hex >> op) {
-        if (!(std::cin >> d.fra >> d.frb >> d.frc >> d.fpscr_in >> expected >> status >> limit))
+        if (!(std::cin >> d.fra >> d.frb >> d.frc >> d.fpscr_in >> expected >> status
+                      >> folded >> staged))
             return 1;
+        const unsigned limit = FOLDED ? folded : staged;
         d.op = op;
         d.start = 1;
         d.fe_mode = count % 4;
@@ -54,7 +56,7 @@ int main(int argc, char **argv) {
         d.eval();
         if (!d.done || d.busy || !d.wr_fpr || !d.wr_fpscr || d.wr_crf ||
             d.fp_trap != trap || d.fpr_res != expected || d.fpscr_out != status ||
-            (FOLDED && limit && age > limit)) {
+            (limit && age > limit)) {
             std::fprintf(stderr, "case %u op %u age %u got %016llx/%08x/%u want %016llx/%08x/%u\n",
                          count, op, age, (unsigned long long)d.fpr_res, d.fpscr_out, d.fp_trap,
                          (unsigned long long)expected, status, unsigned(trap));

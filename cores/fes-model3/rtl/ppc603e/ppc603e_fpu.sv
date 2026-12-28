@@ -101,9 +101,10 @@ module ppc603e_fpu
     logic fin_move, fin_control;
 
     // Sub-unit interfaces
-    // At 100 MHz, a finite normal operation can start the multiplier
-    // on the input edge. The faster clock uses the operand registers.
-    wire accepting = FOLD_SINGLE && (state == ST_IDLE || state == ST_FINISH);
+    // Both schedules accept normal single adds and subtracts here.
+    // The 150 MHz path registers operands before the multiplier.
+    // At 100 MHz a normal single multiply can start on entry.
+    wire accepting = (state == ST_IDLE || state == ST_FINISH);
     wire [52:0] in_a = {|fra[62:52], fra[51:0]};
     wire [52:0] in_b = {|frb[62:52], frb[51:0]};
     wire [52:0] in_c = {|frc[62:52], frc[51:0]};
@@ -118,8 +119,8 @@ module ppc603e_fpu
     wire [105:0] mul_prod = short_product ? {upper, 52'd0} : full_product;
     ppc603e_fp_mul u_mul (
         .clk     (clk),
-        .a       (accepting ? in_a : ma),
-        .b       (accepting ? in_c : mc),
+        .a       (FOLD_SINGLE && accepting ? in_a : ma),
+        .b       (FOLD_SINGLE && accepting ? in_c : mc),
         .upper   (upper),
         .product (full_product)
     );
@@ -544,7 +545,7 @@ module ppc603e_fpu
                         cur_is_frsp <= is_frsp;
 
                         state <= start ? ST_ISSUE : ST_IDLE;
-                        if (FOLD_SINGLE && start && (op == FP_ADDS || op == FP_SUBS) &&
+                        if (start && (op == FP_ADDS || op == FP_SUBS) &&
                             normal(fra[62:52]) && normal(frb[62:52])) begin
                             fin_move <= 1'b0;
                             fin_control <= 1'b0;
@@ -975,7 +976,7 @@ module ppc603e_fpu
                             // Both significands were normalized before
                             // multiplication. Only underflow needs more
                             // shifting before rounding.
-                            if (FOLD_SINGLE && cur_single && pe >= -14'sd126 && pe < 14'sd127) begin
+                            if (cur_single && pe >= -14'sd126 && pe < 14'sd127) begin
                                 fast        = 1'b1;
                                 fast_sign   = ps ^ cur_neg_all;
                                 fast_exp    = pe;
@@ -1079,14 +1080,14 @@ module ppc603e_fpu
                     // Select the leading digit, plus guard and sticky, from
                     // the exact 113-bit sum. Large cancellations, overflow
                     // and gradual underflow use the general normalizer.
-                    if (FOLD_SINGLE && cur_single && exp_b >= -14'sd123 && exp_b < 14'sd126 &&
+                    if (cur_single && exp_b >= -14'sd123 && exp_b < 14'sd126 &&
                         (|add_sum[110:106])) begin
                         fast        = 1'b1;
                         fast_sign   = sign_b;
                         fast_exp    = exp_b;
                         fast_mag    = add_sum[110:82];
                         fast_sticky = acc_sticky || |add_sum[81:0];
-                    end else if (FOLD_SINGLE && cur_single && al_sub && add_sum[111:0] == 0 && !acc_sticky) begin
+                    end else if (cur_single && al_sub && add_sum[111:0] == 0 && !acc_sticky) begin
                         finish_normal((cur_fpscr[1:0] == 2'd3) ^ cur_neg_all, -14'sd1023, 24'd0, 1'b0);
                     end
                 end
@@ -1102,7 +1103,7 @@ module ppc603e_fpu
                         acc_sticky <= acc_sticky | acc_a[0];
                         acc_a      <= {1'b0, acc_a[111:1]};
                         exp_a      <= exp_a + 14'sd1;
-                    end else if (FOLD_SINGLE && cur_single && exp_a >= -14'sd111 && exp_a < 14'sd127 &&
+                    end else if (cur_single && exp_a >= -14'sd111 && exp_a < 14'sd127 &&
                                  (|acc_a[109:94])) begin
                         logic [27:0] bits;
                         logic sticky;
@@ -1270,7 +1271,7 @@ module ppc603e_fpu
 
                 default: state <= ST_IDLE;
             endcase
-            if (FOLD_SINGLE && fast)
+            if (fast)
                 finish_sum(fast_sign, fast_exp, fast_mag, fast_sticky);
         end
     end

@@ -233,21 +233,10 @@ module model3_sys #(
 
     generate
         if (RETIRE_PER_LINE == 0) begin : g_clk_pace
-            logic [2:0]  tb_div;
             logic [15:0] line_div;
-
-            always_ff @(posedge ppc_clk) begin
-                if (ppc_rst) begin
-                    tb_div  <= 3'd0;
-                    tb_tick <= 1'b0;
-                end else if (tb_div == (ppc_step15 ? 3'd5 : 3'd3)) begin
-                    tb_div  <= 3'd0;
-                    tb_tick <= 1'b1;
-                end else begin
-                    tb_div  <= tb_div + 3'd1;
-                    tb_tick <= 1'b0;
-                end
-            end
+            m3_ppc_timebase #(.CYCLES_PER_SEC(CYCLES_PER_SEC)) u_timebase (
+                .clk(ppc_clk), .rst(ppc_rst), .tb_tick
+            );
 
             always_ff @(posedge clk) begin
                 if (rst) begin
@@ -269,7 +258,8 @@ module model3_sys #(
             // Run retire pacing in ppc_clk (150 MHz -> 1.5x wall-clock floor).
             localparam int CYCLES_PER_LINE_PPC = (CYCLES_PER_LINE * 3) / 2;
             m3_retire_pacer #(
-                .CYCLES_PER_LINE(CYCLES_PER_LINE_PPC), .RETIRE_PER_LINE(RETIRE_PER_LINE)
+                .CYCLES_PER_LINE(CYCLES_PER_LINE_PPC), .RETIRE_PER_LINE(RETIRE_PER_LINE),
+                .CYCLES_PER_SEC(CYCLES_PER_SEC)
             ) u_pacer (
                 .clk(ppc_clk), .rst(ppc_rst), .step15(ppc_step15),
                 .retire(cpu_dbg_retire), .halted(ppc_power_halted),
@@ -500,7 +490,9 @@ module model3_sys #(
         .CI_BASE     (CI_BASE),
         .CI_MASK     (CI_MASK),
         .COHERENT_WT (1'b1),
-        .FOLD_SINGLE (CYCLES_PER_SEC <= 100_000_000)
+        // The FPU runs at 3/2 of the machine rate. Start the multiplier
+        // on the input edge only when ppc_clk is at most 100 MHz.
+        .FOLD_SINGLE (3 * CYCLES_PER_SEC <= 2 * 100_000_000)
     ) u_cpu (
         .clk         (ppc_clk),
         .rst         (ppc_rst),
@@ -1273,61 +1265,77 @@ endmodule
 // Discard remaining lateness at VBL, so no frame can run ahead of the
 // native period or borrow time from an earlier, slower frame.
 module m3_retire_pacer #(
-    parameter int CYCLES_PER_LINE = 4100,
-    parameter int RETIRE_PER_LINE = 1600
+    parameter int CYCLES_PER_LINE = 6150,
+    parameter int RETIRE_PER_LINE = 1600,
+    parameter int CYCLES_PER_SEC = 100_000_000
 ) (
     input  logic clk, rst, step15,
     input  logic retire, halted, next_vbl,
     output logic tb_tick, line_tick
 );
+    m3_ppc_timebase #(.CYCLES_PER_SEC(CYCLES_PER_SEC)) u_timebase (
+        .clk, .rst, .tb_tick
+    );
+
     localparam int RETIRE_PER_LINE_15 = (RETIRE_PER_LINE * 3) / 2;
     localparam int WALL_BITS = $clog2(424 * CYCLES_PER_LINE + 1);
     localparam int RET_BITS  = $clog2(RETIRE_PER_LINE_15 + 1);
     logic [WALL_BITS-1:0] elapsed;
     logic [RET_BITS-1:0]  retired;
-    logic [2:0]           tb_div;
 
     // Saturation during a long memory stall can only discard lateness.
     wire [WALL_BITS-1:0] clocks = (&elapsed) ? elapsed : elapsed + 1'b1;
     wire [RET_BITS-1:0]  target_retires = step15 ? RET_BITS'(RETIRE_PER_LINE_15)
                                                  : RET_BITS'(RETIRE_PER_LINE);
-    // Keep TB/DEC and interrupt wakeups alive during DOZE/NAP/SLEEP.
+    // Keep raster interrupts alive during DOZE/NAP/SLEEP.
     wire step = (retire || halted) && retired < target_retires;
     wire [RET_BITS-1:0] count = step ? retired + 1'b1 : retired;
     wire advance = clocks >= WALL_BITS'(CYCLES_PER_LINE) &&
                    count >= target_retires;
-    wire [2:0] tb_last = step15 ? 3'd5 : 3'd3;
 
     always_ff @(posedge clk) begin
         if (rst) begin
             elapsed   <= '0;
             retired   <= '0;
-            tb_div    <= 3'd0;
             line_tick <= 1'b0;
-            tb_tick   <= 1'b0;
         end else begin
-            // Step 1.0: 1 tb_tick per 4 retires (1600/4 = 400 TB ticks/line).
-            // Step 1.5: 1 tb_tick per 6 retires (2400/6 = 400 TB ticks/line).
-            if (advance) begin
-                tb_div  <= 3'd0;
-                tb_tick <= step && (tb_div == tb_last);
-            end else if (step) begin
-                if (tb_div == tb_last) begin
-                    tb_div  <= 3'd0;
-                    tb_tick <= 1'b1;
-                end else begin
-                    tb_div  <= tb_div + 3'd1;
-                    tb_tick <= 1'b0;
-                end
-            end else begin
-                tb_tick <= 1'b0;
-            end
             line_tick <= advance;
             retired   <= advance ? '0 : count;
             if (advance)
                 elapsed <= next_vbl ? '0 : clocks - WALL_BITS'(CYCLES_PER_LINE);
             else
                 elapsed <= clocks;
+        end
+    end
+endmodule
+
+module m3_ppc_timebase #(
+    parameter int CYCLES_PER_SEC = 100_000_000
+) (
+    input  logic clk, rst,
+    output logic tb_tick
+);
+    // The guest timebase and DEC run at one quarter of the 66 MHz
+    // bus in both steppings. The FPGA CPU clock is 3/2 of the machine
+    // clock, so the tick ratio is 11,000,000 / CYCLES_PER_SEC (11/100
+    // on DE25). Reduce the fraction at elaboration for whole-MHz clocks.
+    // Keep fractional time across scanlines, stalls, and power saving.
+    localparam int TB_UNIT = (CYCLES_PER_SEC % 1_000_000 == 0) ? 1_000_000 : 1;
+    localparam int TB_STEP = 11_000_000 / TB_UNIT;
+    localparam int TB_MOD  = CYCLES_PER_SEC / TB_UNIT;
+    localparam int TB_BITS = $clog2(TB_MOD);
+    logic [TB_BITS-1:0] tb_phase;
+    wire [TB_BITS:0] tb_sum = {1'b0, tb_phase} + (TB_BITS+1)'(TB_STEP);
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            tb_phase <= '0;
+            tb_tick  <= 1'b0;
+        end else if (tb_sum >= (TB_BITS+1)'(TB_MOD)) begin
+            tb_phase <= TB_BITS'(tb_sum - (TB_BITS+1)'(TB_MOD));
+            tb_tick  <= 1'b1;
+        end else begin
+            tb_phase <= TB_BITS'(tb_sum);
+            tb_tick  <= 1'b0;
         end
     end
 endmodule

@@ -5,12 +5,17 @@ A from-scratch Sega Model 3 core for FES on DE25-Nano (`fes.model3`).
 Status: sealed DE25-Nano package (`150.0 MHz` `ppc_clk` / `100.0 MHz`
 `machine_clk` synchronous `3:2` IOPLL split via `m3_ppc_bridge.sv`) supporting:
 - Step 1.0: *Virtua Fighter 3* (`vf3`), *Virtua Fighter 3 Team Battle*
-  (`vf3tb`), and *Sega Bass Fishing Deluxe* (`bassdx`) at 60 fps with live
-  dual-SCSP + shared `m68000` audio (44.1→48 kHz), 93C46 EEPROM and Backup RAM
-  persistence, and 8-channel ADC controls.
+  (`vf3tb`), and *Sega Bass Fishing Deluxe* (`bassdx`) target 57.52 Hz with 60 Hz
+  presentation, live dual-SCSP + shared `m68000` audio (44.1→48 kHz),
+  93C46 EEPROM and Backup RAM persistence, and 8-channel ADC controls.
 - Step 1.5: *Virtua Striker 2* (`vs215`) via dynamic `M3L1` `CFG` `0xA8`
-  `step15` (`PVR=0x00060103`, `HID1=0xC000_0000` default, `2400` retires/line
-  with `1:6` TB pacing, and Step 1.5 Real3D switches).
+  `step15` selection (`PVR=0x00060103`, `HID1=0xC000_0000` default and
+  Step 1.5 Real3D switches).
+
+Both steps use the same 150 MHz CPU clock and 100 MHz machine clock.
+A line needs at least 1,600 retirements on Step 1.0 or 2,400 on Step 1.5,
+including idle credit while halted. These minima do not cap CPU throughput.
+The guest timebase and decrementer run at 16.5 MHz in both modes.
 
 See the top-level [README.md](../../README.md) for the directory map, and the
 historical [Step 1.0 design study for DE25-Nano](docs/step1-design-study.md).
