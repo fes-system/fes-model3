@@ -388,7 +388,8 @@ module model3_sys #(
         .CI_EN       (CI_EN),
         .CI_BASE     (CI_BASE),
         .CI_MASK     (CI_MASK),
-        .COHERENT_WT (1'b1)
+        .COHERENT_WT (1'b1),
+        .FOLD_SINGLE (CYCLES_PER_SEC <= 100_000_000)
     ) u_cpu (
         .clk         (clk),
         .rst         (rst),
