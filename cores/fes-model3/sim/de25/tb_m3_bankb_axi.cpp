@@ -1714,8 +1714,10 @@ int main(int argc, char** argv) {
     // Check both the colour address and a distinct marked pixel for
     // each queued frame while the previous scan still owns its slot.
     auto start_scan = [&](bool fresh, bool done = false) {
-        top->fb_scan_sof = 1;
         top->fb_frame_done = done;
+        top->eval();
+        marks_ok &= !top->fb_scan_fresh && top->fb_scan_ready == fresh;
+        top->fb_scan_sof = 1;
         tick();
         marks_ok &= scan_fresh == fresh;
         top->fb_scan_sof = top->fb_frame_done = 0;

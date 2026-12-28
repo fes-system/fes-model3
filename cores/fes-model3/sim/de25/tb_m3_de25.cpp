@@ -379,6 +379,9 @@ struct Sim {
     uint64_t cyc = 0;
     uint32_t scan_ticks = 0;
     uint64_t last_scan_tick = 0;
+    static constexpr unsigned request_phase = 500000;
+    static constexpr unsigned deadline = request_phase + 234667; // 160 lines at 66 MHz
+    bool cross_window = false;
 
     explicit Sim(Vm3_de25_system* t) : top(t) {}
 
@@ -390,15 +393,20 @@ struct Sim {
         // 66 MHz / 60 Hz, deliberately independent of the guest's
         // 2706 x 424 raster. Omit the first line 352 so that the
         // guest crosses a frame boundary without a capture request.
-        // Early lines and VSYNC alone must not trigger the display.
-        const unsigned phase = cyc % 1100000ull;
-        if ((phase == 500000 && cyc >= 1100000ull) || phase == 200000 || phase == 1040000) {
-            unsigned line = phase == 500000 ? 352 : phase == 200000 ? 144 : 725;
+        // An orphan line 512, early lines and VSYNC must not trigger a scan.
+        // In the second run, phase the beacons so the guest reaches
+        // active video partway through the display window.
+        const uint64_t raster = cyc + (cross_window ? request_phase : 0);
+        const unsigned phase = raster % 1100000ull;
+        if ((phase == request_phase && raster >= 1100000ull) || phase == deadline ||
+            phase == 200000 || phase == 1040000) {
+            unsigned line = phase == request_phase ? 352 : phase == deadline ? 512 :
+                            phase == 200000 ? 144 : 725;
             if (line == 352) {
                 ++scan_ticks;
                 last_scan_tick = cyc;
             }
-            cap.beacon_sent = (uint32_t(1 + cyc / 1100000ull) << 10) | line;
+            cap.beacon_sent = (uint32_t(1 + raster / 1100000ull) << 10) | line;
             top->beacon_valid = 1;
             top->beacon_word  = cap.beacon_sent;
         } else {
@@ -826,6 +834,7 @@ int main(int argc, char** argv) {
 
     auto* top = new Vm3_de25_system;
     Sim sim(top);
+    sim.cross_window = Verilated::commandArgsPlusMatch("cross-window")[0] != 0;
     top->rst = 1;
     top->memory_reset = 1;
     top->memory_ready = 0;
@@ -964,9 +973,18 @@ int main(int argc, char** argv) {
                     uint32_t trailer = (ci & 3u) * CAP_SLOT_BYTES + CAP_SLOT_BYTES - 64u;
                     uint64_t first = uint64_t(sim.cap.rd32(trailer + 8)) |
                                      (uint64_t(sim.cap.rd32(trailer + 12)) << 32);
+                    const uint64_t since = first - sim.last_scan_tick;
+                    // Only scan 2 has a new image. Repeats must wait
+                    // for the deadline, even when the queue is empty.
+                    const uint64_t window = Sim::deadline - Sim::request_phase;
+                    const uint64_t allowance = 65536;
+                    const uint32_t fresh = sim.host_read(REG_BASE + 0x74) >> 16;
+                    const bool repeat = since >= window && since < window + allowance;
+                    const bool ready = sim.cross_window ? since >= allowance && since < window
+                                                        : since < allowance;
                     scan_timing_ok &= fc == observed + 1 && fc == sim.scan_ticks &&
-                                      first >= sim.last_scan_tick &&
-                                      first - sim.last_scan_tick < 65536;
+                                      first >= sim.last_scan_tick && fresh == unsigned(fc >= 2) &&
+                                      (fc == 2 ? ready : repeat);
                     observed = fc;
                 }
                 if (!r3d_done_seen && px > 1000 && ((st & 0x20u) == 0u)) {
@@ -1055,7 +1073,8 @@ int main(int argc, char** argv) {
                      (sim.cap.page_violations == 0) && (sim.cap.range_violations == 0);
     const uint32_t frames = sim.host_read(REG_BASE + 0x74);
     chk("one_render_and_one_fresh_scan", frames == 0x00010001u, frames);
-    chk("one_capture_per_raster", scan_timing_ok && fc_after_r3d == sim.scan_ticks, observed);
+    chk(sim.cross_window ? "dispatch_inside_window" : "one_capture_per_raster",
+        scan_timing_ok && fc_after_r3d == sim.scan_ticks, observed);
     chk("fvc1_rast_beacon", beacon_ok, s0_bval);
     chk("fvc1_slot_committed", slot_ok, t_magic);
     chk("fvc1_slot_rotation", fc_after_r3d >= 2u && (ci_end >> 16) >= 2u, ci_end);

@@ -55,10 +55,13 @@ After the first depth clear, the write engine can clear the unused colour slot b
 
 At 100 MHz the guest takes at least 4,100 × 424 clocks per frame, or
 57.52 Hz at full speed. Its interrupts, timebase and Real3D commands
-stay on this schedule. The DE25 display requests a scan on line 352 of
-each 60 Hz output raster. The standard shell produces that line marker
-in the machine clock domain even with no monitor attached. This leaves
-time to publish the first FVC1 stripes before the next top of frame.
+stay on this schedule. Each 60 Hz output raster opens a window at line
+352. If a completed image is eligible the DE25 requests a scan right
+away. Otherwise it waits for an eligible image until line 512, then
+requests a scan even for a repeat. The window gives the guest another
+3.56 ms to finish a frame without missing a full output raster. The
+deadline is 5.29 ms before the next top of frame. The standard shell
+supplies both line markers even when no monitor is attached.
 
 VF3 can submit new geometry before the corresponding sky changes. The
 DE25 waits for two starts of active guest video after a Real3D command

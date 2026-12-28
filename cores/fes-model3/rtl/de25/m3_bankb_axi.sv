@@ -106,6 +106,7 @@ module m3_bankb_axi (
     input  logic         fb_scan_sof,
     input  logic         fb_flush,
     input  logic         fb_vblank,
+    output logic         fb_scan_ready,
     output logic         fb_scan_fresh,
 
     input  logic         fb_scan_req,
@@ -286,8 +287,11 @@ module m3_bankb_axi (
     wire [2:0] head_wait = done_count == 3 ? done_wait[2] :
                            done_count == 2 ? done_wait[1] :
                            done_count == 1 ? done_wait[0] : work_wait;
-    assign fb_scan_fresh = fb_scan_sof && (done_count != 0 || fb_frame_done) &&
+    // A request may be pending before the head becomes eligible. Report
+    // eligibility continuously, and consume only at the actual scan start.
+    assign fb_scan_ready = (done_count != 0 || fb_frame_done) &&
                            advance(head_wait) == 0 && !guest_rst && memory_ready && !rst;
+    assign fb_scan_fresh = fb_scan_sof && fb_scan_ready;
     wire [1:0] next_scan = fb_scan_fresh ? head_slot : scan_slot;
     wire pop = fb_scan_fresh || (fb_frame_start && done_count == 3);
     wire [1:0] next_count = done_count + 2'(fb_frame_done) - 2'(pop);

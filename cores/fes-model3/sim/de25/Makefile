@@ -149,6 +149,7 @@ test-de25: fetch-m68k
 		--Mdir $(BUILD)/de25 $(ALL_SRCS) $(CURDIR)/tb_m3_de25.cpp > $(BUILD)/de25.log \
 		|| { tail -40 $(BUILD)/de25.log; exit 1; }
 	./$(BUILD)/de25/Vm3_de25_system
+	./$(BUILD)/de25/Vm3_de25_system +cross-window
 
 test: lint test-fvc1 test-loader test-hps-bridge test-bankb-axi test-de25
 
