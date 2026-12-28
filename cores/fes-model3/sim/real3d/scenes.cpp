@@ -438,6 +438,70 @@ bool check_sample_grid(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// Centre-aligned diagonal edges run in both directions. Each row has
+// strips one, four and sixteen pixels wide with a gap between them.
+void build_span_grid(RefRenderer& r) {
+    // At Z = -256 one vertex unit (1/128) is 1/256 of a pixel.
+    // Shorten the far ends along their slope by that unit so the
+    // edge increments also exercise the low bits of the skip test.
+    auto pos = [](float v) { return (v - 128) * 2.f; };
+    // Vary green along U so that a stale plane changes the colour
+    // while leaving the red channel available for the coverage check.
+    std::vector<uint16_t> texels(32 * 32), packet;
+    for (int i = 0; i < 32 * 32; ++i)
+        texels[i] = (i & 4) ? 0x7fe0 : 0x7c00;
+    swizzle_16bit_level(packet, texels.data(), 32, 32);
+    upload_via_vrom(r, 0x1000, encode_tex_hdr(0, 0, 0, 0, 0, 1, true, false, false), packet);
+
+    uint32_t addr = 0x100;
+    for (int dir : {1, -1}) {
+        for (int width : {1, 4, 16}) {
+            int y = dir == 1 ? 16 : 128;
+            int x = y + (width == 1 ? 0 : width == 4 ? 16 : 48);
+            constexpr float height = 112.f - 1.f / 256.f;
+            float end = x + dir * height;
+            PolyCfg p;
+            p.is_quad = true;
+            p.textured = true;
+            p.tex_np_raw = 0x200000; // NP = 512 keeps Z = -256 inside mip 0
+            p.last = dir == -1 && width == 16;
+            p.v[0] = {pos(x), pos(y), -256};
+            p.v[1] = {pos(x + width), pos(y), -256};
+            p.v[2] = {pos(end + width), pos(y + height), -256};
+            p.v[3] = {pos(end), pos(y + height), -256};
+            // Two texels per pixel. Sample between identical texels
+            // so this tests plane alignment without filter rounding.
+            p.v[0].u = p.v[3].u = 1;
+            p.v[1].u = p.v[2].u = 1 + 2 * width;
+            addr = write_poly(r, addr, p);
+        }
+    }
+    write_cull_node(r, 0x100, 0x01000100u);
+    VpCfg vp;
+    vp.w = vp.h = 256;
+    vp.y = SCREEN_H - vp.h;
+    vp.b = -1;
+    vp.t = 1;
+    setup_basic_vp(r, vp, 0x100);
+}
+
+bool check_span_grid(const RefRenderer& r, std::string& msg) {
+    for (int y = 0; y < SCREEN_H; ++y) {
+        for (int x = 0; x < SCREEN_W; ++x) {
+            int d = x - (y < 128 ? y : 255 - y);
+            bool inside = y >= 16 && y < 240 &&
+                          (d == 0 || (d >= 16 && d < 20) || (d >= 48 && d < 64));
+            uint32_t colour = r.get_resolved_pixel(x, SCREEN_H - 1 - y);
+            if ((pr(colour) > 127) != inside ||
+                (inside && (pg(colour) > 127) != ((d & 2) != 0))) {
+                msg = "diagonal sample mismatch at " + std::to_string(x) + "," + std::to_string(y);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // --- Scene 1: flat_tri ---
 void build_flat_tri(RefRenderer& r) {
     PolyCfg p;
@@ -1016,6 +1080,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "frustum_clip",  false, false, build_frustum_clip,  check_frustum_clip },
         { "viewport_queue", false, false, build_viewport_queue, check_viewport_queue },
         { "sample_grid", false, false, build_sample_grid, check_sample_grid },
+        { "span_grid", false, false, build_span_grid, check_span_grid },
         { "vrom_alias",    false, false, build_vrom_tri<0x800100>, check_flat_tri },
         { "vrom_header",   false, false, build_vrom_tri<0x7FFFFD>, check_flat_tri },
         { "vrom_vertex",   false, false, build_vrom_tri<0x7FFFF8>, check_flat_tri },

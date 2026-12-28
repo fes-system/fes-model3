@@ -573,6 +573,17 @@ int main(int argc, char** argv) {
     top->fb_rd_req = 1;
     top->fb_rd_addr = 240;
     for (int n = 0; n < 100 && !top->axi_arvalid; ++n) tick();
+    unsigned extra_waits = 0;
+    auto read_lane = [&](unsigned pixel, unsigned depth, unsigned stencil, bool immediate) {
+        top->fb_rd_addr = pixel;
+        top->eval();
+        if (immediate && !top->fb_rd_ack) ++extra_waits;
+        for (int n = 0; n < 8 && !top->fb_rd_ack; ++n) tick();
+        bool hit = top->fb_rd_ack && top->fb_rd_depth == depth &&
+                   top->fb_rd_stencil == stencil && !top->axi_arvalid;
+        tick();
+        return hit;
+    };
     bool prefix_ok = top->axi_arvalid && top->axi_araddr == 0x01801e00 && top->axi_arlen == 15;
     tick();
     for (unsigned beat = 0; beat < 16; ++beat) {
@@ -591,6 +602,8 @@ int main(int argc, char** argv) {
             tick();
             prefix_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10003 && top->fb_rd_stencil == los(3);
             tick();
+            for (unsigned i = 4; i < 8; ++i)
+                prefix_ok &= read_lane(240 + i, 0x10000 + i, los(i), true);
             top->fb_rd_addr = 254;
             tick();
             prefix_ok &= !top->fb_rd_ack;
@@ -599,6 +612,10 @@ int main(int argc, char** argv) {
             tick();
             prefix_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x1000E && top->fb_rd_stencil == los(14);
             tick();
+            prefix_ok &= read_lane(255, 0x1000F, los(15), true);
+            // The same reuse applies to a resident word outside this refill.
+            for (unsigned i = 64; i < 72; ++i)
+                prefix_ok &= read_lane(i, i ^ 0x2bcdef00u, los(i), i != 64);
             top->fb_rd_req = 0;
         } else {
             prefix_ok &= !top->fb_rd_ack && !top->axi_arvalid;
@@ -606,6 +623,8 @@ int main(int argc, char** argv) {
     }
     tick();
     chk("depth_forward_during_fill", prefix_ok && !top->axi_fault, top->fb_rd_depth);
+
+    chk("consecutive_lanes_during_fill", extra_waits == 0, extra_waits);
 
     // After an ordinary hit, accept one depth sample per clock
     // through the end of the word. Sample ack before each rising edge.

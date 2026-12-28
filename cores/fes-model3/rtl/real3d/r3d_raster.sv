@@ -943,7 +943,8 @@ module r3d_raster
     // A negative decreasing edge stays outside for the rest of the
     // row. Bound both operands to leave room for every remaining step
     // even for malformed coordinates. At most 495 * 2^29 < 2^38.
-    wire [2:0] past_span, before_span;
+    wire [2:0] past_span, before_short, before_long;
+    wire [2:0] lower_rows, rising_edge;
     for (genvar i = 0; i < 3; ++i) begin : gen_span
         // The current sample may be on the very last covered column.
         // If E is nonnegative but strictly below -dx, do not visit the
@@ -952,47 +953,75 @@ module r3d_raster
         wire last_column = !e_cur[i][39] && !(|e_cur[i][38:29]) &&
                            e_cur[i][28:9] < ~e_dx[i][28:9];
         assign past_span[i] = (&e_cur[i][39:38] || last_column) && &e_dx[i][39:29];
-        // For a negative edge, ~edge = -edge-1. Compare rounded-down
-        // distances in units of 8192. Strict inequality guarantees
-        // -edge-1 >= 8*dx even with the discarded bits. Nonnegative dx
-        // then leaves the edge strictly negative throughout the skip.
-        assign before_span[i] = e_cur[i][39] && !e_dx[i][39] &&
-            ({3'b0, ~e_cur[i][38:13]} > e_dx[i][38:10]);
+        // To skip four or sixteen samples, one rising edge must
+        // stay negative through E + 3*dx or E + 15*dx. Round dx
+        // up in units of 256. Below 2^29 both bounds fit in 25 bits.
+        // ST_TRI_SETUP gives these registers a clock before walking.
+        wire [24:0] d = {4'd0, e_dx[i][28:8]};
+        logic [24:0] dist3, dist15;
+        always_ff @(posedge clk) begin
+            dist3 <= (d << 2) - d + 25'd3;
+            dist15 <= (d << 4) - d + 25'd15;
+        end
+        // For E < 0, ~E is -E-1. Round this distance down in the
+        // same units. A tie still needs the ordinary top-left test.
+        wire rising = e_cur[i][39] && !(|e_dx[i][39:29]);
+        wire [30:0] distance = {~e_cur[i][38:10], 2'b0};
+        // With E < 0 and dx >= 0 a point to the left cannot be inside
+        // this edge. When dy < 0 the same holds for all remaining rows.
+        // Keep 40-bit signed arithmetic in range even at the opposite
+        // corner. 128 + 495 + 383 is below 1024, in units of 2^29.
+        assign lower_rows[i] = &e_cur[i][39:36] && &e_dy[i][39:29];
+        assign rising_edge[i] = rising;
+        assign before_short[i] = rising && distance >= {6'd0, dist3};
+        assign before_long[i] = rising && distance >= {6'd0, dist15};
     end
-    wire skip_eight = (|before_span) && (cur_x + 10'd8 <= max_x);
-    wire adv_x_lt = (cur_x < max_x) && !(|past_span);
+    wire skip_sixteen = |before_long;
+    wire skip_four = |before_short;
+    wire save_start = skip_sixteen ? |(before_long & lower_rows) :
+        skip_four ? |(before_short & lower_rows) : |(rising_edge & lower_rows);
+    wire [10:0] x1 = {1'b0, cur_x} + 11'd1;
+    wire [10:0] x4 = {1'b0, cur_x} + 11'd4;
+    wire [10:0] x16 = {1'b0, cur_x} + 11'd16;
+    wire [10:0] forward_x = skip_sixteen ? x16 : skip_four ? x4 : x1;
+    wire adv_x_lt = !(|past_span) && (forward_x <= {1'b0, max_x});
     wire adv_y_lt = (cur_y < max_y);
     wire signed [39:0] e_next[0:2];
     wire signed [39:0] blk_next[0:6];
     // U, V, LOD, shade and view Z do not determine coverage. Delay
-    // their stepping by one clock to select dx, dy or dx*8 in RAM.
+    // their stepping by one clock to select dx, dy or dx*4 in RAM.
     // The converter's alignment with the reciprocal then needs one
     // fewer delay. Keep inverse W and face-dot on the issue edge.
-    logic step_plane, across, store_long;
+    // Shift the four-pixel delta twice more for a sixteen-pixel step.
+    logic step_plane, across, store_long, scale_delta, new_start;
     logic [2:0] long_plane;
     logic [39:0] long_delta;
     wire put_dx = prep_step == 6'd38;
     wire put_dy = prep_step == 6'd39;
     wire [2:0] plane_to_write = store_long ? long_plane : ps_idx;
     wire [1:0] delta_index = store_long ? 2'd2 : {1'b0, put_dy};
-    wire [1:0] pixel_step = !adv_x_lt ? 2'd1 : {skip_eight, 1'b0};
+    wire [1:0] pixel_step = !adv_x_lt ? 2'd1 : {skip_sixteen || skip_four, 1'b0};
     always_ff @(posedge clk) begin
         step_plane <= !rst && advance && (adv_x_lt || adv_y_lt);
         across <= adv_x_lt;
+        new_start <= adv_x_lt && save_start;
+        scale_delta <= adv_x_lt && skip_sixteen;
         store_long <= !rst && put_dy;
         if (put_dx) begin
             long_plane <= ps_idx;
-            long_delta <= prep_blk_in_res << 3;
+            long_delta <= prep_blk_in_res << 2;
         end
     end
     generate
         for (genvar ej = 0; ej < 3; ej++) begin : g_e_add
-            wire signed [39:0] step_x = skip_eight ? e_dx[ej] <<< 3 : e_dx[ej];
+            wire signed [39:0] step_x = skip_sixteen ? e_dx[ej] <<< 4 :
+                skip_four ? e_dx[ej] <<< 2 : e_dx[ej];
             assign e_next[ej] = (adv_x_lt ? e_cur[ej] : e_row[ej]) + (adv_x_lt ? step_x : e_dy[ej]);
         end
         for (genvar bk = 0; bk < 7; bk++) begin : g_blk_add
             if (bk == 0 || bk == 6) begin : g_test
-                wire signed [39:0] step_x = skip_eight ? blk_dx[bk] <<< 3 : blk_dx[bk];
+                wire signed [39:0] step_x = skip_sixteen ? blk_dx[bk] <<< 4 :
+                    skip_four ? blk_dx[bk] <<< 2 : blk_dx[bk];
                 assign blk_next[bk] = (adv_x_lt ? blk_cur[bk] : blk_row[bk]) + (adv_x_lt ? step_x : blk_dy[bk]);
             end else begin : g_delayed
                 wire signed [39:0] delta;
@@ -1000,7 +1029,7 @@ module r3d_raster
                     .clk, .we(!rst && (put_dx || put_dy || store_long) && plane_to_write == 3'(bk)),
                     .waddr(delta_index), .wdata(store_long ? long_delta : prep_blk_in_res),
                     .re(advance && !rst), .raddr(pixel_step), .rdata(delta));
-                assign blk_next[bk] = (across ? blk_cur[bk] : blk_row[bk]) + delta;
+                assign blk_next[bk] = (across ? blk_cur[bk] : blk_row[bk]) + (scale_delta ? delta <<< 2 : delta);
             end
         end
     endgenerate
@@ -1701,13 +1730,19 @@ module r3d_raster
 
             if (step_plane) begin
                 for (int bk = 1; bk <= 5; bk++) begin
-                    if (!across) blk_row[bk] <= blk_next[bk];
+                    if (!across || new_start) blk_row[bk] <= blk_next[bk];
                     blk_cur[bk] <= blk_next[bk];
                 end
             end
             if (advance) begin
                 if (adv_x_lt) begin
-                    cur_x <= cur_x + (skip_eight ? 10'd8 : 10'd1);
+                    cur_x <= forward_x[9:0];
+                    if (save_start) begin
+                        min_x <= forward_x[9:0];
+                        for (int ej = 0; ej < 3; ej++) e_row[ej] <= e_next[ej];
+                        for (int bk = 0; bk < 7; bk++)
+                            if (bk == 0 || bk == 6) blk_row[bk] <= blk_next[bk];
+                    end
                     for (int ej = 0; ej < 3; ej++) e_cur[ej]   <= e_next[ej];
                     for (int bk = 0; bk < 7; bk++)
                         if (bk == 0 || bk == 6) blk_cur[bk] <= blk_next[bk];

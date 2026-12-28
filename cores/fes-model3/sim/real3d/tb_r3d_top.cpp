@@ -324,7 +324,7 @@ int main(int argc, char** argv) {
         }
         bool ok = (bad_pct <= 0.5) && los_ok;
         if (sc.name == "sample_grid" && bad_px != 0) ok = false;
-        if (sc.name == "spot_grid" && max_diff != 0) ok = false;
+        if ((sc.name == "spot_grid" || sc.name == "span_grid") && max_diff != 0) ok = false;
         if (!stall_depth && sc.name == "perf_bench" && cycles > 1738400) {
             std::fprintf(stderr, "synthetic scene exceeded one 4100 x 424 clock frame\n");
             ok = false;

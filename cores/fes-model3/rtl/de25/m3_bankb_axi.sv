@@ -1116,21 +1116,26 @@ module m3_bankb_axi (
                             ext_ds(fbds_q, fb_rd_addr[2:0]);
     // A hit leaves the whole eight-pixel word on the registered
     // outputs. Consecutive depth-only requests can use another lane
-    // directly until a write, refill, clear or ownership change.
+    // directly while the registered beat and its tag remain valid.
     logic sequential;
     logic [17:0] following;
     wire modifying_beat = (fb_ds_pend && fb_ds_pend_addr[17:3] == fetched_beat[17:3]) ||
                           (fb_wr_req && fb_wr_ds_we && fb_wr_addr[17:3] == fb_rd_addr[17:3]) ||
                           (ds_upd_active && ds_upd_set == depth_beat({fetched_beat, 3'd0}));
+    // A hit during a fill is either behind the write pointer or
+    // outside all sets still being filled. The remaining AXI beats
+    // cannot replace it. Keep the per-word write checks in both cases.
+    wire stable_fill = rd_state == RD_FBDS_FILL && ds_replied &&
+                       !ds_fill_error && !depth_reserved;
     wire reuse_blocked = rst || guest_rst || !memory_ready || req_ldr ||
                          ldr_wr_inflight || ldr_rd_inflight || fb_clr_req || clr_pending ||
-                         depth_locked || modifying_beat || axi_fault;
+                         (depth_locked && !stable_fill) || modifying_beat || axi_fault;
     wire next_lane = sequential && fb_rd_req && !reuse_blocked &&
                      !slow_ack && fb_rd_addr == following;
     wire fast_depth = ((fbds_checked && fbds_hit) || next_lane) &&
                       !fb_rd_need_rgba && !guest_rst && memory_ready;
     always_ff @(posedge clk) begin
-        sequential <= fast_depth && !fbds_prefix_q && !reuse_blocked && !(&fb_rd_addr[2:0]);
+        sequential <= fast_depth && !reuse_blocked && !(&fb_rd_addr[2:0]);
         following <= {fb_rd_addr[17:3], fb_rd_addr[2:0] + 3'd1};
     end
     assign fb_rd_ack = fast_depth || slow_ack;
