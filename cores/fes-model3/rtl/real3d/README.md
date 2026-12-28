@@ -88,14 +88,14 @@ make test
 ```
 
 Targets:
-- `ref`: C++ golden software reference across 13 synthetic Step 1.0 scenes (`496×384 @ 57.52 Hz`).
+- `ref`: C++ golden software reference across 19 synthetic Step 1.0 scenes (`496×384 @ 57.52 Hz`).
 - `lint`: `verilator --lint-only -Wall` across all top modules (0 warnings).
 - `test-fp32`: 100k vectors per op (`ADD`/`SUB`/`MUL`/`ITOF` `max_ulp=0`), and back-to-back reciprocal results checked against the scalar unit.
 - `test-blk-to-f32` checks continuous conversions, sign, rounding, saturation and underflow against the host integer-to-float conversion.
 - `test-tex-upload`: 9 bit-exact upload cases across the full 8 MiB `tex_ram`.
-- `test-geom`: 15 synthetic scenes vs golden reference (`ClippedTriRef`), including a strip with shared vertices and changing shading modes and two viewports at the same priority.
+- `test-geom`: 19 synthetic scenes vs golden reference (`ClippedTriRef`), including a strip with shared vertices and changing shading modes and two viewports at the same priority. The VROM scenes check a mirrored model, a header and vertex crossing the 32 MiB boundary, and a truncated polygon at the end of the 24-bit address range.
 - `test-tex-sample`: 92 individual cases and two ordered streams of 736 and 960 samples covering all 12 formats, wrapping, mip/micro, invert, contour, and dilation.
-- `test-top`: end-to-end `r3d_top` across all 18 scenes (`bad_px <= 0.5%`, `los=OK`). The `block_culling` scene checks every pixel and forbids geometry and texture reads. The `sample_grid` scene requires zero pixels outside the per-channel tolerance. The `spot_grid` scene checks exact RGBA values across 40 viewports covering centre offsets, radius thresholds and signed extremes. The synthetic `perf_bench` includes a spotlight strictly between samples and must fit in 1,738,400 clocks with immediate memory responses. Set `R3D_STALL_DEPTH=1` for independent depth-read and framebuffer-write delays.
+- `test-top`: end-to-end `r3d_top` across all 22 scenes (`bad_px <= 0.5%`, `los=OK`). The `block_culling` scene checks every pixel and forbids geometry and texture reads. The `sample_grid` scene requires zero pixels outside the per-channel tolerance. The `spot_grid` scene checks exact RGBA values across 40 viewports covering centre offsets, radius thresholds and signed extremes. The synthetic `perf_bench` includes a spotlight strictly between samples and must fit in 1,738,400 clocks with immediate memory responses. Set `R3D_STALL_DEPTH=1` for independent depth-read and framebuffer-write delays.
 
 Out-of-context Agilex 5 fit results live in
 [`cores/fes-model3/fit/real3d/RESULTS.md`](../../fit/real3d/RESULTS.md).

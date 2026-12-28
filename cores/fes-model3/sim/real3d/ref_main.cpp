@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Runner for the 10 synthetic Real3D Step 1.0 golden reference scenes.
+// Runner for the synthetic Real3D Step 1.0 golden reference scenes.
 #include "scenes.hpp"
 
 #include <cstdio>

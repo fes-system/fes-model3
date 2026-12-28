@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Ten original synthetic Step 1.0 Real3D test scenes covering geometry,
+// Original synthetic Step 1.0 Real3D test scenes covering geometry,
 // culling/LOD, texture unpack/formats, mipmaps/microtextures, lighting/specular,
 // fog layers, checkerboard translucency, priority/overlay/LOS, and perf bench.
 #include "scenes.hpp"
@@ -27,7 +27,7 @@ inline uint16_t f32_to_pf16(float f) {
 
 inline uint32_t pack_vcoord(float v) {
     int32_t iv = int32_t(std::lround(v * 128.0f));
-    return uint32_t(iv << 8);
+    return uint32_t(iv) << 8;
 }
 
 inline uint32_t pack_vcoord_n(float v, int8_t n) {
@@ -40,7 +40,7 @@ inline float clampf_local(float x) {
 
 inline uint32_t pack_fnorm_safe(float f) {
     int32_t iv = int32_t(std::lround(std::clamp(f, -1.0f, 1.0f) * 4194304.0f));
-    return uint32_t(iv << 8);
+    return uint32_t(iv) << 8;
 }
 
 inline uint32_t encode_tex_hdr(int x_px, int y_px, int page, int w_code, int h_code,
@@ -470,6 +470,27 @@ bool check_flat_tri(const RefRenderer& r, std::string& msg) {
     if (pr(c) < 250 || pg(c) > 70) { msg = "center flat tri wrong color"; return false; }
     if (pb(l) < 250 || pr(l) > 40) { msg = "double-sided tri missing"; return false; }
     if (right != 0) { msg = "backface tri was not culled"; return false; }
+    return true;
+}
+
+// Move the central triangle to video ROM. Leave an empty polygon at
+// the old address to catch accidental changes of region after a wrap.
+template<uint32_t Addr>
+void build_vrom_tri(RefRenderer& r) {
+    build_flat_tri(r);
+    constexpr uint32_t words = 7 + 3 * 4;
+    for (uint32_t i = 0; i < words; ++i) {
+        r.vrom[(Addr + i) % VROM_WORDS] = r.poly_ram[0x100 + i];
+        r.poly_ram[0x100 + i] = 0;
+    }
+    write_cull_node(r, 0x100, 0x01000000u | Addr, 0x120);
+}
+
+bool check_vrom_end(const RefRenderer& r, std::string& msg) {
+    if (r.get_resolved_pixel(248, 192) != 0 || r.stats.polys_decoded != 2) {
+        msg = "polygon extended past the 24-bit model address limit";
+        return false;
+    }
     return true;
 }
 
@@ -995,6 +1016,10 @@ std::vector<SceneDesc> get_all_scenes() {
         { "frustum_clip",  false, false, build_frustum_clip,  check_frustum_clip },
         { "viewport_queue", false, false, build_viewport_queue, check_viewport_queue },
         { "sample_grid", false, false, build_sample_grid, check_sample_grid },
+        { "vrom_alias",    false, false, build_vrom_tri<0x800100>, check_flat_tri },
+        { "vrom_header",   false, false, build_vrom_tri<0x7FFFFD>, check_flat_tri },
+        { "vrom_vertex",   false, false, build_vrom_tri<0x7FFFF8>, check_flat_tri },
+        { "vrom_end",      false, false, build_vrom_tri<0xFFFFF8>, check_vrom_end },
     };
 }
 

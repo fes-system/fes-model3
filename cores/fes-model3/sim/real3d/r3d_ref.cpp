@@ -467,20 +467,6 @@ const uint32_t* RefRenderer::translate_cull(uint32_t addr) {
     return nullptr;
 }
 
-const uint32_t* RefRenderer::translate_model(uint32_t addr, uint32_t& max_words) {
-    addr &= 0x00FFFFFFu;
-    if (addr < 0x100000u) {
-        max_words = POLY_RAM_WORDS - addr;
-        return &poly_ram[addr];
-    }
-    if (addr < VROM_WORDS) {
-        max_words = VROM_WORDS - addr;
-        return &vrom[addr];
-    }
-    max_words = 0;
-    return nullptr;
-}
-
 void RefRenderer::init_matrix_stack(uint32_t matrix_base, uint32_t env_idx) {
     Mat4 fix{};
     fix.m[2] = -1.0f;  // col 0 row 2
@@ -936,15 +922,24 @@ void RefRenderer::emit_poly(const uint32_t* hdr, const CachedVert verts[4], int 
 }
 
 void RefRenderer::draw_model(uint32_t model_addr) {
-    uint32_t max_words = 0;
-    const uint32_t* hdr = translate_model(model_addr, max_words);
-    if (!hdr || max_words < 7) return;
+    // As in r3d_geom ST_MODEL_START, the 24-bit model address
+    // selects the region once. Only the VROM word port wraps at
+    // 32 MiB, even in the middle of a header or vertex.
+    model_addr &= 0x00FFFFFFu;
+    const bool in_vrom = model_addr >= POLY_RAM_WORDS;
+    const uint32_t max_words = (in_vrom ? 0x01000000u : POLY_RAM_WORDS) - model_addr;
+    if (max_words < 7) return;
+    auto word = [&](uint32_t offset) {
+        uint32_t addr = model_addr + offset;
+        return in_vrom ? vrom[addr % VROM_WORDS] : poly_ram[addr];
+    };
     stats.models_drawn++;
 
     uint32_t pos = 0;
     for (int guard = 0; guard < 16384; guard++) {
         if (pos + 7 > max_words) break;
-        const uint32_t* h = hdr + pos;
+        uint32_t h[7];
+        for (unsigned i = 0; i < 7; ++i) h[i] = word(pos + i);
         stats.bytes_geom_read += 7 * 4;
         if (h[6] == 0) break;
 
@@ -1017,10 +1012,11 @@ void RefRenderer::draw_model(uint32_t model_addr) {
         };
         float tex_np = float(h[5] >> 8) * (step15 ? (1.0f / 16384.0f) : (1.0f / 4096.0f));
 
-        const uint32_t* vd = h + 7;
+        uint32_t vd = pos + 7;
         const float v_scale = step15 ? (1.0f / 2048.0f) : (1.0f / 128.0f);
         for (; j < num_verts; j++) {
-            uint32_t ix = vd[0], iy = vd[1], iz = vd[2], it = vd[3];
+            uint32_t ix = word(vd), iy = word(vd + 1);
+            uint32_t iz = word(vd + 2), it = word(vd + 3);
             stats.bytes_geom_read += 16;
             verts[j].pos[0] = float(int32_t(ix) >> 8) * v_scale;
             verts[j].pos[1] = float(int32_t(iy) >> 8) * v_scale;
