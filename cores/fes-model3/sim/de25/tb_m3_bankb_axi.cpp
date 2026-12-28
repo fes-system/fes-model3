@@ -1835,6 +1835,14 @@ int main(int argc, char** argv) {
     expect(1);
     present(false);
     field();
+    start_scan(false);
+    expect(1);
+    // A flush after the second active edge is too late for this
+    // field. Repeated scans must keep the previous surface.
+    submit_frame();
+    start_scan(false);
+    expect(1);
+    field();
     start_scan(true);
     expect(2);
     start_scan(true);
@@ -1849,19 +1857,27 @@ int main(int argc, char** argv) {
     top->fb_vblank = 1;
     tick();
     top->fb_vblank = 0;
+    top->fb_flush = 1;
     start_scan(true, true);
+    top->fb_flush = 0;
     expect(0);
-    submit_frame();
     field();
     field();
     draw(1);
-    start_scan(true, true);
+    start_scan(false, true);
+    expect(0);
+    // With no further submissions, show the final draw on edge three.
+    field();
+    start_scan(true);
     expect(1);
     top->fb_vblank = 1;
     submit_frame();
     top->fb_vblank = 0;
     tick();
     render(2);
+    start_scan(false);
+    expect(1);
+    field();
     start_scan(false);
     expect(1);
     field();

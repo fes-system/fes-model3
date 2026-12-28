@@ -61,10 +61,14 @@ in the machine clock domain even with no monitor attached. This leaves
 time to publish the first FVC1 stripes before the next top of frame.
 
 VF3 can submit new geometry before the corresponding sky changes. The
-DE25 waits for two starts of active guest video after the Real3D command
-flush before showing that image. Rendering time counts toward the wait.
-This adds presentation latency when the renderer finishes early. It does
-not delay the start of rendering or change the guest timer settings.
+DE25 waits for two starts of active guest video after a Real3D command
+flush. Rendering time counts toward the wait. If the guest has not
+submitted the next scene by the second start, the background can still
+belong to the previous camera. In that case the compositor waits for
+the third start. A late submission in the middle of the field cannot
+release the image early. A final draw can still reach the display when
+submissions stop. The wait adds presentation latency but leaves the
+renderer and guest timer running.
 
 The compositor keeps its slot until a later scan takes a completed image.
 It takes the oldest eligible image or repeats the current one. An image

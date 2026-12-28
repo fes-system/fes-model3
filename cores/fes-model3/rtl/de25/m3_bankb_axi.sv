@@ -260,13 +260,21 @@ module m3_bankb_axi (
     // at different times. Wait for two starts of active guest video,
     // counting from the command flush, including time in the renderer.
     logic [1:0] scan_slot, work_slot;
-    logic [1:0] done_slot [0:2], done_wait [0:2];
-    logic [1:0] done_count, flush_wait, work_wait;
+    logic [1:0] done_slot [0:2], done_count;
+    logic [2:0] done_wait [0:2], flush_wait, work_wait;
     logic scan_has_frame, was_blank;
     wire active_edge = was_blank && !fb_vblank;
 
-    function automatic logic [1:0] advance(input logic [1:0] wait_bits);
-        return active_edge ? {1'b0, wait_bits[1]} : wait_bits;
+    // Bits [2:1] count down two active edges. A slow camera change
+    // can span a second guest tick before its background arrives.
+    // If the next command misses edge two, bit 0 holds the image
+    // through that field. Always release on edge three, even at idle.
+    function automatic logic [2:0] advance(input logic [2:0] wait_bits);
+        if (active_edge)
+            return {1'b0, wait_bits[2], wait_bits[1] && wait_bits[0] && !fb_flush};
+        if (fb_flush && wait_bits[1])
+            return {wait_bits[2:1], 1'b0};
+        return wait_bits;
     endfunction
 
     // Newest completion in entry 0. Keep all three until a scan takes
@@ -275,7 +283,7 @@ module m3_bankb_axi (
     wire [1:0] head_slot = done_count == 3 ? done_slot[2] :
                            done_count == 2 ? done_slot[1] :
                            done_count == 1 ? done_slot[0] : work_slot;
-    wire [1:0] head_wait = done_count == 3 ? done_wait[2] :
+    wire [2:0] head_wait = done_count == 3 ? done_wait[2] :
                            done_count == 2 ? done_wait[1] :
                            done_count == 1 ? done_wait[0] : work_wait;
     assign fb_scan_fresh = fb_scan_sof && (done_count != 0 || fb_frame_done) &&
@@ -296,18 +304,18 @@ module m3_bankb_axi (
             scan_slot      <= 2'd0;
             scan_has_frame <= 1'b0;
             done_count     <= 2'd0;
-            flush_wait      <= 2'd0;
-            work_wait      <= 2'd0;
+            flush_wait      <= 3'd0;
+            work_wait       <= 3'd0;
             for (int i = 0; i < 3; ++i) begin
                 done_slot[i] <= 2'd0;
-                done_wait[i] <= 2'd0;
+                done_wait[i] <= 3'd0;
             end
         end else begin
             was_blank  <= fb_vblank;
             scan_slot  <= next_scan;
             done_count <= next_count;
             if (fb_scan_fresh) scan_has_frame <= 1'b1;
-            flush_wait <= fb_flush ? 2'b11 : advance(flush_wait);
+            flush_wait <= fb_flush ? 3'b111 : advance(flush_wait);
             work_wait <= advance(fb_frame_start ? flush_wait : work_wait);
             if (fb_frame_done) done_slot[0] <= work_slot;
             done_wait[0] <= advance(fb_frame_done ? work_wait : done_wait[0]);
