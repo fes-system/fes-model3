@@ -383,6 +383,8 @@ struct Sim {
     static constexpr unsigned deadline = request_phase + 234667; // 160 lines at 66 MHz
     bool cross_window = false;
 
+    int clk_ph = 0;
+
     explicit Sim(Vm3_de25_system* t) : top(t) {}
 
     bool tick() {
@@ -413,6 +415,7 @@ struct Sim {
             top->beacon_valid = 0;
         }
 
+        top->ppc_clk = 0;
         top->clk = 0;
         top->eval();
 
@@ -440,8 +443,21 @@ struct Sim {
         for (int i = 0; i < 4; i++) cap_d[i] = top->cap_avm_writedata[i];
         uint16_t cap_be = top->cap_avm_byteenable;
 
-        top->clk = 1;
-        top->eval();
+        // Exact 12-subtick 1.5 GHz VCO 3:2 schedule (ppc_clk=150 MHz, clk=100 MHz).
+        if (clk_ph == 0) {
+            top->ppc_clk = 1; top->clk = 1; top->eval(); // t=0: P0 + M0
+            top->ppc_clk = 0; top->eval();               // t=2
+            top->clk = 0;     top->eval();               // t=3
+            top->ppc_clk = 1; top->eval();               // t=4: P1
+            top->ppc_clk = 0; top->eval();               // t=6 falling
+            clk_ph = 1;
+        } else {
+            top->clk = 1;     top->eval();               // t=6: M1
+            top->ppc_clk = 1; top->eval();               // t=8: P2
+            top->clk = 0;     top->eval();               // t=9
+            top->ppc_clk = 0; top->eval();               // t=10
+            clk_ph = 0;
+        }
         axi.step_after_edge(top, aw_hs, aw_a, aw_l, w_hs, w_d, w_s, w_last, b_hs, ar_hs, ar_a, ar_l, r_hs);
         cap.step_after_edge(cap_hs, cap_a, cap_bc, cap_d, cap_be);
         cyc++;

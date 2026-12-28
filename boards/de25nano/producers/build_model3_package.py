@@ -37,8 +37,8 @@ MACHINE = Machine(
     version="0.1.0",
     descriptions={
         "step1": (
-            "Standard DE25 Sega Model 3 Step 1.0 core with clean-room PowerPC 603e, Real3D renderer, "
-            "SCSP + shared m68000 sound board, Bank B LPDDR4 memory, and shared CPU-HDMI scanout."
+            "Standard DE25 Sega Model 3 Step 1.0/1.5 core with clean-room 150 MHz PowerPC 603e, "
+            "Real3D renderer, SCSP + shared m68000 sound board, Bank B LPDDR4 memory, and shared CPU-HDMI scanout."
         ),
     },
     interfaces=(

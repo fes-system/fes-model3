@@ -54,6 +54,20 @@ if {[get_collection_size $machine_clock] != 1} {
 set machine_period [get_clock_info -period $machine_clock]
 set machine_bundle_max_ns [format %.3f [expr {min(10.0, (floor($machine_period * 1000.0) - 1.0) / 1000.0)}]]
 
+# Verify the synchronous 150 MHz PPC clock output exists on the same IOPLL VCO.
+# Do NOT cut clock groups or add false paths between outclk0 (100 MHz) and outclk2 (150 MHz).
+set ppc_clock [get_clocks -nowarn {fes_machine_pll|machine_pll_outclk2}]
+if {[get_collection_size $ppc_clock] != 1} {
+    set ppc_clock [get_clocks -nowarn {*fes_machine_pll*outclk2*}]
+}
+if {[get_collection_size $ppc_clock] != 1} {
+    error "DE25 Model 3 PPC clock (outclk2) is missing or ambiguous (count=[get_collection_size $ppc_clock])"
+}
+set ppc_period [get_clock_info -period $ppc_clock]
+if {abs($ppc_period - 6.667) > 0.050} {
+    error "DE25 Model 3 PPC clock period $ppc_period ns is outside 150 MHz expectation"
+}
+
 # Held bundles between clk_sys (100 MHz) and machine_clk (100 MHz, unrelated PLL).
 foreach {label source sink expected} {
     command {display|crossing|payload[*]}

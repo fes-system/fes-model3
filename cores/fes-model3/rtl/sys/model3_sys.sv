@@ -21,6 +21,7 @@ module model3_sys #(
     parameter bit          ONCHIP_TG_PAL       = 1'b0
 ) (
     input  logic        clk,
+    input  logic        ppc_clk,
     input  logic        rst,
     input  logic        step15 = 1'b0,
 
@@ -162,18 +163,18 @@ module model3_sys #(
 
     // Debug / telemetry
     output logic        checkstop,
-    output logic        dbg_ic_hit,
-    output logic        dbg_ic_miss,
-    output logic        dbg_dc_hit,
-    output logic        dbg_dc_miss,
-    output logic        dbg_lsu_stall,
-    output logic        dbg_fpu_stall,
+    output logic [3:0]  dbg_ic_hit,
+    output logic [3:0]  dbg_ic_miss,
+    output logic [3:0]  dbg_dc_hit,
+    output logic [3:0]  dbg_dc_miss,
+    output logic [3:0]  dbg_lsu_stall,
+    output logic [3:0]  dbg_fpu_stall,
     output logic        dbg_ibus,
     output logic        dbg_dbus,
     output logic        dbg_render_busy,
     output logic        dbg_draw,
     output logic        dbg_vblank,
-    output logic        dbg_retire,
+    output logic [3:0]  dbg_retire,
     output logic [31:0] dbg_pc,
     output logic [31:0] dbg_inst,
     output logic [31:0] dbg_nodes_visited,
@@ -196,13 +197,22 @@ module model3_sys #(
 );
 
     // -------------------------------------------------------------------------
-    // Timebase / RTC / Tilegen line tick dividers
+    // Timebase / RTC / Tilegen line tick dividers (PPC pacing in ppc_clk)
     // -------------------------------------------------------------------------
     logic        tb_tick;
     logic        ppc_power_halted;
+    logic        ppc_rst, ppc_step15, ppc_int_n_sync, ppc_next_vbl, ppc_line_tick;
+    logic        ppc_snoop_inv_en;
+    logic [6:0]  ppc_snoop_inv_set;
+    logic        cpu_checkstop, cpu_dbg_retire;
+    logic        cpu_dbg_ic_hit, cpu_dbg_ic_miss, cpu_dbg_dc_hit, cpu_dbg_dc_miss;
+    logic        cpu_dbg_lsu_stall, cpu_dbg_fpu_stall;
+    logic [31:0] cpu_dbg_pc, cpu_dbg_inst, cpu_dbg_srr0, cpu_dbg_srr1;
+    logic [31:0] cpu_dbg_dar, cpu_dbg_dsisr, cpu_dbg_lr;
     logic [26:0] rtc_div;
     logic        rtc_tick_1hz;
     logic        tg_line_tick;
+    logic        tg_line_tick_br, tg_line_tick_clk;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -219,38 +229,51 @@ module model3_sys #(
 
     generate
         if (RETIRE_PER_LINE == 0) begin : g_clk_pace
-            logic [1:0]  tb_div;
+            logic [2:0]  tb_div;
             logic [15:0] line_div;
+
+            always_ff @(posedge ppc_clk) begin
+                if (ppc_rst) begin
+                    tb_div  <= 3'd0;
+                    tb_tick <= 1'b0;
+                end else if (tb_div == (ppc_step15 ? 3'd5 : 3'd3)) begin
+                    tb_div  <= 3'd0;
+                    tb_tick <= 1'b1;
+                end else begin
+                    tb_div  <= tb_div + 3'd1;
+                    tb_tick <= 1'b0;
+                end
+            end
 
             always_ff @(posedge clk) begin
                 if (rst) begin
-                    tb_div       <= 2'd0;
-                    tb_tick      <= 1'b0;
-                    line_div     <= 16'd0;
-                    tg_line_tick <= 1'b0;
+                    line_div         <= 16'd0;
+                    tg_line_tick_clk <= 1'b0;
+                end else if (line_div + 16'd1 >= 16'(CYCLES_PER_LINE)) begin
+                    line_div         <= 16'd0;
+                    tg_line_tick_clk <= 1'b1;
                 end else begin
-                    tb_div  <= tb_div + 2'd1;
-                    tb_tick <= (tb_div == 2'd3);
-
-                    if (line_div + 16'd1 >= 16'(CYCLES_PER_LINE)) begin
-                        line_div     <= 16'd0;
-                        tg_line_tick <= 1'b1;
-                    end else begin
-                        line_div     <= line_div + 16'd1;
-                        tg_line_tick <= 1'b0;
-                    end
+                    line_div         <= line_div + 16'd1;
+                    tg_line_tick_clk <= 1'b0;
                 end
             end
+            assign ppc_line_tick = 1'b0;
+            assign tg_line_tick  = tg_line_tick_clk;
         end else begin : g_retire_pace
             // The registered line tick advances Tilegen on the next
             // edge. Active line 383 starts the VBL interrupt period.
+            // Run retire pacing in ppc_clk (150 MHz -> 1.5x wall-clock floor).
+            localparam int CYCLES_PER_LINE_PPC = (CYCLES_PER_LINE * 3) / 2;
             m3_retire_pacer #(
-                .CYCLES_PER_LINE(CYCLES_PER_LINE), .RETIRE_PER_LINE(RETIRE_PER_LINE)
+                .CYCLES_PER_LINE(CYCLES_PER_LINE_PPC), .RETIRE_PER_LINE(RETIRE_PER_LINE)
             ) u_pacer (
-                .clk, .rst, .retire(dbg_retire), .halted(ppc_power_halted),
-                .next_vbl(tg_in_active && tg_active_y == 9'd382),
-                .tb_tick, .line_tick(tg_line_tick)
+                .clk(ppc_clk), .rst(ppc_rst), .step15(ppc_step15),
+                .retire(cpu_dbg_retire), .halted(ppc_power_halted),
+                .next_vbl(ppc_next_vbl),
+                .tb_tick, .line_tick(ppc_line_tick)
             );
+            assign tg_line_tick_clk = 1'b0;
+            assign tg_line_tick     = tg_line_tick_br;
         end
     endgenerate
 
@@ -258,6 +281,13 @@ module model3_sys #(
     // Internal interconnects
     // -------------------------------------------------------------------------
     logic        ppc_int_n;
+    logic        cpu_i_req, cpu_i_ack, cpu_i_fill;
+    logic [31:2] cpu_i_addr;
+    logic [31:0] cpu_i_rdata;
+    logic        cpu_d_req, cpu_d_we, cpu_d_ack, cpu_d_fill;
+    logic [31:3] cpu_d_addr;
+    logic [7:0]  cpu_d_be;
+    logic [63:0] cpu_d_wdata, cpu_d_rdata;
     logic        ppc_i_req, ppc_i_ack, ppc_i_fill;
     logic [31:2] ppc_i_addr;
     logic [31:0] ppc_i_rdata;
@@ -333,7 +363,7 @@ module model3_sys #(
     logic [3:0]  r3d_stat_addr;
     logic [31:0] r3d_stat_rdata;
     logic        r3d_cmd_flush, r3d_tex_port_we, r3d_tex_port_full;
-    logic [23:0] r3d_tex_port_wdata;
+    logic [31:0] r3d_tex_port_wdata;
     logic        r3d_tex_fifo_req, r3d_tex_fifo_ack;
     logic [31:0] r3d_tex_fifo_wdata;
     logic        r3d_cfg_we;
@@ -367,7 +397,8 @@ module model3_sys #(
     logic [23:0] txup_vrom_addr_o;
     logic [31:0] txup_vrom_rdata;
 
-    logic        txup_start, txup_busy, txup_done, txup_src_fifo;
+    logic        txup_start, txup_busy, txup_done, txup_src_fifo, txup_direct_en;
+    logic [31:0] txup_direct_hdr;
     logic [23:0] txup_vrom_addr;
     logic        r3d_frame_start, r3d_frame_busy, r3d_frame_done;
     logic [31:0] los_val [0:3];
@@ -381,8 +412,83 @@ module model3_sys #(
     assign dbg_r3d_busy  = r3d_frame_busy || txup_busy;
 
     // -------------------------------------------------------------------------
-    // PPC 603e CPU
+    // PPC 603e CPU (ppc_clk = 150 MHz) + synchronous 3:2 bridge to clk (100 MHz)
     // -------------------------------------------------------------------------
+    m3_ppc_bridge u_ppc_bridge (
+        .clk                (clk),
+        .ppc_clk            (ppc_clk),
+        .rst                (rst),
+        .step15_i           (step15),
+        .int_n_i            (ppc_int_n),
+        .next_vbl_i         (tg_in_active && tg_active_y == 9'd382),
+        .snoop_inv_en_i     (scsi_dma_ack && scsi_dma_we && (scsi_dma_addr[31:23] == 9'd0)),
+        .snoop_inv_set_i    (scsi_dma_addr[11:5]),
+        .ppc_rst_o          (ppc_rst),
+        .ppc_step15_o       (ppc_step15),
+        .ppc_int_n_o        (ppc_int_n_sync),
+        .ppc_next_vbl_o     (ppc_next_vbl),
+        .ppc_snoop_inv_en_o (ppc_snoop_inv_en),
+        .ppc_snoop_inv_set_o(ppc_snoop_inv_set),
+        .cpu_i_req          (cpu_i_req),
+        .cpu_i_fill         (cpu_i_fill),
+        .cpu_i_addr         (cpu_i_addr),
+        .cpu_i_ack          (cpu_i_ack),
+        .cpu_i_rdata        (cpu_i_rdata),
+        .cpu_d_req          (cpu_d_req),
+        .cpu_d_fill         (cpu_d_fill),
+        .cpu_d_we           (cpu_d_we),
+        .cpu_d_addr         (cpu_d_addr),
+        .cpu_d_be           (cpu_d_be),
+        .cpu_d_wdata        (cpu_d_wdata),
+        .cpu_d_ack          (cpu_d_ack),
+        .cpu_d_rdata        (cpu_d_rdata),
+        .bus_i_req          (ppc_i_req),
+        .bus_i_fill         (ppc_i_fill),
+        .bus_i_addr         (ppc_i_addr),
+        .bus_i_ack          (ppc_i_ack),
+        .bus_i_rdata        (ppc_i_rdata),
+        .bus_d_req          (ppc_d_req),
+        .bus_d_fill         (ppc_d_fill),
+        .bus_d_we           (ppc_d_we),
+        .bus_d_addr         (ppc_d_addr),
+        .bus_d_be           (ppc_d_be),
+        .bus_d_wdata        (ppc_d_wdata),
+        .bus_d_ack          (ppc_d_ack),
+        .bus_d_rdata        (ppc_d_rdata),
+        .ppc_line_tick_i    (ppc_line_tick),
+        .line_tick_o        (tg_line_tick_br),
+        .cpu_checkstop_i    (cpu_checkstop),
+        .cpu_dbg_retire_i   (cpu_dbg_retire),
+        .cpu_dbg_ic_hit_i   (cpu_dbg_ic_hit),
+        .cpu_dbg_ic_miss_i  (cpu_dbg_ic_miss),
+        .cpu_dbg_dc_hit_i   (cpu_dbg_dc_hit),
+        .cpu_dbg_dc_miss_i  (cpu_dbg_dc_miss),
+        .cpu_dbg_lsu_stall_i(cpu_dbg_lsu_stall),
+        .cpu_dbg_fpu_stall_i(cpu_dbg_fpu_stall),
+        .cpu_dbg_pc_i       (cpu_dbg_pc),
+        .cpu_dbg_inst_i     (cpu_dbg_inst),
+        .cpu_dbg_srr0_i     (cpu_dbg_srr0),
+        .cpu_dbg_srr1_i     (cpu_dbg_srr1),
+        .cpu_dbg_dar_i      (cpu_dbg_dar),
+        .cpu_dbg_dsisr_i    (cpu_dbg_dsisr),
+        .cpu_dbg_lr_i       (cpu_dbg_lr),
+        .checkstop_o        (checkstop),
+        .dbg_retire_o       (dbg_retire),
+        .dbg_ic_hit_o       (dbg_ic_hit),
+        .dbg_ic_miss_o      (dbg_ic_miss),
+        .dbg_dc_hit_o       (dbg_dc_hit),
+        .dbg_dc_miss_o      (dbg_dc_miss),
+        .dbg_lsu_stall_o    (dbg_lsu_stall),
+        .dbg_fpu_stall_o    (dbg_fpu_stall),
+        .dbg_pc_o           (dbg_pc),
+        .dbg_inst_o         (dbg_inst),
+        .dbg_srr0_o         (dbg_srr0),
+        .dbg_srr1_o         (dbg_srr1),
+        .dbg_dar_o          (dbg_dar),
+        .dbg_dsisr_o        (dbg_dsisr),
+        .dbg_lr_o           (dbg_lr)
+    );
+
     ppc603e #(
         .PVR_VAL     (PVR_VAL),
         .CI_EN       (CI_EN),
@@ -391,44 +497,45 @@ module model3_sys #(
         .COHERENT_WT (1'b1),
         .FOLD_SINGLE (CYCLES_PER_SEC <= 100_000_000)
     ) u_cpu (
-        .clk         (clk),
-        .rst         (rst),
-        .int_n       (ppc_int_n),
+        .clk         (ppc_clk),
+        .rst         (ppc_rst),
+        .int_n       (ppc_int_n_sync),
         .smi_n       (1'b1),
         .mcp_n       (1'b1),
         .sreset_n    (1'b1),
         .tb_tick     (tb_tick),
-        .step15      (step15),
-        .checkstop    (checkstop),
+        .step15      (ppc_step15),
+        .checkstop    (cpu_checkstop),
         .power_halted (ppc_power_halted),
-        .i_req       (ppc_i_req),
-        .i_fill      (ppc_i_fill),
-        .i_addr      (ppc_i_addr),
-        .i_ack       (ppc_i_ack),
-        .i_rdata     (ppc_i_rdata),
-        .d_req       (ppc_d_req),
-        .d_fill      (ppc_d_fill),
-        .d_we        (ppc_d_we),
-        .d_addr      (ppc_d_addr),
-        .d_be        (ppc_d_be),
-        .d_wdata     (ppc_d_wdata),
-        .d_ack         (ppc_d_ack),
-        .d_rdata       (ppc_d_rdata),
-        .snoop_inv_en  (scsi_dma_ack && scsi_dma_we && (scsi_dma_addr[31:23] == 9'd0)),
-        .snoop_inv_set (scsi_dma_addr[11:5]),
-        .dbg_retire  (dbg_retire),
-        .dbg_pc      (dbg_pc),
-        .dbg_inst    (dbg_inst),
-        .dbg_ic_hit   (dbg_ic_hit),
-        .dbg_ic_miss  (dbg_ic_miss),
-        .dbg_dc_hit   (dbg_dc_hit),
-        .dbg_dc_miss  (dbg_dc_miss),
-        .dbg_lsu_stall, .dbg_fpu_stall,
-        .dbg_srr0    (dbg_srr0),
-        .dbg_srr1    (dbg_srr1),
-        .dbg_dar     (dbg_dar),
-        .dbg_dsisr   (dbg_dsisr),
-        .dbg_lr      (dbg_lr)
+        .i_req       (cpu_i_req),
+        .i_fill      (cpu_i_fill),
+        .i_addr      (cpu_i_addr),
+        .i_ack       (cpu_i_ack),
+        .i_rdata     (cpu_i_rdata),
+        .d_req       (cpu_d_req),
+        .d_fill      (cpu_d_fill),
+        .d_we        (cpu_d_we),
+        .d_addr      (cpu_d_addr),
+        .d_be        (cpu_d_be),
+        .d_wdata     (cpu_d_wdata),
+        .d_ack         (cpu_d_ack),
+        .d_rdata       (cpu_d_rdata),
+        .snoop_inv_en  (ppc_snoop_inv_en),
+        .snoop_inv_set (ppc_snoop_inv_set),
+        .dbg_retire  (cpu_dbg_retire),
+        .dbg_pc      (cpu_dbg_pc),
+        .dbg_inst    (cpu_dbg_inst),
+        .dbg_ic_hit   (cpu_dbg_ic_hit),
+        .dbg_ic_miss  (cpu_dbg_ic_miss),
+        .dbg_dc_hit   (cpu_dbg_dc_hit),
+        .dbg_dc_miss  (cpu_dbg_dc_miss),
+        .dbg_lsu_stall(cpu_dbg_lsu_stall),
+        .dbg_fpu_stall(cpu_dbg_fpu_stall),
+        .dbg_srr0    (cpu_dbg_srr0),
+        .dbg_srr1    (cpu_dbg_srr1),
+        .dbg_dar     (cpu_dbg_dar),
+        .dbg_dsisr   (cpu_dbg_dsisr),
+        .dbg_lr      (cpu_dbg_lr)
     );
 
     // -------------------------------------------------------------------------
@@ -445,8 +552,11 @@ module model3_sys #(
     ) u_r3d (
         .clk               (clk),
         .rst               (rst),
+        .step15            (step15),
         .txup_start        (txup_start),
         .txup_vrom_addr    (txup_vrom_addr),
+        .txup_direct_en    (txup_direct_en),
+        .txup_direct_hdr   (txup_direct_hdr),
         .txup_busy         (txup_busy),
         .txup_done         (txup_done),
         .scan_valid        (raw_valid),
@@ -642,6 +752,7 @@ module model3_sys #(
     m3_r3d_host u_r3d_host (
         .clk                 (clk),
         .rst                 (rst),
+        .step15              (step15),
         .stat_addr           (r3d_stat_addr),
         .stat_rdata          (r3d_stat_rdata),
         .cmd_flush_pulse     (r3d_cmd_flush),
@@ -677,6 +788,8 @@ module model3_sys #(
         .txup_start          (txup_start),
         .txup_vrom_addr      (txup_vrom_addr),
         .txup_src_fifo       (txup_src_fifo),
+        .txup_direct_en      (txup_direct_en),
+        .txup_direct_hdr     (txup_direct_hdr),
         .txup_busy           (txup_busy),
         .txup_done           (txup_done),
         .r3d_frame_start     (r3d_frame_start),
@@ -837,8 +950,11 @@ module model3_sys #(
                 r3d_mem_addr   = geom_mem_addr;
             end
             default: begin
-                r3d_mem_region = txup_src_fifo ? 3'd4 : 3'd3;
-                r3d_mem_addr   = txup_vrom_addr_o[22:0];
+                r3d_mem_region = txup_src_fifo ? 3'd4 :
+                                 (txup_direct_en && txup_vrom_addr_o < 24'h10_0000) ? 3'd2 :
+                                 3'd3;
+                r3d_mem_addr   = (txup_direct_en && txup_vrom_addr_o < 24'h10_0000) ?
+                                 {3'd0, txup_vrom_addr_o[19:0]} : txup_vrom_addr_o[22:0];
             end
         endcase
     end
@@ -1151,33 +1267,52 @@ module m3_retire_pacer #(
     parameter int CYCLES_PER_LINE = 4100,
     parameter int RETIRE_PER_LINE = 1600
 ) (
-    input  logic clk, rst,
+    input  logic clk, rst, step15,
     input  logic retire, halted, next_vbl,
     output logic tb_tick, line_tick
 );
+    localparam int RETIRE_PER_LINE_15 = (RETIRE_PER_LINE * 3) / 2;
     localparam int WALL_BITS = $clog2(424 * CYCLES_PER_LINE + 1);
-    localparam int RET_BITS = $clog2(RETIRE_PER_LINE + 1);
+    localparam int RET_BITS  = $clog2(RETIRE_PER_LINE_15 + 1);
     logic [WALL_BITS-1:0] elapsed;
-    logic [RET_BITS-1:0] retired;
+    logic [RET_BITS-1:0]  retired;
+    logic [2:0]           tb_div;
 
     // Saturation during a long memory stall can only discard lateness.
     wire [WALL_BITS-1:0] clocks = (&elapsed) ? elapsed : elapsed + 1'b1;
+    wire [RET_BITS-1:0]  target_retires = step15 ? RET_BITS'(RETIRE_PER_LINE_15)
+                                                 : RET_BITS'(RETIRE_PER_LINE);
     // Keep TB/DEC and interrupt wakeups alive during DOZE/NAP/SLEEP.
-    wire step = (retire || halted) && retired < RET_BITS'(RETIRE_PER_LINE);
+    wire step = (retire || halted) && retired < target_retires;
     wire [RET_BITS-1:0] count = step ? retired + 1'b1 : retired;
     wire advance = clocks >= WALL_BITS'(CYCLES_PER_LINE) &&
-                   count == RET_BITS'(RETIRE_PER_LINE);
+                   count >= target_retires;
+    wire [2:0] tb_last = step15 ? 3'd5 : 3'd3;
 
     always_ff @(posedge clk) begin
         if (rst) begin
             elapsed   <= '0;
             retired   <= '0;
+            tb_div    <= 3'd0;
             line_tick <= 1'b0;
             tb_tick   <= 1'b0;
         end else begin
-            // RETIRE_PER_LINE is a multiple of four. Emit exactly
-            // one timebase tick per four steps, even on a late line.
-            tb_tick   <= step && &retired[1:0];
+            // Step 1.0: 1 tb_tick per 4 retires (1600/4 = 400 TB ticks/line).
+            // Step 1.5: 1 tb_tick per 6 retires (2400/6 = 400 TB ticks/line).
+            if (advance) begin
+                tb_div  <= 3'd0;
+                tb_tick <= step && (tb_div == tb_last);
+            end else if (step) begin
+                if (tb_div == tb_last) begin
+                    tb_div  <= 3'd0;
+                    tb_tick <= 1'b1;
+                end else begin
+                    tb_div  <= tb_div + 3'd1;
+                    tb_tick <= 1'b0;
+                end
+            end else begin
+                tb_tick <= 1'b0;
+            end
             line_tick <= advance;
             retired   <= advance ? '0 : count;
             if (advance)

@@ -23,6 +23,7 @@ module m3_de25_system #(
     parameter logic [31:0] PVR_VAL          = 32'h0007_1202
 ) (
     input  logic         clk,
+    input  logic         ppc_clk,
     input  logic         rst,
     input  logic         memory_ready,
     input  logic         memory_reset,
@@ -211,10 +212,11 @@ module m3_de25_system #(
     wire [31:0] ldr_wdata, ldr_rdata;
 
     // Telemetry wires
-    wire        dbg_ic_hit, dbg_ic_miss, dbg_dc_hit, dbg_dc_miss;
-    wire        dbg_lsu_stall, dbg_fpu_stall;
+    wire [3:0]  dbg_ic_hit, dbg_ic_miss, dbg_dc_hit, dbg_dc_miss;
+    wire [3:0]  dbg_lsu_stall, dbg_fpu_stall;
     wire        dbg_ibus, dbg_dbus, dbg_render_busy, dbg_draw, dbg_vblank;
-    wire        dbg_retire, dbg_ppc_int_n, dbg_r3d_busy, dbg_scsi_busy;
+    wire [3:0]  dbg_retire;
+    wire        dbg_ppc_int_n, dbg_r3d_busy, dbg_scsi_busy;
     wire [31:0] dbg_pc, dbg_inst, dbg_nodes_visited, dbg_nodes_culled;
     wire [31:0] dbg_tris_out, dbg_px_tested, dbg_px_passed_z, dbg_px_shaded;
     wire [31:0] dbg_tc_hits, dbg_tc_misses;
@@ -255,6 +257,7 @@ module m3_de25_system #(
         .ONCHIP_TG_PAL       (1'b1)
     ) u_sys (
         .clk               (clk),
+        .ppc_clk           (ppc_clk),
         .rst               (guest_rst),
         .step15            (cfg_step15),
         .scanout_tick,

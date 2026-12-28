@@ -1,7 +1,7 @@
-# Sega Model 3 Step 1.0 Real3D Renderer RTL
+# Sega Model 3 Step 1.0 / Step 1.5 Real3D Renderer RTL
 
-Clean-room SystemVerilog implementation of the Sega Model 3 Step 1.0 Real3D
-rendering pipeline (geometry, culling, lighting, texturing, immediate-mode
+Clean-room SystemVerilog implementation of the Sega Model 3 Step 1.0 / Step 1.5
+Real3D rendering pipeline (geometry, culling, lighting, texturing, immediate-mode
 reverse-Z rasterisation, fog, LOS capture, and 4-neighbour checkerboard
 translucency resolve).
 
@@ -52,6 +52,28 @@ The sampler accepts a request on `req_valid && !busy`. It can accept later sampl
 Frame completion publishes raw colour plus one checkerboard mark per pixel. The scanner can read the previous frame while rendering proceeds. A depth-only clear preserves colour and marks across viewport priorities. On DE25 the scan slot stays fixed until the next scan starts.
 
 `r3d_resolve` takes marked RGBA in display order, left to right and top to bottom. Start with row zero and feed a dummy sample at the end of each row (x = 496), then a dummy row (y = 384) including its dummy sample. Stalls are allowed between any samples. Row zero primes two M20K line buffers. From row one onward each row produces the resolved row above it. The dummy samples supply no colour. The controller waits for the last output pixel before releasing the corresponding Tilegen row.
+
+## Step 1.5 hardware switches (`step15`)
+
+Asserting the runtime `step15` input enables Step 1.5 behaviour across the
+Real3D pipeline without changing Step 1.0 output:
+
+- **Direct texture upload (`r3d_tex_upload.sv`):** accepts `direct_en` and
+  `direct_hdr` for headerless uploads triggered by the 3-word `0x9000_0000`
+  port in `m3_r3d_host.sv` (`+0` word offset instead of `+2`; `poly_ram` for
+  addresses `< 0x10_0000`, `vrom` for `>= 0x10_0000`).
+- **10-word culling nodes & `NodeAttributes` stack (`r3d_geom.sv`):** reads
+  extended words `node_ext1`/`node_ext2` (`modelScale`, `disableCulling`,
+  `texOffsetX`/`texOffsetY`, `page` XOR), stacks them in a `64×43` `u_nastk`
+  aligned with `mat_sp`, applies `inv_model_scale` normal rescaling via
+  `FP32_RCP`, and resets attributes per viewport.
+- **Fixed-point precision (`r3d_geom.sv`):** switches model vertices from
+  `16.8` to `13.11` and `textureNP` from `12.12` to `10.14`.
+- **Lighting & luminous shading (`r3d_raster.sv`):** clamps `sunFactor` to
+  `[-1.0, +1.0]`, disables `intensityClamp` on Step 1.5 so `lightIntensity`
+  can exceed `1.0` before final RGB clamp, enables plane 4 (`shade`) for
+  unlit `fixed_shading` polygons, and applies Step 1.5 luminous scaling
+  (`*(1.0 + fsFixedShade + ambient)` when `fixed_shading`, else `*1.5`).
 
 ## Simulation
 

@@ -48,7 +48,7 @@ PERIPH_SRCS = (
     "m3_jtag.sv", "m3_io_5649.sv", "m3_rtc_72421.sv", "m3_usart_8251.sv",
     "m3_sys_regs.sv", "m3_periph_top.sv",
 )
-SYS_SRCS = ("m3_r3d_host.sv", "m3_bus.sv", "model3_sys.sv")
+SYS_SRCS = ("m3_ppc_bridge.sv", "m3_r3d_host.sv", "m3_bus.sv", "model3_sys.sv")
 DE25_SRCS = (
     "m3_bankb_axi.sv", "m3_fvc1_capture.sv",
     "m3_de25_loader.sv", "m3_de25_system.sv",
