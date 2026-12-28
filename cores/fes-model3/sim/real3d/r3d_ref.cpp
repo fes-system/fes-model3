@@ -1552,6 +1552,7 @@ void RefRenderer::process_los(int pri) {
 void RefRenderer::render_frame(bool sun_clamp, bool block_culling) {
     stats = RefStats{};
     vps_.clear();
+    captured_tris.clear();
     los_val.fill(0.0f);
     std::fill(raw_rgba.begin(), raw_rgba.end(), 0u);
     std::fill(raw_mark.begin(), raw_mark.end(), uint8_t(0));
@@ -1564,7 +1565,6 @@ void RefRenderer::render_frame(bool sun_clamp, bool block_culling) {
         return;
     }
 
-    captured_tris.clear();
     render_viewport(0x800000u, sun_clamp);
     draw_ambient_fog();
     draw_scroll_fog();
