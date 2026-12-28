@@ -25,6 +25,7 @@ int main(int argc, char** argv) {
     for (const auto& sc : scenes) {
         renderer.reset_memory();
         sc.build(renderer);
+        renderer.capture_clipped_tris = sc.name == "flat_tri";
         renderer.render_frame(sc.sun_clamp, sc.block_culling);
 
         std::string msg;
@@ -50,6 +51,20 @@ int main(int argc, char** argv) {
 
         if (!dump_dir.empty()) {
             renderer.write_ppm(dump_dir + "/" + sc.name + ".ppm", true);
+        }
+
+        // A Mercury clear can follow a visible frame without a memory reset.
+        if (renderer.capture_clipped_tris) {
+            if (renderer.captured_tris.empty()) {
+                std::fprintf(stderr, "FAIL: missing flat triangle before blocked frame\n");
+                return 1;
+            }
+            renderer.render_frame(sc.sun_clamp, true);
+            if (!renderer.captured_tris.empty()) {
+                std::fprintf(stderr, "FAIL: blocked frame retained %zu triangles\n",
+                             renderer.captured_tris.size());
+                return 1;
+            }
         }
     }
 
