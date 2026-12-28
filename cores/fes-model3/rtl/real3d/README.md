@@ -49,6 +49,8 @@ A triangle visits each covered pixel once. The walker queues depth addresses in 
 
 The sampler accepts a request on `req_valid && !busy`. It can accept later samples while earlier ones are in the cache or filter. Each response has one `resp_valid` pulse, in order. The sampler retains tap number, format and blend weights in a 64-entry queue until the matching response arrives. Dilation order and separate rounding of the horizontal, vertical and level blends are preserved.
 
+Mercury samples `block_culling` at frame start. A blocked draw clears the colour surface to opaque white, resets the line-of-sight results and skips geometry. It still produces a completed image. Both the bulk clear and per-pixel paths reset the checkerboard marks. A normal draw clears to transparent before traversal. See `RefRenderer::render_frame` in the local reference and Supermodel's `CNew3D::RenderFrame` in `Src/Graphics/New3D/New3D.cpp` for the colour choice.
+
 Frame completion publishes raw colour plus one checkerboard mark per pixel. The scanner can read the previous frame while rendering proceeds. A depth-only clear preserves colour and marks across viewport priorities. On DE25 the scan slot stays fixed until the next scan starts.
 
 `r3d_resolve` takes marked RGBA in display order, left to right and top to bottom. Start with row zero and feed a dummy sample at the end of each row (x = 496), then a dummy row (y = 384) including its dummy sample. Stalls are allowed between any samples. Row zero primes two M20K line buffers. From row one onward each row produces the resolved row above it. The dummy samples supply no colour. The controller waits for the last output pixel before releasing the corresponding Tilegen row.
@@ -93,7 +95,7 @@ Targets:
 - `test-tex-upload`: 9 bit-exact upload cases across the full 8 MiB `tex_ram`.
 - `test-geom`: 15 synthetic scenes vs golden reference (`ClippedTriRef`), including a strip with shared vertices and changing shading modes and two viewports at the same priority.
 - `test-tex-sample`: 92 individual cases and two ordered streams of 736 and 960 samples covering all 12 formats, wrapping, mip/micro, invert, contour, and dilation.
-- `test-top`: end-to-end `r3d_top` across all 17 scenes (`bad_px <= 0.5%`, `los=OK`). The `sample_grid` scene requires zero pixels outside the per-channel tolerance. The `spot_grid` scene checks exact RGBA values across 40 viewports covering centre offsets, radius thresholds and signed extremes. The synthetic `perf_bench` includes a spotlight strictly between samples and must fit in 1,738,400 clocks with immediate memory responses. Set `R3D_STALL_DEPTH=1` for independent depth-read and framebuffer-write delays.
+- `test-top`: end-to-end `r3d_top` across all 18 scenes (`bad_px <= 0.5%`, `los=OK`). The `block_culling` scene checks every pixel and forbids geometry and texture reads. The `sample_grid` scene requires zero pixels outside the per-channel tolerance. The `spot_grid` scene checks exact RGBA values across 40 viewports covering centre offsets, radius thresholds and signed extremes. The synthetic `perf_bench` includes a spotlight strictly between samples and must fit in 1,738,400 clocks with immediate memory responses. Set `R3D_STALL_DEPTH=1` for independent depth-read and framebuffer-write delays.
 
 Out-of-context Agilex 5 fit results live in
 [`cores/fes-model3/fit/real3d/RESULTS.md`](../../fit/real3d/RESULTS.md).

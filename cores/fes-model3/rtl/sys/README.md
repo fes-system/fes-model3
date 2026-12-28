@@ -72,6 +72,15 @@ upload can already contain a new list pointer without its objects.
 Those writes stay in the ring until the submitted scene is safe from
 changes. A read waits for all earlier writes to reach live memory.
 
+The host captures Mercury modeword bit 2 and the four Tilegen plane
+priorities at the same submission boundary. A pending scene keeps both
+while memory drains. A newer complete submission replaces them together.
+A blocked submission produces a white 3D surface. Tilegen can still draw
+the foreground.
+Changing the mode alone cannot uncover the previous surface. See
+`CReal3D::DrawFrame` in Supermodel's `Src/Model3/Real3D.cpp` and the
+synthetic JTAG sequence in `sim/de25/tb_m3_de25.cpp`.
+
 The write FIFO retains the payload until issue. Its synchronous RAM
 outputs drive AXI W, including when W and AW stall independently.
 Separate rows hold zero, the clear colour and the loader word. A

@@ -104,6 +104,10 @@ module m3_bankb_axi (
     input  logic         fb_frame_start,
     input  logic         fb_frame_done,
     input  logic         fb_scan_sof,
+    input  logic [3:0]   tg_live_order,
+    input  logic [3:0]   fb_frame_order,
+    input  logic         fb_pending,
+    output logic [3:0]   tg_scan_order,
     input  logic         fb_flush,
     input  logic         fb_vblank,
     output logic         fb_scan_ready,
@@ -295,6 +299,34 @@ module m3_bankb_axi (
     wire [1:0] next_scan = fb_scan_fresh ? head_slot : scan_slot;
     wire pop = fb_scan_fresh || (fb_frame_start && done_count == 3);
     wire [1:0] next_count = done_count + 2'(fb_frame_done) - 2'(pop);
+
+    // Four bits select which tile planes appear above the 3D image.
+    // Carry them with the surface, even on a completion at scan start.
+    logic frame_open;
+    logic [3:0] work_order, field_order;
+    logic [3:0] slot_order [0:3];
+    always_ff @(posedge clk) begin
+        if (rst || guest_rst || !memory_ready) begin
+            work_order    <= '0;
+            field_order   <= '0;
+            tg_scan_order <= '0;
+        end else begin
+            if (fb_frame_start) work_order <= fb_frame_order;
+            if (fb_frame_done)  slot_order[work_slot] <= work_order;
+            if (active_edge)    field_order <= tg_live_order;
+            if (fb_scan_sof) begin
+                if (fb_scan_fresh)
+                    tg_scan_order <= done_count == 0 ? work_order : slot_order[head_slot];
+                else if (!scan_has_frame)
+                    tg_scan_order <= tg_live_order;
+                // Tile-only updates advance at guest field boundaries
+                // when no submitted scene is waiting or in flight.
+                else if (done_count == 0 && !frame_open && !fb_frame_start && !fb_pending &&
+                         !fb_flush && flush_wait == 0)
+                    tg_scan_order <= active_edge ? tg_live_order : field_order;
+            end
+        end
+    end
 
     // At draw start the scan and at most two waiting surfaces are
     // reserved. A scan on the same clock frees its old slot immediately.
@@ -634,7 +666,7 @@ module m3_bankb_axi (
     // surface nor any waiting frame may be used for clear bursts.
     logic [1:0] spare_slot;
     logic [10:0] spare_bursts;
-    logic frame_open, preparing, prepared, background;
+    logic preparing, prepared, background;
     wire start_spare = wr_state == WR_IDLE && preparing && spare_bursts != 11'd1488 &&
                        !guest_rst && memory_ready && !axi_fault && !fb_frame_done && !fb_frame_start &&
                        !ldr_req && !ldr_wr_inflight && !ldr_rd_inflight && !pal_clr_active &&

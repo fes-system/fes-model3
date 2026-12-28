@@ -115,6 +115,7 @@ int main(int argc, char** argv) {
     t->tg_draw_frame_pulse = 0;
     t->tg_vbl = 0;
     t->block_culling = 0;
+    t->tg_live_order = 0;
     t->txup_busy = 0;
     t->txup_done = 0;
     t->r3d_frame_busy = 0;
@@ -396,6 +397,62 @@ int main(int argc, char** argv) {
         ok &= !t->r3d_frame_start;
     }
     chk("resubmit_at_launch", ok && mem.cull_hi[1] == 2, mem.cull_hi[1], 2);
+
+    // Mercury can change during drain. Capture on the complete pair,
+    // including late pairs that become eligible only at VBlank.
+    auto expect_mode = [&](const char* name, unsigned want) {
+        const bool pending = t->fb_pending;
+        const unsigned observed = start(16) ? t->r3d_block_culling : 2;
+        chk(name, pending && !t->fb_pending && observed == want, observed, want);
+    };
+    t->rst = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 1;
+    t->block_culling = 1;
+    t->tg_live_order = 6;
+    submit();
+    t->tg_live_order = 2;
+    t->block_culling = 0;
+    expect_mode("block_survives_drain", 1);
+    chk("foreground_survives_drain", t->fb_frame_order == 6, t->fb_frame_order, 6);
+    submit();
+    t->block_culling = 1;
+    expect_mode("later_block_does_not_cancel", 0);
+    tick(t, &mem);  // retire the start pulse before requesting a flip
+    t->r3d_frame_busy = 0;
+    t->tg_ping_pong_flip = 1; tick(t, &mem); t->tg_ping_pong_flip = 0;
+    chk("late_block_flip", pp_bit(t) == 1, pp_bit(t), 1);
+    t->block_culling = 0;
+    submit();
+    t->tg_live_order = 12;
+    t->tg_vbl = t->block_culling = 1; tick(t, &mem);
+    t->tg_live_order = 15;
+    t->tg_vbl = t->block_culling = 0;
+    expect_mode("block_sampled_at_vblank", 1);
+    chk("foreground_late_pair", t->fb_frame_order == 12, t->fb_frame_order, 12);
+    t->block_culling = 1;
+    submit();
+    t->tg_live_order = 4;
+    t->block_culling = 0;
+    submit();
+    t->tg_live_order = 1;
+    t->block_culling = 1;
+    expect_mode("replace_pending_block", 0);
+    chk("replace_pending_order", t->fb_frame_order == 4, t->fb_frame_order, 4);
+
+    // A flush alone cannot replace the preceding pair. The priority
+    // and mask for the next pair are sampled when its draw arrives.
+    t->tg_live_order = 7;
+    submit();
+    t->tg_live_order = 10;
+    t->block_culling = 0;
+    t->cmd_flush_pulse = 1; tick(t, &mem); t->cmd_flush_pulse = 0;
+    expect_mode("unpaired_flush_keeps_block", 1);
+    chk("unpaired_flush_keeps_order", t->fb_frame_order == 7, t->fb_frame_order, 7);
+    t->tg_live_order = 9;
+    t->tg_draw_frame_pulse = 1; tick(t, &mem); t->tg_draw_frame_pulse = 0;
+    t->tg_live_order = 3;
+    expect_mode("delayed_tile_draw", 0);
+    chk("draw_completes_pair", t->fb_frame_order == 9, t->fb_frame_order, 9);
 
     // 11. Step 1.5 3-word texture port (0x9000_0000): word0=addr, word1=header, word2=trigger.
     t->rst = 1; t->step15 = 1; tick(t); t->rst = 0;

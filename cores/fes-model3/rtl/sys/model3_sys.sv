@@ -104,6 +104,10 @@ module model3_sys #(
     output logic [8:0]  fb_clr_width,
     output logic [31:0] fb_clr_rgba,
     input  logic        fb_clr_ack,
+    output logic [3:0]  tg_live_order,
+    output logic [3:0]  fb_frame_order,
+    output logic        fb_pending,
+    input  logic [3:0]  tg_scan_order,
     output logic        fb_flush,
     output logic        fb_frame_start,
     output logic        fb_frame_done,
@@ -401,6 +405,7 @@ module model3_sys #(
     logic [31:0] txup_direct_hdr;
     logic [23:0] txup_vrom_addr;
     logic        r3d_frame_start, r3d_frame_busy, r3d_frame_done;
+    logic        r3d_block_culling;
     logic [31:0] los_val [0:3];
 
     assign dbg_ibus = ppc_i_req;
@@ -566,6 +571,7 @@ module model3_sys #(
         .scan_out_valid    (comp_re),
         .scan_rgba         (comp_r3d_rgba),
         .frame_start       (r3d_frame_start),
+        .block_culling     (r3d_block_culling),
         .sun_clamp         (sun_clamp_en),
         .frame_busy        (r3d_frame_busy),
         .frame_done        (r3d_frame_done),
@@ -632,6 +638,7 @@ module model3_sys #(
         .clk                 (clk),
         .rst                 (rst),
         .step15              (step15),
+        .tg_live_order, .tg_scan_order,
         .tg_reg_req          (tg_reg_req),
         .tg_reg_we           (tg_reg_we),
         .tg_reg_addr         (tg_reg_addr),
@@ -793,6 +800,8 @@ module model3_sys #(
         .txup_busy           (txup_busy),
         .txup_done           (txup_done),
         .r3d_frame_start     (r3d_frame_start),
+        .r3d_block_culling   (r3d_block_culling),
+        .tg_live_order, .fb_frame_order, .fb_pending,
         .r3d_frame_busy      (r3d_frame_busy),
         .los_val             (los_val),
         .cfg_pp_size         (cfg_pp_size),

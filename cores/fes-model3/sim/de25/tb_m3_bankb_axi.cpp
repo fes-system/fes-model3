@@ -60,6 +60,7 @@ int main(int argc, char** argv) {
     top->fb_frame_start = 0; top->fb_frame_done = 0; top->fb_scan_sof = 0;
     top->fb_scan_req = 0; top->fb_scan_addr = 0;
     top->fb_flush = 0; top->fb_vblank = 0;
+    top->tg_live_order = 0; top->fb_frame_order = 0; top->fb_pending = 0;
     top->tg_vram_scan = 0; top->tg_snapshot_req = 0;
     top->tg_vram_req = 0; top->tg_vram_we = 0; top->tg_vram_addr = 0; top->tg_vram_be = 0; top->tg_vram_wdata = 0;
     top->tg_pal_req = 0; top->tg_pal_we = 0; top->tg_pal_addr = 0; top->tg_pal_be = 0; top->tg_pal_wdata = 0;
@@ -1886,6 +1887,67 @@ int main(int argc, char** argv) {
     start_scan(true);
     expect(2);
     chk("scan_guest_edge_and_late_frame", marks_ok && !top->axi_fault, marks_ok);
+
+    // Two queued scenes can have different foreground priorities.
+    // Later writes must not change a scan or an already submitted draw.
+    top->tg_live_order = top->fb_frame_order = 3;
+    submit_frame();
+    top->tg_live_order = 5;
+    render(3);
+    field();
+    top->tg_live_order = top->fb_frame_order = 11;
+    submit_frame();
+    top->tg_live_order = 6;
+    render(0);
+    field();
+    start_scan(true);
+    expect(3);
+    bool order_ok = top->tg_scan_order == 3;
+    start_scan(false);
+    order_ok &= top->tg_scan_order == 3;
+    field();
+    field();
+    start_scan(true);
+    expect(0);
+    order_ok &= top->tg_scan_order == 11;
+
+    // A tile-only update takes effect at a guest field boundary,
+    // without changing the order during the scan in progress.
+    top->tg_live_order = 4;
+    field();
+    order_ok &= top->tg_scan_order == 11;
+    start_scan(false);
+    order_ok &= top->tg_scan_order == 4;
+    top->tg_live_order = 8;
+    start_scan(false);
+    order_ok &= top->tg_scan_order == 4;
+    // Even a long stall between accepting a draw and starting the
+    // renderer must keep the new priority away from the old scan.
+    top->fb_pending = 1;
+    top->fb_frame_order = 8;
+    submit_frame();
+    field();
+    field();
+    field();
+    start_scan(false);
+    order_ok &= top->tg_scan_order == 4;
+    top->fb_pending = 0;
+    draw(1);
+    top->fb_frame_order = top->tg_live_order = 2;
+    field();
+    field();
+    start_scan(false);
+    order_ok &= top->tg_scan_order == 4;
+    start_scan(true, true);
+    expect(1);
+    order_ok &= top->tg_scan_order == 8;
+    top->guest_rst = 1;
+    tick();
+    order_ok &= top->tg_scan_order == 0;
+    top->guest_rst = 0;
+    start_scan(false);
+    order_ok &= top->tg_scan_order == 2;
+    chk("foreground_order_tracks_surface", order_ok && marks_ok && !top->axi_fault, order_ok);
 
     // Every 128-pixel burst includes 12 words with additional high
     // lanes. Cross all clear and mark RAM boundaries, then reclear.

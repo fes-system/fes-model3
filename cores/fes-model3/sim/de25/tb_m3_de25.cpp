@@ -137,7 +137,7 @@ struct AxiBankB {
 
     uint64_t aw_cnt = 0, ar_cnt = 0, w_beats = 0, r_beats = 0;
     uint64_t clr_fb_bursts = 0, clr_ds_bursts = 0, spare_bursts = 0;
-    bool clear_order_ok = true;
+    bool clear_order_ok = true, check_first_clear = true;
 
     AxiBankB() : mem(BANKB_SIZE, 0) {}
 
@@ -212,8 +212,8 @@ struct AxiBankB {
             uint32_t masked = aw_a & (BANKB_SIZE - 32u);
             aw_q.push_back({masked, aw_l});
             aw_cnt++;
-            if (aw_l == 15u) {
-                // Single draw from reset. Slot 0 is scanned, slot 1 is
+            if (check_first_clear && aw_l == 15u) {
+                // First draw from reset. Slot 0 is scanned, slot 1 is
                 // rendered and slot 2 may be prepared in the background.
                 if (masked >= 0x01C00000u && masked < 0x02000000u) {
                     if (clr_fb_bursts < 1488u) {
@@ -744,6 +744,43 @@ static void stage_synthetic_boot(Sim& sim) {
     p.stw(4, 0x3C, 31);
 
     p.li32(3, 0xCAFEBABEu); p.stw(3, 0x00, 31);
+    // Leave the original capture sequence intact, then program only
+    // Mercury. The other nine TAPs use BYPASS. Eight precede Mercury
+    // at TDO, taking 36 instruction bits and eight data bits.
+    auto wait_field = [&](int n) {
+        const auto loop = "field_" + std::to_string(n);
+        p.label(loop); p.lwz(4, 0x18, 31); p.cmpwi(0, 4, n);
+        p.beq(loop + "_ready"); p.b(loop); p.label(loop + "_ready");
+    };
+    auto mode = [&](bool block) {
+        emit_jtag_clk(1, 0); emit_jtag_clk(0, 0); emit_jtag_clk(0, 0);
+        for (int i = 0; i < 41; ++i) emit_jtag_clk(i == 40, block && i == 8 + 2);
+        emit_jtag_clk(1, 0); emit_jtag_clk(0, 0);
+    };
+    auto draw = [&]() {
+        p.li32(3, 0x01000000u); p.stw(3, 0x0C, 20); p.stw(3, 0, 25);
+    };
+    wait_field(5);
+    emit_jtag_clk(1, 0); emit_jtag_clk(1, 0); emit_jtag_clk(0, 0); emit_jtag_clk(0, 0);
+    for (int i = 0; i < 46; ++i) {
+        const int bit = (i >= 36 && i < 41) ? ((8 >> (i - 36)) & 1) : 1;
+        emit_jtag_clk(i == 45, bit);
+    }
+    emit_jtag_clk(1, 0); emit_jtag_clk(0, 0);
+    mode(true);
+    draw();
+    wait_field(6);
+    // Raise the blue plane over the same white clear. Drop it again
+    // with the next triangle, after changing the live Mercury mode.
+    p.li32(3, 0x00550000u); p.stw(3, 0x20, 20);
+    draw();
+    wait_field(7);
+    draw();
+    wait_field(8);
+    mode(false);
+    wait_field(10);
+    p.li32(3, 0x00510000u); p.stw(3, 0x20, 20);
+    draw();
     p.label("halt"); p.b("halt");
     p.resolve();
 
@@ -1113,6 +1150,7 @@ int main(int argc, char** argv) {
 
     chk("clear_order_and_spare_isolation", sim.axi.clear_order_ok && sim.axi.spare_bursts > 0,
         uint32_t(sim.axi.spare_bursts));
+    sim.axi.check_first_clear = false;
 
     // 8a. Native FES PCM2 stereo 48 kHz audio ring CRC check
     uint32_t p2_head_seq = sim.cap.pcm2_rd32(4096u * 16u + 0u);
@@ -1131,6 +1169,44 @@ int main(int argc, char** argv) {
                    (p2_s_rate == 48000u) && (p2_s_ch == 2u) &&
                    (p2_s_crc == p2_want_crc);
     chk("pcm2_audio_ring_crc_ok", pcm2_ok, p2_head_seq);
+
+    // Follow the five images all the way through 2D composition.
+    // Once the blue plane covers white, the old triangle and the
+    // uncovered white must both stay hidden until the new scene.
+    uint32_t last = ci_end >> 16;
+    unsigned blanks = 0, covered = 0, resumed = 0;
+    bool complete = true;
+    while (sim.cyc < max_cycles && resumed < 2) {
+        sim.tick();
+        if ((sim.cyc & 0x3fffu) != 0) continue;
+        const uint32_t ci = sim.host_read(REG_BASE + 0x10);
+        if ((ci >> 16) == last) continue;
+        complete &= (ci >> 16) == last + 1;
+        last = ci >> 16;
+        s_base = (ci & 3u) * CAP_SLOT_BYTES;
+        const auto center = fvc_px(248, 192);
+        const auto corner = fvc_px(10, 10);
+        complete &= is_mag(fvc_px(176, 176));
+        if ((center & 0xffffffu) == 0xffffffu) {
+            complete &= (corner & 0xffffffu) == 0xffffffu && !covered && !resumed;
+            ++blanks;
+        } else if (is_blu(center)) {
+            complete &= is_blu(corner) && blanks && !resumed;
+            ++covered;
+        } else {
+            complete &= is_red(center) && is_blu(corner);
+            if (blanks) {
+                complete &= covered != 0;
+                ++resumed;
+            }
+        }
+        if (last > 16) break;
+    }
+    const auto totals = sim.host_read(REG_BASE + 0x74);
+    chk("mercury_block_and_resume", complete && blanks == 1 && covered == 5 && resumed == 2, blanks);
+    chk("capture_after_block", last == sim.scan_ticks && !sim.cap.page_violations &&
+        !sim.cap.range_violations, last);
+    chk("five_completed_scenes", totals == 0x00050005, totals);
 
     // 8b. Verify guest_hold halts running guest while keeping loader accessible
     top->guest_hold = 1;
@@ -1154,7 +1230,7 @@ int main(int argc, char** argv) {
                 (unsigned long long)sim.axi.aw_cnt,
                 (unsigned long long)sim.axi.ar_cnt,
                 (unsigned long long)sim.cap.beats_written,
-                ci_end >> 16, fails);
+                last, fails);
     delete top;
     return fails ? 1 : 0;
 }
