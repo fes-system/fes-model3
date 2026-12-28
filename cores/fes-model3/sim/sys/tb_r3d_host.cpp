@@ -495,6 +495,8 @@ int main(int argc, char** argv) {
     t->r3d_frame_busy = 0;
     bool cl_idle1 = bus_write(t, mem, 0, 0x30014u, 0xFu, 0x11112222u); // 0x8C0C_0050
     bool cl_idle2 = bus_write(t, mem, 0, 0x80030u, 0xFu, 0xAABBCCDDu); // 0x8C20_00C0
+    // ST_UPD_DIRECT asserts early upd_bus_ack before the backing write completes.
+    for (int i = 0; i < 4 && t->fifo_mem_req; ++i) tick(t, &mem);
     chk("cull_lo_idle_direct", cl_idle1 && cl_idle2 &&
         mem.cull_lo[0x30014u] == 0x11112222u && mem.cull_lo[0x80030u] == 0xAABBCCDDu,
         mem.cull_lo[0x80030u], 0xAABBCCDDu);
