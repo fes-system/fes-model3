@@ -34,15 +34,29 @@ IMAGES := $(BUILD)/images
 FP_COUNT ?= 20000
 FP_SEED  ?= 11
 
-.PHONY: test lint random fprandom except exc2 ckstp fp mmu cache icache dcache fp-div tb-spr pipeline prog prog-mmu prog-mmu-cache fptorture fptorture-mmu fpref-selftest images clean
+.PHONY: test lint random fprandom except exc2 ckstp fp mmu cache icache dcache fp-div fpu tb-spr pipeline prog prog-mmu prog-mmu-cache fptorture fptorture-mmu fpref-selftest images clean
 
-test: lint fpref-selftest random fprandom except exc2 ckstp fp mmu cache icache dcache fp-div tb-spr pipeline prog prog-mmu prog-mmu-cache fptorture fptorture-mmu
+test: lint fpref-selftest random fprandom except exc2 ckstp fp mmu cache icache dcache fp-div fpu tb-spr pipeline prog prog-mmu prog-mmu-cache fptorture fptorture-mmu
 
 fpref-selftest:
 	$(PYTHON) fpref.py --selftest
 
 lint:
 	$(VERILATOR) --lint-only $(VFLAGS) $(SRCS)
+
+$(BUILD)/fpu-cases: fpu_cases.py fpref.py
+	@mkdir -p $(BUILD)
+	$(PYTHON) fpu_cases.py > $@.tmp && mv $@.tmp $@
+
+$(BUILD)/fpu%/Vppc603e_fpu: $(filter $(RTL)/ppc603e_fp_%.sv $(RTL)/ppc603e_fpu.sv,$(SRCS)) tb_fpu.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --no-timing $(VFLAGS:ppc603e=ppc603e_fpu) \
+		"-GFOLD_SINGLE=1'b$*" -CFLAGS "-DFOLDED=$*" --Mdir $(BUILD)/fpu$* \
+		$(filter %.sv,$^) $(abspath tb_fpu.cpp) > $(BUILD)/fpu$*.log || { tail -40 $(BUILD)/fpu$*.log; exit 1; }
+
+fpu: $(BUILD)/fpu-cases $(BUILD)/fpu0/Vppc603e_fpu $(BUILD)/fpu1/Vppc603e_fpu
+	$(BUILD)/fpu0/Vppc603e_fpu < $<
+	$(BUILD)/fpu1/Vppc603e_fpu < $<
 
 $(DIV_SIM): $(RTL)/ppc603e_fp_div.sv tb_fp_div.cpp
 	@mkdir -p $(BUILD)

@@ -4,8 +4,8 @@
 // Datapath sharing for Agilex 5 area:
 //   - Four parallel 27-bit partial products (ppc603e_fp_mul, 3 cycles)
 //   - Single two-bit restoring divider (ppc603e_fp_div, shared by fdiv/fdivs/fres)
-//   - Multi-cycle {16, 4, 1} shifter operating only on acc_a (shared by
-//     alignment, ST_NORM, ST_DENORM, ST_CTIW, and single-subnormal repack)
+//   - Right shifts by 16, 8 or 1 for alignment and gradual underflow
+//   - Left shifts by 16, 4 or 1 for cancellation and single-subnormal repack
 //   - Two 112-bit accumulators (acc_a, acc_b) reused across all pipeline stages
 //   - Single 113-bit adder/subtractor in ST_ADD (operands ordered hi >= lo during operand selection)
 //   - Single apply_fpscr / fp_classify_fprf call in ST_FINISH
@@ -14,7 +14,9 @@
 
 module ppc603e_fpu
     import ppc603e_fp_pkg::*;
-(
+#(
+    parameter bit FOLD_SINGLE = 1'b0
+) (
     input  logic        clk,
     input  logic        rst,
 
@@ -77,7 +79,6 @@ module ppc603e_fpu
     logic signed [13:0] ea, eb, ec;
     logic [52:0]        ma, mb, mc;
     logic               a_zero, b_zero, c_zero;
-    logic [1:0]         pn_step;
 
     // Shared 112-bit accumulators (reused across align/add/norm/denorm/round/ctiw/pack_sn)
     logic               sign_a, sign_b;
@@ -100,8 +101,12 @@ module ppc603e_fpu
     logic fin_move, fin_control;
 
     // Sub-unit interfaces
-    // The multiplier is a fixed three-stage pipeline fed by registered
-    // ma/mc (captured in ST_IDLE/ST_FINISH or normalized in ST_PRENORM).
+    // At 100 MHz, a finite normal operation can start the multiplier
+    // on the input edge. The faster clock uses the operand registers.
+    wire accepting = FOLD_SINGLE && (state == ST_IDLE || state == ST_FINISH);
+    wire [52:0] in_a = {|fra[62:52], fra[51:0]};
+    wire [52:0] in_b = {|frb[62:52], frb[51:0]};
+    wire [52:0] in_c = {|frc[62:52], frc[51:0]};
     logic [1:0] mul_wait;
     always_ff @(posedge clk) begin
         if (state != ST_MUL_WAIT) mul_wait <= 2'd2;
@@ -113,8 +118,8 @@ module ppc603e_fpu
     wire [105:0] mul_prod = short_product ? {upper, 52'd0} : full_product;
     ppc603e_fp_mul u_mul (
         .clk     (clk),
-        .a       (ma),
-        .b       (mc),
+        .a       (accepting ? in_a : ma),
+        .b       (accepting ? in_c : mc),
         .upper   (upper),
         .product (full_product)
     );
@@ -248,7 +253,11 @@ module ppc603e_fpu
             q_inc    = {1'b0, rnd_sig} + (inc ? (cur_single ? (54'd1 << 29) : 54'd1) : 54'd0);
             sig_zero = (rnd_sig == 53'd0) && !inc;
 
-            if (exp_a < emin) begin
+            // Only ST_DENORM_DONE supplies a shifted significand. With
+            // underflow enabled the exponent was adjusted in ST_NORM.
+            // A wide input to a single operation can still be below
+            // -126 after that adjustment and must round at full precision.
+            if (rnd_tiny_before && !ue) begin
                 exp_f = q_inc[52] ? emin : (emin - 14'sd1);
                 sig_f = q_inc[52:0];
             end else if (q_inc[53]) begin
@@ -284,7 +293,7 @@ module ppc603e_fpu
                 end
             end else if (sig_zero) begin
                 pack_res = {sign_a, 63'd0};
-            end else if (exp_f < emin) begin
+            end else if (rnd_tiny_before && !ue && !q_inc[52]) begin
                 if (cur_single) begin
                     // Repack single-precision subnormal into double via ST_PACK_SN.
                     pack_need_sn = 1'b1;
@@ -301,7 +310,8 @@ module ppc603e_fpu
     end
 
     // Select the source before the magnitude comparison and aligner.
-    // All operands are registered during ST_IDLE/ST_FINISH before ST_ISSUE.
+    // The folded add can use two normal operands on the input edge.
+    // A biased comparison is sufficient there. Both are positive exponents.
     // Subnormal operands arrive from ST_PRENORM and fused adds use the
     // unrounded product.
     wire signed [13:0] product_exp = ea + ec + 14'(mul_prod[105]);
@@ -310,12 +320,12 @@ module ppc603e_fpu
     wire fusing = state == ST_MUL_WAIT;
     // On the direct path either exponent zero implies an exact zero.
     // Nonzero subnormals always take the normalization path.
-    wire xzero = issuing ? !ma[52] : (a_zero || (fusing && c_zero));
-    wire yzero = issuing ? !mb[52] : b_zero;
-    wire signed [13:0] ex = fusing ? product_exp : ea;
-    wire signed [13:0] ey = eb;
-    wire [109:0] mx = xzero ? 110'd0 : (fusing ? product_mag : {ma, 57'd0});
-    wire [109:0] my = yzero ? 110'd0 : {mb, 57'd0};
+    wire xzero = !accepting && (issuing ? !ma[52] : (a_zero || (fusing && c_zero)));
+    wire yzero = !accepting && (issuing ? !mb[52] : b_zero);
+    wire signed [13:0] ex = accepting ? $signed({3'd0, fra[62:52]}) : fusing ? product_exp : ea;
+    wire signed [13:0] ey = accepting ? $signed({3'd0, frb[62:52]}) : eb;
+    wire [109:0] mx = xzero ? 110'd0 : fusing ? product_mag : {accepting ? in_a : ma, 57'd0};
+    wire [109:0] my = yzero ? 110'd0 : {accepting ? in_b : mb, 57'd0};
     // my[56:0] is always zero, so mx >= my reduces to the upper 53 bits.
     // When ex == ey (and !converting), distance and fine are 0, so the
     // barrel shifter can run in parallel with the equal-exponent compare.
@@ -342,7 +352,7 @@ module ppc603e_fpu
     task automatic align_terms(input logic sx, sy);
         begin
             sign_b     <= swap ? sx : sy;
-            exp_b      <= swap ? ex : ey;
+            exp_b      <= (swap ? ex : ey) - (accepting ? 14'sd1023 : 14'sd0);
             acc_b      <= {2'd0, swap ? mx : my};
             acc_a      <= {2'd0, aligned};
             acc_sticky <= distance[2] &&
@@ -354,6 +364,66 @@ module ppc603e_fpu
             state      <= distance < 14'd8 ? ST_ADD : ST_SHIFT_R;
         end
     endtask
+
+    // The single result has 23 stored fraction bits. Add the round
+    // increment to the fraction and biased exponent together. Callers
+    // bound the exponent including carry, so neither exception edge
+    // can require the full packer.
+    task automatic finish_normal(
+        input logic negative,
+        input logic signed [13:0] power,
+        input logic [23:0] fraction_guard,
+        input logic tail
+    );
+        logic inexact, inc;
+        logic [33:0] biased;
+        begin
+            inexact = fraction_guard[0] || tail;
+            unique case (cur_fpscr[1:0])
+                2'd0: inc = fraction_guard[0] && (fraction_guard[1] || tail);
+                2'd1: inc = 1'b0;
+                2'd2: inc = !negative && inexact;
+                2'd3: inc = negative && inexact;
+            endcase
+            biased = {11'(power + 14'sd1023), fraction_guard[23:1]} + 34'(inc);
+            fin_res      <= {negative, biased, 29'd0};
+            fin_flags    <= 32'(inexact) << FPSCR_XX;
+            fin_fr       <= inc;
+            fin_fi       <= inexact;
+            fin_upd_frfi <= 1'b1;
+            fin_upd_fprf <= 1'b1;
+            fin_wr_fpr   <= 1'b1;
+            fin_wr_crf   <= 1'b0;
+            fin_is_cmp   <= 1'b0;
+            state        <= ST_FINISH;
+        end
+    endtask
+
+    // Place a leading bit from the upper five positions above the
+    // retained fraction. All lower digits contribute to sticky.
+    task automatic finish_sum(
+        input logic negative,
+        input logic signed [13:0] base,
+        input logic [28:0] mag,
+        input logic sticky
+    );
+        logic [27:0] bits;
+        logic signed [13:0] power;
+        begin
+            unique casez (mag[28:24])
+                5'b1????: begin bits = mag[27:0]; power = base + 14'sd1; end
+                5'b01???: begin bits = {mag[26:0], 1'd0}; power = base; end
+                5'b001??: begin bits = {mag[25:0], 2'd0}; power = base - 14'sd1; end
+                5'b0001?: begin bits = {mag[24:0], 3'd0}; power = base - 14'sd2; end
+                default:  begin bits = {mag[23:0], 4'd0}; power = base - 14'sd3; end
+            endcase
+            finish_normal(negative, power, bits[27:4], sticky || |bits[3:0]);
+        end
+    endtask
+
+    function automatic logic normal(input logic [10:0] exponent);
+        return (|exponent) && !(&exponent);
+    endfunction
 
     // The result and exception inputs are already registered. Use
     // them at the commit edge and accept a new operation on that
@@ -395,7 +465,6 @@ module ppc603e_fpu
             cur_crb_d    <= 5'd0;
             cur_crf_s    <= 3'd0;
             cur_single   <= 1'b0;
-            pn_step      <= 2'd0;
             sh_rem       <= 14'd0;
             acc_sticky   <= 1'b0;
             fin_res      <= 64'd0;
@@ -410,6 +479,17 @@ module ppc603e_fpu
             fin_vz_trap  <= 1'b0;
             fin_crf_val  <= 4'd0;
         end else begin
+            // One short leading-digit selector and rounder for all
+            // in-range single results. Keep full precision everywhere
+            // until the operation has decided to use this exit.
+            logic fast, fast_sign, fast_sticky;
+            logic signed [13:0] fast_exp;
+            logic [28:0] fast_mag;
+            fast        = 1'b0;
+            fast_sign   = 1'b0;
+            fast_exp    = 14'd0;
+            fast_mag    = 29'd0;
+            fast_sticky = 1'b0;
             div_start <= 1'b0;
 
             unique case (state)
@@ -431,9 +511,9 @@ module ppc603e_fpu
                         ea <= (fra[62:52] == 11'd0) ? -14'sd1022 : ({3'd0, fra[62:52]} - 14'sd1023);
                         eb <= (frb[62:52] == 11'd0) ? -14'sd1022 : ({3'd0, frb[62:52]} - 14'sd1023);
                         ec <= (frc[62:52] == 11'd0) ? -14'sd1022 : ({3'd0, frc[62:52]} - 14'sd1023);
-                        ma <= {(fra[62:52] != 11'd0), fra[51:0]};
-                        mb <= {(frb[62:52] != 11'd0), frb[51:0]};
-                        mc <= {(frc[62:52] != 11'd0), frc[51:0]};
+                        ma <= in_a;
+                        mb <= in_b;
+                        mc <= in_c;
 
                         is_s = (op == FP_ADDS || op == FP_SUBS || op == FP_MULS || op == FP_DIVS ||
                                 op == FP_MADDS || op == FP_MSUBS || op == FP_NMADDS || op == FP_NMSUBS ||
@@ -464,6 +544,21 @@ module ppc603e_fpu
                         cur_is_frsp <= is_frsp;
 
                         state <= start ? ST_ISSUE : ST_IDLE;
+                        if (FOLD_SINGLE && start && (op == FP_ADDS || op == FP_SUBS) &&
+                            normal(fra[62:52]) && normal(frb[62:52])) begin
+                            fin_move <= 1'b0;
+                            fin_control <= 1'b0;
+                            align_terms(fra[63], frb[63] ^ is_sub);
+                        end else if (FOLD_SINGLE && start && is_s &&
+                            (is_mul || is_fma) && normal(fra[62:52]) && normal(frc[62:52]) &&
+                            (is_mul || normal(frb[62:52]) || frb[62:0] == 63'd0)) begin
+                            a_zero <= 1'b0;
+                            b_zero <= (frb[62:0] == 63'd0);
+                            c_zero <= 1'b0;
+                            fin_move <= 1'b0;
+                            fin_control <= 1'b0;
+                            state <= ST_MUL_WAIT;
+                        end
                     end
                 end
 
@@ -774,10 +869,6 @@ module ppc603e_fpu
                                     // nonzero magnitude below one half.
                                     state <= ST_CTIW_DONE;
                                 end else begin
-                                    // Only a nonzero subnormal needs ST_PRENORM.
-                                    if (cur_has_a && !ma[52] && !az) pn_step <= 2'd0;
-                                    else if (cur_has_b && !mb[52] && !bz) pn_step <= 2'd1;
-                                    else pn_step <= 2'd2;
                                     if (cur_op == FP_RSQRTE && mb[52]) begin
                                         logic signed [13:0] re;
                                         re           = 14'sd1022 - (eb >>> 1);
@@ -816,80 +907,54 @@ module ppc603e_fpu
                 end
 
                 ST_PRENORM: begin
-                    unique case (pn_step)
-                        2'd0: begin
-                            if (cur_has_a && !a_zero && !ma[52]) begin
-                                if (ma[51:36] == 16'd0) begin
-                                    ma <= {ma[36:0], 16'd0};
-                                    ea <= ea - 14'sd16;
-                                end else if (ma[51:48] == 4'd0) begin
-                                    ma <= {ma[48:0], 4'd0};
-                                    ea <= ea - 14'sd4;
-                                end else begin
-                                    ma <= {ma[51:0], 1'd0};
-                                    ea <= ea - 14'sd1;
-                                end
-                            end else begin
-                                pn_step <= 2'd1;
-                            end
+                    // Normalize only subnormal inputs. Shift each one by a
+                    // single bit in parallel. Every active operand has a set
+                    // bit, so even the smallest one needs at most 52 shifts.
+                    logic shift_a, shift_b, shift_c;
+                    shift_a = cur_has_a && !a_zero && !ma[52];
+                    shift_b = cur_has_b && !b_zero && !mb[52];
+                    shift_c = cur_has_c && !c_zero && !mc[52];
+                    if (shift_a) begin
+                        ma <= {ma[51:0], 1'b0};
+                        ea <= ea - 14'sd1;
+                    end
+                    if (shift_b) begin
+                        mb <= {mb[51:0], 1'b0};
+                        eb <= eb - 14'sd1;
+                    end
+                    if (shift_c) begin
+                        mc <= {mc[51:0], 1'b0};
+                        ec <= ec - 14'sd1;
+                    end
+                    if (!(shift_a || shift_b || shift_c)) begin
+                        if (cur_op == FP_RSQRTE) begin
+                            logic signed [13:0] re;
+                            re           = 14'sd1022 - (eb >>> 1);
+                            fin_res      <= {1'b0, re[10:0], rsq_frac, 40'd0};
+                            fin_flags    <= 32'd0;
+                            fin_fr       <= 1'b0;
+                            fin_fi       <= 1'b0;
+                            fin_upd_frfi <= 1'b1;
+                            fin_upd_fprf <= 1'b1;
+                            fin_wr_fpr   <= 1'b1;
+                            fin_wr_crf   <= 1'b0;
+                            fin_is_cmp   <= 1'b0;
+                            state        <= ST_FINISH;
+                        end else if (cur_is_frsp) begin
+                            sign_a     <= sb;
+                            exp_a      <= eb;
+                            acc_a      <= {2'b00, mb, 57'd0};
+                            acc_sticky <= 1'b0;
+                            state      <= ST_NORM;
+                        end else if (cur_is_div) begin
+                            div_start <= 1'b1;
+                            state     <= ST_DIV_WAIT;
+                        end else if (cur_is_mul || cur_is_fma) begin
+                            state     <= ST_MUL_WAIT;
+                        end else begin
+                            align_terms(sa, sb ^ cur_is_sub);
                         end
-                        2'd1: begin
-                            if (cur_has_b && !b_zero && !mb[52]) begin
-                                if (mb[51:36] == 16'd0) begin
-                                    mb <= {mb[36:0], 16'd0};
-                                    eb <= eb - 14'sd16;
-                                end else if (mb[51:48] == 4'd0) begin
-                                    mb <= {mb[48:0], 4'd0};
-                                    eb <= eb - 14'sd4;
-                                end else begin
-                                    mb <= {mb[51:0], 1'd0};
-                                    eb <= eb - 14'sd1;
-                                end
-                            end else begin
-                                pn_step <= 2'd2;
-                            end
-                        end
-                        default: begin
-                            if (cur_has_c && !c_zero && !mc[52]) begin
-                                if (mc[51:36] == 16'd0) begin
-                                    mc <= {mc[36:0], 16'd0};
-                                    ec <= ec - 14'sd16;
-                                end else if (mc[51:48] == 4'd0) begin
-                                    mc <= {mc[48:0], 4'd0};
-                                    ec <= ec - 14'sd4;
-                                end else begin
-                                    mc <= {mc[51:0], 1'd0};
-                                    ec <= ec - 14'sd1;
-                                end
-                            end else if (cur_op == FP_RSQRTE) begin
-                                logic signed [13:0] re;
-                                re           = 14'sd1022 - (eb >>> 1);
-                                fin_res      <= {1'b0, re[10:0], rsq_frac, 40'd0};
-                                fin_flags    <= 32'd0;
-                                fin_fr       <= 1'b0;
-                                fin_fi       <= 1'b0;
-                                fin_upd_frfi <= 1'b1;
-                                fin_upd_fprf <= 1'b1;
-                                fin_wr_fpr   <= 1'b1;
-                                fin_wr_crf   <= 1'b0;
-                                fin_is_cmp   <= 1'b0;
-                                state        <= ST_FINISH;
-                            end else if (cur_is_frsp) begin
-                                sign_a     <= sb;
-                                exp_a      <= eb;
-                                acc_a      <= {2'b00, mb, 57'd0};
-                                acc_sticky <= 1'b0;
-                                state      <= ST_NORM;
-                            end else if (cur_is_div) begin
-                                div_start <= 1'b1;
-                                state     <= ST_DIV_WAIT;
-                            end else if (cur_is_mul || cur_is_fma) begin
-                                state     <= ST_MUL_WAIT;
-                            end else begin
-                                align_terms(sa, sb ^ cur_is_sub);
-                            end
-                        end
-                    endcase
+                    end
                 end
 
                 ST_MUL_WAIT: begin
@@ -910,7 +975,13 @@ module ppc603e_fpu
                             // Both significands were normalized before
                             // multiplication. Only underflow needs more
                             // shifting before rounding.
-                            if (pe >= norm_emin) begin
+                            if (FOLD_SINGLE && cur_single && pe >= -14'sd126 && pe < 14'sd127) begin
+                                fast        = 1'b1;
+                                fast_sign   = ps ^ cur_neg_all;
+                                fast_exp    = pe;
+                                fast_mag    = {1'b0, pm[109:82]};
+                                fast_sticky = |pm[81:0];
+                            end else if (pe >= norm_emin) begin
                                 rnd_is_zero     <= 1'b0;
                                 rnd_tiny_before <= 1'b0;
                                 rnd_g <= cur_single ? pm[85] : pm[56];
@@ -963,11 +1034,6 @@ module ppc603e_fpu
                         acc_a      <= {8'd0, acc_a[111:8]};
                         sh_rem     <= sh_rem - 14'd8;
                         if (sh_rem == 14'd8) state <= sh_ret;
-                    end else if (sh_rem >= 14'd4) begin
-                        acc_sticky <= acc_sticky | (|acc_a[3:0]);
-                        acc_a      <= {4'd0, acc_a[111:4]};
-                        sh_rem     <= sh_rem - 14'd4;
-                        if (sh_rem == 14'd4) state <= sh_ret;
                     end else begin
                         acc_sticky <= acc_sticky | acc_a[0];
                         acc_a      <= {1'b0, acc_a[111:1]};
@@ -1010,6 +1076,19 @@ module ppc603e_fpu
                                  (cur_single ? |normalized[83:0] : |normalized[54:0]);
                         state <= ST_ROUND;
                     end
+                    // Select the leading digit, plus guard and sticky, from
+                    // the exact 113-bit sum. Large cancellations, overflow
+                    // and gradual underflow use the general normalizer.
+                    if (FOLD_SINGLE && cur_single && exp_b >= -14'sd123 && exp_b < 14'sd126 &&
+                        (|add_sum[110:106])) begin
+                        fast        = 1'b1;
+                        fast_sign   = sign_b;
+                        fast_exp    = exp_b;
+                        fast_mag    = add_sum[110:82];
+                        fast_sticky = acc_sticky || |add_sum[81:0];
+                    end else if (FOLD_SINGLE && cur_single && al_sub && add_sum[111:0] == 0 && !acc_sticky) begin
+                        finish_normal((cur_fpscr[1:0] == 2'd3) ^ cur_neg_all, -14'sd1023, 24'd0, 1'b0);
+                    end
                 end
 
                 ST_NORM: begin
@@ -1023,6 +1102,27 @@ module ppc603e_fpu
                         acc_sticky <= acc_sticky | acc_a[0];
                         acc_a      <= {1'b0, acc_a[111:1]};
                         exp_a      <= exp_a + 14'sd1;
+                    end else if (FOLD_SINGLE && cur_single && exp_a >= -14'sd111 && exp_a < 14'sd127 &&
+                                 (|acc_a[109:94])) begin
+                        logic [27:0] bits;
+                        logic sticky;
+                        logic [1:0] groups;
+                        // After cancellation only the next 23 digits,
+                        // guard and sticky remain relevant for rounding.
+                        if (|acc_a[109:106]) begin
+                            bits = acc_a[109:82]; sticky = |acc_a[81:0]; groups = 2'd0;
+                        end else if (|acc_a[105:102]) begin
+                            bits = acc_a[105:78]; sticky = |acc_a[77:0]; groups = 2'd1;
+                        end else if (|acc_a[101:98]) begin
+                            bits = acc_a[101:74]; sticky = |acc_a[73:0]; groups = 2'd2;
+                        end else begin
+                            bits = acc_a[97:70]; sticky = |acc_a[69:0]; groups = 2'd3;
+                        end
+                        fast        = 1'b1;
+                        fast_sign   = sign_a;
+                        fast_exp    = exp_a - $signed({10'd0, groups, 2'd0});
+                        fast_mag    = {1'b0, bits};
+                        fast_sticky = sticky || acc_sticky;
                     end else if (acc_a[109:94] == 16'd0) begin
                         acc_a <= {acc_a[95:0], 16'd0};
                         exp_a <= exp_a - 14'sd16;
@@ -1170,6 +1270,8 @@ module ppc603e_fpu
 
                 default: state <= ST_IDLE;
             endcase
+            if (FOLD_SINGLE && fast)
+                finish_sum(fast_sign, fast_exp, fast_mag, fast_sticky);
         end
     end
 

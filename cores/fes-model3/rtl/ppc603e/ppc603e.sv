@@ -15,7 +15,8 @@ module ppc603e
     parameter logic        CI_EN          = 1'b0,
     parameter logic [31:0] CI_BASE        = 32'h0000_0000,
     parameter logic [31:0] CI_MASK        = 32'h0000_0000,
-    parameter bit          COHERENT_WT    = 1'b0
+    parameter bit          COHERENT_WT    = 1'b0,
+    parameter bit          FOLD_SINGLE    = 1'b0
 ) (
     input  logic        clk,
     input  logic        rst,
@@ -403,7 +404,7 @@ module ppc603e
         else if (fp_bypass && fp_dest == reg_num)       fp_operand = fpu_fpr_res;
         else                                           fp_operand = value;
     endfunction
-    ppc603e_fpu u_fpu (
+    ppc603e_fpu #(.FOLD_SINGLE(FOLD_SINGLE)) u_fpu (
         .clk       (clk),
         .rst       (rst),
         .start     (fpu_start),
