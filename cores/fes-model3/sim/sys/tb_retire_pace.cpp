@@ -344,7 +344,7 @@ int main(int argc, char** argv) {
             step_clk();
 
             if (top->dbg_retire) {
-                retired++;
+                retired += top->dbg_retire;
                 cur_idle_gap = 0;
             } else if (prev_irq_cnt >= 4) {
                 cur_idle_gap++;

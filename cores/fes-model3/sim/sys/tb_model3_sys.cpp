@@ -1134,7 +1134,7 @@ int main(int argc, char** argv) {
         step_clk();
 
         if (top->midi_tx_valid && top->midi_tx_ready) midi_rx.push_back(uint8_t(top->midi_tx_data));
-        if (top->dbg_retire) { retired++; last_pc = top->dbg_pc; }
+        if (top->dbg_retire) { retired += top->dbg_retire; last_pc = top->dbg_pc; }
         if (top->dbg_r3d_busy) r3d_seen = true;
         if (top->dbg_tris_out > max_tris_out) max_tris_out = top->dbg_tris_out;
         if (top->dbg_scsi_busy) scsi_busy_cyc++;

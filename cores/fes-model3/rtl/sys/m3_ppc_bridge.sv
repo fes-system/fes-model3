@@ -9,7 +9,8 @@
 // across the 3.333 ns non-coincident edge pair) with NO false paths.
 //
 // Streaming back-to-back 100 MHz I-cache (8-beat) and D-cache (4-beat) fills
-// pass 1-for-1 without dropping or duplicating beats.
+// pass 1-for-1 without dropping or duplicating beats. PPC telemetry events
+// cross as 4-bit wrap-around counters and emit exact per-cycle deltas in clk.
 
 module m3_ppc_bridge (
     input  logic        clk,      // 100 MHz system/bus domain
@@ -85,13 +86,13 @@ module m3_ppc_bridge (
     input  logic [31:0] cpu_dbg_lr_i,
 
     output logic        checkstop_o,
-    output logic        dbg_retire_o,
-    output logic        dbg_ic_hit_o,
-    output logic        dbg_ic_miss_o,
-    output logic        dbg_dc_hit_o,
-    output logic        dbg_dc_miss_o,
-    output logic        dbg_lsu_stall_o,
-    output logic        dbg_fpu_stall_o,
+    output logic [3:0]  dbg_retire_o,
+    output logic [3:0]  dbg_ic_hit_o,
+    output logic [3:0]  dbg_ic_miss_o,
+    output logic [3:0]  dbg_dc_hit_o,
+    output logic [3:0]  dbg_dc_miss_o,
+    output logic [3:0]  dbg_lsu_stall_o,
+    output logic [3:0]  dbg_fpu_stall_o,
     output logic [31:0] dbg_pc_o,
     output logic [31:0] dbg_inst_o,
     output logic [31:0] dbg_srr0_o,
@@ -387,14 +388,14 @@ module m3_ppc_bridge (
     assign dbg_dsisr_o   = m_dbg_dsisr_cap;
     assign dbg_lr_o      = m_dbg_lr_cap;
 
-    // Drain credit pulse indicators (single-bit pulse in clk domain)
-    assign dbg_retire_o    = !rst && (m_ev_ret_cap != m_ev_ret_seen);
-    assign dbg_ic_hit_o    = !rst && (m_ev_ich_cap != m_ev_ich_seen);
-    assign dbg_ic_miss_o   = !rst && (m_ev_icm_cap != m_ev_icm_seen);
-    assign dbg_dc_hit_o    = !rst && (m_ev_dch_cap != m_ev_dch_seen);
-    assign dbg_dc_miss_o   = !rst && (m_ev_dcm_cap != m_ev_dcm_seen);
-    assign dbg_lsu_stall_o = !rst && (m_ev_lsu_cap != m_ev_lsu_seen);
-    assign dbg_fpu_stall_o = !rst && (m_ev_fpu_cap != m_ev_fpu_seen);
+    // Exact 4-bit per-cycle deltas in clk domain (0..2 events per 100 MHz cycle)
+    assign dbg_retire_o    = rst ? 4'd0 : (m_ev_ret_cap - m_ev_ret_seen);
+    assign dbg_ic_hit_o    = rst ? 4'd0 : (m_ev_ich_cap - m_ev_ich_seen);
+    assign dbg_ic_miss_o   = rst ? 4'd0 : (m_ev_icm_cap - m_ev_icm_seen);
+    assign dbg_dc_hit_o    = rst ? 4'd0 : (m_ev_dch_cap - m_ev_dch_seen);
+    assign dbg_dc_miss_o   = rst ? 4'd0 : (m_ev_dcm_cap - m_ev_dcm_seen);
+    assign dbg_lsu_stall_o = rst ? 4'd0 : (m_ev_lsu_cap - m_ev_lsu_seen);
+    assign dbg_fpu_stall_o = rst ? 4'd0 : (m_ev_fpu_cap - m_ev_fpu_seen);
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -453,14 +454,14 @@ module m3_ppc_bridge (
                 end
             end
 
-            // Advance 4-bit credit drains at 1 pulse/clk
-            if (m_ev_ret_cap != m_ev_ret_seen) m_ev_ret_seen <= m_ev_ret_seen + 4'd1;
-            if (m_ev_ich_cap != m_ev_ich_seen) m_ev_ich_seen <= m_ev_ich_seen + 4'd1;
-            if (m_ev_icm_cap != m_ev_icm_seen) m_ev_icm_seen <= m_ev_icm_seen + 4'd1;
-            if (m_ev_dch_cap != m_ev_dch_seen) m_ev_dch_seen <= m_ev_dch_seen + 4'd1;
-            if (m_ev_dcm_cap != m_ev_dcm_seen) m_ev_dcm_seen <= m_ev_dcm_seen + 4'd1;
-            if (m_ev_lsu_cap != m_ev_lsu_seen) m_ev_lsu_seen <= m_ev_lsu_seen + 4'd1;
-            if (m_ev_fpu_cap != m_ev_fpu_seen) m_ev_fpu_seen <= m_ev_fpu_seen + 4'd1;
+            // Consume full captured 4-bit counter deltas each clk cycle
+            m_ev_ret_seen <= m_ev_ret_cap;
+            m_ev_ich_seen <= m_ev_ich_cap;
+            m_ev_icm_seen <= m_ev_icm_cap;
+            m_ev_dch_seen <= m_ev_dch_cap;
+            m_ev_dcm_seen <= m_ev_dcm_cap;
+            m_ev_lsu_seen <= m_ev_lsu_cap;
+            m_ev_fpu_seen <= m_ev_fpu_cap;
         end
     end
 

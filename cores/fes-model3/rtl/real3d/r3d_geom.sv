@@ -114,7 +114,7 @@ module r3d_geom
     // -------------------------------------------------------------------------
     // M20K Matrix Stack (64 deep x 16 x 32b = 2 M20K) + Step 1.5 NodeAttr Stack
     // -------------------------------------------------------------------------
-    logic        mstk_we, mstk_re;
+    logic        mstk_we, mstk_re, nastk_we, nastk_re;
     logic [9:0]  mstk_waddr, mstk_raddr;
     logic [31:0] mstk_wdata, mstk_rdata;
     logic [6:0]  mat_sp; // 0..64
@@ -130,10 +130,10 @@ module r3d_geom
                                 cur_tex_off_x, cur_tex_off_y};
     r3d_sdpram #(.WIDTH(43), .DEPTH(64)) u_nastk (
         .clk   (clk),
-        .we    (mstk_we && (step == 6'd15)),
+        .we    (nastk_we),
         .waddr (mat_sp[5:0]),
         .wdata (nastk_wdata),
-        .re    (state == ST_POP_MAT),
+        .re    (nastk_re),
         .raddr (mat_sp[5:0]),
         .rdata (nastk_rdata)
     );
@@ -394,6 +394,8 @@ module r3d_geom
     // per clock. The previous word goes to the separate matrix RAM.
     assign mstk_re    = state == ST_POP_MAT || (state == ST_POP_MAT_WAIT && step != 15);
     assign mstk_raddr = {mat_sp[5:0], state == ST_POP_MAT ? 4'd0 : step[3:0] + 4'd1};
+    assign nastk_we   = mstk_we && (step == 6'd15);
+    assign nastk_re   = (state == ST_POP_MAT);
 
     logic [31:0] poly_hdr [0:6];
     logic [2:0]  poly_nverts, poly_nshared, poly_vidx;

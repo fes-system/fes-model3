@@ -218,6 +218,19 @@ int main(int argc, char** argv) {
     auto fpu = tb.read_reg(kRegBase + 0xE4);
     tb.check("lsu_stall", lsu == 3, lsu, 3);
     tb.check("fpu_stall", fpu == 1, fpu, 1);
+
+    // Sustained 150 MHz stall delta preservation: 48 clk cycles x delta=2 = 96 events
+    for (unsigned i = 0; i < 48; ++i) {
+        tb.top.dbg_lsu_stall = 2;
+        tb.top.dbg_fpu_stall = 2;
+        tb.tick();
+    }
+    tb.top.dbg_lsu_stall = 0;
+    tb.top.dbg_fpu_stall = 0;
+    auto lsu_delta = tb.read_reg(kRegBase + 0xE0);
+    auto fpu_delta = tb.read_reg(kRegBase + 0xE4);
+    tb.check("lsu_stall_delta_96", lsu_delta == 99, lsu_delta, 99);
+    tb.check("fpu_stall_delta_96", fpu_delta == 97, fpu_delta, 97);
     uint32_t raster = tb.read_reg(kRegBase + 0x78);
     tb.check("beacon_hold", raster == 0x3ffffe, raster, 0x3ffffe);
     uint32_t events = tb.read_reg(kRegBase + 0x7C);

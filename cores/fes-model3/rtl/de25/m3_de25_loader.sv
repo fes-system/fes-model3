@@ -99,18 +99,18 @@ module m3_de25_loader #(
     input  logic        checkstop,
     input  logic        beacon_valid,
     input  logic [21:0] beacon_frame,
-    input  logic        dbg_ic_hit,
-    input  logic        dbg_ic_miss,
-    input  logic        dbg_dc_hit,
-    input  logic        dbg_dc_miss,
+    input  logic [3:0]  dbg_ic_hit,
+    input  logic [3:0]  dbg_ic_miss,
+    input  logic [3:0]  dbg_dc_hit,
+    input  logic [3:0]  dbg_dc_miss,
     input  logic        dbg_ibus,
     input  logic        dbg_dbus,
-    input  logic        dbg_lsu_stall,
-    input  logic        dbg_fpu_stall,
+    input  logic [3:0]  dbg_lsu_stall,
+    input  logic [3:0]  dbg_fpu_stall,
     input  logic        dbg_render_busy,
     input  logic        dbg_draw,
     input  logic        dbg_vblank,
-    input  logic        dbg_retire,
+    input  logic [3:0]  dbg_retire,
     input  logic        fb_frame_done,
     input  logic        fb_scan_fresh,
     input  logic [31:0] dbg_pc,
@@ -325,14 +325,14 @@ module m3_de25_loader #(
         end else begin
             if (dbg_draw) draws <= draws + 16'd1;
             if (dbg_vblank && !was_blank) vblanks <= vblanks + 16'd1;
-            if (dbg_ic_hit)      ic_hit_count <= ic_hit_count + 32'd1;
-            if (dbg_ic_miss)     ic_miss_count <= ic_miss_count + 32'd1;
-            if (dbg_dc_hit)      dc_hit_count <= dc_hit_count + 32'd1;
-            if (dbg_dc_miss)     dc_miss_count <= dc_miss_count + 32'd1;
+            ic_hit_count      <= ic_hit_count   + {28'd0, dbg_ic_hit};
+            ic_miss_count     <= ic_miss_count  + {28'd0, dbg_ic_miss};
+            dc_hit_count      <= dc_hit_count   + {28'd0, dbg_dc_hit};
+            dc_miss_count     <= dc_miss_count  + {28'd0, dbg_dc_miss};
             if (dbg_ibus)        ibus_count <= ibus_count + 32'd1;
             if (dbg_dbus)        dbus_count <= dbus_count + 32'd1;
-            if (dbg_lsu_stall)   lsu_wait_count <= lsu_wait_count + 32'd1;
-            if (dbg_fpu_stall)   fpu_wait_count <= fpu_wait_count + 32'd1;
+            lsu_wait_count    <= lsu_wait_count + {28'd0, dbg_lsu_stall};
+            fpu_wait_count    <= fpu_wait_count + {28'd0, dbg_fpu_stall};
             if (dbg_render_busy) render_busy_count <= render_busy_count + 32'd1;
         end
     end
@@ -380,8 +380,8 @@ module m3_de25_loader #(
 
             if (!running) begin
                 retire_cnt <= 32'd0;
-            end else if (dbg_retire) begin
-                retire_cnt <= retire_cnt + 32'd1;
+            end else if (dbg_retire != 4'd0) begin
+                retire_cnt <= retire_cnt + {28'd0, dbg_retire};
             end
 
             if (memory_reset || !memory_ready || guest_hold || (stop_cmd && !host_waitrequest)) begin
