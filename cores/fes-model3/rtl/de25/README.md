@@ -38,6 +38,16 @@ A depth-only hit uses one synchronous RAM read even when the AXI read channel is
 
 The posted write FIFO can issue one address/data pair per clock when both channels are ready. The registered head only advances when both halves of the previous write have transferred. An outstanding-response slot is reserved before each issue. Each grant uses a mask starting after the previous writer, wrapping to client zero if needed. The system bus and Real3D host can release a writable store at FIFO admission. PowerPC refill hits use the 32-byte system buffer even during an unrelated AXI read burst.
 
+A stream of single-beat stores can keep external memory serving writes
+while an accepted read is still waiting for its data. After 128 clocks
+waiting for a read address to be accepted or a read beat to arrive,
+Bank B pauses new issues from the posted write FIFO for up to 384 clocks.
+The pause gives the controller time to drain outstanding writes and
+select a read. Read data or an idle read channel resets the counter.
+It wraps to let writes through even if a read stalls indefinitely.
+Neither half of an issued write is withdrawn. The bound is on the
+pause in new writes. The external read latency can be longer.
+
 The read engine can have three ordered transactions in flight on ID zero. It holds the active response, an accepted address, and a final request in the address registers. A stalled AR retains its address and burst length across earlier RLAST handovers. Each pending request reserves its owner and retains the return lane. A sample miss has first choice of the next slot, followed by system, depth, texture and geometry demand. Scanout and Tilegen requests stop further graphics lookahead after the first handover. After seven handovers the engine drains any remaining requests before normal arbitration resumes. Loader transfers stay exclusive.
 
 A depth miss can follow a scan burst because its return lane comes from the tiled depth address. The bridge reserves both depth tiles for an aligned pair and holds conflicting writes until the data arrives. Clean tiles still allocate locally. When no demand wins the address channel, the tag pipeline can predict the next texture miss. The bridge checks the tile against the held request before forwarding data. If the hint expires or is cancelled, the bridge drains the response through RLAST without acknowledging any row.
