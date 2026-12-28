@@ -35,7 +35,7 @@ module m3_r3d_host (
     input  logic [1:0]  cfg_addr,
     input  logic [31:0] cfg_wdata,
 
-    // Buffered Real3D PPC bus port (cull_hi region 2'd1, poly_ram region 2'd2)
+    // Buffered Real3D PPC bus port (cull_lo region 2'd0, cull_hi region 2'd1, poly_ram region 2'd2)
     input  logic        upd_bus_req,
     input  logic        upd_bus_we,
     input  logic [1:0]  upd_bus_region,
@@ -45,7 +45,7 @@ module m3_r3d_host (
     output logic        upd_bus_ack,
     output logic [31:0] upd_bus_rdata,
 
-    // External Real3D host backing memory port (r3d_mem regions 1, 2, 4, 5)
+    // External Real3D host backing memory port (r3d_mem regions 0, 1, 2, 4, 5)
     output logic        fifo_mem_req,
     output logic        fifo_mem_we,
     output logic [2:0]  fifo_mem_region,

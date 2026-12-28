@@ -694,6 +694,22 @@ static uint32_t build_synthetic_boot(SysMem& m, uint32_t& trap_pc, uint32_t& sto
     p.li32(25, 0x88000000u);
     p.stw(3, 0, 25); // Real3D Flush (0x8800_0000)
 
+    // Wait for Real3D to become busy (bit 23 of LE status = bit 15 of BE word at 0x8400_0000 == 0),
+    // then overwrite cull_lo[0x100] (0x8C00_0414) and cull_lo[0x1000] (0x8C00_4014) mid-render.
+    // Doing this before wait_vbl catches the active frame even if it starts before VBlank.
+    // The host update log must keep the in-flight frame intact and expose the write on readback.
+    p.li32(26, 0x84000000u);
+    p.label("wait_r3d_busy");
+    p.lwz(4, 0, 26);
+    p.andi_(5, 4, 0x8000u);
+    p.bne("wait_r3d_busy");
+    p.li32(27, 0x8C000400u);
+    p.li32(3, 0x00000001u); // bswap32(0x01000000u): null child pointer if applied live
+    p.stw(3, 0x14, 27);
+    p.li32(27, 0x8C004000u);
+    p.li(3, 0);
+    p.stw(3, 0x14, 27); // zero matrix entry if applied live
+
     // Wait for VBL IRQ (vbl_irq_cnt @ 0xF00C_0018 >= 1)
     p.label("wait_vbl");
     p.lwz(4, 0x18, 31);
@@ -701,11 +717,14 @@ static uint32_t build_synthetic_boot(SysMem& m, uint32_t& trap_pc, uint32_t& sto
     p.beq("wait_vbl");
 
     // Wait for Real3D done (bit 23 of LE status = bit 15 of BE word at 0x8400_0000)
-    p.li32(26, 0x84000000u);
     p.label("wait_r3d");
     p.lwz(4, 0, 26);
     p.andi_(5, 4, 0x8000u);
     p.beq("wait_r3d");
+    // Read back buffered cull_lo overwrite after render finishes
+    p.li32(27, 0x8C000400u);
+    p.lwz(4, 0x14, 27);
+    p.stw(4, 0x40, 31);
     // Read LOS[0] (0x8400_0014)
     p.lwz(4, 0x14, 26);
     p.stw(4, 0x3C, 31);
@@ -970,6 +989,8 @@ int main(int argc, char** argv) {
     std::array<uint32_t, SCREEN_H> cur_row_px{};
     bool sentinel_hit = false;
     bool r3d_seen = false;
+    bool cull_lo_written_while_busy = false;
+    bool cull_lo_log_seen_while_busy = false;
     uint64_t cyc = 0;
 
     bool tg_held = false, tg_we = false;
@@ -1033,6 +1054,12 @@ int main(int argc, char** argv) {
                                          (reg == 5) ? &m.upd_log : &m.tex_fifo;
             uint32_t idx = a & uint32_t(buf->size() - 1);
             if (top->r3d_mem_we && reg != 3) {
+                if (reg == 0 && top->dbg_render_busy && (idx == 0x105u || idx == 0x1005u))
+                    cull_lo_written_while_busy = true;
+                if (reg == 5 && top->dbg_render_busy &&
+                    (((top->r3d_mem_wdata >> 20) & 3u) == 0u) &&
+                    ((top->r3d_mem_wdata & 0xFFFFFu) == 0x105u))
+                    cull_lo_log_seen_while_busy = true;
                 (*buf)[idx] = SysMem::apply_be32((*buf)[idx], top->r3d_mem_wdata, uint8_t(top->r3d_mem_be));
                 if (top->r3d_mem_region == 5) (*buf)[idx+1] = uint32_t(top->r3d_mem_wdata >> 32);
             } else {
@@ -1260,6 +1287,10 @@ int main(int argc, char** argv) {
     chk("tex_vrom_port_green", m.tex_ram[0] == 0x83E0u, m.tex_ram[0]);
     chk("tex_cpu_fifo_yellow", m.tex_ram[32] == 0xFFE0u, m.tex_ram[32]);
     chk("r3d_render_stats", max_tris_out >= 1 && top->dbg_px_shaded > 1000 && r3d_seen, top->dbg_px_shaded);
+    uint32_t cull_lo_rb = SysMem::get_be32(m.backup_ram, 0x40);
+    chk("cull_lo_buffered_no_live_wr", !cull_lo_written_while_busy && cull_lo_log_seen_while_busy,
+        (cull_lo_written_while_busy ? 1u : 0u) | (cull_lo_log_seen_while_busy ? 2u : 0u));
+    chk("cull_lo_readback_after_render", cull_lo_rb == 0x00000001u, cull_lo_rb);
     uint32_t los0_le = ((los0 & 0xFFu) << 24) | ((los0 & 0xFF00u) << 8) | ((los0 >> 8) & 0xFF00u) | (los0 >> 24);
     float los0_f = 0.0f;
     std::memcpy(&los0_f, &los0_le, 4);

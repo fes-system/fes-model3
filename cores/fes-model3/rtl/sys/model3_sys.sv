@@ -370,11 +370,6 @@ module model3_sys #(
     logic [19:0] r3d_bus_addr;
     logic [3:0]  r3d_bus_be;
     logic [31:0] r3d_bus_wdata, r3d_bus_rdata;
-    logic        r3d_bus_direct_ack, upd_bus_ack;
-    logic [31:0] upd_bus_rdata;
-    wire         r3d_bus_buf_sel    = (r3d_bus_region == 2'd1) || (r3d_bus_region == 2'd2);
-    wire         r3d_bus_direct_req = r3d_bus_req && !r3d_bus_buf_sel;
-    wire         upd_bus_req        = r3d_bus_req &&  r3d_bus_buf_sel;
 
     logic        host_fifo_req, host_fifo_we, host_fifo_ack;
     logic [2:0]  host_fifo_region;
@@ -764,14 +759,14 @@ module model3_sys #(
         .cfg_we              (r3d_cfg_we),
         .cfg_addr            (r3d_cfg_addr),
         .cfg_wdata           (r3d_cfg_wdata),
-        .upd_bus_req         (upd_bus_req),
+        .upd_bus_req         (r3d_bus_req),
         .upd_bus_we          (r3d_bus_we),
         .upd_bus_region      (r3d_bus_region),
         .upd_bus_addr        (r3d_bus_addr),
         .upd_bus_be          (r3d_bus_be),
         .upd_bus_wdata       (r3d_bus_wdata),
-        .upd_bus_ack         (upd_bus_ack),
-        .upd_bus_rdata       (upd_bus_rdata),
+        .upd_bus_ack         (r3d_bus_ack),
+        .upd_bus_rdata       (r3d_bus_rdata),
         .fifo_mem_req        (host_fifo_req),
         .fifo_mem_we         (host_fifo_we),
         .fifo_mem_region     (host_fifo_region),
@@ -913,17 +908,17 @@ module model3_sys #(
     );
 
     // -------------------------------------------------------------------------
-    // Arbiters: r3d_mem (4 clients), tg_vram (2 clients), tg_pal (2 clients)
+    // Arbiters: r3d_mem (3 clients: 1=host_fifo, 2=geom, 3=txup), tg_vram (2 clients), tg_pal (2 clients)
     // -------------------------------------------------------------------------
     logic       rm_busy;
-    logic [1:0] rm_owner; // 0=bus, 1=host_fifo, 2=geom, 3=txup
+    logic [1:0] rm_owner; // 1=host_fifo, 2=geom, 3=txup
     logic [1:0] rm_rr;
 
     // Each master holds its entire payload until acknowledgement.
     // Grant on the first cycle, lock the winner across a stall, and
     // rotate from the last successful transfer, even on a cache hit.
     logic [1:0] rm_sel;
-    wire [3:0] rm_requests = {txup_vrom_req, geom_mem_req, host_fifo_req, r3d_bus_direct_req};
+    wire [3:0] rm_requests = {txup_vrom_req, geom_mem_req, host_fifo_req, 1'b0};
     always_comb begin
         rm_sel = rm_owner;
         if (!rm_busy) begin
@@ -932,16 +927,12 @@ module model3_sys #(
             end
         end
     end
-    assign r3d_mem_req = !rst && (|rm_requests);
-    assign r3d_mem_we = r3d_mem_req && !rm_sel[1] && (rm_sel[0] ? host_fifo_we : r3d_bus_we);
-    assign r3d_mem_be = rm_sel[1] ? 4'hF : (rm_sel[0] ? host_fifo_be : r3d_bus_be);
-    assign r3d_mem_wdata = {host_fifo_wdata[63:32], rm_sel[0] ? host_fifo_wdata[31:0] : r3d_bus_wdata};
+    assign r3d_mem_req   = !rst && (|rm_requests);
+    assign r3d_mem_we    = r3d_mem_req && (rm_sel == 2'd1) && host_fifo_we;
+    assign r3d_mem_be    = (rm_sel == 2'd1) ? host_fifo_be : 4'hF;
+    assign r3d_mem_wdata = host_fifo_wdata;
     always_comb begin
         case (rm_sel)
-            2'd0: begin
-                r3d_mem_region = {1'b0, r3d_bus_region};
-                r3d_mem_addr   = {3'd0, r3d_bus_addr};
-            end
             2'd1: begin
                 r3d_mem_region = host_fifo_region;
                 r3d_mem_addr   = host_fifo_addr;
@@ -959,21 +950,18 @@ module model3_sys #(
             end
         endcase
     end
-    assign r3d_bus_direct_ack = r3d_mem_req && rm_sel == 2'd0 && r3d_mem_ack;
-    assign r3d_bus_ack        = r3d_bus_buf_sel ? upd_bus_ack : r3d_bus_direct_ack;
-    assign host_fifo_ack      = r3d_mem_req && rm_sel == 2'd1 && r3d_mem_ack;
-    assign geom_mem_ack       = r3d_mem_req && rm_sel == 2'd2 && r3d_mem_ack;
-    assign txup_vrom_ack      = r3d_mem_req && rm_sel == 2'd3 && r3d_mem_ack;
-    assign r3d_bus_rdata      = r3d_bus_buf_sel ? upd_bus_rdata : r3d_mem_rdata[31:0];
-    assign host_fifo_rdata    = r3d_mem_rdata;
-    assign geom_mem_rdata     = r3d_mem_rdata[31:0];
-    assign txup_vrom_rdata    = r3d_mem_rdata[31:0];
+    assign host_fifo_ack   = r3d_mem_req && rm_sel == 2'd1 && r3d_mem_ack;
+    assign geom_mem_ack    = r3d_mem_req && rm_sel == 2'd2 && r3d_mem_ack;
+    assign txup_vrom_ack   = r3d_mem_req && rm_sel == 2'd3 && r3d_mem_ack;
+    assign host_fifo_rdata = r3d_mem_rdata;
+    assign geom_mem_rdata  = r3d_mem_rdata[31:0];
+    assign txup_vrom_rdata = r3d_mem_rdata[31:0];
 
     always_ff @(posedge clk) begin
         if (rst) begin
             rm_busy  <= 1'b0;
-            rm_owner <= 2'd0;
-            rm_rr    <= 2'd0;
+            rm_owner <= 2'd1;
+            rm_rr    <= 2'd1;
         end else if (r3d_mem_req) begin
             rm_busy  <= !r3d_mem_ack;
             rm_owner <= rm_sel;

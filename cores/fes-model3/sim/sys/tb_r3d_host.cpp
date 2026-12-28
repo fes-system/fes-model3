@@ -4,10 +4,10 @@
 //     mid-frame when r3d_frame_busy drops after a missed tg_ping_pong_flip.
 //   - ping_pong flips strictly on tg_ping_pong_flip when Real3D is idle and no
 //     buffered updates are pending.
-//   - Writes to cull_hi (region 1) / poly_ram (region 2) while busy or flipped
-//     with pending updates are logged to region 5 (upd_log), preserve byte
-//     enables, stall RAW reads, and drain through the most recent complete
-//     submission before r3d_frame_start. Later writes wait for the next draw.
+//   - Writes to cull_lo (region 0) / cull_hi (region 1) / poly_ram (region 2)
+//     while busy or flipped with pending updates are logged to region 5 (upd_log),
+//     preserve byte enables, stall RAW reads, and drain through the most recent
+//     complete submission before r3d_frame_start. Later writes wait for the next draw.
 
 #include "Vm3_r3d_host.h"
 #include "verilated.h"
@@ -17,6 +17,7 @@
 #include <vector>
 
 struct HostMem {
+    std::vector<uint32_t> cull_lo = std::vector<uint32_t>(1u << 20, 0);
     std::vector<uint32_t> cull_hi = std::vector<uint32_t>(1u << 18, 0);
     std::vector<uint32_t> poly    = std::vector<uint32_t>(1u << 20, 0);
     std::vector<uint32_t> fifo    = std::vector<uint32_t>(1u << 18, 0);
@@ -37,6 +38,7 @@ struct HostMem {
         if (!t->fifo_mem_req) return;
         std::vector<uint32_t>* buf = nullptr;
         switch (t->fifo_mem_region) {
+            case 0: buf = &cull_lo; break;
             case 1: buf = &cull_hi; break;
             case 2: buf = &poly; break;
             case 4: buf = &fifo; break;
@@ -484,6 +486,59 @@ int main(int argc, char** argv) {
     }
     chk("step15_texport_poly_entry", got1 && d1 && a1 == 0x00012345u && h1 == 0x01802003u, h1, 0x01802003u);
     chk("step15_texport_vrom_entry", got2 && d2 && a2 == 0x00234567u && h2 == 0x00E04107u, h2, 0x00E04107u);
+
+    // 12. Step 1.5 dynamic cull_lo (region 0) frame isolation:
+    //     Idle writes commit directly; writes during r3d_frame_busy buffer in
+    //     upd_log with full 20-bit address and byte enables, stall RAW reads,
+    //     and drain strictly through the submitted boundary before r3d_frame_start.
+    t->rst = 1; t->step15 = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 0;
+    bool cl_idle1 = bus_write(t, mem, 0, 0x30014u, 0xFu, 0x11112222u); // 0x8C0C_0050
+    bool cl_idle2 = bus_write(t, mem, 0, 0x80030u, 0xFu, 0xAABBCCDDu); // 0x8C20_00C0
+    chk("cull_lo_idle_direct", cl_idle1 && cl_idle2 &&
+        mem.cull_lo[0x30014u] == 0x11112222u && mem.cull_lo[0x80030u] == 0xAABBCCDDu,
+        mem.cull_lo[0x80030u], 0xAABBCCDDu);
+
+    // Active render: overwrite both cull_lo slots and a cull_hi matrix word,
+    // submit Frame A, then overwrite cull_lo again for Frame B.
+    t->r3d_frame_busy = 1;
+    bool cl_a1 = bus_write(t, mem, 0, 0x30014u, 0xFu, 0x33334444u);
+    bool cl_a2 = bus_write(t, mem, 0, 0x80030u, 0x3u, 0x0000EEFFu); // -> 0xAABBEFF -> 0xAABBEEFF
+    bool ch_a1 = bus_write(t, mem, 1, 0x02200u, 0xFu, 0x55556666u);
+    submit();
+    bool cl_b1 = bus_write(t, mem, 0, 0x30014u, 0xFu, 0x99990000u);
+    chk("cull_lo_busy_buffered", cl_a1 && cl_a2 && ch_a1 && cl_b1 &&
+        mem.cull_lo[0x30014u] == 0x11112222u && mem.cull_lo[0x80030u] == 0xAABBCCDDu,
+        mem.cull_lo[0x30014u], 0x11112222u);
+
+    // RAW read from cull_lo while busy must stall until idle drain.
+    t->upd_bus_req = 1;
+    t->upd_bus_we = 0;
+    t->upd_bus_region = 0;
+    t->upd_bus_addr = 0x30014u;
+    bool cl_stalled = true;
+    for (int i = 0; i < 16; ++i) {
+        tick(t, &mem);
+        if (t->upd_bus_ack) cl_stalled = false;
+    }
+    t->upd_bus_req = 0;
+    chk("cull_lo_raw_read_stalls_busy", cl_stalled, cl_stalled ? 1u : 0u, 1u);
+
+    // Release busy -> Frame A must drain submitted cull_lo/cull_hi values ONLY,
+    // leaving Frame B's post-submit cull_lo overwrite in the ring.
+    t->r3d_frame_busy = 0;
+    bool cl_a_start = start(64);
+    chk("cull_lo_frame_a_isolated", cl_a_start &&
+        mem.cull_lo[0x30014u] == 0x33334444u &&
+        mem.cull_lo[0x80030u] == 0xAABBEEFFu &&
+        mem.cull_hi[0x02200u] == 0x55556666u,
+        mem.cull_lo[0x30014u], 0x33334444u);
+
+    // Submit Frame B -> Frame B's cull_lo overwrite drains before Frame B starts.
+    submit();
+    bool cl_b_start = start(64);
+    chk("cull_lo_frame_b_applied", cl_b_start && mem.cull_lo[0x30014u] == 0x99990000u,
+        mem.cull_lo[0x30014u], 0x99990000u);
 
     delete t;
     std::printf("%s: tb_r3d_host (%d failures)\n", fails ? "FAIL" : "PASS", fails);
