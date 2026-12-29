@@ -1107,7 +1107,7 @@ module m3_bankb_axi (
                            (depth_index(ds_read) >> 1) != (depth_index(rd_ds_addr_r) >> 1) :
                            depth_index(ds_read) != depth_index(rd_ds_addr_r));
     // Capture the tiled address with the cache data. Both a hit and
-    // sequential lane reuse refer to this same beat. Keep the address
+    // cached lane reuse refer to this same beat. Keep the address
     // conversion off the acknowledgement path back to the rasterizer.
     logic [17:3] fetched_beat;
     always_ff @(posedge clk) begin
@@ -1121,11 +1121,12 @@ module m3_bankb_axi (
     logic [7:0] held_stencil;
     wire [39:0] fbds_data = !fbds_prefix_q && !fbds_tag_q[{1'b0, fetched_beat[6:3]}] ? 40'd0 :
                             ext_ds(fbds_q, fb_rd_addr[2:0]);
-    // A hit leaves the whole eight-pixel word on the registered
-    // outputs. Consecutive depth-only requests can use another lane
-    // directly while the registered beat and its tag remain valid.
-    logic sequential;
-    logic [17:0] following;
+    // A hit leaves all eight lanes on the registered outputs. The
+    // next depth-only request can use any lane of that word, including
+    // a checkerboard step of two. Keep the same exclusions for stores,
+    // a replacement of this set, reset, loader and clear.
+    logic reuse_valid;
+    logic [17:3] previous_word;
     wire modifying_beat = (fb_ds_pend && fb_ds_pend_addr[17:3] == fetched_beat[17:3]) ||
                           (fb_wr_req && fb_wr_ds_we && fb_wr_addr[17:3] == fb_rd_addr[17:3]) ||
                           (ds_upd_active && ds_upd_set == depth_beat({fetched_beat, 3'd0}));
@@ -1137,13 +1138,13 @@ module m3_bankb_axi (
     wire reuse_blocked = rst || guest_rst || !memory_ready || req_ldr ||
                          ldr_wr_inflight || ldr_rd_inflight || fb_clr_req || clr_pending ||
                          (depth_locked && !stable_fill) || modifying_beat || axi_fault;
-    wire next_lane = sequential && fb_rd_req && !reuse_blocked &&
-                     !slow_ack && fb_rd_addr == following;
-    wire fast_depth = ((fbds_checked && fbds_hit) || next_lane) &&
+    wire same_word = reuse_valid && fb_rd_req && !reuse_blocked &&
+                     !slow_ack && fb_rd_addr[17:3] == previous_word;
+    wire fast_depth = ((fbds_checked && fbds_hit) || same_word) &&
                       !fb_rd_need_rgba && !guest_rst && memory_ready;
     always_ff @(posedge clk) begin
-        sequential <= fast_depth && !reuse_blocked && !(&fb_rd_addr[2:0]);
-        following <= {fb_rd_addr[17:3], fb_rd_addr[2:0] + 3'd1};
+        reuse_valid <= fast_depth && !reuse_blocked;
+        previous_word <= fb_rd_addr[17:3];
     end
     assign fb_rd_ack = fast_depth || slow_ack;
     assign fb_rd_depth = fast_depth ? fbds_data[31:0] : held_depth;

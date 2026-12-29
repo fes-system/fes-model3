@@ -618,6 +618,10 @@ int main(int argc, char** argv) {
             tick();
             for (unsigned i = 4; i < 8; ++i)
                 prefix_ok &= read_lane(240 + i, 0x10000 + i, los(i), true);
+            // A stride of two stays on the registered prefix even
+            // when the rest of the AXI fill has not yet arrived.
+            for (unsigned i : {1u, 3u, 5u, 7u})
+                prefix_ok &= read_lane(240 + i, 0x10000 + i, los(i), true);
             top->fb_rd_addr = 254;
             tick();
             prefix_ok &= !top->fb_rd_ack;
@@ -653,28 +657,41 @@ int main(int argc, char** argv) {
                     top->fb_rd_stencil == los(lane);
         tick();
     }
+    // Keep serving all lanes in both directions. Repeating an
+    // address is a new back-to-back request. Crossing the word
+    // boundary below still needs a synchronous read.
+    extra_waits = 0;
+    for (unsigned i : {6u, 4u, 2u, 0u, 0u, 2u, 4u, 6u, 3u, 7u})
+        lanes_ok &= read_lane(240 + i, 0x10000 + i, los(i), true);
+    chk("checkerboard_depth_lanes", lanes_ok && extra_waits == 0, extra_waits);
     top->fb_rd_addr = 248;
     top->eval();
     lanes_ok &= !top->fb_rd_ack;
     tick();
     lanes_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10008;
     tick();
-    // A write to the following lane must prevent stale forwarding.
-    top->fb_wr_addr = top->fb_rd_addr = 249;
-    top->fb_wr_req = top->fb_wr_ds_we = 1;
-    top->fb_wr_rgba_we = 0;
-    top->fb_wr_depth = 0x3F80BEEFu;
-    top->fb_wr_stencil = 0x80;
-    top->eval();
-    lanes_ok &= !top->fb_rd_ack;
-    for (int n = 0; n < 20 && !top->fb_wr_ack; ++n) tick();
-    lanes_ok &= top->fb_wr_ack && !top->fb_rd_ack;
-    tick();
-    top->fb_wr_req = 0;
-    for (int n = 0; n < 20 && !top->fb_rd_ack; ++n) tick();
-    lanes_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x3F80BEEFu &&
-                top->fb_rd_stencil == 0x80 && !top->axi_arvalid;
-    tick();
+    // A store to either the next or an earlier lane must prevent
+    // stale forwarding, including when both accesses target lane 1.
+    for (uint32_t depth : {0x3F80BEEFu, 0x3F80CAFEu}) {
+        if (depth == 0x3F80CAFEu)
+            lanes_ok &= read_lane(255, 0x1000F, los(15), true);
+        top->fb_wr_addr = top->fb_rd_addr = 249;
+        top->fb_wr_req = top->fb_wr_ds_we = 1;
+        top->fb_wr_rgba_we = 0;
+        top->fb_wr_depth = depth;
+        top->fb_wr_stencil = 0x80;
+        top->eval();
+        lanes_ok &= !top->fb_rd_ack;
+        for (int n = 0; n < 20 && !top->fb_wr_ack; ++n) tick();
+        lanes_ok &= top->fb_wr_ack && !top->fb_rd_ack;
+        tick();
+        top->fb_wr_req = 0;
+        for (int n = 0; n < 20 && !top->fb_rd_ack; ++n) tick();
+        lanes_ok &= top->fb_rd_ack && top->fb_rd_depth == depth &&
+                    top->fb_rd_stencil == 0x80 && !top->axi_arvalid;
+        tick();
+    }
+    lanes_ok &= extra_waits == 0;
     top->fb_rd_req = 0;
     tick();
     chk("consecutive_depth_lanes", lanes_ok && !top->axi_fault, top->fb_rd_depth);

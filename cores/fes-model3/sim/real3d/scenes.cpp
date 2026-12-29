@@ -1176,17 +1176,18 @@ void build_alpha_layers(RefRenderer& r) {
         p.is_quad = true;
         p.last = i == 4;
         p.poly_alpha_en = i != 4;
-        p.alpha_32 = i == 2 ? 0 : 16;
+        // 1 encodes 7/255, below the cutoff but nonzero at decode.
+        p.alpha_32 = i == 2 ? 1 : 16;
         p.trans_layer = i == 1;
         p.textured = i == 0;
         p.tex_np_raw = 0x8000;
         p.light_en = p.smooth = p.spec_en = i == 3;
         p.spec_val = 63;
         float x = float(16 + i * 48 - 128) / 16;
-        p.v[0] = {x,       -4, -8, 0, 0, 127, 0,  0,  0};
-        p.v[1] = {x + 2.5f,-4, -8, 0, 0, 127, 0, 32,  0};
-        p.v[2] = {x + 2.5f, 4, -8, 0, 0, 127, 0, 32, 32};
-        p.v[3] = {x,        4, -8, 0, 0, 127, 0,  0, 32};
+        p.v[0] = {x,        -4, -8, 0, 0, 127, 0,  0,  0};
+        p.v[1] = {x + 2.5f, -4, -8, 0, 0, 127, 0, 32,  0};
+        p.v[2] = {x + 2.5f,  4, -8, 0, 0, 127, 0, 32, 32};
+        p.v[3] = {x,         4, -8, 0, 0, 127, 0,  0, 32};
         addr = write_poly(r, addr, p);
     }
     write_cull_node(r, 0x100, 0x01000100u);
@@ -1197,6 +1198,25 @@ void build_alpha_layers(RefRenderer& r) {
     vp.t = 1;
     vp.sun_z = 1;
     setup_basic_vp(r, vp, 0x100);
+}
+
+bool check_alpha_layers(const RefRenderer& r, std::string& msg) {
+    for (int i = 0; i < 5; ++i) {
+        for (int y = 64; y < 192; ++y) {
+            for (int x = 16 + i * 48; x < 56 + i * 48; ++x) {
+                const int addr = y * SCREEN_W + x;
+                const bool marked = i < 2 && ((x + y) & 1) == i;
+                const bool opaque = i >= 3;
+                if (bool(r.raw_mark[addr]) != marked ||
+                    (r.depth_buf[addr] != 0) != (marked || opaque) ||
+                    (opaque && (r.raw_rgba[addr] & 255) != 255)) {
+                    msg = "unexpected coverage on strip " + std::to_string(i);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 // --- Scene 8: trans_check ---
@@ -1418,7 +1438,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "lighting_spec", false, false, build_lighting_spec, check_lighting_spec },
         { "spot_grid", false, false, build_spot_grid, check_spot_grid },
         { "fog_layers",    false, false, build_fog_layers,    check_fog_layers },
-        { "alpha_layers",  false, false, build_alpha_layers, nullptr },
+        { "alpha_layers",  false, false, build_alpha_layers, check_alpha_layers },
         { "trans_check",   false, false, build_trans_check,   check_trans_check },
         { "priority_los",  false, false, build_priority_los,  check_priority_los },
         { "perf_bench",    false, false, build_perf_bench,    check_perf_bench },
