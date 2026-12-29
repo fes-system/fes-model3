@@ -300,6 +300,47 @@ int main(int argc, char** argv) {
             ok &= !top->axi_arvalid && !top->tri_rd_valid && !top->axi_fault;
         }
         chk("triangle_read_reset_and_alignment", ok && top->axi_idle, top->axi_idle);
+
+        // A sample miss can reserve the next AR while the triangle
+        // burst is still returning. Stall AR and keep the two replies
+        // separate, including the halfword selection on the sample.
+        top->tri_rd_addr = 4;
+        top->tri_rd_four = top->tri_rd_req = 1;
+        for (int n = 0; n < 20 && !top->axi_arvalid; ++n) tick();
+        bool overlap = top->axi_arvalid && top->axi_araddr == 0x03800200 && top->axi_arlen == 15;
+        tick();
+        top->snd_mem_req = 1;
+        top->snd_mem_we = 0;
+        top->snd_mem_region = 3;
+        top->snd_mem_addr = 0x255;
+        for (int n = 0; n < 16; ++n) {
+            top->axi_arready = n >= 8;
+            top->axi_rvalid = 1;
+            top->axi_rlast = n == 15;
+            for (int j = 0; j < 8; ++j) top->axi_rdata[j] = pattern(n, j);
+            top->eval();
+            if (n >= 6 && n <= 8)
+                overlap &= top->axi_arvalid && top->axi_araddr == 0x070004a0 && !top->axi_arlen;
+            if (n > 8) overlap &= !top->axi_arvalid;
+            overlap &= top->axi_rready && top->tri_rd_valid && !top->snd_mem_ack &&
+                       top->tri_rd_data[2] == pattern(n, 2);
+            tick();
+        }
+        top->tri_rd_req = 0;
+        top->axi_rvalid = 0;
+        for (int n = 0; n < 8 && !top->axi_rready; ++n) tick();
+        top->axi_rvalid = 1;
+        top->axi_rdata[2] = 0x76543210u;
+        top->eval();
+        overlap &= top->axi_rready && !top->tri_rd_valid;
+        tick();
+        overlap &= top->snd_mem_ack && top->snd_mem_rdata == 0x7654;
+        top->snd_mem_req = top->axi_rvalid = top->axi_rlast = 0;
+        for (int n = 0; n < 8; ++n) {
+            tick();
+            overlap &= !top->snd_mem_ack && !top->axi_arvalid && !top->tri_rd_valid;
+        }
+        chk("triangle_sound_handover", overlap && top->axi_idle && !top->axi_fault, top->snd_mem_rdata);
     }
 
     fb_clr_bursts = 0;

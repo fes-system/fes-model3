@@ -940,10 +940,12 @@ module r3d_tri_queue
     // slot. After it, stay on the same record until the final grant.
     assign tri_wr_req  = push_valid && !direct && !backlog[13];
     assign tri_wr_addr = {tail[12:0], word_out};
-    assign tri_wr_data = record_in[{word_out, 8'd0} +: 256];
+    wire [1:0] beat = direct ? word_in : word_out;
+    assign tri_wr_data = record_in[{beat, 8'd0} +: 256];
     wire send = tri_wr_req && tri_wr_grant;
-    assign push_ready = direct || (send && &word_out);
-    wire local_push = push_valid && direct;
+    assign push_ready = direct ? &word_in : (send && &word_out);
+    wire local_word = push_valid && direct;
+    wire write_front = local_word || tri_rd_valid;
 
     // All posted writes share an AXI ID. Subtract every outstanding
     // word, including any from a partial tail or a previous guest, so
@@ -967,7 +969,7 @@ module r3d_tri_queue
             if (fetch) head <= head + 1'b1;
             if (push_valid && push_ready) tail <= tail + 1'b1;
             if (send) word_out <= word_out + 1'b1;
-            if (local_push || (tri_rd_valid && &word_in))
+            if (write_front && &word_in)
                 resident <= resident + 1'b1;
             // Leave room for a full burst. Refilling on the first
             // free slot turns a steady backlog into single reads.
@@ -976,36 +978,31 @@ module r3d_tri_queue
                 tri_rd_addr <= resident[12:0];
                 tri_rd_four <= resident[1:0] == 0 && four_ready;
             end
-            if (tri_rd_valid) begin
-                word_in <= word_in + 1'b1;
-                if (tri_rd_last) tri_rd_req <= 1'b0;
-            end
+            if (write_front) word_in <= word_in + 1'b1;
+            if (tri_rd_valid && tri_rd_last) tri_rd_req <= 1'b0;
         end
     end
-    // Store 240 bits per beat in six 40-bit M20Ks. Collect the 16
-    // remaining bits per beat in two more M20Ks shared by all four
-    // banks. Direct pushes still take one cycle. A refill commits
-    // these bits with the last word, before the entry becomes visible.
+    // The local path uses the same serializer as the ring. Store
+    // 240 bits of each word in six 40-bit RAMs. Commit the remaining
+    // 16 bits from each word together in two more RAMs on word four.
+    wire [255:0] front_data = tri_rd_valid ? tri_rd_data : tri_wr_data;
     logic [47:0] saved_high;
-    wire [63:0] high_in, high_out;
+    wire [63:0] high_out;
     for (genvar n = 0; n < 4; ++n) begin : gen_bank
-        wire write_bank = local_push || (tri_rd_valid && word_in == 2'(n));
+        wire write_bank = write_front && word_in == 2'(n);
         r3d_sdpram #(.WIDTH(240), .DEPTH(512), .RAM_STYLE("M20K, no_rw_check")) bank (
-            .clk, .we(write_bank), .waddr(resident[8:0]),
-            .wdata(tri_rd_valid ? tri_rd_data[239:0] : record_in[n*256 +: 240]),
+            .clk, .we(write_bank), .waddr(resident[8:0]), .wdata(front_data[239:0]),
             .re(fetch), .raddr(head[8:0]), .rdata(record_out[n*256 +: 240])
         );
-        assign high_in[n*16 +: 16] = record_in[n*256 + 240 +: 16];
         assign record_out[n*256 + 240 +: 16] = high_out[n*16 +: 16];
         if (n < 3) begin : gen_save
             always_ff @(posedge clk)
-                if (tri_rd_valid && word_in == 2'(n))
-                    saved_high[n*16 +: 16] <= tri_rd_data[255:240];
+                if (write_bank) saved_high[n*16 +: 16] <= front_data[255:240];
         end
     end
     r3d_sdpram #(.WIDTH(64), .DEPTH(512), .RAM_STYLE("M20K, no_rw_check")) high_bank (
-        .clk, .we(local_push || (tri_rd_valid && &word_in)), .waddr(resident[8:0]),
-        .wdata(tri_rd_valid ? {tri_rd_data[255:240], saved_high} : high_in),
+        .clk, .we(write_front && &word_in), .waddr(resident[8:0]),
+        .wdata({front_data[255:240], saved_high}),
         .re(fetch), .raddr(head[8:0]), .rdata(high_out)
     );
 endmodule
