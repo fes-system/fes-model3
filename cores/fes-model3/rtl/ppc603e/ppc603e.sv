@@ -812,8 +812,10 @@ module ppc603e
     // A cross-page branch can reuse the hit's translation only in
     // real mode or inside the same instruction BAT block.
     wire [4:0] jump_mask = branch_hint[14:10];
-    wire predict = branch_hint[15] && (!msr[MSR_IR] || jump_mask == 0 ||
-                   (imtlb_bat && translated(i_req_vaddr[31:12])));
+    (* keep = 1 *) wire cross_page_ok = !msr[MSR_IR] ||
+                                        (imtlb_bat && imtlb_valid &&
+                                         imtlb_vpage[31:17] == i_req_vaddr[31:17]);
+    wire predict = branch_hint[15] && (cross_page_ok || jump_mask == 5'd0);
     wire [31:12] jump_page = {i_req_vaddr[31:17], i_req_vaddr[16:12] ^ jump_mask};
     logic        br_ctr_dec;
     logic [31:0] br_ctr_next;
@@ -1132,19 +1134,98 @@ module ppc603e
     // receives that result on the normal LSU forwarding path.
     // D-form offsets and destinations can alias rD without reading it.
     // FPR sources are a separate namespace and include the C operand.
+    function automatic logic fast_is_serial_mfspr(input logic [9:0] s);
+        unique case (s)
+            SPR_DSISR, SPR_DAR, SPR_DEC, SPR_SDR1, SPR_SRR0, SPR_SRR1,
+            SPR_SPRG0, SPR_SPRG1, SPR_SPRG2, SPR_SPRG3, SPR_PVR,
+            SPR_IBAT0U, SPR_IBAT0L, SPR_IBAT1U, SPR_IBAT1L,
+            SPR_IBAT2U, SPR_IBAT2L, SPR_IBAT3U, SPR_IBAT3L,
+            SPR_DBAT0U, SPR_DBAT0L, SPR_DBAT1U, SPR_DBAT1L,
+            SPR_DBAT2U, SPR_DBAT2L, SPR_DBAT3U, SPR_DBAT3L,
+            SPR_EAR, SPR_DMISS, SPR_DCMP, SPR_HASH1, SPR_HASH2,
+            SPR_IMISS, SPR_ICMP, SPR_RPA,
+            SPR_HID0, SPR_HID1, SPR_IABR:
+                fast_is_serial_mfspr = 1'b1;
+            default:
+                fast_is_serial_mfspr = 1'b0;
+        endcase
+    endfunction
+
+    function automatic logic fast_is_serial_mtspr(input logic [9:0] s);
+        unique case (s)
+            SPR_DSISR, SPR_DAR, SPR_DEC, SPR_SDR1, SPR_SRR0, SPR_SRR1,
+            SPR_SPRG0, SPR_SPRG1, SPR_SPRG2, SPR_SPRG3,
+            SPR_TBL_W, SPR_TBU_W, SPR_TBL_R, SPR_TBU_R,
+            SPR_IBAT0U, SPR_IBAT0L, SPR_IBAT1U, SPR_IBAT1L,
+            SPR_IBAT2U, SPR_IBAT2L, SPR_IBAT3U, SPR_IBAT3L,
+            SPR_DBAT0U, SPR_DBAT0L, SPR_DBAT1U, SPR_DBAT1L,
+            SPR_DBAT2U, SPR_DBAT2L, SPR_DBAT3U, SPR_DBAT3L,
+            SPR_EAR, SPR_DMISS, SPR_DCMP, SPR_HASH1, SPR_HASH2,
+            SPR_IMISS, SPR_ICMP, SPR_RPA,
+            SPR_HID0, SPR_HID1, SPR_IABR:
+                fast_is_serial_mtspr = 1'b1;
+            default:
+                fast_is_serial_mtspr = 1'b0;
+        endcase
+    endfunction
+
+    function automatic logic fast_id_is_serial(input logic [31:0] inst, input logic priv);
+        logic [5:0] opcd;
+        logic [9:0] xo10;
+        logic [9:0] spr_n;
+        opcd  = inst[31:26];
+        xo10  = inst[10:1];
+        spr_n = {inst[15:11], inst[20:16]};
+        unique case (opcd)
+            6'd46, 6'd47: fast_id_is_serial = 1'b1;
+            6'd19:        fast_id_is_serial = (xo10 == 10'd150) || (!priv && xo10 == 10'd50);
+            6'd31: begin
+                unique case (xo10)
+                    10'd20, 10'd54, 10'd86, 10'd150, 10'd310, 10'd438,
+                    10'd533, 10'd597, 10'd598, 10'd661, 10'd725, 10'd854,
+                    10'd982, 10'd1014:
+                        fast_id_is_serial = 1'b1;
+                    10'd83, 10'd146, 10'd210, 10'd242, 10'd306, 10'd470,
+                    10'd566, 10'd595, 10'd659, 10'd978, 10'd1010:
+                        fast_id_is_serial = !priv;
+                    10'd371:
+                        fast_id_is_serial = (spr_n == SPR_TBL_R || spr_n == SPR_TBU_R);
+                    10'd339:
+                        fast_id_is_serial = !(spr_n[4] && priv) && fast_is_serial_mfspr(spr_n);
+                    10'd467:
+                        fast_id_is_serial = !((spr_n[4] || spr_n == SPR_TBL_R || spr_n == SPR_TBU_R) && priv) &&
+                                            fast_is_serial_mtspr(spr_n);
+                    default:
+                        fast_id_is_serial = 1'b0;
+                endcase
+            end
+            default: fast_id_is_serial = 1'b0;
+        endcase
+    endfunction
+
+    (* keep = 1 *) wire id_is_serial = fast_id_is_serial(if_id_inst, msr[MSR_PR]);
+    (* keep = 1 *) wire id_is_fp_load = msr[MSR_FP] &&
+                                        ((if_id_inst[31:28] == 4'b1100) ||
+                                         (if_id_inst[31:26] == 6'd31 &&
+                                          if_id_inst[10:8] == 3'b100 &&
+                                          if_id_inst[5:1] == 5'b10111));
+    wire id_ra_hit  = (if_id_inst[20:16] == id_ex_dec.rd);
+    wire id_rb_hit  = (if_id_inst[15:11] == id_ex_dec.rd);
+    wire id_rs_hit  = (if_id_inst[25:21] == id_ex_dec.rd);
+    wire id_frc_hit = (if_id_inst[10:6]  == id_ex_dec.rd);
+
     wire mem_independent = id_ex_dec.lsu_op != LSU_LOAD ||
-                           ((!id_dec.use_ra || id_dec.ra != id_ex_dec.rd) &&
-                            (!id_dec.use_rb || id_dec.rb != id_ex_dec.rd) &&
-                            (!id_dec.use_rs || id_dec.rs != id_ex_dec.rd));
+                           ((!id_dec.use_ra || !id_ra_hit) &&
+                            (!id_dec.use_rb || !id_rb_hit) &&
+                            (!id_dec.use_rs || !id_rs_hit));
     wire next_fp = id_dec.unit == UNIT_FPU &&
                    (id_ex_dec.lsu_op != LSU_FLOAD ||
-                    (id_dec.ra != id_ex_dec.rd && id_dec.rb != id_ex_dec.rd &&
-                     id_dec.frc != id_ex_dec.rd));
+                    (!id_ra_hit && !id_rb_hit && !id_frc_hit));
     wire successor_mem = id_dec.unit == UNIT_LSU && !id_dec.is_ext &&
                          (id_dec.lsu_op == LSU_LOAD || id_dec.lsu_op == LSU_STORE ||
                           id_dec.lsu_op == LSU_FLOAD || id_dec.lsu_op == LSU_FSTORE ||
                           id_dec.lsu_op == LSU_STFIWX) &&
-                         !(id_ex_dec.lsu_op == LSU_FLOAD && id_dec.rd_fpr && id_dec.rs == id_ex_dec.rd);
+                         !(id_ex_dec.lsu_op == LSU_FLOAD && id_dec.rd_fpr && id_rs_hit);
     wire mem_issue = lsu_start && simple_mem &&
                      !msr[MSR_SE] && !id_ex_dec.is_serial &&
                      // An integer load with update uses two GPR writes.
@@ -1155,7 +1236,7 @@ module ppc603e
                      // load completes. The first result then reaches the
                      // FPR file or its same-cycle write bypass before EX.
                      !(mem_ahead && id_ex_dec.lsu_op == LSU_FLOAD && id_dec.rd_fpr) &&
-                     if_id_valid && !if_id_fault && !id_dec.is_serial && mem_independent &&
+                     if_id_valid && !if_id_fault && !id_is_serial && mem_independent &&
                      (id_dec.unit == UNIT_ALU || id_dec.unit == UNIT_CR ||
                       id_dec.unit == UNIT_MUL || id_dec.unit == UNIT_DIV ||
                       successor_mem || next_fp);
@@ -1184,9 +1265,9 @@ module ppc603e
     // A colliding load gets the write port for one cycle.
     wire [4:0] fp_out = (fp_pending && !fpu_done) ? fp_dest : id_ex_dec.rd;
     wire fp_wait_no_wmem = (fp_issue_no_wmem || (fp_pending && !fpu_done)) &&
-                           (id_dec.is_serial || (id_dec.unit == UNIT_LSU && id_dec.wr_fpr && id_dec.rd == fp_out));
+                           (id_is_serial || (id_is_fp_load && (if_id_inst[25:21] == fp_out)));
     wire fp_wait = (fp_issue || (fp_pending && !fpu_done)) &&
-                   (id_dec.is_serial || (id_dec.unit == UNIT_LSU && id_dec.wr_fpr && id_dec.rd == fp_out));
+                   (id_is_serial || (id_is_fp_load && (if_id_inst[25:21] == fp_out)));
 
     assign dbg_fpu_stall = (ex_stall && is_fpu) || (!id_ex_valid && if_id_valid && fp_wait);
 
@@ -1201,7 +1282,7 @@ module ppc603e
     assign id_stall = ex_stall || wait_mem || irq_drain ||
                       (ex_mem.valid && (ex_mem.wr_msr || ex_mem.wr_spr)) ||
                       (mem_wb.valid && (mem_wb.wr_msr || mem_wb.wr_spr)) ||
-                      (if_id_valid && id_dec.is_serial && (id_ex_valid || ex_mem.valid || mem_wb.valid || store_pending)) ||
+                      (if_id_valid && id_is_serial && (id_ex_valid || ex_mem.valid || mem_wb.valid || store_pending)) ||
                       (if_id_valid && fp_wait_no_wmem) ||
                       (id_ex_valid && id_ex_dec.is_serial);
 

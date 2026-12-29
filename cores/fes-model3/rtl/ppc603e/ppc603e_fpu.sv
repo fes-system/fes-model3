@@ -71,7 +71,7 @@ module ppc603e_fpu
     logic        cur_single;
     logic        cur_has_a, cur_has_b, cur_has_c;
     logic        cur_is_fma, cur_is_mul, cur_is_div, cur_is_sub, cur_neg_all;
-    logic        cur_is_fres, cur_is_frsp;
+    logic        cur_is_fres, cur_is_frsp, cur_can_trap;
 
     // Unpacked operands
     logic               sa, sb, sc;
@@ -98,7 +98,7 @@ module ppc603e_fpu
     logic        fin_fr, fin_fi, fin_upd_frfi, fin_upd_fprf;
     logic        fin_wr_fpr, fin_wr_crf, fin_is_cmp, fin_vz_trap;
     logic [3:0]  fin_crf_val;
-    logic fin_move, fin_control;
+    logic fin_move, fin_control, fin_fex;
 
     // Sub-unit interfaces
     // Both schedules accept normal single adds and subtracts here.
@@ -185,6 +185,16 @@ module ppc603e_fpu
         if (upd_fprf)
             f[16:12] = fp_classify_fprf(res_bits);
         apply_fpscr = fpscr_recompute(f);
+    endfunction
+
+    function automatic logic calc_fex(input logic [31:0] f_base, input logic [31:0] exc_flags);
+        logic [31:0] m;
+        m = f_base | (exc_flags & FPSCR_STICKY_EXC);
+        calc_fex = ((|(m & FPSCR_VX_MASK)) && f_base[FPSCR_VE]) ||
+                   (m[FPSCR_OX] && f_base[FPSCR_OE]) ||
+                   (m[FPSCR_UX] && f_base[FPSCR_UE]) ||
+                   (m[FPSCR_ZX] && f_base[FPSCR_ZE]) ||
+                   (m[FPSCR_XX] && f_base[FPSCR_XE]);
     endfunction
 
     logic signed [13:0] norm_emin;
@@ -397,6 +407,7 @@ module ppc603e_fpu
             biased = {biased_exp, fraction_guard[23:1]} + 34'(inc);
             fin_res      <= {negative, biased, 29'd0};
             fin_flags    <= 32'(inexact) << FPSCR_XX;
+            fin_fex      <= calc_fex(cur_fpscr, 32'(inexact) << FPSCR_XX);
             fin_fr       <= inc;
             fin_fi       <= inexact;
             fin_upd_frfi <= 1'b1;
@@ -461,7 +472,7 @@ module ppc603e_fpu
                 fpscr_out[16:12] = {1'b0, fin_crf_val};
             end
         end
-        fp_trap = wr_fpscr && cur_op != FP_MCRFS && (|cur_fe) && fpscr_out[FPSCR_FEX];
+        fp_trap = wr_fpscr && cur_can_trap && fin_fex;
     end
 
     // Main sequential FSM
@@ -471,6 +482,8 @@ module ppc603e_fpu
             sh_ret       <= ST_ADD;
             fin_move     <= 1'b0;
             fin_control  <= 1'b0;
+            fin_fex      <= 1'b0;
+            cur_can_trap <= 1'b0;
             div_start    <= 1'b0;
             cur_op       <= FP_NONE;
             cur_fpscr    <= 32'd0;
@@ -517,6 +530,7 @@ module ppc603e_fpu
                         cur_op    <= op;
                         cur_fpscr <= fpscr_in;
                         cur_fe    <= fe_mode;
+                        cur_can_trap <= (op != FP_MCRFS) && (|fe_mode);
                         cur_fm    <= fm;
                         cur_imm4  <= imm4;
                         cur_crb_d <= crb_d;
@@ -617,6 +631,7 @@ module ppc603e_fpu
 
                     fin_move    <= 1'b0;
                     fin_control <= 1'b0;
+                    fin_fex     <= 1'b0;
                     fin_wr_fpr  <= 1'b0;
                     fin_fr      <= 1'b0;
                     fin_fi      <= 1'b0;
@@ -648,6 +663,7 @@ module ppc603e_fpu
                             nf = fpscr_recompute(nf);
                             fin_control <= 1'b1;
                             fin_flags   <= nf;
+                            fin_fex     <= nf[FPSCR_FEX];
                             state       <= ST_FINISH;
                         end
                         FP_MTFSFI: begin
@@ -656,6 +672,7 @@ module ppc603e_fpu
                             nf = fpscr_recompute(nf);
                             fin_control <= 1'b1;
                             fin_flags   <= nf;
+                            fin_fex     <= nf[FPSCR_FEX];
                             state       <= ST_FINISH;
                         end
                         FP_MTFSB0: begin
@@ -665,6 +682,7 @@ module ppc603e_fpu
                             nf = fpscr_recompute(nf);
                             fin_control <= 1'b1;
                             fin_flags   <= nf;
+                            fin_fex     <= nf[FPSCR_FEX];
                             state       <= ST_FINISH;
                         end
                         FP_MTFSB1: begin
@@ -679,6 +697,7 @@ module ppc603e_fpu
                             nf = fpscr_recompute(nf);
                             fin_control <= 1'b1;
                             fin_flags   <= nf;
+                            fin_fex     <= nf[FPSCR_FEX];
                             state       <= ST_FINISH;
                         end
                         FP_MCRFS: begin
@@ -699,6 +718,7 @@ module ppc603e_fpu
                             fin_crf_val <= nib;
                             fin_control <= 1'b1;
                             fin_flags   <= nf;
+                            fin_fex     <= nf[FPSCR_FEX];
                             state       <= ST_FINISH;
                         end
                         FP_CMPU, FP_CMPO: begin
@@ -725,6 +745,7 @@ module ppc603e_fpu
                             ve_trap      = (|cur_fe) && (|(ef & FPSCR_VX_MASK)) && cur_fpscr[FPSCR_VE];
                             fin_res      <= 64'd0;
                             fin_flags    <= ef;
+                            fin_fex      <= calc_fex(cur_fpscr, ef);
                             fin_upd_frfi <= 1'b0;
                             fin_upd_fprf <= 1'b0;
                             fin_wr_fpr   <= 1'b0;
@@ -752,6 +773,7 @@ module ppc603e_fpu
                                     fin_upd_fprf <= !ve_trap;
                                 end
                                 fin_flags    <= ef;
+                                fin_fex      <= calc_fex(cur_fpscr, ef);
                                 fin_upd_frfi <= 1'b1;
                                 fin_wr_fpr   <= !ve_trap;
                                 state        <= ST_FINISH;
@@ -875,6 +897,7 @@ module ppc603e_fpu
                                                (ef[FPSCR_ZX] && cur_fpscr[FPSCR_ZE]));
                                     fin_res      <= sres;
                                     fin_flags    <= ef;
+                                    fin_fex      <= calc_fex(cur_fpscr, ef);
                                     fin_upd_frfi <= 1'b1;
                                     fin_upd_fprf <= s_upd_fprf && !vz_trap;
                                     fin_wr_fpr   <= !vz_trap;
@@ -889,6 +912,7 @@ module ppc603e_fpu
                                         re           = 14'sd1022 - (eb >>> 1);
                                         fin_res      <= {1'b0, re[10:0], rsq_frac, 40'd0};
                                         fin_flags    <= 32'd0;
+                                        fin_fex      <= calc_fex(cur_fpscr, 32'd0);
                                         fin_fr       <= 1'b0;
                                         fin_fi       <= 1'b0;
                                         fin_upd_frfi <= 1'b1;
@@ -947,6 +971,7 @@ module ppc603e_fpu
                             re           = 14'sd1022 - (eb >>> 1);
                             fin_res      <= {1'b0, re[10:0], rsq_frac, 40'd0};
                             fin_flags    <= 32'd0;
+                            fin_fex      <= calc_fex(cur_fpscr, 32'd0);
                             fin_fr       <= 1'b0;
                             fin_fi       <= 1'b0;
                             fin_upd_frfi <= 1'b1;
@@ -1198,6 +1223,7 @@ module ppc603e_fpu
                 ST_ROUND: begin
                     fin_res      <= pack_res;
                     fin_flags    <= pack_flags;
+                    fin_fex      <= calc_fex(cur_fpscr, pack_flags);
                     fin_fr       <= pack_fr;
                     fin_fi       <= pack_fi;
                     fin_upd_frfi <= 1'b1;
@@ -1279,6 +1305,7 @@ module ppc603e_fpu
                     ve_trap      = (|cur_fe) && ef[FPSCR_VXCVI] && cur_fpscr[FPSCR_VE];
                     fin_res      <= {32'd0, ires};
                     fin_flags    <= ef;
+                    fin_fex      <= calc_fex(cur_fpscr, ef);
                     fin_fr       <= inc;
                     fin_fi       <= inexact;
                     fin_upd_frfi <= 1'b1;
