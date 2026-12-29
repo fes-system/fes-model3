@@ -348,6 +348,8 @@ int main(int argc, char** argv) {
         if (sc.name == "depth_pairs") visits.resize(W * H);
         fog_fills = 0;
         unsigned depth_wait = 0, write_wait = 0;
+        const uint32_t shaded_start = top->dbg_px_shaded;
+        unsigned depth_reads = 0;
         uint32_t held_read = 0;
         uint32_t held_addr = 0, held_colour = 0, held_depth = 0;
         unsigned held_mark = 0, held_stencil = 0;
@@ -395,6 +397,7 @@ int main(int argc, char** argv) {
                     top->fb_rd_rgba = fb.rgba[a];
                     top->fb_rd_depth = fb.depth[a];
                     top->fb_rd_stencil = fb.stencil[a];
+                    if (!top->fb_rd_need_rgba) ++depth_reads;
                     if (!visits.empty() && !top->fb_rd_need_rgba) {
                         // Only the first layer should see clear depth.
                         if (visits[a] >= 2 || (visits[a] == 0) != (fb.depth[a] == 0)) {
@@ -501,6 +504,17 @@ int main(int argc, char** argv) {
              sc.name == "viewport_order" || sc.name == "viewport_state") && bad_px != 0) ok = false;
         if ((sc.name == "spot_grid" || sc.name == "span_grid" || sc.name == "edge_units") &&
             max_diff != 0) ok = false;
+        if (sc.name == "alpha_layers") {
+            // Half of the first two strips and all of the last two.
+            constexpr unsigned expected = 3 * 40 * 128;
+            const uint32_t written = top->dbg_px_shaded - shaded_start;
+            if (max_diff > 1 || written != expected || depth_reads != expected ||
+                fb.mark != ref.raw_mark) {
+                std::fprintf(stderr, "alpha_layers expected %u reads and writes, saw %u and %u\n",
+                             expected, depth_reads, written);
+                ok = false;
+            }
+        }
         if (sc.name == "gloss_fog") {
             if (max_diff > 1) ok = false;
             // Allow 100k clocks including triangle setup and drain.

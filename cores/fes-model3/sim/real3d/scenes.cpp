@@ -1163,6 +1163,42 @@ bool check_fog_layers(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// Two checkerboard layers, a discarded strip, a specular strip
+// whose alpha rises above 1 and an opaque strip in one model.
+// Alternate across triangle boundaries to cover the preview walk.
+void build_alpha_layers(RefRenderer& r) {
+    std::vector<uint16_t> white(32 * 32, 0x7fff), packet;
+    swizzle_16bit_level(packet, white.data(), 32, 32);
+    upload_via_vrom(r, 0x1000, encode_tex_hdr(0, 0, 0, 0, 0, 1, true, false, false), packet);
+    uint32_t addr = 0x100;
+    for (int i = 0; i < 5; ++i) {
+        PolyCfg p;
+        p.is_quad = true;
+        p.last = i == 4;
+        p.poly_alpha_en = i != 4;
+        p.alpha_32 = i == 2 ? 0 : 16;
+        p.trans_layer = i == 1;
+        p.textured = i == 0;
+        p.tex_np_raw = 0x8000;
+        p.light_en = p.smooth = p.spec_en = i == 3;
+        p.spec_val = 63;
+        float x = float(16 + i * 48 - 128) / 16;
+        p.v[0] = {x,       -4, -8, 0, 0, 127, 0,  0,  0};
+        p.v[1] = {x + 2.5f,-4, -8, 0, 0, 127, 0, 32,  0};
+        p.v[2] = {x + 2.5f, 4, -8, 0, 0, 127, 0, 32, 32};
+        p.v[3] = {x,        4, -8, 0, 0, 127, 0,  0, 32};
+        addr = write_poly(r, addr, p);
+    }
+    write_cull_node(r, 0x100, 0x01000100u);
+    VpCfg vp;
+    vp.w = vp.h = 256;
+    vp.y = SCREEN_H - vp.h;
+    vp.b = -1;
+    vp.t = 1;
+    vp.sun_z = 1;
+    setup_basic_vp(r, vp, 0x100);
+}
+
 // --- Scene 8: trans_check ---
 void build_trans_check(RefRenderer& r) {
     // Opaque blue background quad
@@ -1382,6 +1418,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "lighting_spec", false, false, build_lighting_spec, check_lighting_spec },
         { "spot_grid", false, false, build_spot_grid, check_spot_grid },
         { "fog_layers",    false, false, build_fog_layers,    check_fog_layers },
+        { "alpha_layers",  false, false, build_alpha_layers, nullptr },
         { "trans_check",   false, false, build_trans_check,   check_trans_check },
         { "priority_los",  false, false, build_priority_los,  check_priority_los },
         { "perf_bench",    false, false, build_perf_bench,    check_perf_bench },
