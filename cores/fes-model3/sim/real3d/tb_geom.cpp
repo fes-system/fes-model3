@@ -240,9 +240,12 @@ int main(int argc, char** argv) {
                 ok = false;
                 reason = "node visited/culled count mismatch";
             }
-            if (ok && sc.name == "matrix_paths" && total_cyc >= 15000) {
+            // The seeded stalls leave a few hundred clocks of margin.
+            // Rebuilding a full translation at every node misses both.
+            if (ok && ((sc.name == "matrix_paths" && total_cyc >= 12800) ||
+                       (sc.name == "matrix_paths15" && total_cyc >= 14500))) {
                 ok = false;
-                reason = "matrix_paths exceeded 15k cycles";
+                reason = "matrix traversal exceeded its cycle budget";
             }
             if (ok && sc.name == "perf_bench" && total_cyc >= 105000) {
                 ok = false;
