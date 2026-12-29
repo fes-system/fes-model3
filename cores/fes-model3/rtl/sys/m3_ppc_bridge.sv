@@ -8,8 +8,8 @@
 // launch FF directly into an unconditional capture FF (0 LUTs, 0 ENA, 0 SCLR
 // across the 3.333 ns non-coincident edge pair) with NO false paths.
 //
-// I-cache lines cross once and drain at 150 MHz. D-cache fills stream
-// four beats at 100 MHz. PPC telemetry events
+// Both line transfers use four 64-bit beats at 100 MHz. Instruction words
+// drain at 150 MHz. PPC telemetry events
 // cross as 4-bit wrap-around counters and emit exact per-cycle deltas in clk.
 
 module m3_ppc_bridge (
@@ -54,8 +54,8 @@ module m3_ppc_bridge (
     output logic [31:2] bus_i_addr,
     input  logic        bus_i_ack,
     input  logic [31:0] bus_i_rdata,
-    input  logic        bus_i_line_ack,
-    input  logic [255:0] bus_i_line,
+    input  logic        bus_i_pair_ack,
+    input  logic [63:0] bus_i_pair_data,
 
     output logic        bus_d_req,
     output logic        bus_d_fill,
@@ -144,8 +144,8 @@ module m3_ppc_bridge (
     (* preserve *) logic [6:0]  m_snoop_set_ff;
     (* preserve *) logic        m_i_ack_ff;
     (* preserve *) logic [31:0] m_i_rdata_ff;
-    (* preserve *) logic        m_i_line_ff;
-    (* preserve *) logic [223:0] m_i_tail_ff;
+    (* preserve *) logic        m_i_pair_ff;
+    (* preserve *) logic [31:0] m_i_second_ff;
     (* preserve *) logic        m_d_ack_ff;
     (* preserve *) logic [63:0] m_d_rdata_ff;
 
@@ -157,8 +157,8 @@ module m3_ppc_bridge (
     (* preserve *) logic [6:0]  p_snoop_set_cap_ff;
     (* preserve *) logic        p_i_ack_cap_ff;
     (* preserve *) logic [31:0] p_i_rdata_cap_ff;
-    (* preserve *) logic        p_i_line_cap_ff;
-    (* preserve *) logic [223:0] p_i_tail_cap_ff;
+    (* preserve *) logic        p_i_pair_cap_ff;
+    (* preserve *) logic [31:0] p_i_second_cap_ff;
     (* preserve *) logic        p_d_ack_cap_ff;
     (* preserve *) logic [63:0] p_d_rdata_cap_ff;
 
@@ -172,8 +172,8 @@ module m3_ppc_bridge (
         p_snoop_set_cap_ff <= m_snoop_set_ff;
         p_i_ack_cap_ff     <= m_i_ack_ff;
         p_i_rdata_cap_ff   <= m_i_rdata_ff;
-        p_i_line_cap_ff    <= m_i_line_ff;
-        p_i_tail_cap_ff    <= m_i_tail_ff;
+        p_i_pair_cap_ff    <= m_i_pair_ff;
+        p_i_second_cap_ff    <= m_i_second_ff;
         p_d_ack_cap_ff     <= m_d_ack_ff;
         p_d_rdata_cap_ff   <= m_d_rdata_ff;
 
@@ -206,16 +206,30 @@ module m3_ppc_bridge (
     (* preserve *) logic        p_d_req_tog_ff;
     (* preserve *) logic [102:0] p_d_pay_ff; // {fill, we, addr[31:3], be[7:0], wdata[63:0]}
 
-    // Qualify a machine reply only once, on a non-duplicate phase.
-    // After word zero the seven local words need no phase qualification.
-    logic p_i_draining;
-    logic [223:0] p_i_tail;
-    assign cpu_i_ack   = p_i_busy && (p_i_draining || (p_i_ack_cap_ff && !ph_p0));
-    assign cpu_i_rdata = p_i_draining ? p_i_tail[223:192] : p_i_rdata_cap_ff;
+    // At 3:2, four consecutive machine pairs leave at most three
+    // queued words. Depending on the starting phase, occupancy after
+    // each CPU edge is 1,2,1,2,3,2,1,0 or 1,0,1,2,1,2,1,0.
+    // Forward the first word on an empty queue, including scalar reads.
+    logic [1:0] p_i_depth;
+    logic [31:0] p_i_q0, p_i_q1, p_i_q2;
+    wire i_arrival = p_i_ack_cap_ff && !ph_p0;
+    wire i_pair = i_arrival && p_i_pair_cap_ff;
+    assign cpu_i_ack   = p_i_busy && (p_i_depth != 0 || i_arrival);
+    assign cpu_i_rdata = p_i_depth != 0 ? p_i_q0 : p_i_rdata_cap_ff;
 
+    // Pop the head and append a pair on the same edge. An arriving
+    // pair always adds one buffered word after the CPU consumes one.
     always_ff @(posedge ppc_clk) begin
-        if (p_i_draining) p_i_tail <= {p_i_tail[191:0], 32'd0};
-        else              p_i_tail <= p_i_tail_cap_ff;
+        if (ppc_rst_o) p_i_depth <= 2'd0;
+        else if (cpu_i_ack) begin
+            if (i_pair) p_i_depth <= p_i_depth + 2'd1;
+            else if (p_i_depth != 0) p_i_depth <= p_i_depth - 2'd1;
+        end
+        p_i_q0 <= i_pair && p_i_depth == 0 ? p_i_second_cap_ff :
+                  i_pair && p_i_depth == 1 ? p_i_rdata_cap_ff : p_i_q1;
+        p_i_q1 <= i_pair && p_i_depth == 1 ? p_i_second_cap_ff :
+                  i_pair && p_i_depth == 2 ? p_i_rdata_cap_ff : p_i_q2;
+        p_i_q2 <= p_i_second_cap_ff;
     end
     assign cpu_d_ack   = p_d_busy && p_d_ack_cap_ff && !ph_p0;
     assign cpu_d_rdata = p_d_rdata_cap_ff;
@@ -239,7 +253,6 @@ module m3_ppc_bridge (
     always_ff @(posedge ppc_clk) begin
         if (ppc_rst_o) begin
             p_i_busy       <= 1'b0;
-            p_i_draining   <= 1'b0;
             p_i_beats_rem  <= 3'd0;
             p_i_req_tog_ff <= 1'b0;
             p_i_pay_ff     <= 31'd0;
@@ -284,7 +297,6 @@ module m3_ppc_bridge (
         end else begin
             // I-channel transaction lifecycle
             if (cpu_i_ack) begin
-                p_i_draining <= (p_i_draining || p_i_line_cap_ff) && p_i_beats_rem != 3'd0;
                 if (p_i_beats_rem == 3'd0) p_i_busy <= 1'b0;
                 else                       p_i_beats_rem <= p_i_beats_rem - 3'd1;
             end else if (!p_i_busy && cpu_i_req && !ph_p0) begin
@@ -450,7 +462,7 @@ module m3_ppc_bridge (
             m_i_active      <= 1'b0;
             m_i_beats_rem   <= 3'd0;
             m_i_ack_ff      <= 1'b0;
-            m_i_line_ff     <= 1'b0;
+            m_i_pair_ff     <= 1'b0;
             m_i_rdata_ff    <= 32'd0;
 
             m_d_done_tog    <= m_d_req_tog_cap;
@@ -472,30 +484,25 @@ module m3_ppc_bridge (
             m_ev_if_kill_seen   <= m_ev_if_kill_cap;
         end else begin
             m_i_ack_ff      <= 1'b0;
-            m_i_line_ff     <= 1'b0;
+            m_i_pair_ff     <= 1'b0;
             m_d_ack_ff      <= 1'b0;
             m_line_tog_prev <= m_line_tog_cap;
 
-            // A line reply retires the machine request immediately.
-            // Keep the scalar path for fixed-ROM hits and peripheral reads.
-            if (bus_i_req && bus_i_line_ack) begin
-                m_i_ack_ff   <= 1'b1;
-                m_i_line_ff  <= 1'b1;
-                m_i_rdata_ff <= bus_i_line[255:224];
-                m_i_tail_ff  <= bus_i_line[223:0];
-                m_i_done_tog <= m_i_req_tog_cap;
-                m_i_active   <= 1'b0;
-            end else if (bus_i_req && bus_i_ack) begin
+            // Count words, including single replies from the peripheral
+            // path. Release the grant after the fourth instruction pair.
+            if (bus_i_req && (bus_i_ack || bus_i_pair_ack)) begin
                 logic [2:0] rem_now;
-                rem_now      = m_i_active ? m_i_beats_rem : (m_i_pay_cap[30] ? 3'd7 : 3'd0);
-                m_i_ack_ff   <= 1'b1;
-                m_i_rdata_ff <= bus_i_rdata;
-                if (rem_now == 3'd0) begin
+                rem_now = m_i_active ? m_i_beats_rem : (m_i_pay_cap[30] ? 3'd7 : 3'd0);
+                m_i_ack_ff    <= 1'b1;
+                m_i_pair_ff   <= bus_i_pair_ack;
+                m_i_rdata_ff  <= bus_i_pair_ack ? bus_i_pair_data[63:32] : bus_i_rdata;
+                m_i_second_ff <= bus_i_pair_data[31:0];
+                if (rem_now == {2'd0, bus_i_pair_ack}) begin
                     m_i_active   <= 1'b0;
                     m_i_done_tog <= m_i_req_tog_cap;
                 end else begin
                     m_i_active    <= 1'b1;
-                    m_i_beats_rem <= rem_now - 3'd1;
+                    m_i_beats_rem <= rem_now - (bus_i_pair_ack ? 3'd2 : 3'd1);
                 end
             end
 

@@ -27,7 +27,7 @@ int main() {
     auto reset = [&]() {
         dut.rst = 1;
         dut.cpu_i_req = dut.cpu_d_req = dut.cpu_d_fill = dut.cpu_d_we = 0;
-        dut.bus_i_ack = dut.bus_i_line_ack = dut.bus_d_ack = 0;
+        dut.bus_i_ack = dut.bus_i_pair_ack = dut.bus_d_ack = 0;
         for (int k = 0; k < 36; ++k) tick();
         dut.rst = 0;
         for (int k = 0; k < 18; ++k) tick();
@@ -43,25 +43,27 @@ int main() {
         dut.cpu_i_fill = line;
         dut.cpu_i_addr = addr;
         const unsigned start = now;
-        unsigned delay = n % 17, sent = 0, words = 0;
+        unsigned delay = n % 17, sent = 0, words = 0, replies = 0;
         while (words < (line ? 8u : 1u)) {
             check(now - start < 110, "instruction timeout");
-            dut.bus_i_line_ack = dut.bus_i_ack = 0;
-            // Destroy the external line immediately after acceptance.
-            for (unsigned i = 0; i < 8; ++i) dut.bus_i_line[i] = 0xdeadbeef;
+            dut.bus_i_pair_ack = dut.bus_i_ack = 0;
+            // Poison unacknowledged cycles.
+            dut.bus_i_pair_data = 0xdeadbeefdeadbeefULL;
             if (dut.bus_i_req && now % 3 == 0) {
-                check(!sent && dut.bus_i_addr == addr && dut.bus_i_fill == line,
+                check(replies < (line ? 4u : 1u) && dut.bus_i_addr == addr && dut.bus_i_fill == line,
                       "repeated or changed request");
                 if (!delay) {
-                    sent = now;
+                    if (!replies) sent = now;
                     if (line) {
-                        phases |= 1u << (now % 6);
-                        dut.bus_i_line_ack = 1;
-                        for (unsigned i = 0; i < 8; ++i) dut.bus_i_line[7-i] = first + i;
+                        if (!replies) phases |= 1u << (now % 6);
+                        dut.bus_i_pair_ack = 1;
+                        uint32_t high = first + replies * 2;
+                        dut.bus_i_pair_data = (uint64_t(high) << 32) | (high + 1);
                     } else {
                         dut.bus_i_ack = 1;
                         dut.bus_i_rdata = first;
                     }
+                    ++replies;
                 } else --delay;
             }
             dut.eval();

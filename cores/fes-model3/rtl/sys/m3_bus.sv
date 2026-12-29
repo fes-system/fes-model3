@@ -26,7 +26,8 @@ module m3_bus (
     input  logic        i_fill,
     input  logic [31:2] i_addr,
     output logic        i_ack,
-    output logic        i_line_ack,
+    output logic        i_pair_ack,
+    output logic [63:0] i_pair_data,
     output logic [31:0] i_rdata,
 
     // Master 2: NCR 53C810A DMA port (32-bit BE)
@@ -332,11 +333,11 @@ module m3_bus (
         end
     end
 
-    // The bridge snapshots all of sys_mem_line on this edge. It owns
-    // the remaining words, even if a different master immediately reuses
-    // Bank B. Scalar instructions still receive the word reply.
-    assign i_line_ack = !rst && state == ST_SYS_MEM && owner == 2'd1 &&
-                        sys_mem_ack && i_fill && i_addr[4:2] == 3'd0;
+    // Send the first pair on the memory acknowledgement itself. The
+    // held Bank B line supplies the next three pairs without another read.
+    assign i_pair_ack = !rst && owner == 2'd1 && (state == ST_STREAM ||
+                        (state == ST_SYS_MEM && sys_mem_ack && i_fill && i_addr[4:2] == 3'd0));
+    assign i_pair_data = line_beat;
 
     // A data store hands off its complete payload to this bus on the
     // grant. The main RAM writer has seen d_ack, so its next request can
@@ -546,8 +547,8 @@ module m3_bus (
                         sys_mem_req <= 1'b0;
                         d_rdata    <= line_beat;
                         lower_word <= tx_dbe[7:4] == 4'd0;
-                        if (!i_line_ack) reply_owner(owner);
-                        if (owner == 2'd0 && d_fill && !sys_mem_we) begin
+                        if (!i_pair_ack) reply_owner(owner);
+                        if (i_pair_ack || (owner == 2'd0 && d_fill && !sys_mem_we)) begin
                             state       <= ST_STREAM;
                             stream_beat <= tx_daddr[4:3] + 2'd1;
                         end else begin
@@ -556,10 +557,10 @@ module m3_bus (
                     end
                 end
 
-                // Data refills wrap from the requested 64-bit beat.
+                // Both line transfers wrap from the requested 64-bit beat.
                 ST_STREAM: begin
                     d_rdata     <= line_beat;
-                    d_ack_q     <= 1'b1;
+                    d_ack_q     <= owner == 2'd0;
                     stream_beat <= stream_beat + 2'd1;
                     if (stream_beat == tx_daddr[4:3] - 2'd1) state <= ST_IDLE;
                 end
