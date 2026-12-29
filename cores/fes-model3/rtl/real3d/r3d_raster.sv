@@ -97,7 +97,10 @@ module r3d_raster
     // Optional bulk clear command port (used when FAST_CLEAR=1)
     output logic        fb_clr_req,
     output logic        fb_clr_is_fb,
-    output logic [8:0]  fb_clr_width,
+    output logic [8:0]  fb_clr_left,
+    output logic [8:0]  fb_clr_right,
+    output logic [8:0]  fb_clr_top,
+    output logic [8:0]  fb_clr_bottom,
     output logic [31:0] fb_clr_rgba,
     input  logic        fb_clr_ack,
 
@@ -374,12 +377,12 @@ module r3d_raster
 
     // Fog rect scratch (8-bit integer only)
     logic [7:0]  fog_amb_r, fog_amb_g, fog_amb_b, fog_a_r, fog_inva;
-    // A clear leaves the left fb_clr_width pixels of every row
-    // identical, with zero marks. A fog pass contained in that region
-    // can use the previous colour without reading external memory.
-    // Keep the fill arguments until the next colour clear.
+    // Half-open bounds of the last uniform colour fill. A contained
+    // fog rectangle sees that same colour and no checkerboard marks.
+    // Neither a depth clear nor an overlapping second fog pass may
+    // expand the region we know to be uniform.
     logic bg_uniform;
-    logic fog_uniform, fog_bulk;
+    logic fog_uniform;
     wire [31:0] fog_dst = fog_uniform ? fb_clr_rgba : fb_rd_rgba;
 
     wire _unused_ok = &{1'b0, fog_rect_atten};
@@ -1100,7 +1103,10 @@ module r3d_raster
             fb_clr_req      <= 1'b0;
             fb_clr_is_fb    <= 1'b0;
             bg_uniform      <= 1'b0;
-            fb_clr_width    <= 9'd496;
+            fb_clr_left   <= 9'd0;
+            fb_clr_right  <= 9'd496;
+            fb_clr_top    <= 9'd0;
+            fb_clr_bottom <= 9'd384;
             fb_clr_rgba     <= 32'd0;
             fb_wr_req       <= 1'b0;
             fb_wr_addr      <= 18'd0;
@@ -1389,7 +1395,10 @@ module r3d_raster
                         if (FAST_CLEAR) begin
                             if (cmd_clear_fb) begin
                                 bg_uniform <= 1'b1;
-                                fb_clr_width <= 9'd496;
+                                fb_clr_left   <= 9'd0;
+                                fb_clr_right  <= 9'd496;
+                                fb_clr_top    <= 9'd0;
+                                fb_clr_bottom <= 9'd384;
                             end
                             fb_clr_req   <= 1'b1;
                             fb_clr_is_fb <= cmd_clear_fb;
@@ -1402,14 +1411,24 @@ module r3d_raster
                         end
                     end else if (cmd_fog_rect) begin
                         r3d_vp_t ve;
+                        logic [15:0] right, bottom;
                         ve = vp_load ? vp_in : vp;
+                        // X and the extents are unsigned. The viewport
+                        // origin Y = 384 - (raw_y + height) can be negative.
+                        // Compute both exclusive ends before clipping.
+                        right  = ve.vp_x + ve.vp_w;
+                        bottom = ve.vp_y + ve.vp_h;
                         cur_x <= ve.vp_x[9:0];
-                        cur_y <= ve.vp_y[9:0];
-                        max_x <= (ve.vp_x + ve.vp_w > 16'd496) ? 10'd495 : (ve.vp_x[9:0] + ve.vp_w[9:0] - 10'd1);
-                        max_y <= (ve.vp_y + ve.vp_h > 16'd384) ? 10'd383 : (ve.vp_y[9:0] + ve.vp_h[9:0] - 10'd1);
+                        cur_y <= ve.vp_y[15] ? 10'd0 : ve.vp_y[9:0];
+                        max_x <= right > 496 ? 10'd495 : right[9:0] - 10'd1;
+                        max_y <= bottom > 384 ? 10'd383 : bottom[9:0] - 10'd1;
                         min_x <= ve.vp_x[9:0];
                         step  <= 6'd0;
-                        state <= ST_FOG_CALC;
+                        if (ve.vp_w == 0 || ve.vp_h == 0 || ve.vp_x >= 496 ||
+                            $signed(ve.vp_y) >= 384 || $signed(bottom) <= 0)
+                            cmd_done <= 1'b1;
+                        else
+                            state <= ST_FOG_CALC;
                     end else if (cmd_los) begin
                         r3d_vp_t ve;
                         ve = vp_load ? vp_in : vp;
@@ -1670,21 +1689,25 @@ module r3d_raster
                     fog_amb_b <= d255_res2;
                     fog_a_r   <= fog_rect_a;
                     fog_inva  <= 8'd255 - fog_rect_a;
-                    fog_uniform <= FAST_CLEAR && bg_uniform && max_x < {1'b0, fb_clr_width};
-                    fog_bulk <= cur_x == 0 && cur_y == 0 && max_y == 383;
+                    fog_uniform <= FAST_CLEAR && bg_uniform &&
+                                   cur_x >= {1'b0, fb_clr_left} && max_x < {1'b0, fb_clr_right} &&
+                                   cur_y >= {1'b0, fb_clr_top} && max_y < {1'b0, fb_clr_bottom};
                     step      <= 6'd0;
                     state     <= ST_FOG_LOOP;
                 end
 
                 ST_FOG_LOOP: begin
-                    if (fog_uniform && fog_bulk) begin
-                        fb_clr_width <= max_x[8:0] + 9'd1;
+                    if (fog_uniform) begin
+                        fb_clr_left   <= cur_x[8:0];
+                        fb_clr_right  <= max_x[8:0] + 9'd1;
+                        fb_clr_top    <= cur_y[8:0];
+                        fb_clr_bottom <= max_y[8:0] + 9'd1;
                         fb_clr_rgba  <= {d255_res0, d255_res1, d255_res2, d255_res3};
                         fb_clr_req   <= 1'b1;
                         fb_clr_is_fb <= 1'b1;
                         state        <= ST_CLEAR_BULK;
                     end else if (step == 6'd0) begin
-                        if (!fog_uniform) call_fb_rd(fb_idx_w, ST_FOG_LOOP, 1'b1);
+                        call_fb_rd(fb_idx_w, ST_FOG_LOOP, 1'b1);
                         step <= 6'd1;
                     end else if (step == 6'd1) begin
                         fb_wr_req     <= 1'b1;
