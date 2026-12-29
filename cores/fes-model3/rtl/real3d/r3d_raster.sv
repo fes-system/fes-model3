@@ -124,7 +124,7 @@ module r3d_raster
     localparam logic [31:0] F32_ZERO  = 32'h0000_0000;
     localparam logic [31:0] F32_ONE   = 32'h3f80_0000;
     localparam logic [31:0] F32_HALF  = 32'h3f00_0000;
-    localparam logic [31:0] F32_INV63 = 32'h3c82_0821; // 1/63
+    localparam logic [31:0] F32_64_63 = 32'h3f82_0821; // 64/63
     localparam logic [31:0] F32_1P6   = 32'h3fcc_cccd; // 1.6
     localparam logic [31:0] F32_2P4   = 32'h4019_999a; // 2.4
     localparam logic [31:0] F32_3P2   = 32'h404c_cccd; // 3.2
@@ -356,7 +356,7 @@ module r3d_raster
     wire signed [19:0] tri_cb_q = tri_r.translator_map ? $signed({3'd0, tri_blue, 4'd0}) : $signed({7'd0, tri_blue});
     logic signed [19:0] sun_int_q, amb_int_q;
     logic signed [19:0] fog_cr_q, fog_cg_q, fog_cb_q, fog_start_q, fog_int_q;
-    logic signed [19:0] spec_gain_q, flat_spec_q;
+    logic signed [19:0] spec_gain_q, prep_gain_q, flat_spec_q;
 
     // Bounding box & scan position
     logic [9:0]  min_x, max_x, min_y, max_y, cur_x, cur_y;
@@ -583,13 +583,19 @@ module r3d_raster
                                 comb2_clamp_neg ? (step15 ? (comb2_amb_spot_b[19] ? 20'sd0 : comb2_amb_spot_b)
                                                           : clamp01_q12(comb2_amb_spot_b)) : lb_q;
 
+    // A constant shade stays constant after perspective correction.
+    // Avoid the reciprocal error amplified by the specular powers.
+    logic prep_constant, constant_shade;
+    logic signed [13:0] shade_value;
+
     // Plane zero (1/w) is mandatory. The walker never uses the
     // other planes without their enable, so skip their setup entirely.
     // Code 7 ends the sequence. The triangle and its enables are stable
     // from starting setup through the FIFO handshake.
     function automatic logic [2:0] next_plane(input logic [2:0] idx);
         if (idx < 3 && tri_in.textured)                                    next_plane = idx + 3'd1;
-        else if (idx < 4 && (tri_in.lighting || (step15 && tri_in.fixed_shading))) next_plane = 3'd4;
+        else if (idx < 4 && !prep_constant &&
+                 (tri_in.lighting || (step15 && tri_in.fixed_shading)))       next_plane = 3'd4;
         else if (idx < 5 && prep_need_vz) next_plane = 3'd5;
         else if (idx < 6 && prep_need_fd) next_plane = 3'd6;
         else                              next_plane = 3'd7;
@@ -639,11 +645,42 @@ module r3d_raster
             default: attr = v.face_dot;
         endcase
     endfunction
+    // The numerator is in [0,64]. The highest set bit fixes the
+    // biased exponent of weight / 64. Every fraction bit fits in FP32.
+    function automatic logic [31:0] fraction64(input logic [6:0] weight);
+        casez (weight)
+            7'b1??????: fraction64 = F32_ONE;
+            7'b01?????: fraction64 = {1'b0, 8'd126, weight[4:0], 18'd0};
+            7'b001????: fraction64 = {1'b0, 8'd125, weight[3:0], 19'd0};
+            7'b0001???: fraction64 = {1'b0, 8'd124, weight[2:0], 20'd0};
+            7'b00001??: fraction64 = {1'b0, 8'd123, weight[1:0], 21'd0};
+            7'b000001?: fraction64 = {1'b0, 8'd122, weight[0],   22'd0};
+            7'b0000001: fraction64 = {1'b0, 8'd121, 23'd0};
+            default:    fraction64 = F32_ZERO;
+        endcase
+    endfunction
+
+    // The three attribute multipliers are idle during winding and
+    // edge setup. Use them for the next triangle's specular gain.
+    // Moving a factor of 64 between the first two FP32 operands is
+    // exact for all six-bit values. Retain all three rounding points.
+    wire prepare_gain = prep_step[5:2] == 4'hf;
+    wire [31:0] shine = tri_in.shininess == 2 ? F32_2P4 :
+                        tri_in.shininess == 3 ? F32_3P2 : F32_1P6;
     logic [2:0] ps_src;
     logic [31:0] a0, a1, a2, d1, d2, base_q [0:2], plane [0:2], result [0:2];
-    r3d_fp32_lane #(.MUL(1)) attr0 (.clk, .a(attr(tri_in.v0, ps_src)), .b(tri_in.v0.inv_w), .q(a0));
-    r3d_fp32_lane #(.MUL(1)) attr1 (.clk, .a(attr(tri_in.v1, ps_src)), .b(tri_in.v1.inv_w), .q(a1));
-    r3d_fp32_lane #(.MUL(1)) attr2 (.clk, .a(attr(tri_in.v2, ps_src)), .b(tri_in.v2.inv_w), .q(a2));
+    r3d_fp32_lane #(.MUL(1)) attr0 (
+        .clk, .a(prepare_gain ? fraction64({1'b0, tri_in.spec_val}) : attr(tri_in.v0, ps_src)),
+        .b(prepare_gain ? F32_64_63 : tri_in.v0.inv_w), .q(a0)
+    );
+    r3d_fp32_lane #(.MUL(1)) attr1 (
+        .clk, .a(prepare_gain ? a0 : attr(tri_in.v1, ps_src)),
+        .b(prepare_gain ? vp.sun_int : tri_in.v1.inv_w), .q(a1)
+    );
+    r3d_fp32_lane #(.MUL(1)) attr2 (
+        .clk, .a(prepare_gain ? a1 : attr(tri_in.v2, ps_src)),
+        .b(prepare_gain ? shine : tri_in.v2.inv_w), .q(a2)
+    );
     r3d_fp32_lane delta1 (.clk, .a(prep_flip ? a2 : a1), .b(negate(a0)), .q(d1));
     r3d_fp32_lane delta2 (.clk, .a(prep_flip ? a1 : a2), .b(negate(a0)), .q(d2));
     for (genvar f = 0; f < 3; ++f) begin : gen_coefficient
@@ -858,20 +895,6 @@ module r3d_raster
         endcase
     endfunction
 
-    // The numerator is in [0,64]. The highest set bit fixes the
-    // biased exponent of weight / 64. Every fraction bit fits in FP32.
-    function automatic logic [31:0] spot_fraction(input logic [6:0] weight);
-        casez (weight)
-            7'b1??????: spot_fraction = F32_ONE;
-            7'b01?????: spot_fraction = {1'b0, 8'd126, weight[4:0], 18'd0};
-            7'b001????: spot_fraction = {1'b0, 8'd125, weight[3:0], 19'd0};
-            7'b0001???: spot_fraction = {1'b0, 8'd124, weight[2:0], 20'd0};
-            7'b00001??: spot_fraction = {1'b0, 8'd123, weight[1:0], 21'd0};
-            7'b000001?: spot_fraction = {1'b0, 8'd122, weight[0],   22'd0};
-            7'b0000001: spot_fraction = {1'b0, 8'd121, 23'd0};
-            default:    spot_fraction = F32_ZERO;
-        endcase
-    endfunction
     wire [6:0] axis_x = axis_sq(head.x, vp.spot_x8, vp.spot_rx);
     wire [6:0] axis_y = axis_sq(head.y, vp.spot_y8, vp.spot_ry);
     wire [7:0] radius_sq = {1'b0, sample_meta.sx} + {1'b0, sample_meta.sy};
@@ -894,7 +917,8 @@ module r3d_raster
     wire response = tri_r.textured ? ts_resp_valid : dispatch;
 
     r3d_sdpram #(.WIDTH($bits(shade_t)), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_shade (
-        .clk, .we(dispatch), .waddr(sent), .wdata({head.x, head.y, head.depth, head.shade, head.vz, axis_x, axis_y}),
+        .clk, .we(dispatch), .waddr(sent), .wdata({head.x, head.y, head.depth,
+                        constant_shade ? shade_value : head.shade, head.vz, axis_x, axis_y}),
         .re(next_sample), .raddr(shaded), .rdata(sample_meta));
     r3d_sdpram #(.WIDTH(33), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_colours (
         .clk, .we(response), .waddr(received), .wdata({ts_out_discard, ts_out_r, ts_out_g, ts_out_b, ts_out_a}),
@@ -1231,10 +1255,12 @@ module r3d_raster
                 end
                 PREP_READY, PREP_SKIP: if (tri_valid && tri_ready) prep_step <= PREP_IDLE;
                 // Overlap orientation and bounds with conversion of the
-                // five colour and light constants. Once the winding has
+                // six colour and light constants. Once the winding has
                 // settled, use one pair of differences per clock.
                 6'd59: begin
                     logic signed [31:0] dx1, dy1, dx2, dy2;
+                    prep_constant <= tri_in.v0.shade == tri_in.v1.shade &&
+                                     tri_in.v0.shade == tri_in.v2.shade;
                     prep_ca_q <= prep_q12_conv_res;
                     prep_conv_f_r <= vp.sun_int;
                     dx1 = sx_q[1] - sx_q[0]; dy1 = sy_q[1] - sy_q[0];
@@ -1297,7 +1323,12 @@ module r3d_raster
                 end
                 6'd63, 6'd0, 6'd1: begin
                     logic signed [31:0] dx, dy, rx, ry;
-                    if (prep_step == 6'd63) prep_flat_spec_q <= prep_q12_conv_res;
+                    if (prep_step == 6'd63) begin
+                        prep_flat_spec_q <= prep_q12_conv_res;
+                        prep_conv_f_r <= tri_in.smooth_shading ? a2 : a1;
+                    end
+                    if (prep_step == 6'd0)
+                        prep_gain_q <= tri_in.lighting && tri_in.specular ? prep_q12_conv_res : 20'sd0;
                     // Rotate the coordinates through (1,2), (2,0), (0,1).
                     // The full differences define top-left and pixel steps.
                     // Keep the original signed 24-bit seed products.
@@ -1441,6 +1472,8 @@ module r3d_raster
                     end else if (tri_valid && prep_step == PREP_READY) begin
                         bg_uniform     <= 1'b0;
                         tri_r          <= tri_in;
+                        constant_shade <= prep_constant;
+                        shade_value    <= shade_q12(tri_in.v0.shade);
                         tri_need_fd    <= prep_need_fd;
                         tri_fog_en     <= (vp.fog_density[30:23] != 8'd0) || (vp.fog_start[30:23] != 8'd0);
                         tri_spot_en    <= (vp.spot_extent[30:23] != 8'd0) && (vp.spot_col != 3'b000);
@@ -1452,7 +1485,7 @@ module r3d_raster
                         fog_amb_g      <= d255_res1;
                         fog_amb_b      <= d255_res2;
                         fog_int_q      <= $signed({7'd0, tri_in.fog_mod, 8'd0});
-                        spec_gain_q    <= 20'sd0;
+                        spec_gain_q    <= prep_gain_q;
                         z_bias_f    <= tri_in.layered ? R3D_LAYER_DEPTH_BIAS : F32_ONE;
                         tri_ca_q   <= prep_ca_q;
                         sun_int_q  <= prep_sun_int_q;
@@ -1469,7 +1502,6 @@ module r3d_raster
                                 accept_zero[j] <= (|prep_e_row[j][7:0]) || prep_tl[j];
                             end
                         end
-                        step <= 6'd24;
                         state <= ST_TRI_SETUP;
                     end
                 end
@@ -1525,48 +1557,12 @@ module r3d_raster
                 // Triangle setup: Q12.8 edges + Block-FP Q4.44 plane steppers
                 // =============================================================
                 ST_TRI_SETUP: begin
-                    case (step)
-                        6'd24: begin
-                            fog_cr_q <= u8q_res0;
-                            fog_cg_q <= u8q_res1;
-                            fog_cb_q <= u8q_res2;
-                            if (tri_r.lighting && tri_r.specular) begin
-                                step <= 6'd25;
-                                call_fpu(FP32_ITOF, {26'd0, tri_r.spec_val}, 32'd0, ST_TRI_SETUP);
-                            end else begin
-                                walking <= !preview_done;
-                                drawing <= 1'b1;
-                                state <= ST_TRI_PX;
-                            end
-                        end
-                        6'd25: begin step <= 6'd26; call_fpu(FP32_MUL, fpu_res, F32_INV63, ST_TRI_SETUP); end
-                        6'd26: begin step <= 6'd27; call_fpu(FP32_MUL, fpu_res, vp.sun_int, ST_TRI_SETUP); end
-                        6'd27: begin
-                            if (tri_r.smooth_shading) begin
-                                logic [31:0] sm;
-                                case (tri_r.shininess)
-                                    2'd2:    sm = F32_2P4;
-                                    2'd3:    sm = F32_3P2;
-                                    default: sm = F32_1P6;
-                                endcase
-                                step <= 6'd28; call_fpu(FP32_MUL, fpu_res, sm, ST_TRI_SETUP);
-                            end else begin
-                                conv_f_r    <= fpu_res;
-                                step        <= 6'd29;
-                            end
-                        end
-                        6'd28: begin
-                            conv_f_r    <= fpu_res;
-                            step        <= 6'd29;
-                        end
-                        6'd29: begin
-                            spec_gain_q <= q12_conv_res;
-                            walking <= !preview_done;
-                            drawing <= 1'b1;
-                            state <= ST_TRI_PX;
-                        end
-                        default: state <= ST_IDLE;
-                    endcase
+                    fog_cr_q <= u8q_res0;
+                    fog_cg_q <= u8q_res1;
+                    fog_cb_q <= u8q_res2;
+                    walking <= !preview_done;
+                    drawing <= 1'b1;
+                    state <= ST_TRI_PX;
                 end
 
                 // =============================================================
@@ -1605,7 +1601,7 @@ module r3d_raster
                         6'd8: begin step <= 6'd9; call_fpu(FP32_SUB, fpu_res, F32_ONE, ST_PX_SPOT); end
                         6'd9: begin step <= 6'd10; call_fpu(FP32_MUL, fpu_res, fpu_res, ST_PX_SPOT); end
                         6'd10: begin step <= 6'd11; call_fpu(FP32_RCP, fpu_res, 32'd0, ST_PX_SPOT); end
-                        6'd11: begin step <= 6'd12; call_fpu(FP32_MUL, fpu_res, spot_fraction(spot_weight), ST_PX_SPOT); end
+                        6'd11: begin step <= 6'd12; call_fpu(FP32_MUL, fpu_res, fraction64(spot_weight), ST_PX_SPOT); end
                         6'd12: begin
                             conv_f_r    <= fpu_res;
                             step        <= 6'd13;
