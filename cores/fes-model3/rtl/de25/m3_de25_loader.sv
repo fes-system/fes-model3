@@ -114,6 +114,7 @@ module m3_de25_loader #(
     input  logic [3:0]  dbg_if_lsu,
     input  logic [3:0]  dbg_if_kill,
     input  logic        dbg_render_busy,
+    input  logic [13:0] tile_events,
     input  logic        dbg_draw,
     input  logic        dbg_vblank,
     input  logic [3:0]  dbg_retire,
@@ -312,10 +313,17 @@ module m3_de25_loader #(
     logic [31:0] lsu_wait_count, fpu_wait_count;
     logic [31:0] if_wait_count, if_lsu_count, if_kill_count;
     logic [15:0] draws, vblanks;
+    logic [31:0] tile_time;
+    logic [31:0] tile_count [0:13];
     logic was_blank;
     wire clear_perf = rst || !running || guest_hold || memory_reset || !memory_ready ||
                       (stop_cmd && !host_waitrequest);
     always_ff @(posedge clk) begin
+        tile_time <= clear_perf ? '0 : tile_time + 1'd1;
+        for (int i=0;i<14;i++) begin
+            if (clear_perf) tile_count[i] <= '0;
+            else if (tile_events[i]) tile_count[i] <= tile_count[i]+1'd1;
+        end
         was_blank <= clear_perf || dbg_vblank;
         if (clear_perf) begin
             draws <= 16'd0;
@@ -492,6 +500,22 @@ module m3_de25_loader #(
                         8'hA0: host_readdata <= in_adc[63:32];
                         8'hA4: host_readdata <= {16'd0, dbg_snd_overruns};
                         8'hA8: host_readdata <= {31'd0, cfg_step15_reg};
+                        8'hDC: host_readdata <= 32'h44564E38;
+                        8'hFC: host_readdata <= tile_time;
+                        8'hAC: host_readdata <= tile_count[0];
+                        8'hB0: host_readdata <= tile_count[1];
+                        8'hB4: host_readdata <= tile_count[2];
+                        8'hB8: host_readdata <= tile_count[3];
+                        8'hBC: host_readdata <= tile_count[4];
+                        8'hC0: host_readdata <= tile_count[5];
+                        8'hC4: host_readdata <= tile_count[6];
+                        8'hC8: host_readdata <= tile_count[7];
+                        8'hCC: host_readdata <= tile_count[8];
+                        8'hD0: host_readdata <= tile_count[9];
+                        8'hD4: host_readdata <= tile_count[10];
+                        8'hD8: host_readdata <= tile_count[11];
+                        8'hF4: host_readdata <= tile_count[12];
+                        8'hF8: host_readdata <= tile_count[13];
                         8'hE0: host_readdata <= lsu_wait_count;
                         8'hE4: host_readdata <= fpu_wait_count;
                         8'hE8: host_readdata <= if_wait_count;

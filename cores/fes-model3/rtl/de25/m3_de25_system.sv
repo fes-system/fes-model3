@@ -223,6 +223,29 @@ module m3_de25_system #(
     wire [3:0]  dbg_retire;
     wire        dbg_ppc_int_n, dbg_r3d_busy, dbg_scsi_busy;
     wire [31:0] dbg_pc, dbg_inst, dbg_nodes_visited, dbg_nodes_culled;
+    // Diagnostic-only events on completed transactions. Never feed these
+    // counters into arbitration, the raster or CPU execution.
+    logic [13:0] tile_events;
+    wire wr_vram = tg_vram_req && tg_vram_we && tg_vram_ack;
+    wire wr_pat = wr_vram && tg_vram_addr < 18'h3d800;
+    wire rd_scan = tg_vram_req && tg_vram_scan && tg_vram_ack;
+    always_ff @(posedge clk) begin
+        tile_events[ 0] <= wr_pat && tg_vram_addr[17:16]==0;
+        tile_events[ 1] <= wr_pat && tg_vram_addr[17:16]==1;
+        tile_events[ 2] <= wr_pat && tg_vram_addr[17:16]==2;
+        tile_events[ 3] <= wr_pat && tg_vram_addr[17:16]==3;
+        tile_events[ 4] <= wr_vram && !wr_pat && tg_vram_addr < 18'h3e000;
+        tile_events[ 5] <= wr_vram && tg_vram_addr >= 18'h3e000;
+        tile_events[ 6] <= tg_pal_req && tg_pal_we && tg_pal_ack;
+        tile_events[ 7] <= wr_vram;
+        tile_events[ 8] <= wr_vram && tg_vram_wdata==0;
+        tile_events[ 9] <= dbg_vblank;
+        tile_events[10] <= fb_scan_sof;
+        tile_events[11] <= tg_snapshot_req && tg_snapshot_ack;
+        tile_events[12] <= rd_scan && tg_vram_addr < 18'h3d800;
+        tile_events[13] <= rd_scan && tg_vram_addr >= 18'h3d800;
+    end
+
     wire [31:0] dbg_tris_out, dbg_px_tested, dbg_px_passed_z, dbg_px_shaded;
     wire [31:0] dbg_tc_hits, dbg_tc_misses;
     wire [7:0]  dbg_led;
@@ -623,6 +646,7 @@ module m3_de25_system #(
         .CLEAR_GFX_BEATS  (CLEAR_GFX_BEATS),
         .CLEAR_SND_BEATS  (CLEAR_SND_BEATS)
     ) u_loader (
+        .tile_events,
         .clk               (clk),
         .rst               (rst),
         .memory_reset      (memory_reset),

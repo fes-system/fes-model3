@@ -1208,6 +1208,16 @@ int main(int argc, char** argv) {
         !sim.cap.range_violations, last);
     chk("five_completed_scenes", totals == 0x00050005, totals);
 
+    // Check transactions against the independent stores in the synthetic guest.
+    for (unsigned i = 0; i < 14; i++) {
+        unsigned addr = (i < 12 ? 0xac + 4*i : 0xf4 + 4*(i - 12));
+        uint32_t n = sim.host_read(REG_BASE + addr);
+        static constexpr uint32_t writes[] = {16, 0, 0, 0, 384, 32*48+8, 3, 1944, 0};
+        std::printf("Tile counter %02u = %u\n", i, n);
+        if (i < 9) chk("tile_write_count", n == writes[i], n);
+        else chk("active_tile_scan", n > 0u, n);
+    }
+
     // 8b. Verify guest_hold halts running guest while keeping loader accessible
     top->guest_hold = 1;
     sim.tick();
