@@ -50,6 +50,7 @@ module r3d_geom
     output r3d_tri_t    tri_out,
 
     // Telemetry
+    output logic [10:0] stage_events,
     output logic [31:0] dbg_nodes_visited,
     output logic [31:0] dbg_nodes_culled,
     output logic [31:0] dbg_tris_out
@@ -2589,6 +2590,22 @@ module r3d_geom
         else                        f32_exp_sub = {x[31], x[30:23] - {3'd0, sh}, x[22:0]};
     endfunction
 
+    // Private performance counters. Map wait states to their caller.
+    wire state_t active = state == ST_FPU_WAIT || state == ST_FPU_RD1 ||
+                          state == ST_FPU_RD2 ? fpu_ret : state;
+    always_ff @(posedge clk) begin
+        stage_events[0] <= active >= ST_VP_START && active <= ST_VP_MAT_INIT;
+        stage_events[1] <= active == ST_MAT_RD || active == ST_MAT_INV_CALC;
+        stage_events[2] <= active == ST_MM_STEP;
+        stage_events[3] <= active >= ST_NODE_ENTER && active <= ST_NODE_BODY;
+        stage_events[4] <= active == ST_PUSH_MAT || active == ST_POP_MAT || active == ST_POP_MAT_WAIT;
+        stage_events[5] <= active == ST_NODE_XFORM || active == ST_RESET_MAT;
+        stage_events[6] <= active == ST_FRUST_CALC;
+        stage_events[7] <= active >= ST_LOD_RD && active <= ST_LOD_PICK;
+        stage_events[8] <= active >= ST_DESC_PTR && active <= ST_TRAV_POP_WAIT;
+        stage_events[9] <= pass_overlay && busy;
+        stage_events[10] <= pass_layered && busy;
+    end
 endmodule
 
 // Keep the scalar evaluation order (x*x' + y*y') + z*z'. Every
