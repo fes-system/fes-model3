@@ -33,8 +33,12 @@ module r3d_tex_cache (
 );
 
     wire [13:0] tile = {req_page, req_y[9:4], req_x[10:4]};
+    // Opposite axis bits share a set bit. An aligned power-of-two
+    // rectangle of 64 tiles reaches all 64 sets, even on a single row
+    // or column. The tag retains all bits XORed into the original 8x8.
     wire [5:0] set_in = {tile[9:7], tile[2:0]} ^
-                        {tile[3], tile[13:12], tile[6:4]};
+                        {tile[3], tile[4], tile[5], tile[10], tile[11], tile[12]} ^
+                        {tile[6], tile[13], 2'd0, tile[13], tile[6]};
     logic [63:0] recent;
     logic [5:0] flush_idx;
     logic scrubbing, lookup, reserved;

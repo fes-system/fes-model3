@@ -128,7 +128,7 @@ static void memory(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex_ram
 }
 
 static bool run_sample(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex_ram,
-                       const SampleReq& q, std::mt19937& rng) {
+                       const SampleReq& q, std::mt19937& rng, bool quiet = false) {
     // Reference sample
     int tw = 32 << q.twc, th = 32 << q.thc;
     auto bilinear = [&](int pg, int tx, int ty, int w, int h, int lvl, float su, float sv, int wu, int wv) -> C4 {
@@ -207,6 +207,7 @@ static bool run_sample(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex
                      (std::abs(int(top->out_b) - eb) <= tol) &&
                      (std::abs(int(top->out_a) - ea) <= tol);
             }
+            if (quiet && ok) return true;
             std::printf("  %-24s %s  got=(%u,%u,%u,%u,d=%d) exp=(%d,%d,%d,%d,d=%d) cyc=%d\n",
                         q.name, ok ? "PASS" : "FAIL",
                         top->out_r, top->out_g, top->out_b, top->out_a, int(gd),
@@ -373,9 +374,12 @@ int main(int argc, char** argv) {
     // Every colour is compared with an independently checked request.
     std::vector<SampleReq> queued;
     std::vector<uint64_t> colours;
+    // Y bits 7 and 8 change the same set bits as X bits 6 and 5.
+    // Cancel them so these four tile addresses still compete for two ways.
+    auto colliding_x = [](int y) { return 640 ^ ((y & 128) >> 1) ^ ((y & 256) >> 3); };
     for (int y : {0, 128, 256, 384, 128, 0, 384, 256}) {
         for (unsigned i = 0; i < (y == 0 ? 45u : 5u); ++i) {
-            SampleReq q{"queued", 0, 640, y, 0, 0, 7, 0, 0, false, false, true, false,
+            SampleReq q{"queued", 0, colliding_x(y), y, 0, 0, 7, 0, 0, false, false, true, false,
                         false, 0, 0, float((3*i) % 14 + 1) / 32, float(i % 14 + 1) / 32,
                         1.0f, 1.0f};
             if (!run_sample(top, tex_ram, q, rng)) ++fails;
@@ -383,21 +387,21 @@ int main(int argc, char** argv) {
             colours.push_back(sample_result(top));
         }
     }
-    top->flush = 1;
-    top->clk = 0; top->eval();
-    top->clk = 1; top->eval();
-    top->flush = 0;
-    if (!check_stream(top, tex_ram, queued, colours, rng, true)) ++fails;
-    // Three different tags in one set. Alternate ways, evict the
-    // older tile, then require a fresh fill for it. Repeat after flush.
-    for (int pass = 0; pass < 2; ++pass) {
+    auto flush = [top]() {
         top->flush = 1;
         top->clk = 0; top->eval();
         top->clk = 1; top->eval();
         top->flush = 0;
+    };
+    flush();
+    if (!check_stream(top, tex_ram, queued, colours, rng, true)) ++fails;
+    // Three different tags in one set. Alternate ways, evict the
+    // older tile, then require a fresh fill for it. Repeat after flush.
+    for (int pass = 0; pass < 2; ++pass) {
+        flush();
         for (auto [y, miss] : {std::pair{0, 1}, {128, 1}, {0, 0}, {128, 0},
                                {256, 1}, {128, 0}, {0, 1}, {128, 0}}) {
-            SampleReq q{"same_set", 0, 640, y, 0, 0, 7, 0, 0, false, false, true, false,
+            SampleReq q{"same_set", 0, colliding_x(y), y, 0, 0, 7, 0, 0, false, false, true, false,
                         false, 0, 0, 0.125f, 0.25f, 1.0f, 1.0f};
             unsigned h = top->dbg_hits, m = top->dbg_misses;
             if (!run_sample(top, tex_ram, q, rng)) ++fails;
@@ -407,6 +411,30 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // Two sweeps of a full cache at every power-of-two aspect ratio.
+    // The thin vertical case crosses pages. Compare colours as well as
+    // miss counts to catch a tag that accidentally drops a coordinate.
+    for (int width = 1; width <= 128; width *= 2) {
+        const int height = 128 / width;
+        flush();
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    SampleReq q{"footprint", y >> 6, (x & ~1) * 16, (y & 62) * 16,
+                                0, 0, 7, 0, 0, false, false, true, false, false, 0, 0,
+                                ((x & 1) * 16 + 3.75f) / 32, ((y & 1) * 16 + 4.25f) / 32,
+                                1.0f, 1.0f};
+                    if (!run_sample(top, tex_ram, q, rng, true)) ++fails;
+                }
+            }
+            if (top->dbg_misses != 128 || top->dbg_hits != 128u * pass) {
+                std::fprintf(stderr, "%dx%d pass %d hits=%u misses=%u\n",
+                             width, height, pass, top->dbg_hits, top->dbg_misses);
+                ++fails;
+            }
+        }
+    }
+    std::printf("Checked 8 full-cache aspect ratios with cold and warm sweeps.\n");
     std::printf("Cache telemetry: hits=%u misses=%u\n", top->dbg_hits, top->dbg_misses);
     delete top;
     if (fails) { std::printf("FAIL: %d cases failed\n", fails); return 1; }
