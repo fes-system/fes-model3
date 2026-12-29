@@ -1347,7 +1347,7 @@ int main(int argc, char** argv) {
         SysMem::put_be32(m.main_ram, 0x1004u, 0x55667788u);
 
         Asm s20(0xFFF00100u);
-        s20.li32(30, 0xF8000000u); // Backup RAM base
+        s20.li32(30, 0xF00C0000u); // Backup RAM base
         // PVR (287) and HID1 (1009)
         s20.mfspr(3, 287); s20.stw(3, 0x04, 30);
         s20.mfspr(3, 1009); s20.stw(3, 0x08, 30);
@@ -1369,7 +1369,7 @@ int main(int argc, char** argv) {
         // DMA copy 2 words from 0x0000_1000 to 0xF800_0080 (Backup RAM + 0x80), IRQ en = 1
         s20.li(3, 0x01); s20.stb(3, 0x0E, 13); s20.sync();
         s20.li32(3, 0x00100000u); s20.stw(3, 0x00, 13); // src = 0x0000_1000 LE
-        s20.li32(3, 0x800000F8u); s20.stw(3, 0x04, 13); // dst = 0xF800_0080 LE
+        s20.li32(3, 0x80000CF0u); s20.stw(3, 0x04, 13); // dst = 0xF00C_0080 LE
         s20.li32(3, 0x02000000u); s20.stw(3, 0x08, 13); // len = 2 LE
         s20.label("dma_wait");
         s20.lbz(4, 0x0C, 13); s20.andi_(4, 4, 0x80); s20.cmpwi(0, 4, 0); s20.bne("dma_wait");
