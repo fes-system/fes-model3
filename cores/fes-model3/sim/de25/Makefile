@@ -78,7 +78,7 @@ ALL_SRCS := $(PPC_SRCS) $(R3D_SRCS) $(PERIPH_SRCS) $(SYS_SRCS) $(M68K_SRCS) $(SO
 INC_FLAGS := -I$(PPC_DIR) -I$(R3D_DIR) -I$(PERIPH_DIR) -I$(SYS_DIR) -I$(M68K_DIR) -I$(SOUND_DIR) -I$(DE25_DIR)
 LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM $(INC_FLAGS) ../sound/verilator.vlt
 
-.PHONY: all fetch-m68k lint test test-fvc1 test-loader test-hps-bridge test-bankb-axi test-de25 clean
+.PHONY: all fetch-m68k lint test test-hdmi test-fvc1 test-loader test-hps-bridge test-bankb-axi test-de25 clean
 
 all: test
 
@@ -152,7 +152,17 @@ test-de25: fetch-m68k
 	./$(BUILD)/de25/Vm3_de25_system
 	./$(BUILD)/de25/Vm3_de25_system +cross-window
 
-test: lint test-fvc1 test-loader test-hps-bridge test-bankb-axi test-de25
+test: lint test-hdmi test-fvc1 test-loader test-hps-bridge test-bankb-axi test-de25
 
 clean:
 	rm -rf $(BUILD)
+
+# Exercise the wrapper's actual command decoder and scanout synchronizers
+# without the generated Platform Designer system.
+test-hdmi:
+	@mkdir -p $(BUILD)/hdmi
+	sed -n '/BEGIN CPU-HDMI control/,/END CPU-HDMI control/p' \
+		$(DE25_DIR)/fes_de25_model3_standard.sv > $(BUILD)/hdmi/control.svh
+	$(VERILATOR) --binary --timing -j 4 -Wall \
+		-I$(BUILD)/hdmi --Mdir $(BUILD)/hdmi tb_hdmi.sv > $(BUILD)/hdmi.log
+	./$(BUILD)/hdmi/Vtb_hdmi
