@@ -217,9 +217,8 @@ module m3_tilegen #(
         ST_PAIR_CHK = 4'd4,
         ST_RD_NT    = 4'd5,
         ST_RD_PAT   = 4'd6,
-        ST_PX_PAL   = 4'd7,
-        ST_PX_WAIT  = 4'd8,
-        ST_DONE     = 4'd9
+        ST_PAT_HOLD = 4'd7,
+        ST_DONE     = 4'd8
     } state_t;
 
     state_t      state;
@@ -230,19 +229,27 @@ module m3_tilegen #(
     logic [8:0]  scr_x [0:3];
     logic [1:0]  scr_idx;
     logic [1:0]  layer_idx;
-    logic        mask_sw;
-    logic [4:0]  h_cur, h_end;
+    logic [3:0]  h_cur, h_last;
     logic [2:0]  v_fine;
     logic [31:0] nt_word;
-    logic [31:0] pat_w [0:3];
-    logic [1:0]  pat_idx;
+    logic [31:0] held_word;
+
+    // Emit one pattern word while fetching the next. If the next read
+    // returns early, ST_PAT_HOLD keeps its data and the fetch position.
+    logic        emitting, emit_four, emit_pb, emit_above;
+    logic [31:0] emit_word;
+    logic [14:4] emit_base;
+    logic [8:0]  emit_x;
+    logic [2:0]  emit_pos, emit_last;
+    wire emit_take = STREAM_PALETTE || (pal_req && pal_ack);
+    wire emit_ready = !emitting || (emit_take && (emit_pos == emit_last || emit_x == 9'd495));
 
     // Accompany a palette request through the registered output and RAM.
     logic [8:0] issue_x, return_x;
     logic issue_pb, return_pb, issue_above, return_above;
-    wire [8:0] pal_x = STREAM_PALETTE ? return_x : cur_x[8:0];
-    wire pal_pb = STREAM_PALETTE ? return_pb : !cur_pair;
-    wire pal_above = STREAM_PALETTE ? return_above : above3d[layer_idx];
+    wire [8:0] pal_x = STREAM_PALETTE ? return_x : emit_x;
+    wire pal_pb = STREAM_PALETTE ? return_pb : emit_pb;
+    wire pal_above = STREAM_PALETTE ? return_above : emit_above;
 
     assign line_busy = (state != ST_IDLE);
 
@@ -265,6 +272,8 @@ module m3_tilegen #(
 
     wire [1:0]  prim_idx  = cur_pair ? 2'd0 : 2'd2;
     wire [15:0] cur_pmask = cur_pair ? mask_word[31:16] : mask_word[15:0];
+    wire        four      = is4bit[layer_idx];
+    wire [1:0]  pat_idx   = four ? {1'b0, h_cur[3]} : h_cur[3:2];
     wire [15:0] cur_tile  = h_cur[3] ? nt_word[15:0] : nt_word[31:16];
 
     always_ff @(posedge clk) begin
@@ -295,13 +304,12 @@ module m3_tilegen #(
             mask_word        <= 32'd0;
             scr_idx          <= 2'd0;
             layer_idx        <= 2'd0;
-            mask_sw          <= 1'b0;
-            h_cur            <= 5'd0;
-            h_end            <= 5'd0;
+            h_cur            <= 4'd0;
+            h_last           <= 4'd0;
             v_fine           <= 3'd0;
             nt_word          <= 32'd0;
-            pat_idx          <= 2'd0;
-            for (int i = 0; i < 4; i++) begin scr_x[i] <= 9'd0; pat_w[i] <= 32'd0; end
+            emitting         <= 1'b0;
+            for (int i = 0; i < 4; i++) scr_x[i] <= 9'd0;
         end else begin
             draw_frame_pulse <= 1'b0;
             irq_ack_valid    <= 1'b0;
@@ -313,15 +321,29 @@ module m3_tilegen #(
             top_we           <= 1'b0;
 
             if (STREAM_PALETTE) begin
-                pal_req <= 1'b0;
-                issue_x      <= cur_x[8:0];
-                issue_pb     <= !cur_pair;
-                issue_above  <= above3d[layer_idx];
+                issue_x      <= emit_x;
+                issue_pb     <= emit_pb;
+                issue_above  <= emit_above;
                 return_x     <= issue_x;
                 return_pb    <= issue_pb;
                 return_above <= issue_above;
             end
-            if (pal_ack && (STREAM_PALETTE || state == ST_PX_WAIT) &&
+            if (STREAM_PALETTE || pal_ack) pal_req <= 1'b0;
+            if (emitting) begin
+                if (STREAM_PALETTE || !pal_req) begin
+                    pal_req <= 1'b1;
+                    if (emit_four)
+                        pal_addr <= {emit_base, emit_word[{~emit_pos, 2'b00} +: 4]};
+                    else
+                        pal_addr <= {emit_base[14:8], emit_word[{~emit_pos[1:0], 3'b000} +: 8]};
+                end
+                if (emit_take) begin
+                    emit_x   <= emit_x + 9'd1;
+                    emit_pos <= emit_pos + 3'd1;
+                    if (emit_ready) emitting <= 1'b0;
+                end
+            end
+            if (pal_ack && (STREAM_PALETTE || pal_req) &&
                 !pal_rdata[15] && pal_x < 9'd496) begin
                 buf_waddr <= {cur_y[0], pal_x};
                 buf_wdata <= {page_tag[cur_y[0]],
@@ -469,9 +491,8 @@ module m3_tilegen #(
                                 cur_x <= cur_x + (10'd32 - {5'd0, cur_x[4:0]});
                             end else begin
                                 layer_idx <= lidx;
-                                mask_sw   <= msw;
-                                h_cur     <= hs;
-                                h_end     <= he;
+                                h_cur     <= hs[3:0];
+                                h_last    <= msw ? ~cur_x[3:0] : 4'd15;
                                 v_fine    <= pair_y[2:0];
                                 vram_req  <= 1'b1;
                                 vram_addr <= 18'h3E000 + {5'd0, lidx, 11'd0} + {7'd0, pair_y[8:3], pair_x[8:4]};
@@ -486,68 +507,54 @@ module m3_tilegen #(
                 ST_RD_NT: begin
                     if (vram_ack) begin
                         nt_word   <= vram_rdata;
-                        pat_idx   <= 2'd0;
-                        vram_addr <= pattern_addr(vram_rdata, 2'd0, v_fine, is4bit[layer_idx]);
+                        vram_addr <= pattern_addr(vram_rdata, pat_idx, v_fine, four);
                         state     <= ST_RD_PAT;
                     end
                 end
 
-                ST_RD_PAT: begin
-                    if (vram_ack) begin
-                        pat_w[pat_idx] <= vram_rdata;
-                        if (pat_idx == (is4bit[layer_idx] ? 2'd1 : 2'd3)) begin
+                ST_RD_PAT, ST_PAT_HOLD: begin
+                    if (state == ST_PAT_HOLD || vram_ack) begin
+                        if (!emit_ready) begin
+                            if (state == ST_RD_PAT) held_word <= vram_rdata;
                             vram_req <= 1'b0;
-                            state    <= ST_PX_PAL;
+                            state    <= ST_PAT_HOLD;
                         end else begin
-                            pat_idx   <= pat_idx + 2'd1;
-                            vram_addr <= pattern_addr(nt_word, pat_idx + 2'd1,
-                                                      v_fine, is4bit[layer_idx]);
+                            logic [3:0] word_last, last;
+                            logic [9:0] next_x;
+                            word_last = four ? {h_cur[3], 3'b111} : {h_cur[3:2], 2'b11};
+                            last      = word_last < h_last ? word_last : h_last;
+                            next_x    = cur_x + {6'd0, last - h_cur} + 10'd1;
+                            emitting   <= 1'b1;
+                            emit_word  <= state == ST_PAT_HOLD ? held_word : vram_rdata;
+                            emit_base  <= cur_tile[14:4];
+                            emit_four  <= four;
+                            emit_pb    <= !cur_pair;
+                            emit_above <= above3d[layer_idx];
+                            emit_x     <= cur_x[8:0];
+                            emit_pos   <= h_cur[2:0];
+                            emit_last  <= last[2:0];
+                            cur_x      <= next_x;
+                            if (last == h_last || next_x >= 10'd496) begin
+                                vram_req <= 1'b0;
+                                state    <= ST_PAIR_CHK;
+                            end else begin
+                                h_cur     <= last + 4'd1;
+                                vram_req  <= 1'b1;
+                                vram_addr <= pattern_addr(nt_word, pat_idx + 2'd1, v_fine, four);
+                                state     <= ST_RD_PAT;
+                            end
                         end
                     end
                 end
 
-                ST_PX_PAL: begin
-                    logic [15:0] tsel;
-                    logic [31:0] pw;
-                    logic [3:0]  px4;
-                    logic [7:0]  px8;
-                    tsel = cur_tile;
-                    if (is4bit[layer_idx]) begin
-                        pw       = pat_w[{1'b0, h_cur[3]}];
-                        px4      = pw[{3'd7 - h_cur[2:0], 2'b00} +: 4];
-                        pal_addr <= {tsel[14:4], px4};
-                    end else begin
-                        pw       = pat_w[h_cur[3:2]];
-                        px8      = pw[{2'd3 - h_cur[1:0], 3'b000} +: 8];
-                        pal_addr <= {tsel[14:8], px8};
-                    end
-                    pal_req <= 1'b1;
-                    if (!STREAM_PALETTE) state <= ST_PX_WAIT;
-                end
-
-                ST_PX_WAIT: begin
-                    if (pal_ack) pal_req <= 1'b0;
-                end
-
-                ST_DONE: begin
+                // Wait for the final palette request to leave the port.
+                ST_DONE: if (!emitting && !pal_req) begin
                     line_done <= 1'b1;
                     state     <= ST_IDLE;
                 end
 
                 default: state <= ST_IDLE;
             endcase
-
-            // Advance at issue for the local RAM, at completion on the bus.
-            if ((STREAM_PALETTE && state == ST_PX_PAL) ||
-                (!STREAM_PALETTE && state == ST_PX_WAIT && pal_ack)) begin
-                cur_x <= cur_x + 10'd1;
-                if (h_cur + 5'd1 >= h_end || cur_x == 10'd495) begin
-                    state <= ST_PAIR_CHK;
-                end else begin
-                    h_cur <= h_cur + 5'd1;
-                    state <= ST_PX_PAL;
-                end
-            end
         end
     end
 
