@@ -231,7 +231,7 @@ module fes_de25_model3_standard #(
         end
     end
 
-    // Explicit CPU-HDMI control (MENU_CONTROL index=1: arg=0/1/3/5/7)
+    // BEGIN CPU-HDMI control (MENU_CONTROL index=1: arg=0/1/3/5/7)
     localparam [6:0]  MENU_CONTROL_OPCODE = 7'h14;
     localparam [7:0]  MENU_CONTROL_CPU_HDMI_INDEX = 8'd1;
     localparam [15:0] MENU_CONTROL_QUIESCE_ARG = 16'd0;
@@ -274,7 +274,7 @@ module fes_de25_model3_standard #(
                         cpu_hdmi_resp_data <= MENU_ERROR_INVALID_STATE;
                     end else begin
                         cpu_hdmi_owns_scanout <= 1'b1;
-                        cpu_hdmi_crop_960 <= display_argument[1];
+                        cpu_hdmi_crop_960 <= display_argument[2];
                         cpu_hdmi_resp_error <= 1'b0;
                         cpu_hdmi_resp_data <= display_argument;
                     end
@@ -302,6 +302,7 @@ module fes_de25_model3_standard #(
         if (!scanout_reset_n) crop_960_sys <= 1'b0;
         else crop_960_sys <= cpu_hdmi_crop_sync[1] && cpu_hdmi_owns_sync[1];
     end
+    // END CPU-HDMI control
 
     /* verilator lint_off PINCONNECTEMPTY */
     fes_computer_mailbox_core #(
