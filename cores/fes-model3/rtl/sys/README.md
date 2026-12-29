@@ -13,8 +13,9 @@ Clean-room full mainboard integration (Milestone M3b) combining:
   2-word packet mode on Step 1.0, 3-word direct headerless mode on Step 1.5 routing
   addresses `< 0x10_0000` to `poly_ram` and `>= 0x10_0000` to `vrom`),
   CPU Texture FIFO writer & packet drainer (`0x9400_0000` -> `r3d_mem` region 4
-  via dedicated `txup_src_fifo` select), config regs (`0x9C00_0000`), and
-  ping-pong / draw-frame / VBlank synchronization
+  via dedicated `txup_src_fifo` select), ordered `cull_lo`/`cull_hi`/`poly_ram`
+  bus update log (`0x8C00_0000`/`0x8E00_0000`/`0x9800_0000` -> `r3d_mem` region 5),
+  config regs (`0x9C00_0000`), and ping-pong / draw-frame / VBlank synchronization
 - `m3_bus.sv`: Rotating anti-starvation arbiter across PPC D-bus, PPC I-fetch,
   and NCR 53C810A DMA; fast 64-bit BE `sys_mem` path (Main RAM, Fixed CROM,
   16×8 MiB Banked CROM, Backup RAM); 64->32->8 splitter and byte-address-invariant
@@ -24,7 +25,7 @@ Clean-room full mainboard integration (Milestone M3b) combining:
   holds that payload until the memory grant and can accept the next request
   on the same edge. Reads and DMA keep their registered responses.
 - `model3_sys.sv`: Top-level wiring, timebase/RTC/line-tick dividers,
-  `r3d_mem` (4-client) / `tg_vram` (2-client) / `tg_pal` (2-client) arbiters,
+  `r3d_mem` (3-client) / `tg_vram` (2-client) / `tg_pal` (2-client) arbiters,
   zero-multiplier scanline compositor pipeline, and 496×384 RGB888 video output
 
 All RTL and simulation code is original and licensed under `GPL-3.0-or-later`.
@@ -49,12 +50,16 @@ from the held line at the same time.
 
 ## Real3D memory ordering
 
-The four requesters hold their payload through acknowledgement. The
-arbiter grants on the request edge, holds the owner across stalls and
-rotates after each completed transfer. The port addresses 32-bit words.
-Most regions use the low word and four byte enables. Region 5 transfers
-one update log entry at an even word address. The low word contains
-the destination, region and byte enables. The high word holds the data.
+The three requesters (`host_fifo`, `geom`, and `txup`) hold their payload
+through acknowledgement. The arbiter grants on the request edge, holds the
+owner across stalls and rotates after each completed transfer. The port
+addresses 32-bit words. Low culling RAM (`0x8C00_0000`), high culling RAM
+(`0x8E00_0000`), and polygon RAM (`0x9800_0000`) all enter through the host,
+which routes them through the ordered update log whenever a render is active,
+pending, or buffered updates remain. Most regions use the low word and four
+byte enables. Region 5 transfers one update log entry at an even word address.
+The low word contains the destination, region and byte enables. The high word
+holds the data.
 
 A culling or polygon write can release the CPU when the host latches
 its private copy. Later accesses and render starts wait for the pending

@@ -144,6 +144,90 @@ int main(int argc, char** argv) {
             z = (uint32_t(-5 * 128) << 8) | (z & 255u);
         }
     }, nullptr});
+    // Regression: queue alternating specular visible (z=-4.00) and occluded
+    // (z=-6.00) triangles ahead of 400 finite-LOD culling nodes (< 512 trav_sp)
+    // so u_geom hammers the shared u_fpu with FP32_RSQRT while u_rast is still in
+    // ST_TRI_SETUP. Without holding prep_step==10 through ST_TRI_SETUP, the
+    // successor overwrites blk_* planes mid-setup and drops/corrupts pixels.
+    scenes.push_back({"specular_fpu_race", false, false, [](r3d_ref::RefRenderer& r) {
+        auto f2b = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; };
+        auto pv = [](float v) { return uint32_t(int32_t(std::lround(v * 128.0f))) << 8; };
+        auto write_node = [&](uint32_t addr, uint32_t child, uint32_t sib, uint32_t lod_idx, float tz = 0.0f) {
+            r.cull_lo[addr + 0] = 2u | (tz != 0.0f ? 0x10u : 0u);
+            r.cull_lo[addr + 1] = (lod_idx & 0x7Fu) << 12;
+            r.cull_lo[addr + 2] = 0u;
+            r.cull_lo[addr + 3] = 0u;
+            r.cull_lo[addr + 4] = f2b(tz);
+            r.cull_lo[addr + 5] = child & 0x07FFFFFFu;
+            r.cull_lo[addr + 6] = sib & 0x01FFFFFFu;
+            r.cull_lo[addr + 7] = 0x19901990u;
+        };
+        auto write_tri = [&](uint32_t addr, float x0, float y0, float x1, float y1, float x2, float y2,
+                             float z, uint8_t cr, uint8_t cg, uint8_t cb, bool lit_spec, bool last) {
+            r.poly_ram[addr + 0] = lit_spec ? ((16u << 26) | 0x80u) : 0u;
+            r.poly_ram[addr + 1] = (last ? 0x04u : 0u) | 0x08u | 0x02u; // smooth, rgb
+            r.poly_ram[addr + 2] = 0u;
+            r.poly_ram[addr + 3] = uint32_t(4194304) << 8; // fnz = +1.0
+            r.poly_ram[addr + 4] = (uint32_t(cr) << 24) | (uint32_t(cg) << 16) | (uint32_t(cb) << 8);
+            r.poly_ram[addr + 5] = 0x1000u << 8;
+            // w6 bit 16 is no_light (inverted!).
+            r.poly_ram[addr + 6] = 0x00800000u | (lit_spec ? ((2u << 5) | (16u << 11)) : (0x00010000u | (16u << 11)));
+            const float xs[3] = {x0, x1, x2};
+            const float ys[3] = {y0, y1, y2};
+            for (int k = 0; k < 3; ++k) {
+                uint32_t vd = addr + 7 + uint32_t(k * 4);
+                r.poly_ram[vd + 0] = pv(xs[k]);
+                r.poly_ram[vd + 1] = pv(ys[k]);
+                r.poly_ram[vd + 2] = pv(z) | 127u; // nz = +1.0
+                r.poly_ram[vd + 3] = 0u;
+            }
+            return addr + 19u;
+        };
+        // Base viewport (mat_base=0x1000, lod_base=0x2000, sun_z=1.0, sun_int=0.8, amb=0.2)
+        base_scene("flat_tri").build(r);
+        r.cull_hi[0x02] = 0x100u;
+        r.cull_hi[0x04] = f2b(-1.0f);
+        r.cull_hi[0x05] = f2b(0.0f);
+        r.cull_hi[0x06] = f2b(0.0f);
+        r.cull_hi[0x07] = f2b(0.8f);
+        r.cull_hi[0x24] = 51u << 8;
+        // Keep mat_base (0x1000..0x100B) and lod_base (0x2000..0x2007) intact.
+        std::fill_n(r.cull_lo.begin() + 0x100, 0x20, 0u);
+        std::fill_n(r.cull_lo.begin() + 0x2100, 0xD00, 0u);
+        for (int i = 0; i < 4; ++i) {
+            r.cull_lo[0x2000 + i * 2 + 0] = f2b(0.0f);
+            r.cull_lo[0x2000 + i * 2 + 1] = f2b(1.0f);
+        }
+        // Sibling chain executes before parent body:
+        //   0x2D80 (specular model) -> 400 empty finite-LOD nodes at 0x2100..0x2D78
+        //   (tz=-5 forces FP32_RSQRT(25.0)) -> 0x100 (white backdrop at z=-4.06).
+        write_node(0x100, 0x01001800u, 0x2100u, 0u);
+        for (uint32_t i = 0; i < 400; ++i) {
+            uint32_t sib = (i + 1u < 400u) ? (0x2100u + (i + 1u) * 8u) : 0x2D80u;
+            write_node(0x2100u + i * 8u, 0x00000000u, sib, 0u, -5.0f);
+        }
+        write_node(0x2D80u, 0x01000100u, 0x01000000u, 0u);
+        uint32_t p = 0x100u;
+        // Pre-occluder square at z=-4.50 (depth 0.2222: between Blue z=-6.00 and Red z=-4.00)
+        // covering (-2.00, 0.60)..(-0.90, 1.50). If Red's z=-4.00 plane overwrites Blue's
+        // z=-6.00 plane during ST_TRI_SETUP, Blue punches straight through this square.
+        p = write_tri(p, -2.00f, 0.60f, -0.90f, 0.60f, -0.90f, 1.50f, -4.50f, 200, 30, 30, false, false);
+        p = write_tri(p, -2.00f, 0.60f, -0.90f, 1.50f, -2.00f, 1.50f, -4.50f, 200, 30, 30, false, false);
+        for (int k = 0; k < 16; ++k) {
+            // Tiny occluded specular triangle at z=-6.00 (0 pixels pass Z -> exits ST_TRI_PX immediately)
+            p = write_tri(p, -1.60f, 0.95f, -1.52f, 0.95f, -1.52f, 1.03f, -6.00f, 20, 40, 220, true, false);
+            // Visible specular smooth triangle at z=-4.00 (depth 0.2500 > 0.2463 backdrop)
+            float cx = -1.35f + float(k % 4) * 0.68f;
+            float cy = -1.10f + float(k / 4) * 0.48f;
+            p = write_tri(p, cx, cy, cx + 0.32f, cy, cx + 0.32f, cy + 0.28f, -4.00f, 220, 20, 20, true, false);
+        }
+        // Trailing z=-6.00 successor so Red_15 also contends in ST_TRI_SETUP
+        write_tri(p, -1.60f, 0.95f, -1.52f, 0.95f, -1.52f, 1.03f, -6.00f, 20, 40, 220, true, true);
+        // Dark-green backdrop at z=-4.60 (depth 0.2174 < pre-occluder 0.2222 < Red 0.2500)
+        uint32_t bp = 0x1800u;
+        bp = write_tri(bp, -2.0f, -1.5f, 2.0f, -1.5f, 2.0f, 1.5f, -4.60f, 20, 140, 40, false, false);
+        write_tri(bp, -2.0f, -1.5f, 2.0f, 1.5f, -2.0f, 1.5f, -4.60f, 20, 140, 40, false, true);
+    }, nullptr});
     int fails = 0;
 
     std::printf("r3d_top end-to-end verification across %zu synthetic Step 1.0 scenes\n", scenes.size());
@@ -338,7 +422,7 @@ int main(int argc, char** argv) {
             if (max_diff != 0 || uint64_t(pairs) != ref.stats.pixels_shaded ||
                 std::count(visits.begin(), visits.end(), 1) != 0) ok = false;
         }
-        if (sc.name == "sample_grid" && bad_px != 0) ok = false;
+        if ((sc.name == "sample_grid" || sc.name == "specular_fpu_race") && bad_px != 0) ok = false;
         if ((sc.name == "spot_grid" || sc.name == "span_grid" || sc.name == "edge_units") &&
             max_diff != 0) ok = false;
         if (!stall_depth && sc.name == "perf_bench" && cycles > 1738400) {
