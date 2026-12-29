@@ -126,6 +126,12 @@ int main(int argc, char **argv) {
         check(!q.available && !q.tri_rd_req && q.head == q.tail, "idle after drain");
     };
     tick(true, false, false, false, false, false);
+    // A local write must not become visible before its final word.
+    for (unsigned j = 0; j < 3; ++j) {
+        tick(false, true, true, true, true, true);
+        check(!q.available && !pushed && offering, "partial local write");
+    }
+    tick(true, false, false, false, false, false);
     // A long spill behind a slowly consumed front should refill in
     // aligned bursts, even when only one local slot opens at a time.
     while (pushed < 1536) tick(false, true, false, true, true, true);
@@ -146,7 +152,8 @@ int main(int argc, char **argv) {
     }
     // A guest reset can interrupt a spill, even with old writes still
     // pending. No part of it may reach the next guest.
-    for (unsigned i = 0; i < 515; ++i) tick(false, true, false, true, false, true);
+    while (expected.size() < 512) tick(false, true, false, true, false, true);
+    for (unsigned i = 0; i < 3; ++i) tick(false, true, false, true, false, true);
     check(word == 3, "missing partial write");
     tick(true, false, false, false, false, false);
     for (unsigned j = 0; j < 8; ++j) {

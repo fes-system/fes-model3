@@ -37,7 +37,7 @@ The spotlight centre is specified in eighths of a pixel. Viewport setup rounds t
 
 The geometry engine keeps the oldest 512 triangles in block RAM. If the rasterizer falls behind, the DE25 memory controller can accept another 8,192 in a private ring in Bank B. An entry holds 1,020 bits. It omits the constant near plane and the ten zero bits in the two aligned texture origins. All vertex data, blend factors and colours retain their original precision.
 
-A geometry handshake commits either all four local banks together or the fourth external word. A write to the ring cannot bypass a partially stored triangle. Read bursts cover one record or four aligned records, with room reserved locally for the complete burst. The queue subtracts all unacknowledged writes from its readable prefix. The rasterizer sees the record only when all four words are resident.
+The front queue and the external ring share a 256-bit serializer. A geometry handshake commits a record on its fourth word. The read port still fetches a complete triangle in one cycle. A write to the ring cannot bypass a partially stored triangle. Read bursts cover one record or four aligned records, with room reserved locally for the complete burst. The queue subtracts all unacknowledged writes from its readable prefix. The rasterizer sees the record only when all four words are resident.
 
 The first triangle of a new viewport marks a FIFO position. Geometry keeps the viewport registers stable while it queues that viewport’s triangles. Only the next viewport load waits. At the marker the rasterizer drains the previous triangle and loads the new registers before receiving the marked triangle. The FIFO stores only triangle data.
 

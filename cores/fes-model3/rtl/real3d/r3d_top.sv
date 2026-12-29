@@ -940,10 +940,12 @@ module r3d_tri_queue
     // slot. After it, stay on the same record until the final grant.
     assign tri_wr_req  = push_valid && !direct && !backlog[13];
     assign tri_wr_addr = {tail[12:0], word_out};
-    assign tri_wr_data = record_in[{word_out, 8'd0} +: 256];
+    wire [1:0] beat = direct ? word_in : word_out;
+    assign tri_wr_data = record_in[{beat, 8'd0} +: 256];
     wire send = tri_wr_req && tri_wr_grant;
-    assign push_ready = direct || (send && &word_out);
-    wire local_push = push_valid && direct;
+    assign push_ready = direct ? &word_in : (send && &word_out);
+    wire local_word = push_valid && direct;
+    wire write_front = local_word || tri_rd_valid;
 
     // All posted writes share an AXI ID. Subtract every outstanding
     // word, including any from a partial tail or a previous guest, so
@@ -967,7 +969,7 @@ module r3d_tri_queue
             if (fetch) head <= head + 1'b1;
             if (push_valid && push_ready) tail <= tail + 1'b1;
             if (send) word_out <= word_out + 1'b1;
-            if (local_push || (tri_rd_valid && &word_in))
+            if (write_front && &word_in)
                 resident <= resident + 1'b1;
             // Leave room for a full burst. Refilling on the first
             // free slot turns a steady backlog into single reads.
@@ -976,19 +978,18 @@ module r3d_tri_queue
                 tri_rd_addr <= resident[12:0];
                 tri_rd_four <= resident[1:0] == 0 && four_ready;
             end
-            if (tri_rd_valid) begin
-                word_in <= word_in + 1'b1;
-                if (tri_rd_last) tri_rd_req <= 1'b0;
-            end
+            if (write_front) word_in <= word_in + 1'b1;
+            if (tri_rd_valid && tri_rd_last) tri_rd_req <= 1'b0;
         end
     end
-    // A direct push writes all four banks in the same cycle. The return
-    // path has exclusive use of the write ports while the ring drains.
+    // Share the serializer. Both local pushes and returning spill data
+    // write one word at a time. An entry becomes visible on word three.
+    wire [255:0] front_data = tri_rd_valid ? tri_rd_data : tri_wr_data;
     for (genvar n = 0; n < 4; ++n) begin : gen_bank
-        wire write_bank = local_push || (tri_rd_valid && word_in == 2'(n));
+        wire write_bank = write_front && word_in == 2'(n);
         r3d_sdpram #(.WIDTH(256), .DEPTH(512), .RAM_STYLE("M20K, no_rw_check")) bank (
             .clk, .we(write_bank), .waddr(resident[8:0]),
-            .wdata(tri_rd_valid ? tri_rd_data : record_in[n*256 +: 256]),
+            .wdata(front_data),
             .re(fetch), .raddr(head[8:0]), .rdata(record_out[n*256 +: 256])
         );
     end
