@@ -83,8 +83,10 @@ class Model3De25ContractTest(unittest.TestCase):
         for pin in self.build_mod.LPDDR4B_PINS.values():
             self.assertIn(pin, sidecar)
 
+        combined = _load(ROOT / "boards/de25nano/combined/build.py", "test_m3_combined")
         machine_board = _load(ROOT / "boards/de25nano/machine/board.py", "test_m3_machine_board")
         top = (ROOT / "boards/de25nano/hps/golden_top.v").read_text()
+        top = combined.attach_video(top, "idle")
         top = self.build_mod.replace_once(top, "//`define ENABLE_LPDDR4B", "`define ENABLE_LPDDR4B")
         for pin in ("HDMI_MCLK", "HDMI_SCLK", "HDMI_LRCLK", "HDMI_I2S"):
             top = self.build_mod.replace_once(top, f".{pin}({pin})", f".{pin}()")
