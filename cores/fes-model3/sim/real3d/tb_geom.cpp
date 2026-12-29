@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Verilator testbench for r3d_geom: runs all synthetic Step 1.0 scenes with
+// Verilator testbench for r3d_geom: runs all synthetic scenes with
 // random memory waits and checks triangle counts, culling counts, and cycle budget.
 #include "Vr3d_geom.h"
 #include "verilated.h"
@@ -27,6 +27,7 @@ struct UnpackedTri {
     float col_a;
     bool high_pri, layered, textured;
     uint32_t tex_fmt;
+    int tex_x, tex_y, tex_page;
 };
 static UnpackedTri unpack_tri(const uint32_t* w) {
     // Packed LSB-first from end of r3d_tri_t
@@ -43,6 +44,9 @@ static UnpackedTri unpack_tri(const uint32_t* w) {
     // trans_layer[187], layered[188], high_pri[189], smooth[190], fixed[191], light[192], poly_a[193], tex_a[194],
     // trans_edge[195], alpha_test[196], textured[197]
     t.tex_fmt  = get_bits(w, 173, 4);
+    t.tex_x    = get_bits(w, 162, 11);
+    t.tex_y    = get_bits(w, 152, 10);
+    t.tex_page = get_bits(w, 145, 1);
     t.layered  = get_bits(w, 188, 1) != 0;
     t.high_pri = get_bits(w, 189, 1) != 0;
     t.textured = get_bits(w, 197, 1) != 0;
@@ -68,7 +72,7 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
                               uint32_t& nodes_vis, uint32_t& nodes_cull,
                               bool& found_ov, bool& found_lay, std::mt19937& rng) {
     top->pass_pri = pri;
-    top->step15 = 0;
+    top->step15 = ref.step15;
     top->pass_overlay = overlay ? 1 : 0;
     top->pass_layered = layered ? 1 : 0;
     top->sun_clamp = 0;
@@ -173,9 +177,10 @@ int main(int argc, char** argv) {
     std::mt19937 rng(0xFEEDFACEu);
     int fails = 0;
 
-    std::printf("r3d_geom verification across %zu synthetic Step 1.0 scenes\n", scenes.size());
+    std::printf("r3d_geom verification across %zu synthetic scenes\n", scenes.size());
     for (const auto& sc : scenes) {
         ref.reset_memory();
+        ref.step15 = sc.step15;
         sc.build(ref);
         ref.render_frame(sc.sun_clamp, sc.block_culling);
 
@@ -208,6 +213,7 @@ int main(int argc, char** argv) {
                 const auto& g = got_tris[i];
                 const auto& e = ref.captured_tris[i];
                 if (g.r != e.r || g.g != e.g || g.b != e.b ||
+                    g.tex_x != e.tex_x || g.tex_y != e.tex_y || g.tex_page != e.tex_page ||
                     g.high_pri != e.high_pri || g.layered != e.layered || g.textured != e.textured) {
                     ok = false;
                     reason = "tri[" + std::to_string(i) + "] attr/rgb mismatch";
@@ -241,6 +247,10 @@ int main(int argc, char** argv) {
             if (ok && (total_nv != ref.stats.nodes_visited || total_nc != ref.stats.nodes_culled)) {
                 ok = false;
                 reason = "node visited/culled count mismatch";
+            }
+            if (ok && sc.name == "matrix_paths" && total_cyc >= 15000) {
+                ok = false;
+                reason = "matrix_paths exceeded 15k cycles";
             }
             if (ok && sc.name == "perf_bench" && total_cyc >= 105000) {
                 ok = false;

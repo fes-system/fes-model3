@@ -302,7 +302,7 @@ int main(int argc, char** argv) {
     }, nullptr});
     int fails = 0;
 
-    std::printf("r3d_top end-to-end verification across %zu synthetic Step 1.0 scenes\n", scenes.size());
+    std::printf("r3d_top end-to-end verification across %zu synthetic scenes\n", scenes.size());
     for (const auto& sc : scenes) {
         // The reference replaces tex_ram directly. Complete an empty
         // upload to invalidate cached tiles, without resetting geometry
@@ -323,6 +323,8 @@ int main(int argc, char** argv) {
         clock();
         if (top->dbg_tc_hits || top->dbg_tc_misses) return 1;
         ref.reset_memory();
+        ref.step15 = sc.step15;
+        top->step15 = sc.step15;
         sc.build(ref);
         ref.render_frame(sc.sun_clamp, sc.block_culling);
         fb.reset();
