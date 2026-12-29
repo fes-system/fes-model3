@@ -1140,10 +1140,11 @@ module ppc603e
                    (id_ex_dec.lsu_op != LSU_FLOAD ||
                     (id_dec.ra != id_ex_dec.rd && id_dec.rb != id_ex_dec.rd &&
                      id_dec.frc != id_ex_dec.rd));
-    wire successor_mem = id_dec.unit == UNIT_LSU && !id_dec.is_ext &&
-                         (id_dec.lsu_op == LSU_LOAD || id_dec.lsu_op == LSU_STORE ||
-                          id_dec.lsu_op == LSU_FLOAD || id_dec.lsu_op == LSU_FSTORE ||
-                          id_dec.lsu_op == LSU_STFIWX) &&
+    // mem_issue excludes serial successors. The decoder marks every
+    // external, cache, string, multiple and atomic LSU instruction
+    // serial, so the remaining transfers are the scalar ones. Avoid
+    // decoding the five operation values again on the ID stall path.
+    wire successor_mem = id_dec.unit == UNIT_LSU &&
                          !(id_ex_dec.lsu_op == LSU_FLOAD && id_dec.rd_fpr && id_dec.rs == id_ex_dec.rd);
     wire mem_issue = lsu_start && simple_mem &&
                      !msr[MSR_SE] && !id_ex_dec.is_serial &&
