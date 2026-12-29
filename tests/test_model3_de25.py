@@ -62,7 +62,38 @@ class Model3De25ContractTest(unittest.TestCase):
         self.assertIn("ldr_ack_tgl", sdc)
         self.assertIn("m3_cal_done_sync[0]|d", sdc)
         self.assertIn("m3_top_rst_sync[0] m3_pll_lock_sync[0] m3_cal_rst_sync[0] m3_cal_lock_sync[0]", sdc)
+        self.assertIn("u_m3_cal|calibrated", sdc)
+        self.assertNotIn("r_cal_done_rst_n", sdc)
         self.assertNotIn("m3_emif_ok_sync[0]|d", sdc)
+
+    def test_no_vendor_verilog_and_own_top_anchors(self):
+        self.assertEqual(
+            [name for name in self.build_mod.VENDOR_FILES if name.endswith((".v", ".sv"))],
+            [],
+        )
+        self.assertNotIn("golden_top.v", self.build_mod.VENDOR_FILES)
+        self.assertNotIn("axil_driver_calibration.sv", self.build_mod.VENDOR_FILES)
+        self.assertIn(self.build_mod.CALIBRATION_RTL, self.build_mod.SOURCES)
+        self.assertEqual(len(self.build_mod.LPDDR4B_PINS), 12)
+
+        sidecar = self.build_mod._build_sidecar_sv(self.build_mod.LPDDR4B_PINS)
+        self.assertIn("fes_mister_lpddr_calibration u_m3_cal (", sidecar)
+        self.assertIn("27'h5000400", sidecar)
+        self.assertNotIn("axil_driver_calibration", sidecar)
+        for pin in self.build_mod.LPDDR4B_PINS.values():
+            self.assertIn(pin, sidecar)
+
+        combined = _load(ROOT / "boards/de25nano/combined/build.py", "test_m3_combined")
+        machine_board = _load(ROOT / "boards/de25nano/machine/board.py", "test_m3_machine_board")
+        top = (ROOT / "boards/de25nano/hps/golden_top.v").read_text()
+        top = combined.attach_video(top, "idle")
+        top = self.build_mod.replace_once(top, "//`define ENABLE_LPDDR4B", "`define ENABLE_LPDDR4B")
+        for pin in ("HDMI_MCLK", "HDMI_SCLK", "HDMI_LRCLK", "HDMI_I2S"):
+            top = self.build_mod.replace_once(top, f".{pin}({pin})", f".{pin}()")
+        top = machine_board.connect_window_reset(top)
+        top = self.build_mod.replace_once(top, "\nendmodule", sidecar + "\nendmodule")
+        self.assertIn(".h2f_reset_reset (hps_reset),", top)
+        self.assertIn("fes_mister_lpddr_calibration u_m3_cal (", top)
 
     def test_signoff_bases_sources_match_tree(self):
         for rel, expected_sha in self.bases_mod.SOURCES.items():

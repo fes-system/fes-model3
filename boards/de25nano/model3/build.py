@@ -49,10 +49,12 @@ DEVICE = "A5EB013BB23BE4SCS"
 OPTIMIZATION_MODE = "HIGH PERFORMANCE EFFORT"
 RECORD = "standard_zx81"
 
+CALIBRATION_RTL = BOARD + "mister_shell/fes_mister_lpddr_calibration.v"
+CALIBRATION_STATUS = "27'h5000400"
+
 VENDOR_PREFIX = "Demonstration/FPGA/RTL_LPDDR4_AXI4_Test/"
 VENDOR_FILES = (
     "EMIF_Qsys.qsys",
-    "axil_driver_calibration.sv",
     *(f"ip/EMIF_Qsys/{n}.ip" for n in (
         "EMIF_Qsys_clock_bridge_0",
         "EMIF_Qsys_emif_io96b_lpddr4_0",
@@ -62,6 +64,20 @@ VENDOR_FILES = (
     )),
 )
 EXPECTED_VENDOR_SHA256 = "f79f0eff3b0f9d042fdb61ddcf43efec77b0ebc13248eea100b94e47a1189b66"
+LPDDR4B_PINS = {
+    "emif_lpddr4b_mem_mem_cs": "LPDDR4B_CS_n",
+    "emif_lpddr4b_mem_mem_ca": "LPDDR4B_CA",
+    "emif_lpddr4b_mem_mem_cke": "LPDDR4B_CKE",
+    "emif_lpddr4b_mem_mem_dq": "LPDDR4B_DQ",
+    "emif_lpddr4b_mem_mem_dqs_t": "LPDDR4B_DQS",
+    "emif_lpddr4b_mem_mem_dqs_c": "LPDDR4B_DQS_n",
+    "emif_lpddr4b_mem_mem_dmi": "LPDDR4B_DM",
+    "emif_lpddr4b_mem_ck_mem_ck_t": "LPDDR4B_CK",
+    "emif_lpddr4b_mem_ck_mem_ck_c": "LPDDR4B_CK_n",
+    "emif_lpddr4b_mem_reset_n_mem_reset_n": "LPDDR4B_RESET_n",
+    "emif_lpddr4b_oct_oct_rzqin": "LPDDR4B_RZQ",
+    "emif_lpddr4b_ref_clk_clk": "LPDDR4B_REFCLK_p",
+}
 
 PPC_SRCS = (
     "ppc603e_fp_cvt.sv", "ppc603e_pkg.sv", "ppc603e_mmu.sv", "ppc603e_sdpram.sv",
@@ -134,7 +150,7 @@ SOURCES = (
                                            "generated/fes_de25_computer.vh")} |
     {BOARD + "scanout/" + n for n in (*DISPLAY_RTL, "generated/fes_de25_scanout.vh")} |
     {COMMON + "generated/" + n for n in ("fes_computer.vh", "fes_application.vh", "fes_display_plane.vh")} |
-    {BOARD + "machine/board.py", PLL_IP}
+    {BOARD + "machine/board.py", CALIBRATION_RTL, PLL_IP}
 )
 
 
@@ -275,14 +291,8 @@ def _build_sidecar_sv(lpddr_map: dict[str, str]) -> str:
         "    assign m3_axi_awaddr = {2'b00, m3_awaddr28};",
         "    assign m3_axi_araddr = {2'b00, m3_araddr28};",
         "",
-        "    wire [26:0] m3_lite_awaddr, m3_lite_araddr;",
-        "    wire [31:0] m3_lite_wdata, m3_lite_rdata;",
-        "    wire [3:0]  m3_lite_wstrb;",
-        "    wire [2:0]  m3_lite_awprot, m3_lite_arprot;",
-        "    wire        m3_lite_awvalid, m3_lite_awready, m3_lite_wvalid, m3_lite_wready;",
-        "    wire [1:0]  m3_lite_bresp, m3_lite_rresp;",
-        "    wire        m3_lite_bvalid, m3_lite_bready, m3_lite_arvalid, m3_lite_arready;",
-        "    wire        m3_lite_rvalid, m3_lite_rready;",
+        "    wire [31:0] m3_lite_rdata;",
+        "    wire        m3_lite_arvalid, m3_lite_arready, m3_lite_rvalid, m3_lite_rready;",
         "",
         "    wire [28:0] m3_host_address;",
         "    wire [3:0]  m3_host_byteenable;",
@@ -337,51 +347,37 @@ def _build_sidecar_sv(lpddr_map: dict[str, str]) -> str:
         f"        .{axi_p}rlast          (m3_axi_rlast),",
         f"        .{axi_p}rvalid         (m3_axi_rvalid),",
         f"        .{axi_p}rready         (m3_axi_rready),",
-        f"        .{lite_p}awaddr        (m3_lite_awaddr),",
-        f"        .{lite_p}awprot        (m3_lite_awprot),",
-        f"        .{lite_p}awvalid       (m3_lite_awvalid),",
-        f"        .{lite_p}awready       (m3_lite_awready),",
-        f"        .{lite_p}wdata         (m3_lite_wdata),",
-        f"        .{lite_p}wstrb         (m3_lite_wstrb),",
-        f"        .{lite_p}wvalid        (m3_lite_wvalid),",
-        f"        .{lite_p}wready        (m3_lite_wready),",
-        f"        .{lite_p}bresp         (m3_lite_bresp),",
-        f"        .{lite_p}bvalid        (m3_lite_bvalid),",
-        f"        .{lite_p}bready        (m3_lite_bready),",
-        f"        .{lite_p}araddr        (m3_lite_araddr),",
-        f"        .{lite_p}arprot        (m3_lite_arprot),",
+        f"        .{lite_p}awaddr        (27'd0),",
+        f"        .{lite_p}awprot        (3'd0),",
+        f"        .{lite_p}awvalid       (1'b0),",
+        f"        .{lite_p}awready       (),",
+        f"        .{lite_p}wdata         (32'd0),",
+        f"        .{lite_p}wstrb         (4'd0),",
+        f"        .{lite_p}wvalid        (1'b0),",
+        f"        .{lite_p}wready        (),",
+        f"        .{lite_p}bresp         (),",
+        f"        .{lite_p}bvalid        (),",
+        f"        .{lite_p}bready        (1'b0),",
+        f"        .{lite_p}araddr        ({CALIBRATION_STATUS}),",
+        f"        .{lite_p}arprot        (3'd0),",
         f"        .{lite_p}arvalid       (m3_lite_arvalid),",
         f"        .{lite_p}arready       (m3_lite_arready),",
         f"        .{lite_p}rdata         (m3_lite_rdata),",
-        f"        .{lite_p}rresp         (m3_lite_rresp),",
+        f"        .{lite_p}rresp         (),",
         f"        .{lite_p}rvalid        (m3_lite_rvalid),",
         f"        .{lite_p}rready        (m3_lite_rready),",
         f"        .{lite_p}reset_n_reset_n (m3_cal_reset_n)",
         "    );",
         "",
-        "    axil_driver_calibration #(.AXIL_DRIVER_ADDRESS_WIDTH(27)) u_m3_cal (",
-        "        .axil_driver_clk      (CLOCK0_50),",
-        "        .axil_driver_rst_n    (m3_cal_reset_n),",
-        "        .axil_driver_araddr   (m3_lite_araddr),",
-        "        .axil_driver_arprot   (m3_lite_arprot),",
-        "        .axil_driver_arvalid  (m3_lite_arvalid),",
-        "        .axil_driver_arready  (m3_lite_arready),",
-        "        .axil_driver_rdata    (m3_lite_rdata),",
-        "        .axil_driver_rresp    (m3_lite_rresp),",
-        "        .axil_driver_rvalid   (m3_lite_rvalid),",
-        "        .axil_driver_rready   (m3_lite_rready),",
-        "        .axil_driver_awaddr   (m3_lite_awaddr),",
-        "        .axil_driver_awprot   (m3_lite_awprot),",
-        "        .axil_driver_awvalid  (m3_lite_awvalid),",
-        "        .axil_driver_awready  (m3_lite_awready),",
-        "        .axil_driver_wdata    (m3_lite_wdata),",
-        "        .axil_driver_wstrb    (m3_lite_wstrb),",
-        "        .axil_driver_wvalid   (m3_lite_wvalid),",
-        "        .axil_driver_wready   (m3_lite_wready),",
-        "        .axil_driver_bresp    (m3_lite_bresp),",
-        "        .axil_driver_bvalid   (m3_lite_bvalid),",
-        "        .axil_driver_bready   (m3_lite_bready),",
-        "        .cal_done_rst_n       (m3_calibrated)",
+        "    fes_mister_lpddr_calibration u_m3_cal (",
+        "        .clk              (CLOCK0_50),",
+        "        .reset_n          (m3_cal_reset_n),",
+        "        .calibrated       (m3_calibrated),",
+        "        .arvalid          (m3_lite_arvalid),",
+        "        .arready          (m3_lite_arready),",
+        "        .rdata_calibrated (m3_lite_rdata[0]),",
+        "        .rvalid           (m3_lite_rvalid),",
+        "        .rready           (m3_lite_rready)",
         "    );",
         "",
         "    m3_hps_loader_bridge u_m3_hps_bridge (",
@@ -490,7 +486,6 @@ def _capture(spec, revision=None, *, model=None) -> dict[str, bytes]:
     sources = scanout.capture(revision, minimal_scanout=True)
     paths = set(spec.SOURCES) | {
         BOARD + "scanout/build.py",
-        BOARD + "zx81/build.py",
     }
     for path in sorted(paths):
         sources.setdefault(path, _read_source(path, revision))
@@ -556,6 +551,7 @@ def _prepare(spec, vendor_archive, output, revision, model, *, package_build_id,
         (m3_m68k_dir / n).write_bytes(sources[COMMON + "rtl/m68000/" + n])
         m3_sv_files.append(f"model3/m68000/{n}")
     (m3_proj / "fes_de25_pcm_capture.v").write_bytes(sources[BOARD + "shared-rtl/fes_de25_pcm_capture.v"])
+    (m3_proj / "fes_mister_lpddr_calibration.v").write_bytes(sources[CALIBRATION_RTL])
     for subdir, names in (
         ("ppc603e", PPC_SRCS),
         ("real3d", R3D_SRCS),
@@ -581,11 +577,8 @@ def _prepare(spec, vendor_archive, output, revision, model, *, package_build_id,
             dst = m3_proj / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(data)
-        vendor_top = zf.read(VENDOR_PREFIX + "golden_top.v").decode()
 
-    lpddr_map = dict(re.findall(r"\.(emif_lpddr4b_(?:mem|oct|ref_clk)\w*)\s*\(\s*(LPDDR4B_\w+)\s*\)", vendor_top))
-    if len(lpddr_map) != 12:
-        raise ValueError(f"Expected 12 LPDDR4B ports in vendor golden_top.v, got {len(lpddr_map)}")
+    lpddr_map = LPDDR4B_PINS
 
     _ = (m3_proj / _emif_b_ip(m3_proj / "EMIF_Qsys.qsys")).read_text()
     emif_tcl = sources[LOCAL + "emif-b-hps.tcl"].decode()
@@ -671,20 +664,7 @@ def _prepare(spec, vendor_archive, output, revision, model, *, package_build_id,
     top = replace_once(top, "//`define ENABLE_LPDDR4B", "`define ENABLE_LPDDR4B")
     for pin in ("HDMI_MCLK", "HDMI_SCLK", "HDMI_LRCLK", "HDMI_I2S"):
         top = replace_once(top, f".{pin}({pin})", f".{pin}()")
-    top = replace_once(
-        top,
-        "wire                   top_reset_n;\n",
-        "wire                   top_reset_n;\n"
-        "wire                   hps_reset;\n"
-        "wire                   fabric_reset_requested = ninit_done | hps_reset;\n",
-    )
-    top = replace_once(top, ".ninit_done (ninit_done)", ".ninit_done (fabric_reset_requested)")
-    top = replace_once(
-        top,
-        ".reset_reset_n                             (top_reset_n),",
-        ".reset_reset_n                             (top_reset_n),\n"
-        ".h2f_reset_reset                           (hps_reset),",
-    )
+    top = machine_board.connect_window_reset(top)
     pre_soc = """wire [15:0]  standard_audio_sample;
 wire signed [15:0] standard_audio_left, standard_audio_right;
 wire         standard_exec_reset;
@@ -761,7 +741,7 @@ qsys_top soc_inst (
     extra_qsf += "set_global_assignment -name IP_FILE model3/ip/EMIF_Qsys/EMIF_Qsys_emif_ddr4a_0.ip\n"
     extra_qsf += "set_instance_assignment -name AUTO_CLOCK_ENABLE_RECOGNITION OFF -to u_model3|u_sys|u_cpu|u_lsu\n"
     extra_qsf += "set_global_assignment -name IP_FILE model3/ip/EMIF_Qsys/EMIF_Qsys_reset_in.ip\n"
-    extra_qsf += "set_global_assignment -name SYSTEMVERILOG_FILE model3/axil_driver_calibration.sv\n"
+    extra_qsf += "set_global_assignment -name VERILOG_FILE model3/fes_mister_lpddr_calibration.v\n"
     extra_qsf += "set_global_assignment -name VERILOG_FILE model3/fes_de25_pcm_capture.v\n"
     for sv in m3_sv_files:
         extra_qsf += f"set_global_assignment -name SYSTEMVERILOG_FILE {sv}\n"
@@ -771,6 +751,7 @@ qsys_top soc_inst (
     extra_qsf += 'set_instance_assignment -name ALLOW_SYNCH_CTRL_USAGE OFF -to "u_model3|u_sound|u_m68k"\n'
     extra_qsf += f'set_global_assignment -name OPTIMIZATION_MODE "{OPTIMIZATION_MODE}"\n'
     extra_qsf += 'set_global_assignment -name GLOBAL_PLACEMENT_EFFORT "MAXIMUM EFFORT"\n'
+    extra_qsf += "set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 4.0\n"
     extra_qsf += "set_global_assignment -name VERILOG_MACRO QUARTUS=1\n"
     extra_qsf += "set_global_assignment -name SDC_FILE fes_mailbox/machine-clocks.sdc\n"
     qsf_path.write_text(qsf + extra_qsf)

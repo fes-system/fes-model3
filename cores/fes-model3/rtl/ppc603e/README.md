@@ -81,7 +81,7 @@ for the configuration of each fit.
 | `ppc603e_fpu.sv` | Area-folded IEEE FP64 FPU (2× 112-bit accumulators, multi-cycle `{16, 8, 1}` right shifter, FMA, rounding modes, FPSCR, FPRF/CR1, FP exceptions) |
 | `ppc603e_mmu.sv` | 4-entry BAT matcher, `ppc603e_tlb` (64-entry 2-way M20K), primary/secondary PTEG hash |
 | `ppc603e_icache.sv` | 16 KiB 4-way VIPT I-cache (`u_meta` M20K for valid+PLRU, 128-cycle clear loop, `ICFI`/`ILOCK`/`icbi`) |
-| `ppc603e_dcache.sv` | 16 KiB 4-way VIPT D-cache (WB/WT, MLAB for valid+dirty+PLRU, 128-cycle clear loop, `DCFI`/`DLOCK`/`dcbf`/`dcbst`/`dcbi`/`dcbz`) |
+| `ppc603e_dcache.sv` | 16 KiB 4-way VIPT D-cache (WB/WT, MLAB for way tags and valid+dirty+PLRU, 128-cycle clear loop, `DCFI`/`DLOCK`/`dcbf`/`dcbst`/`dcbi`/`dcbz`) |
 | `ppc603e_lsu.sv` | 64-bit big-endian LSU, split load/store 64-bit byte rotators, staged first-beat DBAT (`bat_pa_q`/`bat_wimg_q`), misaligned splitting, `lmw`/`stmw`, `lsw*`/`stsw*`, `lwarx`/`stwcx.`, `eciwx`/`ecowx`, cache ops, DBAT + DTLB |
 | `ppc603e_spr.sv` | MSR, CR, XER, LR, CTR, SPRG0–3, SRR0/1, DAR, DSISR, DEC, TBL/TBU, PVR, HID0/1, IABR, EAR, DMISS/DCMP/IMISS/ICMP/HASH1/HASH2/RPA, BAT/SDR1/SR storage, `icfi_pulse`/`dcfi_pulse` |
 | `ppc603e_except.sv` | Exception priority, `MSR[IP]` vector base, `SRR0`/`SRR1`/`MSR` update, `MSR[TGPR]` entry/exit |
@@ -169,10 +169,10 @@ for the configuration of each fit.
   `T=1` direct-store, `N=1`, and `G=1` fetch violations, and raises alignment
   (`0x0600`) on a segment crossing with a change of `T` outside a BAT.
 - **Caches.** 16 KiB 4-way VIPT I-cache and D-cache (32-byte lines, 128 sets,
-  PLRU replacement). Tags, data and the I-cache’s 128×7 valid/PLRU array
-  use M20K. The D-cache’s 128×11 valid/dirty/PLRU array uses MLAB to
-  shorten the path from valid bits to load completion and issue. The
-  read stays registered. Same-set updates bypass the metadata read.
+  PLRU replacement). Data, I-cache tags and the I-cache’s 128×7 valid/PLRU
+  array use M20K. The D-cache’s four 128×20 way tag arrays and 128×11
+  valid/dirty/PLRU array use MLAB to shorten the path from tag/valid bits
+  to load completion and issue. Reads stay registered. Same-set updates bypass the metadata read.
   A 128-cycle loop clears metadata on reset or `HID0[ICFI]`/`HID0[DCFI]`. Honors
   `HID0[ICE/DCE/ILOCK/DLOCK/ICFI/DCFI]`, WIMG `W` (write-through, no
   write-allocate) and `I` (cache-inhibited), and `CI_*`. Implements real
