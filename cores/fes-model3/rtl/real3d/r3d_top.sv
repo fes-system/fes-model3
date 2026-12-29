@@ -97,6 +97,7 @@ module r3d_top
     output logic [31:0]  dbg_nodes_visited,
     output logic [31:0]  dbg_nodes_culled,
     output logic [31:0]  dbg_tris_out,
+    output logic [27:0]  phase_events,
     output logic [31:0]  dbg_px_tested,
     output logic [31:0]  dbg_px_passed_z,
     output logic [31:0]  dbg_px_shaded,
@@ -186,6 +187,7 @@ module r3d_top
     // -------------------------------------------------------------------------
     // Geometry engine
     // -------------------------------------------------------------------------
+    wire [10:0] stage_events;
     logic        g_start, g_busy, g_done, g_found_ov, g_found_lay;
     logic [1:0]  g_pri;
     logic        g_ov, g_lay;
@@ -230,6 +232,7 @@ module r3d_top
         .tri_valid         (g_tri_valid),
         .tri_ready         (g_tri_ready),
         .tri_out           (g_tri_out),
+        .stage_events,
         .dbg_nodes_visited (dbg_nodes_visited),
         .dbg_nodes_culled  (dbg_nodes_culled),
         /* verilator lint_off PINCONNECTEMPTY */
@@ -911,4 +914,16 @@ module r3d_top
         end
     end
 
+    // Use the same edge of frame_busy, geometry state and starvation.
+    logic [27:22] top_events;
+    wire [10:0] starved = top_events[27] ? stage_events : 11'd0;
+    always_ff @(posedge clk) begin
+        phase_events <= top_events[22] ? {top_events, starved, stage_events} : 28'd0;
+        top_events[22] <= frame_busy;
+        top_events[23] <= tri_push;
+        top_events[24] <= g_tri_valid && !g_tri_ready;
+        top_events[25] <= g_busy;
+        top_events[26] <= vp_hold;
+        top_events[27] <= state == ST_RUN_GEOM && !r_tri_valid && !r_busy;
+    end
 endmodule
