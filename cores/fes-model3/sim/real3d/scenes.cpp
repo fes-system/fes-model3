@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Original synthetic Step 1.0 Real3D test scenes covering geometry,
+// Original synthetic Real3D test scenes covering geometry,
 // culling/LOD, texture unpack/formats, mipmaps/microtextures, lighting/specular,
 // fog layers, checkerboard translucency, priority/overlay/LOS, and perf bench.
 #include "scenes.hpp"
@@ -710,6 +710,64 @@ bool check_cull_tree(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// Visit the deepest child first. Each deferred sibling then draws from
+// the restored parent, making every depth visible in the triangle stream.
+// Exercise unchanged transforms, indexed matrices and translations both
+// with and without a subsequent reset of the rotation.
+void build_matrix_paths(RefRenderer& r) {
+    PolyCfg p;
+    p.r = 255; p.g = 128; p.b = 32;
+    p.v[0] = {-0.0625f, -0.0625f, -4.125f};
+    p.v[1] = { 0.0625f, -0.0625f, -4.125f};
+    p.v[2] = {    0.0f,  0.0625f, -4.125f};
+    write_poly(r, 0x100, p);
+
+    constexpr uint32_t first = 0x100, model = 0x01000100;
+    VpCfg vp;
+    setup_basic_vp(r, vp, first);
+    write_base_matrix(r, vp.mat_base, 1, 0.0f, 0.09375f, 0.0f);
+    // A quarter turn ensures a reset consumes the intermediate basis.
+    r.cull_lo[vp.mat_base + 12 + 3] = 0;
+    r.cull_lo[vp.mat_base + 12 + 4] = f32_to_bits(-1.0f);
+    r.cull_lo[vp.mat_base + 12 + 6] = f32_to_bits(1.0f);
+    r.cull_lo[vp.mat_base + 12 + 7] = 0;
+    if (r.step15) {
+        // Step 1.5 has four more fractional bits. Keep packed normals.
+        for (unsigned v = 0; v < 3; ++v) {
+            for (unsigned j = 0; j < 3; ++j) {
+                uint32_t& word = r.poly_ram[0x100 + 7 + v * 4 + j];
+                word = ((word & ~255u) << 4) | (word & 255u);
+            }
+        }
+    }
+    for (unsigned i = 0; i < 63; ++i) {
+        const uint32_t node = first + i * 32;
+        // The traversal visits node + 16 before the body of node.
+        write_cull_node(r, node, model, node + 16);
+        const uint32_t child = i == 62 ? model : node + 32;
+        const bool translate = i % 3 == 2;
+        const unsigned matrix = i % 3 == 1 ? 1 : 0;
+        write_cull_node(r, node + 16, child, 0x01000000u,
+                        translate, 0.125f, 0, 0, matrix);
+        if (i == 9 || i == 31 || i == 62) r.cull_lo[node + 16] |= 0x80;
+        if (r.step15) {
+            // Expand both nodes, overriding texture and scale only on
+            // the descent. Each sibling must recover its parent's values.
+            for (uint32_t a : {node, node + 16}) {
+                for (int j = 7; j >= 1; --j) r.cull_lo[a + j + 2] = r.cull_lo[a + j];
+                r.cull_lo[a + 1] = r.cull_lo[a + 2] = 0;
+            }
+            r.cull_lo[node + 17] = f32_to_bits(i % 2 ? 2.0f : 1.0f) | 1;
+            r.cull_lo[node + 18] = 0x8000 | ((i & 1) << 14) | (i << 7) | (i & 31);
+        }
+    }
+}
+bool check_matrix_paths(const RefRenderer& r, std::string& msg) {
+    if (r.stats.tris_submitted == 64) return true;
+    msg = "missing model after returning from child";
+    return false;
+}
+
 // --- Scene 4: tex_formats ---
 void build_tex_formats(RefRenderer& r) {
     // 16-bit T1RGB5 32x32 checker at (0,0) page 0
@@ -1169,6 +1227,8 @@ std::vector<SceneDesc> get_all_scenes() {
     return {
         { "flat_tri",      false, false, build_flat_tri,      check_flat_tri },
         { "gouraud_quad",  false, false, build_gouraud_quad,  check_gouraud_quad },
+        { "matrix_paths",  false, false, build_matrix_paths,  check_matrix_paths },
+        { "matrix_paths15", false, false, build_matrix_paths,  check_matrix_paths, true },
         { "cull_tree",     false, false, build_cull_tree,     check_cull_tree },
         { "tex_formats",   false, false, build_tex_formats,   check_tex_formats },
         { "mip_micro",     false, false, build_mip_micro,     check_mip_micro },

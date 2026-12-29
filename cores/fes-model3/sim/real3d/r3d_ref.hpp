@@ -97,7 +97,7 @@ public:
         uint8_t r, g, b;
         float col_a;
         bool high_pri, layered, textured;
-        int tex_fmt;
+        int tex_fmt, tex_x, tex_y, tex_page;
     };
     bool capture_clipped_tris = false;
     std::vector<ClippedTriRef> captured_tris;

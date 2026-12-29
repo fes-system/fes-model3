@@ -112,12 +112,12 @@ module r3d_geom
     endgenerate
 
     // -------------------------------------------------------------------------
-    // M20K Matrix Stack (64 deep x 16 x 32b = 2 M20K) + Step 1.5 NodeAttr Stack
+    // A node saves its parent's matrix page alongside the node attributes.
+    // Untransformed descendants share that page until they compute a new one.
     // -------------------------------------------------------------------------
-    logic        mstk_we, mstk_re, nastk_we, nastk_re;
-    logic [9:0]  mstk_waddr, mstk_raddr;
-    logic [31:0] mstk_wdata, mstk_rdata;
-    logic [6:0]  mat_sp; // 0..64
+    logic        nastk_we, nastk_re;
+    logic [6:0]  mat_page;
+    logic [6:0]  mat_sp; // 0..63
 
     logic [31:0] cur_model_scale, inv_model_scale;
     logic [31:0] sun_eff_x, sun_eff_y, sun_eff_z;
@@ -125,10 +125,10 @@ module r3d_geom
     logic [5:0]  cur_tex_off_x;
     logic [4:0]  cur_tex_off_y;
     logic [31:0] node_ext1, node_ext2;
-    logic [42:0] nastk_rdata;
-    wire  [42:0] nastk_wdata = {cur_model_scale[31:2], cur_disable_cull, cur_tex_page,
-                                cur_tex_off_x, cur_tex_off_y};
-    r3d_sdpram #(.WIDTH(43), .DEPTH(64)) u_nastk (
+    logic [49:0] nastk_rdata;
+    wire  [49:0] nastk_wdata = {mat_page, cur_model_scale[31:2], cur_disable_cull,
+                                cur_tex_page, cur_tex_off_x, cur_tex_off_y};
+    r3d_sdpram #(.WIDTH(50), .DEPTH(64)) u_nastk (
         .clk   (clk),
         .we    (nastk_we),
         .waddr (mat_sp[5:0]),
@@ -136,16 +136,6 @@ module r3d_geom
         .re    (nastk_re),
         .raddr (mat_sp[5:0]),
         .rdata (nastk_rdata)
-    );
-
-    r3d_sdpram #(.WIDTH(32), .DEPTH(1024)) u_mat_stk (
-        .clk   (clk),
-        .we    (mstk_we),
-        .waddr (mstk_waddr),
-        .wdata (mstk_wdata),
-        .re    (mstk_re),
-        .raddr (mstk_raddr),
-        .rdata (mstk_rdata)
     );
 
     // -------------------------------------------------------------------------
@@ -178,38 +168,38 @@ module r3d_geom
     );
 
     // -------------------------------------------------------------------------
-    // M20K Matrix / Frustum / LOD Scratchpads (2 M20K total)
-    //   u_mram_a (32x64):
-    //     6'h00..6'h0F : mat bank 0 (cur_mat or tmp_mat)
-    //     6'h10..6'h1F : mat bank 1 (tmp_mat or cur_mat)
-    //     6'h20..6'h28 : coord_rot[0..8]
-    //     6'h2C..6'h2F : lod_ptrs[0..3]
-    //     6'h30..6'h37 : frust_p[0..7]
-    //     6'h38..6'h3F : lod_tbl[0..7]
-    //   u_mram_b (32x32):
-    //     5'h00..5'h0F : arg_mat[0..15]
+    // Four M20Ks hold the columns of the current and ancestor matrices.
+    // Each row has a bank, so a multiply reads all four rows at once.
+    // Pages 0..63 belong to their depth. Pages 64/65 alternate for the
+    // initial viewport matrix and intermediate products during a reset.
+    // 0x420..0x43f keep the coordinate rotation, LOD and frustum scratch.
+    // u_mram_b holds the argument of the current multiply.
     // -------------------------------------------------------------------------
+    localparam logic [6:0] MAT_INIT = 7'd64;
+    function automatic logic [10:0] scratch(input logic [5:0] index);
+        return {5'd16, index};
+    endfunction
     logic        mram_a_we, mram_a_re;
-    logic [5:0]  mram_a_waddr, mram_a_raddr;
+    logic [10:0] mram_a_waddr, mram_a_raddr;
     logic [31:0] mram_a_wdata, mram_a_rdata;
     logic        mram_b_we, mram_b_re;
     logic [4:0]  mram_b_waddr, mram_b_raddr;
     logic [31:0] mram_b_wdata, mram_b_rdata;
-    logic        mat_bank;
     logic [31:0] inv_t0, inv_t1, inv_t2;
 
-    logic       mram_a_re_eff;
-    logic [5:0] mram_a_raddr_eff;
-
-    r3d_sdpram #(.WIDTH(32), .DEPTH(64)) u_mram_a (
-        .clk   (clk),
-        .we    (mram_a_we),
-        .waddr (mram_a_waddr),
-        .wdata (mram_a_wdata),
-        .re    (mram_a_re_eff),
-        .raddr (mram_a_raddr_eff),
-        .rdata (mram_a_rdata)
-    );
+    logic        mram_a_re_eff;
+    logic [10:0] mram_a_raddr_eff;
+    logic [31:0] mat_rows [0:3];
+    logic [1:0]  read_row;
+    always_ff @(posedge clk)
+        if (mram_a_re_eff) read_row <= mram_a_raddr_eff[1:0];
+    assign mram_a_rdata = mat_rows[read_row];
+    for (genvar r = 0; r < 4; ++r) begin : gen_mat_row
+        r3d_sdpram #(.WIDTH(32), .DEPTH(512), .RAM_STYLE("M20K, no_rw_check")) bank (
+            .clk, .we(mram_a_we && mram_a_waddr[1:0] == 2'(r)),
+            .waddr(mram_a_waddr[10:2]), .wdata(mram_a_wdata),
+            .re(mram_a_re_eff), .raddr(mram_a_raddr_eff[10:2]), .rdata(mat_rows[r]));
+    end
 
     r3d_sdpram #(.WIDTH(32), .DEPTH(32)) u_mram_b (
         .clk   (clk),
@@ -328,6 +318,9 @@ module r3d_geom
     } state_t;
 
     state_t state, fpu_ret, mm_ret;
+    // Only the final product is published to the current depth. A reset
+    // can compose three times before visiting descendants of this node.
+    wire [6:0] mm_target = mm_ret == ST_RESET_MAT ? {6'd32, ~mat_page[0]} : mat_sp;
     assign busy = (state != ST_IDLE);
 
     // Scratch registers for sequencing
@@ -343,10 +336,8 @@ module r3d_geom
     wire frustum = state == ST_FRUST_CALC;
     wire [31:0] plane_term = sub_step[0] ? reg_c :
                              (sub_step[1] ? {~reg_a[31], reg_a[30:0]} : reg_b);
-    // Broadcast each right-hand operand to all four rows. Three
-    // extra read ports mirror the matrix and use the same registered
-    // addresses and product/add order as row zero. A write always
-    // targets the opposite page while these ports are reading.
+    // Broadcast the right-hand operand across the column. Each row
+    // uses the same registered addresses and multiply/add order.
     logic [31:0] rows [1:3], pending_rows [1:3];
     always_ff @(posedge clk) begin
         if (mm_cycle[1:0] == 3) begin
@@ -392,9 +383,7 @@ module r3d_geom
     assign tstk_raddr = trav_sp[8:0] - 9'd1;
     // After priming word 0, stream the rest of the matrix one word
     // per clock. The previous word goes to the separate matrix RAM.
-    assign mstk_re    = state == ST_POP_MAT || (state == ST_POP_MAT_WAIT && step != 15);
-    assign mstk_raddr = {mat_sp[5:0], state == ST_POP_MAT ? 4'd0 : step[3:0] + 4'd1};
-    assign nastk_we   = mstk_we && (step == 6'd15);
+    assign nastk_we   = (state == ST_PUSH_MAT);
     assign nastk_re   = (state == ST_POP_MAT);
 
     logic [31:0] poly_hdr [0:6];
@@ -585,12 +574,8 @@ module r3d_geom
     assign div_b[2] = inv;
     assign div_b[3] = vp_wf;
     for (genvar r = 1; r < 4; r++) begin : gen_mm_row
-        logic [31:0] value, product, first;
-        r3d_sdpram #(.WIDTH(32), .DEPTH(64), .RAM_STYLE("M20K, no_rw_check")) mirror (
-            .clk, .we(mram_a_we), .waddr(mram_a_waddr), .wdata(mram_a_wdata),
-            .re(state == ST_MM_STEP && mram_a_re),
-            .raddr({mram_a_raddr[5:2], 2'(r)}), .rdata(value));
-        r3d_fp32_lane #(.MUL(1)) mul (.clk, .a(projecting ? div_a[r] : value),
+        logic [31:0] product, first;
+        r3d_fp32_lane #(.MUL(1)) mul (.clk, .a(projecting ? div_a[r] : mat_rows[r]),
                                      .b(projecting ? div_b[r] : mram_b_rdata), .q(product));
         always_ff @(posedge clk) first <= product;
         wire [31:0] biased = r == 3 ? product : f32_exp_sub(product, 5'd1);
@@ -637,20 +622,33 @@ module r3d_geom
     // Current viewport scratch
     logic [31:0] vp_cv, vp_cw, vp_io, vp_jo;
 
-    // FP32 helper tasks
-    // Load the affine matrix once per model. The traversal engine owns
-    // mram_a again as soon as the last element has been sampled.
+    // Latch the affine rows of one column per clock for the model.
+    // The final translation column arrives as the header read starts.
     logic [31:0] tx_mat [0:14];
     wire tx_load = state == ST_TX_MATRIX;
-    assign mram_a_re_eff    = tx_load || mram_a_re;
-    assign mram_a_raddr_eff = tx_load ? {1'b0, mat_bank, sub_step[3:0]} : mram_a_raddr;
+    assign mram_a_re_eff    = (tx_load && sub_step < 4) || mram_a_re;
+    assign mram_a_raddr_eff = tx_load ? {mat_page, sub_step[1:0], 2'd0} : mram_a_raddr;
 
     for (genvar i = 0; i < 15; ++i) begin : gen_tx_mat
         if ((i % 4) != 3) begin : gen_element
             always_ff @(posedge clk)
-                if (tx_load && sub_step == 6'(i + 1)) tx_mat[i] <= mram_a_rdata;
+                if (tx_load && sub_step == 6'(i / 4 + 1)) tx_mat[i] <= mat_rows[i % 4];
         end
     end
+
+`ifndef SYNTHESIS
+    // The final multiply can overlap reads and writes for ten clocks.
+    // In particular, never rely on read-during-write RAM behaviour.
+    always_ff @(posedge clk) begin
+        if (!rst && mram_a_re_eff && mram_a_we &&
+            mram_a_raddr_eff[10:2] == mram_a_waddr[10:2])
+            $fatal(1, "Matrix column read and write overlap");
+        if (!rst && state == ST_MM_STEP && mat_page == mm_target)
+            $fatal(1, "Matrix multiply overwrites its own input");
+        if (!rst && nastk_we && mat_page > mat_sp)
+            $fatal(1, "Child inherits a temporary matrix");
+    end
+`endif
 
     // The same three dot products handle face normals, positions and
     // smooth normals. Translation only applies to the position result.
@@ -777,7 +775,7 @@ module r3d_geom
         fpu_ret   <= ret_i;
         if (a_src_i == SRC_MA || b_src_i == SRC_MA) begin
             mram_a_re    <= 1'b1;
-            mram_a_raddr <= ma_addr_i;
+            mram_a_raddr <= scratch(ma_addr_i);
         end
         if (a_src_i == SRC_MB || b_src_i == SRC_MB) begin
             mram_b_re    <= 1'b1;
@@ -903,23 +901,20 @@ module r3d_geom
             vp_cfg            <= '0;
             tri_valid         <= 1'b0;
             tri_out           <= '0;
-            mstk_we           <= 1'b0;
-            mstk_waddr        <= 10'd0;
-            mstk_wdata        <= 32'd0;
             tstk_we           <= 1'b0;
             tstk_waddr        <= 9'd0;
             tstk_wdata        <= 96'd0;
             mram_a_we         <= 1'b0;
             mram_a_re         <= 1'b0;
-            mram_a_waddr      <= 6'd0;
-            mram_a_raddr      <= 6'd0;
+            mram_a_waddr      <= '0;
+            mram_a_raddr      <= '0;
             mram_a_wdata      <= 32'd0;
             mram_b_we         <= 1'b0;
             mram_b_re         <= 1'b0;
             mram_b_waddr      <= 5'd0;
             mram_b_raddr      <= 5'd0;
             mram_b_wdata      <= 32'd0;
-            mat_bank          <= 1'b0;
+            mat_page          <= MAT_INIT;
             inv_t0            <= 32'd0;
             inv_t1            <= 32'd0;
             inv_t2            <= 32'd0;
@@ -988,7 +983,6 @@ module r3d_geom
         end else begin
             done      <= 1'b0;
             vp_valid  <= 1'b0;
-            mstk_we   <= 1'b0;
             tstk_we   <= 1'b0;
             mram_a_we <= 1'b0;
             mram_b_we <= 1'b0;
@@ -1095,7 +1089,7 @@ module r3d_geom
                         6'h0C, 6'h0D, 6'h0E, 6'h0F,
                         6'h10, 6'h11, 6'h12, 6'h13: begin
                             mram_a_we    <= 1'b1;
-                            mram_a_waddr <= 6'd48 + (step - 6'h0C);
+                            mram_a_waddr <= scratch(6'd48 + (step - 6'h0C));
                             mram_a_wdata <= mem_rdata;
                         end
                         6'h14: begin
@@ -1239,7 +1233,8 @@ module r3d_geom
                     // Sequential init of Real3D Z,X,Y fix-up matrix in cur_mat (+ coord_rot when env_idx!=0)
                     if (sub_step == 6'd0) begin
                         mram_a_we    <= 1'b1;
-                        mram_a_waddr <= {1'b0, mat_bank, step[3:0]};
+                        mram_a_waddr <= {MAT_INIT, step[3:0]};
+                        mat_page     <= MAT_INIT;
                         case (step[3:0])
                             4'd2:    mram_a_wdata <= F32_MONE;
                             4'd4:    mram_a_wdata <= F32_ONE;
@@ -1264,7 +1259,7 @@ module r3d_geom
                         end
                     end else begin
                         mram_a_we    <= 1'b1;
-                        mram_a_waddr <= 6'h20 + {2'd0, step[3:0]};
+                        mram_a_waddr <= scratch(6'h20 + {2'd0, step[3:0]});
                         case (step[3:0])
                             4'd2:    mram_a_wdata <= F32_MONE;
                             4'd3:    mram_a_wdata <= F32_ONE;
@@ -1397,21 +1392,21 @@ module r3d_geom
                 end
 
                 // Issue one k per clock. Column zero is ready on
-                // clock 7. Serialize it into the alternate page while
+                // clock 7. Serialize it into the target page while
                 // accumulating the next column, finishing on clock 22.
                 ST_MM_STEP: begin
                     mm_cycle <= mm_cycle + 7'd1;
                     mram_a_re <= mm_cycle < 16;
                     mram_b_re <= mm_cycle < 16;
-                    mram_a_raddr <= {1'b0, mat_bank, mm_cycle[1:0], 2'd0};
+                    mram_a_raddr <= {mat_page, mm_cycle[1:0], 2'd0};
                     mram_b_raddr <= {1'b0, mm_cycle[3:0]};
                     if (mm_cycle >= 7) begin
                         mram_a_we <= 1'b1;
-                        mram_a_waddr <= {1'b0, ~mat_bank, mm_cycle[3:0] - 4'd7};
+                        mram_a_waddr <= {mm_target, mm_cycle[3:0] - 4'd7};
                         mram_a_wdata <= mm_cycle[1:0] == 3 ? mm_sum : pending_rows[1];
                     end
                     if (mm_cycle == 7'd22) begin
-                        mat_bank <= ~mat_bank;
+                        mat_page <= mm_target;
                         state <= mm_ret;
                     end
                 end
@@ -1419,11 +1414,11 @@ module r3d_geom
                 ST_VP_NEXT: begin
                     if (mat_is_env) begin
                         if (vp_env_idx == 12'd0) begin
-                            // Copy cur_mat[0,1,2,4,5,6,8,9,10] -> coord_rot[0..8] in u_mram_a
+                            // Copy cur_mat[0,1,2,4,5,6,8,9,10] -> coord_rot[0..8] in scratch RAM
                             case (sub_step)
                                 6'd0: begin
                                     mram_a_re    <= 1'b1;
-                                    mram_a_raddr <= {1'b0, mat_bank, crot_idx(step[3:0])};
+                                    mram_a_raddr <= {mat_page, crot_idx(step[3:0])};
                                     sub_step     <= 6'd1;
                                 end
                                 6'd1: begin
@@ -1432,7 +1427,7 @@ module r3d_geom
                                 end
                                 default: begin
                                     mram_a_we    <= 1'b1;
-                                    mram_a_waddr <= 6'h20 + {2'd0, step[3:0]};
+                                    mram_a_waddr <= scratch(6'h20 + {2'd0, step[3:0]});
                                     mram_a_wdata <= mram_a_rdata;
                                     sub_step     <= 6'd0;
                                     if (step == 6'd8) begin
@@ -1592,44 +1587,24 @@ module r3d_geom
                 end
 
                 ST_PUSH_MAT: begin
-                    // Pipelined 18-cycle copy u_mram_a[mat_bank, 0..15] -> u_mat_stk[mat_sp, 0..15]
-                    if (sub_step == 6'd0) begin
-                        mram_a_re    <= 1'b1;
-                        mram_a_raddr <= {1'b0, mat_bank, 4'd0};
-                        sub_step     <= 6'd1;
-                    end else if (sub_step == 6'd1) begin
-                        mram_a_raddr <= {1'b0, mat_bank, 4'd1};
-                        step         <= 6'd0;
-                        sub_step     <= 6'd2;
-                    end else begin
-                        mstk_we    <= 1'b1;
-                        mstk_waddr <= {mat_sp[5:0], step[3:0]};
-                        mstk_wdata <= mram_a_rdata;
-                        if (step == 6'd15) begin
-                            mram_a_re    <= 1'b0;
-                            mat_sp       <= mat_sp + 7'd1;
-                            tstk_push({1'b0, 24'd0, cur_alpha, 12'd0, 24'd0, FRM_POP_MAT});
-                            // Apply Step 1.5 node attributes AFTER saving parent attrs in u_nastk.
-                            if (step15) begin
-                                if (node_ext1[0])
-                                    cur_model_scale <= {node_ext1[31:2], 2'b00};
-                                if (node_ext1[1])
-                                    cur_disable_cull <= 1'b1;
-                                if (node_ext2[15]) begin
-                                    cur_tex_off_x <= node_ext2[12:7];
-                                    cur_tex_off_y <= node_ext2[4:0];
-                                    cur_tex_page  <= node_ext2[14];
-                                end
-                            end
-                            mat_to_reset <= node_w[0][7];
-                            step         <= 6'd0;
-                            sub_step     <= 6'd0;
-                            state        <= ST_NODE_XFORM;
-                        end else begin
-                            mram_a_raddr <= {1'b0, mat_bank, step[3:0] + 4'd2};
-                            step         <= step + 6'd1;
+                    mat_sp       <= mat_sp + 7'd1;
+                    tstk_push({1'b0, 24'd0, cur_alpha, 12'd0, 24'd0, FRM_POP_MAT});
+                    // Apply Step 1.5 node attributes AFTER saving parent attrs in u_nastk.
+                    if (step15) begin
+                        if (node_ext1[0])
+                            cur_model_scale <= {node_ext1[31:2], 2'b00};
+                        if (node_ext1[1])
+                            cur_disable_cull <= 1'b1;
+                        if (node_ext2[15]) begin
+                            cur_tex_off_x <= node_ext2[12:7];
+                            cur_tex_off_y <= node_ext2[4:0];
+                            cur_tex_page  <= node_ext2[14];
                         end
                     end
+                    mat_to_reset <= node_w[0][7];
+                    step         <= 6'd0;
+                    sub_step     <= 6'd0;
+                    state        <= ST_NODE_XFORM;
                 end
 
                 ST_NODE_XFORM: begin
@@ -1688,16 +1663,16 @@ module r3d_geom
                         end
                         6'd1: begin
                             mram_a_re    <= 1'b1;
-                            mram_a_raddr <= {1'b0, mat_bank, 2'b00, mm_i};
+                            mram_a_raddr <= {mat_page, 2'b00, mm_i};
                             sub_step     <= 6'd2;
                         end
                         6'd2: begin
-                            mram_a_raddr <= {1'b0, mat_bank, 2'b01, mm_i};
+                            mram_a_raddr <= {mat_page, 2'b01, mm_i};
                             sub_step     <= 6'd3;
                         end
                         6'd3: begin
                             reg_a        <= mram_a_rdata;
-                            mram_a_raddr <= {1'b0, mat_bank, 2'b10, mm_i};
+                            mram_a_raddr <= {mat_page, 2'b10, mm_i};
                             sub_step     <= 6'd4;
                         end
                         6'd4: begin
@@ -1751,7 +1726,7 @@ module r3d_geom
                         end
                         6'd16: begin
                             mram_a_re    <= 1'b1;
-                            mram_a_raddr <= 6'h20 + {2'd0, step[3:0]};
+                            mram_a_raddr <= scratch(6'h20 + {2'd0, step[3:0]});
                             sub_step     <= 6'd17;
                         end
                         6'd17: begin
@@ -1801,8 +1776,8 @@ module r3d_geom
                         // patterns can be compared directly.
                         sub_step <= sub_step + 6'd1;
                         mram_a_re <= sub_step <= 6'd10;
-                        mram_a_raddr <= sub_step < 3 ? {1'b0, mat_bank, 2'b11, sub_step[1:0]} :
-                                                       6'd45 + sub_step;
+                        mram_a_raddr <= sub_step < 3 ? {mat_page, 2'b11, sub_step[1:0]} :
+                                                       scratch(6'd45 + sub_step);
                         if (sub_step == 2) reg_a <= mram_a_rdata;
                         if (sub_step == 3) reg_b <= mram_a_rdata;
                         if (sub_step == 4) begin
@@ -1836,7 +1811,7 @@ module r3d_geom
                 ST_LOD_RD: if (mem_ack) begin
                     mem_req <= 1'b0;
                     mram_a_we    <= 1'b1;
-                    mram_a_waddr <= {3'b111, step[2:0]};
+                    mram_a_waddr <= scratch({3'b111, step[2:0]});
                     mram_a_wdata <= mem_rdata;
                     if (step == 6'd7) begin
                         sub_step <= 6'd0;
@@ -1895,7 +1870,7 @@ module r3d_geom
                 ST_LOD_TBL_RD: if (mem_ack) begin
                     mem_req <= 1'b0;
                     mram_a_we    <= 1'b1;
-                    mram_a_waddr <= {4'b1011, step[1:0]};
+                    mram_a_waddr <= scratch({4'b1011, step[1:0]});
                     mram_a_wdata <= mem_rdata;
                     if (step == 6'd3) begin
                         mlod     <= 2'd0;
@@ -1959,7 +1934,7 @@ module r3d_geom
                                 sub_step <= 6'd10;
                             end else begin
                                 mram_a_re    <= 1'b1;
-                                mram_a_raddr <= {4'b1011, mlod};
+                                mram_a_raddr <= scratch({4'b1011, mlod});
                                 sub_step     <= 6'd20;
                             end
                         end
@@ -1991,7 +1966,7 @@ module r3d_geom
                                 call_fpu(FP32_SUB, F32_ONE, node_alpha_val, ST_LOD_PICK);
                             end else begin
                                 mram_a_re    <= 1'b1;
-                                mram_a_raddr <= {4'b1011, mlod};
+                                mram_a_raddr <= scratch({4'b1011, mlod});
                                 sub_step     <= 6'd22;
                             end
                         end
@@ -2006,14 +1981,14 @@ module r3d_geom
                         6'd17: begin
                             reg_a        <= fpu_res;
                             mram_a_re    <= 1'b1;
-                            mram_a_raddr <= {4'b1011, mlod + 2'd1};
+                            mram_a_raddr <= scratch({4'b1011, mlod + 2'd1});
                             sub_step     <= 6'd24;
                         end
                         6'd24: begin mram_a_re <= 1'b0; sub_step <= 6'd25; end
                         6'd25: begin
                             tstk_push({lod_is_model, 24'd0, reg_a, 12'd0, mram_a_rdata[23:0], FRM_LOD_SECOND});
                             mram_a_re    <= 1'b1;
-                            mram_a_raddr <= {4'b1011, mlod};
+                            mram_a_raddr <= scratch({4'b1011, mlod});
                             sub_step     <= 6'd26;
                         end
                         6'd26: begin mram_a_re <= 1'b0; sub_step <= 6'd27; end
@@ -2073,18 +2048,13 @@ module r3d_geom
                 end
 
                 ST_POP_MAT_WAIT: begin
-                    if (step == 6'd0) begin
-                        cur_model_scale  <= {nastk_rdata[42:13], 2'b00};
-                        cur_disable_cull <= nastk_rdata[12];
-                        cur_tex_page     <= nastk_rdata[11];
-                        cur_tex_off_x    <= nastk_rdata[10:5];
-                        cur_tex_off_y    <= nastk_rdata[4:0];
-                    end
-                    mram_a_we    <= 1'b1;
-                    mram_a_waddr <= {1'b0, mat_bank, step[3:0]};
-                    mram_a_wdata <= mstk_rdata;
-                    if (step == 6'd15) state <= ST_TRAV_POP;
-                    else step <= step + 6'd1;
+                    mat_page         <= nastk_rdata[49:43];
+                    cur_model_scale  <= {nastk_rdata[42:13], 2'b00};
+                    cur_disable_cull <= nastk_rdata[12];
+                    cur_tex_page     <= nastk_rdata[11];
+                    cur_tex_off_x    <= nastk_rdata[10:5];
+                    cur_tex_off_y    <= nastk_rdata[4:0];
+                    state            <= ST_TRAV_POP;
                 end
 
                 // =============================================================
@@ -2129,8 +2099,9 @@ module r3d_geom
                 end
 
                 ST_TX_MATRIX: begin
+                    // Four column reads plus the registered return.
                     sub_step <= sub_step + 6'd1;
-                    if (sub_step == 6'd15) begin
+                    if (sub_step == 6'd4) begin
                         mem_req <= 1'b1;
                         mem_region <= model_is_vrom ? 2'd3 : 2'd2;
                         mem_addr <= model_addr[22:0];
