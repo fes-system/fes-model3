@@ -388,8 +388,10 @@ int main(int argc, char** argv) {
         chk(cname("tg_reg_0x08_not_aliased").c_str(), rd_08 == bswap32(0x000000EFu), rd_08, bswap32(0x000000EFu));
         chk(cname("tg_reg_0x88_no_decode").c_str(),   rd_88 != rd_08 && rd_88 != bswap32(0x00000099u), rd_88, 0);
 
-        chk(cname("vbl_4_irqs_seen").c_str(), prev_irq_cnt >= 4, prev_irq_cnt, 4);
-        chk(cname("raster_blanks").c_str(), blanks >= 4, blanks, 4);
+        // The first four interrupts sample the timer. The fifth wakes
+        // the CPU. A skipped interrupt would add a raster period.
+        chk(cname("irq_samples").c_str(), vbl_cyc.size() == 5, uint32_t(vbl_cyc.size()), 5);
+        chk(cname("raster_blanks").c_str(), blanks == 5, blanks, 5);
         if (vbl_cyc.size() >= 4) {
             for (int j = 1; j <= 3; j++) {
                 const uint32_t ticks = get_be32(main_ram, 0x1020 + 4*j) -
@@ -415,7 +417,7 @@ int main(int argc, char** argv) {
         chk(cname("pow_dec_vec").c_str(),      dec_vec == 0x0900u, dec_vec, 0x0900u);
         chk(cname("pow_dec_srr0").c_str(),     dec_srr0 == boot.labels["pow_dec_wake_pc"], dec_srr0, boot.labels["pow_dec_wake_pc"]);
         chk(cname("pow_dec_sentinel").c_str(), dec_sentinel == 0xD02E0900u, dec_sentinel, 0xD02E0900u);
-        chk(cname("pow_vbl_irq_seen").c_str(), prev_irq_cnt >= 5, prev_irq_cnt, 5);
+        chk(cname("pow_vbl_irq_seen").c_str(), prev_irq_cnt == 5, prev_irq_cnt, 5);
         chk(cname("pow_vbl_srr0").c_str(), get_be32(main_ram, 0x1054) == boot.labels["pow_vbl_wake_pc"],
             get_be32(main_ram, 0x1054), boot.labels["pow_vbl_wake_pc"]);
         chk(cname("pow_vbl_sentinel").c_str(), vbl_sentinel == 0xD02E0500u, vbl_sentinel, 0xD02E0500u);

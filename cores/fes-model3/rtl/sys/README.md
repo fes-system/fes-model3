@@ -113,12 +113,13 @@ registered in `boards/de25nano/model3/model_clocks.py`, `1500 MHz` VCO from
 with no `set_false_path` or clock-group cuts.
 
 `m3_timing` advances Tilegen once per 4,100 machine clocks on DE25.
-Both steppings have 424 lines per frame (17.384 ms, 57.52 Hz). For
-a ping-pong interrupt at active line 239, the VBlank interrupt at
-active line 383 follows 144 lines (5.904 ms) later. The line divider
-runs entirely in the machine domain. CPU stalls, power saving and
-changes in instruction mix cannot move those deadlines. Software can
-still miss a deadline, and the 60 Hz display can repeat a scene.
+Both steppings have 424 lines per frame (17.384 ms, 57.52 Hz). With
+the ping-pong line programmed to 239, Tilegen emits the flip pulse
+144 lines (5.904 ms) before the VBlank interrupt at active line 383.
+Real3D can defer work if the previous frame is still busy.
+The line divider runs entirely in the machine domain. CPU stalls,
+power saving and changes in instruction mix cannot move those deadlines.
+Software can still miss a deadline, and the 60 Hz display can repeat a scene.
 Check the draw, render and scanout counters to measure fresh frames.
 
 The PowerPC timebase and decrementer run at a quarter of the 66 MHz
