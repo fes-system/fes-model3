@@ -969,10 +969,12 @@ module r3d_tri_queue
             if (send) word_out <= word_out + 1'b1;
             if (local_push || (tri_rd_valid && &word_in))
                 resident <= resident + 1'b1;
-            if (!tri_rd_req && !used[9] && one_ready) begin
+            // Leave room for a full burst. Refilling on the first
+            // free slot turns a steady backlog into single reads.
+            if (!tri_rd_req && used <= 10'd508 && one_ready) begin
                 tri_rd_req  <= 1'b1;
                 tri_rd_addr <= resident[12:0];
-                tri_rd_four <= resident[1:0] == 0 && used <= 10'd508 && four_ready;
+                tri_rd_four <= resident[1:0] == 0 && four_ready;
             end
             if (tri_rd_valid) begin
                 word_in <= word_in + 1'b1;

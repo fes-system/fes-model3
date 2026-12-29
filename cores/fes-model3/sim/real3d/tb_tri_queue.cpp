@@ -126,6 +126,15 @@ int main(int argc, char **argv) {
         check(!q.available && !q.tri_rd_req && q.head == q.tail, "idle after drain");
     };
     tick(true, false, false, false, false, false);
+    // A long spill behind a slowly consumed front should refill in
+    // aligned bursts, even when only one local slot opens at a time.
+    while (pushed < 1536) tick(false, true, false, true, true, true);
+    for (unsigned i = 0; i < 1536; ++i)
+        for (unsigned j = 0; j < 32; ++j)
+            tick(false, false, j == 0, true, true, true);
+    check(popped == 1536 && groups == 256 && !singles, "refill burst count");
+    drain();
+    tick(true, false, false, false, false, false);
     for (unsigned n : {1u, 511u, 512u, 513u, 517u, 8704u}) {
         for (unsigned i = 0; i < n; ++i)
             do tick(false, true, false, rng() & 1, rng() % 3 == 0, true); while (offering);

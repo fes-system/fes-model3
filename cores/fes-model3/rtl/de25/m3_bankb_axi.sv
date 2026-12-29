@@ -26,6 +26,7 @@
 //   0x02C0_0000 (  1 MiB): Real3D tex_fifo (r3d_mem reg 4, LE32)
 //   0x02E0_0000 (  2 MiB): Real3D upd_log  (r3d_mem reg 5, LE32)
 //   0x0300_0000 (  8 MiB): Real3D Texture RAM (tex_wr 16b / tc_mem 16x256b)
+//   0x0380_0000 (  1 MiB): Real3D triangle overflow (8192 x 128 B)
 //   0x0400_0000 ( 32 MiB): Real3D VROM (r3d_mem reg 3, guest R/O)
 //   0x0600_0000 (  1 MiB): Sound Master SCSP RAM (snd_mem reg 0, BE16 <-> LE16)
 //   0x0610_0000 (  1 MiB): Sound Slave  SCSP RAM (snd_mem reg 1, BE16 <-> LE16)
@@ -536,7 +537,7 @@ module m3_bankb_axi (
     logic [4:0] b_wr_ptr, b_rd_ptr;
     logic [5:0] b_cnt;
 
-    // Per-class (0..8) and per-FB-slot (0..3) outstanding write counters
+    // Per-class (0..10) and per-FB-slot (0..3) outstanding write counters
     logic [5:0] wr_cls_cnt  [0:10];
     logic [5:0] slot_wr_cnt [0:3];
     // Depth writes carry the low tile bits in the otherwise unused
