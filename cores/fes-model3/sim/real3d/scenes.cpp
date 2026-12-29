@@ -710,6 +710,23 @@ bool check_cull_tree(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// These scenes use one unshared polygon per model. The extra four
+// fractional bits on Step 1.5 leave the packed normals and UVs intact.
+void expand_positions(RefRenderer& r, unsigned model, unsigned count) {
+    for (unsigned v = 0; v < count; ++v) {
+        for (unsigned j = 0; j < 3; ++j) {
+            uint32_t& word = r.poly_ram[model + 7 + v * 4 + j];
+            word = ((word & ~255u) << 4) | (word & 255u);
+        }
+    }
+}
+
+void expand_node(RefRenderer& r, unsigned a, uint32_t scale, uint32_t texture) {
+    for (int j = 7; j >= 1; --j) r.cull_lo[a + j + 2] = r.cull_lo[a + j];
+    r.cull_lo[a + 1] = scale;
+    r.cull_lo[a + 2] = texture;
+}
+
 // Visit the deepest child first. Each deferred sibling then draws from
 // the restored parent, making every depth visible in the triangle stream.
 // Exercise unchanged transforms, indexed matrices and translations both
@@ -731,15 +748,7 @@ void build_matrix_paths(RefRenderer& r) {
     r.cull_lo[vp.mat_base + 12 + 4] = f32_to_bits(-1.0f);
     r.cull_lo[vp.mat_base + 12 + 6] = f32_to_bits(1.0f);
     r.cull_lo[vp.mat_base + 12 + 7] = 0;
-    if (r.step15) {
-        // Step 1.5 has four more fractional bits. Keep packed normals.
-        for (unsigned v = 0; v < 3; ++v) {
-            for (unsigned j = 0; j < 3; ++j) {
-                uint32_t& word = r.poly_ram[0x100 + 7 + v * 4 + j];
-                word = ((word & ~255u) << 4) | (word & 255u);
-            }
-        }
-    }
+    if (r.step15) expand_positions(r, 0x100, 3);
     for (unsigned i = 0; i < 63; ++i) {
         const uint32_t node = first + i * 32;
         // The traversal visits node + 16 before the body of node.
@@ -753,12 +762,9 @@ void build_matrix_paths(RefRenderer& r) {
         if (r.step15) {
             // Expand both nodes, overriding texture and scale only on
             // the descent. Each sibling must recover its parent's values.
-            for (uint32_t a : {node, node + 16}) {
-                for (int j = 7; j >= 1; --j) r.cull_lo[a + j + 2] = r.cull_lo[a + j];
-                r.cull_lo[a + 1] = r.cull_lo[a + 2] = 0;
-            }
-            r.cull_lo[node + 17] = f32_to_bits(i % 2 ? 2.0f : 1.0f) | 1;
-            r.cull_lo[node + 18] = 0x8000 | ((i & 1) << 14) | (i << 7) | (i & 31);
+            expand_node(r, node, 0, 0);
+            expand_node(r, node + 16, f32_to_bits(i % 2 ? 2.0f : 1.0f) | 1,
+                        0x8000 | ((i & 1) << 14) | (i << 7) | (i & 31));
         }
     }
 }
@@ -777,6 +783,52 @@ void build_matrix_env(RefRenderer& r) {
     const float env[12] = {0.0625f, -0.03125f, -0.25f, 0,1,0, 0,0,-1, -1,0,0};
     for (unsigned i = 0; i < 12; ++i)
         r.cull_lo[0x1000 + 24 + i] = f32_to_bits(env[i]);
+}
+
+// Direct and indexed detail selection share one threshold table. The
+// scaled radius on Step 1.5 selects the second model instead of the third.
+// Also exercise zero distance, an unseen node and a distant small object.
+void build_lod_ranges(RefRenderer& r) {
+    VpCfg v;
+    setup_basic_vp(r, v, 0x100);
+    const float limits[4] = {1.5f, 0.75f, 0.375f, 0.125f};
+    for (unsigned i = 0; i < 5; ++i) {
+        const unsigned model = (i + 1) * 0x100;
+        PolyCfg p;
+        p.is_quad = true;
+        p.r = i == 0 || i == 1 ? 255 : 0;
+        p.g = i == 1 || i == 4 ? 255 : 0;
+        p.b = i == 2 ? 255 : 0;
+        const float z = i == 4 ? -4 : 0;
+        p.v[0] = {-0.75f,-0.75f,z};
+        p.v[1] = { 0.75f,-0.75f,z};
+        p.v[2] = { 0.75f, 0.75f,z};
+        p.v[3] = {-0.75f, 0.75f,z};
+        write_poly(r, model, p);
+        if (r.step15) expand_positions(r, model, 4);
+        if (i < 4) {
+            r.cull_lo[v.lod_base + 8 + 2*i] = f32_to_bits(limits[i]);
+            r.cull_lo[v.lod_base + 9 + 2*i] = f32_to_bits(16.0f);
+            r.cull_lo[0x300 + i] = 0x01000000u | model;
+        }
+    }
+    write_cull_node(r, 0x100, 0x01000100, 0x120, true, -2, 0, -4, 0, 1, 1, 2);
+    write_cull_node(r, 0x120, 0x01000300, 0x140, true,  2, 0, -4, 0, 1, 1, 2, 0x08);
+    write_cull_node(r, 0x140, 0x01000100, 0x160, true, 10, 0, -4, 0, 1, 1, 2);
+    write_cull_node(r, 0x160, 0x01000100, 0x180, true,  0, 0, -24, 0, 1, 1, 1);
+    write_cull_node(r, 0x180, 0x01000500, 0x01000000, false, 0, 0, 0, 0, 1);
+    if (r.step15) {
+        for (unsigned a = 0x100; a <= 0x180; a += 32)
+            expand_node(r, a, f32_to_bits(2.0f) | 1, 0);
+    }
+}
+bool check_lod_ranges(const RefRenderer& r, std::string& msg) {
+    auto c = r.get_resolved_pixel(372, 192);
+    if (r.stats.nodes_culled == 2 && pr(r.get_resolved_pixel(124, 192)) == 255 &&
+        pg(r.get_resolved_pixel(248, 192)) == 255 &&
+        (r.step15 ? pg(c) == 255 && pr(c) == 255 : pb(c) == 255)) return true;
+    msg = "wrong LOD or scaled cull range";
+    return false;
 }
 
 // The decal in viewport zero and the ordinary quad in viewport one
@@ -1320,6 +1372,8 @@ std::vector<SceneDesc> get_all_scenes() {
         { "matrix_paths",  false, false, build_matrix_paths,  check_matrix_paths },
         { "matrix_paths15", false, false, build_matrix_paths,  check_matrix_paths, true },
         { "matrix_env", false, false, build_matrix_env, check_matrix_paths },
+        { "lod_ranges", false, false, build_lod_ranges, check_lod_ranges },
+        { "lod_ranges15", false, false, build_lod_ranges, check_lod_ranges, true },
         { "viewport_order", false, false, build_viewport_order, check_viewport_order },
         { "viewport_state", false, false, build_viewport_state, check_viewport_state },
         { "cull_tree",     false, false, build_cull_tree,     check_cull_tree },
