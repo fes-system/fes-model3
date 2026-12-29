@@ -23,6 +23,7 @@ module model3_sys #(
     input  logic        ppc_clk,
     input  logic        rst,
     input  logic        step15 = 1'b0,
+    input  logic        step20 = 1'b0,
 
     // One pulse per requested output frame in the machine clock domain.
     input  logic        scanout_tick,
@@ -210,7 +211,8 @@ module model3_sys #(
     // -------------------------------------------------------------------------
     logic        tb_tick;
     logic        unused_power_halted;
-    logic        ppc_rst, ppc_step15, ppc_int_n_sync;
+    logic        ppc_rst, ppc_step15, ppc_step20, ppc_int_n_sync;
+    wire         step15_plus = step15 || step20;
     logic        ppc_snoop_inv_en;
     logic [6:0]  ppc_snoop_inv_set;
     logic        cpu_checkstop, cpu_dbg_retire;
@@ -327,6 +329,10 @@ module model3_sys #(
     logic [31:0] comp_r3d_rgba;
     logic [23:0] comp_rgb;
 
+    logic        r3d_dma_reg_req, r3d_dma_reg_we;
+    logic [3:0]  r3d_dma_reg_addr, r3d_dma_reg_be;
+    logic [31:0] r3d_dma_reg_wdata, r3d_dma_reg_rdata;
+
     logic [3:0]  r3d_stat_addr;
     logic [31:0] r3d_stat_rdata;
     logic        r3d_cmd_flush, r3d_tex_port_we, r3d_tex_port_full;
@@ -382,11 +388,13 @@ module model3_sys #(
         .ppc_clk            (ppc_clk),
         .rst                (rst),
         .step15_i           (step15),
+        .step20_i           (step20),
         .int_n_i            (ppc_int_n),
         .snoop_inv_en_i     (scsi_dma_ack && scsi_dma_we && (scsi_dma_addr[31:23] == 9'd0)),
         .snoop_inv_set_i    (scsi_dma_addr[11:5]),
         .ppc_rst_o          (ppc_rst),
         .ppc_step15_o       (ppc_step15),
+        .ppc_step20_o       (ppc_step20),
         .ppc_int_n_o        (ppc_int_n_sync),
         .ppc_snoop_inv_en_o (ppc_snoop_inv_en),
         .ppc_snoop_inv_set_o(ppc_snoop_inv_set),
@@ -474,6 +482,7 @@ module model3_sys #(
         .sreset_n    (1'b1),
         .tb_tick     (tb_tick),
         .step15      (ppc_step15),
+        .step20      (ppc_step20),
         .checkstop    (cpu_checkstop),
         .power_halted (unused_power_halted),
         .i_req       (cpu_i_req),
@@ -524,7 +533,8 @@ module model3_sys #(
     ) u_r3d (
         .clk               (clk),
         .rst               (rst),
-        .step15            (step15),
+        .step15            (step15_plus),
+        .step20            (step20),
         .txup_start        (txup_start),
         .txup_vrom_addr    (txup_vrom_addr),
         .txup_direct_en    (txup_direct_en),
@@ -608,6 +618,7 @@ module model3_sys #(
         .clk                 (clk),
         .rst                 (rst),
         .step15              (step15),
+        .step20              (step20),
         .tg_live_order, .tg_scan_order,
         .tg_reg_req          (tg_reg_req),
         .tg_reg_we           (tg_reg_we),
@@ -650,6 +661,13 @@ module model3_sys #(
         .scsi_dma_ack        (scsi_dma_ack),
         .scsi_dma_rdata      (scsi_dma_rdata),
         .scsi_busy           (dbg_scsi_busy),
+        .r3d_dma_reg_req     (r3d_dma_reg_req),
+        .r3d_dma_reg_we      (r3d_dma_reg_we),
+        .r3d_dma_reg_addr    (r3d_dma_reg_addr),
+        .r3d_dma_reg_be      (r3d_dma_reg_be),
+        .r3d_dma_reg_wdata   (r3d_dma_reg_wdata),
+        .r3d_stat_rdata      (r3d_stat_rdata),
+        .r3d_dma_reg_rdata   (r3d_dma_reg_rdata),
         .pci_addr_we         (pci_addr_we),
         .pci_addr_wdata      (pci_addr_wdata),
         .pci_data_req        (pci_data_req),
@@ -729,7 +747,7 @@ module model3_sys #(
     m3_r3d_host u_r3d_host (
         .clk                 (clk),
         .rst                 (rst),
-        .step15              (step15),
+        .step15              (step15_plus),
         .stat_addr           (r3d_stat_addr),
         .stat_rdata          (r3d_stat_rdata),
         .cmd_flush_pulse     (r3d_cmd_flush),
@@ -785,6 +803,7 @@ module model3_sys #(
     m3_bus u_bus (
         .clk                (clk),
         .rst                (rst),
+        .step20             (step20),
         .d_req              (ppc_d_req),
         .d_fill             (ppc_d_fill),
         .d_we               (ppc_d_we),
@@ -860,6 +879,12 @@ module model3_sys #(
         .scsi_reg_addr      (scsi_reg_addr),
         .scsi_reg_wdata     (scsi_reg_wdata),
         .scsi_reg_rdata     (scsi_reg_rdata),
+        .r3d_dma_reg_req    (r3d_dma_reg_req),
+        .r3d_dma_reg_we     (r3d_dma_reg_we),
+        .r3d_dma_reg_addr   (r3d_dma_reg_addr),
+        .r3d_dma_reg_be     (r3d_dma_reg_be),
+        .r3d_dma_reg_wdata  (r3d_dma_reg_wdata),
+        .r3d_dma_reg_rdata  (r3d_dma_reg_rdata),
         .pci_addr_we        (pci_addr_we),
         .pci_addr_wdata     (pci_addr_wdata),
         .pci_data_req       (pci_data_req),

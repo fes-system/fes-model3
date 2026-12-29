@@ -179,6 +179,105 @@ int main(int argc, char** argv) {
     chk("jtag_step15_idcodes", id15_ok);
     t->step15 = 0;
 
+    // 2c. Step 2.0 MPC106 PCI IDs & reset regs, 17-device JTAG chain, and m3_r3d_dma
+    t->step20 = 1;
+    t->rst = 1; for (int i = 0; i < 4; i++) tick(t); t->rst = 0;
+    bool pci20_ids = (pci_read(t, 0, 0x00) == 0x00021057u) &&
+                     (pci_read(t, 0, 0x0C) == 0x00000800u) &&
+                     (pci_read(t, 0, 0x70) == 0x00CD0000u) &&
+                     (pci_read(t, 0, 0xC0) == 0x00000100u) &&
+                     (pci_read(t, 0, 0xE0) == 0x00420FFFu) &&
+                     (pci_read(t, 0, 0xE8) == 0x00200000u) &&
+                     (pci_read(t, 13, 0x00) == 0x178611DBu) &&
+                     (pci_read(t, 14, 0x00) == 0x00011000u) &&
+                     (pci_read(t, 16, 0x00) == 0x182711DBu);
+    chk("mpc106_step20_ids_regs", pci20_ids);
+
+    // 17-device JTAG chain total IDCODE length:
+    //   3DRAM7..5(3), Mars11(32), Mars10(32), 3DRAM4(1), Earth1(32),
+    //   3DRAM3..1(3), Mars01(32), Mars00(32), 3DRAM0(1), Earth0(32),
+    //   Venus(32), Mercury(32), Jupiter(32) = 296 bits.
+    for (int i = 0; i < 5; i++) jtag_clk(t, 1, 0);
+    jtag_clk(t, 0, 0); jtag_clk(t, 1, 0); jtag_clk(t, 0, 0); jtag_clk(t, 0, 0);
+    std::vector<int> dr20(296, 0);
+    for (int i = 0; i < 296; i++) dr20[i] = jtag_clk(t, i == 295 ? 1 : 0, 0);
+    auto extract32_20 = [&](int pos) {
+        uint32_t v = 0;
+        for (int b = 0; b < 32; b++) v |= uint32_t(dr20[pos + b]) << b;
+        return v;
+    };
+    bool id20_ok = extract32_20(3)   == 0x316C6057u && // Mars11
+                   extract32_20(35)  == 0x316C6057u && // Mars10
+                   extract32_20(68)  == 0x416C5057u && // Earth1
+                   extract32_20(103) == 0x316C6057u && // Mars01
+                   extract32_20(135) == 0x316C6057u && // Mars00
+                   extract32_20(168) == 0x416C5057u && // Earth0
+                   extract32_20(200) == 0x316C4057u && // Venus
+                   extract32_20(232) == 0x416C3057u && // Mercury
+                   extract32_20(264) == 0x416C7057u;   // Jupiter
+    chk("jtag_step20_17dev_idcodes", id20_ok);
+
+    // Real3D DMA controller (0xC200_0000..0x14): cmd ID, stat read, data clear, copy + bswap + IRQ
+    auto bswap32 = [](uint32_t x) {
+        return ((x & 0xFFu) << 24) | ((x & 0xFF00u) << 8) | ((x >> 8) & 0xFF00u) | (x >> 24);
+    };
+    auto r3d_dma_wr = [&](int idx, uint32_t v_be, uint8_t be = 0xF) {
+        t->r3d_dma_reg_req = 1; t->r3d_dma_reg_we = 1; t->r3d_dma_reg_addr = idx;
+        t->r3d_dma_reg_be = be; t->r3d_dma_reg_wdata = v_be;
+        tick(t);
+        t->r3d_dma_reg_req = 0; t->r3d_dma_reg_we = 0;
+    };
+    auto r3d_dma_rd = [&](int idx) -> uint32_t {
+        t->r3d_dma_reg_req = 1; t->r3d_dma_reg_we = 0; t->r3d_dma_reg_addr = idx;
+        t->eval();
+        uint32_t v = t->r3d_dma_reg_rdata;
+        t->r3d_dma_reg_req = 0;
+        return v;
+    };
+    t->r3d_stat_rdata = 0x12345678u;
+    r3d_dma_wr(4, bswap32(0x20000000u));
+    uint32_t dma_id_rb = r3d_dma_rd(5);
+    r3d_dma_wr(4, bswap32(0x80000000u));
+    uint32_t dma_stat_rb = r3d_dma_rd(5);
+    r3d_dma_wr(5, 0u);
+    uint32_t dma_clr_rb = r3d_dma_rd(5);
+    // Program byte-reverse + IRQ enable (0x81 at offset 0x0E -> reg_addr=3, be=0x2, lane [15:8])
+    r3d_dma_wr(3, 0x00008100u, 0x2u);
+    r3d_dma_wr(0, bswap32(0x00001000u)); // src
+    r3d_dma_wr(1, bswap32(0x00002000u)); // dst
+    r3d_dma_wr(2, bswap32(2u));          // len = 2 words -> triggers DMA
+    uint32_t src_words[2] = {0x11223344u, 0xAABBCCDDu};
+    uint32_t dst_words[2] = {0, 0};
+    for (int cy = 0; cy < 32; cy++) {
+        t->scsi_dma_ack = 0;
+        if (t->scsi_dma_req) {
+            uint32_t a = uint32_t(t->scsi_dma_addr) << 2;
+            if (!t->scsi_dma_we) {
+                uint32_t wi = (a - 0x1000u) >> 2;
+                t->scsi_dma_rdata = (wi < 2) ? src_words[wi] : 0;
+            } else {
+                uint32_t wi = (a - 0x2000u) >> 2;
+                if (wi < 2) dst_words[wi] = t->scsi_dma_wdata;
+            }
+            t->scsi_dma_ack = 1;
+        }
+        tick(t);
+    }
+    t->scsi_dma_ack = 0;
+    bool dma_irq_hi = (t->ppc_int_n == 0) && (((r3d_dma_rd(3) >> 24) & 0x01u) == 1u);
+    r3d_dma_wr(3, 0x00010000u, 0x4u); // ack IRQ at offset 0x0D (be[2])
+    bool dma_irq_clr = (t->ppc_int_n == 1) && (((r3d_dma_rd(3) >> 24) & 0x01u) == 0u);
+    bool dma_copy_ok = (dma_id_rb == bswap32(0x16C311DBu)) &&
+                       (dma_stat_rb == bswap32(0x12345678u)) &&
+                       (dma_clr_rb == 0xFFFFFFFFu) &&
+                       (dst_words[0] == bswap32(0x11223344u)) &&
+                       (dst_words[1] == bswap32(0xAABBCCDDu)) &&
+                       dma_irq_hi && dma_irq_clr;
+    chk("r3d_dma_cmd_copy_bswap_irq", dma_copy_ok);
+
+    t->step20 = 0;
+    t->rst = 1; for (int i = 0; i < 4; i++) tick(t); t->rst = 0;
+
     // Shift IR=0x08 (MODEWORD) into all 6 ASICs (46b: Jup5,Mer5,Ven5,Ear5,R0_4,M0_5,M1_5,R1_4,R2_4,R3_4)
     jtag_clk(t, 1, 0); jtag_clk(t, 0, 0); // UpdateDR -> RTI
     jtag_clk(t, 1, 0); jtag_clk(t, 1, 0); jtag_clk(t, 0, 0); jtag_clk(t, 0, 0); // ShiftIR

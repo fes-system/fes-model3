@@ -26,6 +26,7 @@ module ppc603e
     input  logic        sreset_n, // active-low soft reset input (falling-edge latched)
     input  logic        tb_tick,  // timebase & decrementer tick (bus clk / 4)
     input  logic        step15,   // 0=Step 1.0 PVR, 1=Step 1.5 PVR (MPC603e 1.3)
+    input  logic        step20 = 1'b0, // 1=Step 2.0 (PVR=PVR_VAL, default HID1=0x6000_0000)
     output logic        checkstop,    // asserted and held until rst on MCP with ME=0
     output logic        power_halted, // asserted while in DOZE/NAP/SLEEP halt (MSR[POW]=1)
 
@@ -1017,6 +1018,7 @@ module ppc603e
         .rst               (rst),
         .tb_tick           (tb_tick),
         .step15            (step15),
+        .step20            (step20),
         .r_addr            (id_ex_dec.spr),
         .r_data            (spr_rdata),
         .tb_rdata          (tb_rdata),

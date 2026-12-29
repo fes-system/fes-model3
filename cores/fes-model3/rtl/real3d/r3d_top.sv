@@ -16,6 +16,7 @@ module r3d_top
     input  logic         clk,
     input  logic         rst,
     input  logic         step15,
+    input  logic         step20 = 1'b0,
 
     // Texture upload command port
     input  logic         txup_start,
@@ -357,6 +358,7 @@ module r3d_top
         .clk              (clk),
         .rst              (rst),
         .step15           (step15),
+        .step20           (step20),
         .ext_fpu_req      (r_fpu_req),
         .ext_fpu_op       (r_fpu_op),
         .ext_fpu_a        (r_fpu_a),

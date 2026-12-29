@@ -266,6 +266,30 @@ int main(int argc, char** argv) {
     chk("hid1_step15_override", get_be32(ram, 0x1100 + 4 * 1009u), pattern(1009u));
     chk("pvr_step15_no_chkstp", dut->checkstop, 0u);
 
+    // Reset with step20=1 (with step15=0 and step15=1) and verify PVR returns
+    // MPC603e 2.2 (0x0007_1202) and HID1 (SPR 1009) defaults to 0x6000_0000.
+    for (int s15 : {0, 1}) {
+        put_be32(ram, 0x30, 0u);
+        put_be32(ram, 0x100 + 4 * 1009u, 0u);
+        put_be32(ram, 0x1100 + 4 * 1009u, 0u);
+        dut->step15 = s15;
+        dut->step20 = 1;
+        dut->rst = 1;
+        dut->i_ack = 0;
+        dut->d_ack = 0;
+        for (int i = 0; i < 4; i++) { dut->clk = 0; dut->eval(); dut->clk = 1; dut->eval(); }
+        dut->rst = 0;
+        for (int c20 = 0; c20 < 5000; c20++) {
+            tick();
+            if (dut->checkstop || get_be32(ram, 0x1100 + 4 * 1009u) == pattern(1009u)) break;
+        }
+        chk(s15 ? "pvr_step20_s15_1" : "pvr_step20_s15_0", get_be32(ram, 0x30), 0x00071202u);
+        chk(s15 ? "hid1_step20_s15_1" : "hid1_step20_s15_0", get_be32(ram, 0x100 + 4 * 1009u), 0x60000000u);
+        chk(s15 ? "hid1_step20_ovr_1" : "hid1_step20_ovr_0", get_be32(ram, 0x1100 + 4 * 1009u), pattern(1009u));
+        chk(s15 ? "pvr_step20_nc_1" : "pvr_step20_nc_0", dut->checkstop, 0u);
+    }
+    dut->step20 = 0;
+
     // With no load, mispredict or serial instruction to empty the pipe,
     // a pending interrupt must create its own precise boundary.
     auto cached_irq = [&](uint32_t vector, bool enabled, unsigned phase) {

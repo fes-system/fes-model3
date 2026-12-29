@@ -14,8 +14,9 @@ data is copied or included.
 | `m3_sdpram.sv` | Simple dual-port registered-read RAM primitive (Agilex 5 M20K). |
 | `m3_tilegen.sv` | 4-layer 4bpp/8bpp Tilegen, line scroll, screen-space stencil mask (incl. mask-switch quirk), Pair A/B color offsets, 424-line raster timer, and 2D/3D straight-alpha compositor (`2× 1024×32` M20K line buffers with alternating row pages and 8-bit generation tags). |
 | `m3_53c810.sv` | NCR 53C810A initiator-mode SCRIPTS DMA (`MEMORY MOVE`, `JUMP`/`CALL`/`RETURN`, `INT`/`INTFLY`, `RMW`/register moves, `ISTAT.SRST`, `DSTAT` clear-on-read, and the Step 1.0 `vf3` write-`DSP`-then-`DCNTL=0x14` single-step quirk). |
-| `m3_mpc105.sv` | Motorola MPC105 PCI bridge (Address Map B, Dev 0 MPC105 in 1 M20K, Dev 13 Real3D Mercury `0x16C311DB`, Dev 14 NCR 53C810A `0x00011000`, direct `0xF8FFF000` writes). |
-| `m3_jtag.sv` | IEEE 1149.1 TAP FSM and 10-device Step 1.0 daisy chain (`Jupiter`, `Mercury`, `Venus`, `Earth0`, `3D-RAM 0..3`, `Mars00`, `Mars01`), modewords (`block_culling`, `sun_clamp_en`), and Mercury 57-bit `IR=0x09` config register. |
+| `m3_r3d_dma.sv` | Step 2.0 Real3D DMA controller and command register interface (`0xC200_0000..0xC200_00FF`), sharing the DMA master port and IRQ with `m3_53c810` via locked round-robin arbitration. |
+| `m3_mpc105.sv` | Motorola MPC105/MPC106 PCI bridge (Address Map B, Dev 0 MPC105 `0x00011057` / MPC106 `0x00021057` in 1 M20K, Dev 13 Real3D Mercury/Pro-1000, Dev 14 NCR 53C810A `0x00011000`, Dev 16 Step 2.0, direct `0xF8FFF000` writes for Step 1.x). |
+| `m3_jtag.sv` | IEEE 1149.1 TAP FSM and 10-device Step 1.x / 17-device Step 2.0 daisy chain (`Jupiter`, `Mercury`, `Venus`, `Earth0..1`, `3D-RAM 0..7`, `Mars00..01`, `Mars10..11`), modewords (`block_culling`, `sun_clamp_en`), and Mercury 57-bit `IR=0x09` config register. |
 | `m3_io_5649.sv` | Sega `315-5649` I/O controller + built-in `93C46` 64×16 serial EEPROM (1 M20K + 64-bit written mask, host preload/readback port). |
 | `m3_rtc_72421.sv` | Epson RTC-72421 BCD clock with leap-year rollover and `0x03` battery-OK byte `+1`. |
 | `m3_usart_8251.sv` | NEC uPD71051 / Intel 8251 MIDI USART with `TxRDY` hold-clear timer (IRQ `0x40`) and 16-byte TX FIFO. |
@@ -38,6 +39,6 @@ This preserves the last pixels when the next pair already selects another
 layer. The DE25 palette takes one request per clock. With an external
 palette, the emitter advances on acknowledgement.
 
-Targets: `lint` (all 10 modules, `-Wall`, 0 warnings), `test-tilegen`, `test-53c810`, `test-periph`.
+Targets: `lint` (all 11 modules, `-Wall`, 0 warnings), `test-tilegen`, `test-53c810`, `test-periph`.
 Out-of-context Agilex 5 fit results live in
 [`cores/fes-model3/fit/periph/RESULTS.md`](../../fit/periph/RESULTS.md).

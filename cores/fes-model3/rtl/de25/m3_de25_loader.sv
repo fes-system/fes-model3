@@ -45,7 +45,7 @@
 //     0x9C (RW) : INPUT_ADC_LO = in_adc[31:0]  (ch3..ch0, reset 0x8080_8080)
 //     0xA0 (RW) : INPUT_ADC_HI = in_adc[63:32] (ch7..ch4, reset 0x8080_8080)
 //     0xA4 (R)  : DBG_SND_OVERRUNS = {16'd0, dbg_snd_overruns}
-//     0xA8 (RW) : CFG              = {31'd0, step15} (writable while !running, reset 0)
+//     0xA8 (RW) : CFG              = {30'd0, step20, step15} (writable while !running, reset 0)
 //     0xE0 (R)  : LSU_WAIT     = clocks stalled in EX for memory operations
 //     0xE4 (R)  : FPU_WAIT     = clocks stalled in EX or ID waiting for FP
 //     0xE8 (R)  : IF_WAIT      = unanswered fetch with decode free
@@ -84,6 +84,7 @@ module m3_de25_loader #(
     output logic [7:0]  in_dsw,
     output logic [63:0] in_adc,
     output logic        cfg_step15,
+    output logic        cfg_step20,
     input  logic [7:0]  out_port_e,
     input  logic [7:0]  out_port_f,
 
@@ -192,8 +193,10 @@ module m3_de25_loader #(
     logic [15:0] eep_rdata_reg;
     logic        eep_cap_pend;
     logic        cfg_step15_reg;
+    logic        cfg_step20_reg;
 
     assign cfg_step15 = cfg_step15_reg;
+    assign cfg_step20 = cfg_step20_reg;
 
     wire is_reg     = host_address[28];
     wire [7:0] roff = host_address[7:0];
@@ -384,6 +387,7 @@ module m3_de25_loader #(
             in_dsw             <= 8'hFF;
             in_adc             <= 64'h8080_8080_8080_8080;
             cfg_step15_reg     <= 1'b0;
+            cfg_step20_reg     <= 1'b0;
             eep_ctrl_reg       <= 32'd0;
             eep_wdata_reg      <= 16'd0;
             eep_rdata_reg      <= 16'd0;
@@ -436,7 +440,10 @@ module m3_de25_loader #(
                         if (host_byteenable[3]) in_adc[63:56] <= host_writedata[31:24];
                     end
                     8'hA8: begin
-                        if (!running && host_byteenable[0]) cfg_step15_reg <= host_writedata[0];
+                        if (!running && host_byteenable[0]) begin
+                            cfg_step15_reg <= host_writedata[0];
+                            cfg_step20_reg <= host_writedata[1];
+                        end
                     end
                     default: ;
                 endcase
@@ -491,7 +498,7 @@ module m3_de25_loader #(
                         8'h9C: host_readdata <= in_adc[31:0];
                         8'hA0: host_readdata <= in_adc[63:32];
                         8'hA4: host_readdata <= {16'd0, dbg_snd_overruns};
-                        8'hA8: host_readdata <= {31'd0, cfg_step15_reg};
+                        8'hA8: host_readdata <= {30'd0, cfg_step20_reg, cfg_step15_reg};
                         8'hE0: host_readdata <= lsu_wait_count;
                         8'hE4: host_readdata <= fpu_wait_count;
                         8'hE8: host_readdata <= if_wait_count;

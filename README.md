@@ -18,6 +18,11 @@ Supported titles on DE25-Nano:
 - Step 1.5: *Virtua Striker 2* (`vs215`) via dynamic `M3L1` `CFG` `0xA8`
   `step15` selection (`PVR=0x00060103`, `HID1=0xC000_0000` default and
   Step 1.5 Real3D switches).
+- Step 2.0: *Virtua Striker 2* (`vs2`) via dynamic `M3L1` `CFG` `0xA8` bit 1
+  (`step20`) selection (MPC106 PCI bridge at `0xFEC0_0CF8`/`0xFEE0_0CFC`,
+  17-device JTAG chain, `0xC200_0000` Real3D DMA + command interface,
+  `PVR=0x0007_1202`, `HID1=0x6000_0000`, `0xC0` SCSI unmapped, and Step 2.0
+  unlit polygon shading).
 
 Both steps use the same 150 MHz CPU clock and 100 MHz machine clock.
 Tilegen advances every 4,100 machine clocks, even during CPU stalls or

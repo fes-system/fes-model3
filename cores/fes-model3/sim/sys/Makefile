@@ -31,6 +31,7 @@ PERIPH_SRCS := \
 	$(PERIPH_DIR)/m3_sdpram.sv \
 	$(PERIPH_DIR)/m3_tilegen.sv \
 	$(PERIPH_DIR)/m3_53c810.sv \
+	$(PERIPH_DIR)/m3_r3d_dma.sv \
 	$(PERIPH_DIR)/m3_mpc105.sv \
 	$(PERIPH_DIR)/m3_jtag.sv \
 	$(PERIPH_DIR)/m3_io_5649.sv \
