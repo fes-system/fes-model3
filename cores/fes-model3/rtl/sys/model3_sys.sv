@@ -286,7 +286,7 @@ module model3_sys #(
     logic [31:3] cpu_d_addr;
     logic [7:0]  cpu_d_be;
     logic [63:0] cpu_d_wdata, cpu_d_rdata;
-    logic        ppc_i_req, ppc_i_ack, ppc_i_fill;
+    logic        ppc_i_req, ppc_i_ack, ppc_i_line_ack, ppc_i_fill;
     logic [31:2] ppc_i_addr;
     logic [31:0] ppc_i_rdata;
     logic        ppc_d_req, ppc_d_we, ppc_d_ack, ppc_d_fill;
@@ -440,6 +440,8 @@ module model3_sys #(
         .bus_i_fill         (ppc_i_fill),
         .bus_i_addr         (ppc_i_addr),
         .bus_i_ack          (ppc_i_ack),
+        .bus_i_line_ack     (ppc_i_line_ack),
+        .bus_i_line         (sys_mem_line),
         .bus_i_rdata        (ppc_i_rdata),
         .bus_d_req          (ppc_d_req),
         .bus_d_fill         (ppc_d_fill),
@@ -827,6 +829,7 @@ module model3_sys #(
         .i_fill             (ppc_i_fill),
         .i_addr             (ppc_i_addr),
         .i_ack              (ppc_i_ack),
+        .i_line_ack         (ppc_i_line_ack),
         .i_rdata            (ppc_i_rdata),
         .scsi_dma_req       (scsi_dma_req),
         .scsi_dma_we        (scsi_dma_we),

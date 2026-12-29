@@ -26,6 +26,7 @@ module m3_bus (
     input  logic        i_fill,
     input  logic [31:2] i_addr,
     output logic        i_ack,
+    output logic        i_line_ack,
     output logic [31:0] i_rdata,
 
     // Master 2: NCR 53C810A DMA port (32-bit BE)
@@ -235,7 +236,7 @@ module m3_bus (
     } byte_tgt_t;
 
     state_t      state;
-    logic [2:0]  stream_word;
+    logic [1:0]  stream_beat;
 
     // In ST_IDLE the registered address describes the last completed
     // system transfer. Bank B holds its line until the next read. The
@@ -252,9 +253,9 @@ module m3_bus (
     wire fixed_match = !rst && state == ST_IDLE && i_req && !i_ack_q &&
                        !i_fill && sys_mem_region == 2'd1 && (&i_addr[31:23]) &&
                        sys_mem_addr[19:2] == i_addr[22:5];
-    wire [2:0] line_word = state == ST_IDLE ? i_addr[4:2] : stream_word;
-    wire [63:0] line_beat = sys_mem_line[{~line_word[2:1], 6'b0} +: 64];
-    wire [31:0] instruction = line_word[0] ? line_beat[31:0] : line_beat[63:32];
+    wire [1:0] line_index = state == ST_IDLE ? i_addr[4:3] : stream_beat;
+    wire [63:0] line_beat = sys_mem_line[{~line_index, 6'b0} +: 64];
+    wire [31:0] instruction = i_addr[2] ? line_beat[31:0] : line_beat[63:32];
 
     // A hit consumes no memory port. The arbiter masks acknowledged
     // requests so data and DMA clients can still take this edge.
@@ -331,6 +332,12 @@ module m3_bus (
         end
     end
 
+    // The bridge snapshots all of sys_mem_line on this edge. It owns
+    // the remaining words, even if a different master immediately reuses
+    // Bank B. Scalar instructions still receive the word reply.
+    assign i_line_ack = !rst && state == ST_SYS_MEM && owner == 2'd1 &&
+                        sys_mem_ack && i_fill && i_addr[4:2] == 3'd0;
+
     // A data store hands off its complete payload to this bus on the
     // grant. The main RAM writer has seen d_ack, so its next request can
     // arbitrate on the edge that retires the held write. Reads, line
@@ -372,7 +379,7 @@ module m3_bus (
     always_ff @(posedge clk) begin
         if (rst) begin
             state              <= ST_IDLE;
-            stream_word        <= 3'd0;
+            stream_beat        <= 2'd0;
             wt_src             <= WT_R3D;
             mm_src             <= MM_STAT;
             byte_tgt           <= BT_SCSI;
@@ -516,7 +523,7 @@ module m3_bus (
                             // 256-bit reply here, preserving that contract.
                             sys_mem_addr   <= arb_sel == 2'd0 && d_fill && !swe ?
                                               {sra[23:2], 2'd0} : sra;
-                            stream_word    <= {sa[4:3], 1'b0};
+                            stream_beat    <= sa[4:3];
                             state          <= ST_SYS_MEM;
                         end
                     end else if (sbe == 8'd0) begin
@@ -539,37 +546,22 @@ module m3_bus (
                         sys_mem_req <= 1'b0;
                         d_rdata    <= line_beat;
                         lower_word <= tx_dbe[7:4] == 4'd0;
-                        reply_owner(owner);
-                        // A cache fill holds its request even if invalidated
-                        // mid-transfer. Instruction refills start at word
-                        // zero. The first D beat can be any word pair.
-                        // MMIO, writebacks, DMA and scalar reads stay single.
-                        if (owner == 2'd1 && i_fill && i_addr[4:2] == 3'd0) begin
+                        if (!i_line_ack) reply_owner(owner);
+                        if (owner == 2'd0 && d_fill && !sys_mem_we) begin
                             state       <= ST_STREAM;
-                            stream_word <= 3'd1;
-                        end else if (owner == 2'd0 && d_fill && !sys_mem_we) begin
-                            state       <= ST_STREAM;
-                            stream_word <= {tx_daddr[4:3] + 2'd1, 1'b0};
+                            stream_beat <= tx_daddr[4:3] + 2'd1;
                         end else begin
                             state <= ST_IDLE;
                         end
                     end
                 end
 
-                // Finish this line before rotating to the next master. The
-                // already fetched Bank B beat supplies one word per clock.
+                // Data refills wrap from the requested 64-bit beat.
                 ST_STREAM: begin
-                    d_rdata    <= line_beat;
-                    lower_word <= stream_word[0];
-                    if (owner == 2'd1) begin
-                        i_ack_q     <= 1'b1;
-                        stream_word <= stream_word + 3'd1;
-                        if (stream_word == 3'd7) state <= ST_IDLE;
-                    end else begin
-                        d_ack_q       <= 1'b1;
-                        stream_word <= stream_word + 3'd2;
-                        if (stream_word[2:1] == tx_daddr[4:3] - 2'd1) state <= ST_IDLE;
-                    end
+                    d_rdata     <= line_beat;
+                    d_ack_q     <= 1'b1;
+                    stream_beat <= stream_beat + 2'd1;
+                    if (stream_beat == tx_daddr[4:3] - 2'd1) state <= ST_IDLE;
                 end
 
                 ST_BEAT_DIS: begin

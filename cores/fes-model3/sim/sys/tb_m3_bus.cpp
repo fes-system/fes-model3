@@ -33,6 +33,33 @@ int main(int argc, char** argv) {
     dut.sys_mem_ack = 0;
     tick(); tick();
     dut.rst = 0;
+    // A pending data read gets the bus as soon as the instruction
+    // line is captured. There must be no registered scalar reply.
+    dut.i_req = dut.i_fill = 1;
+    dut.i_addr = 0x80;
+    tick();
+    dut.d_req = 1;
+    dut.d_we = 0;
+    dut.d_be = 0xff;
+    dut.d_addr = 0x60;
+    for (int k = 0; k < 4; ++k) {
+        check(dut.sys_mem_req && dut.sys_mem_addr == 0x40 &&
+              !dut.i_line_ack && !dut.i_ack && !dut.d_ack, "unstable line request");
+        tick();
+    }
+    dut.sys_mem_ack = 1;
+    dut.eval();
+    check(dut.i_line_ack && !dut.i_ack && !dut.d_ack, "late line reply");
+    tick();
+    dut.i_req = dut.i_fill = dut.sys_mem_ack = 0;
+    check(!dut.i_ack && !dut.i_line_ack && !dut.sys_mem_req, "repeated line reply");
+    tick();
+    check(dut.sys_mem_req && dut.sys_mem_addr == 0x60, "data blocked by instruction tail");
+    dut.sys_mem_ack = 1;
+    tick();
+    check(dut.d_ack && !dut.i_line_ack && !dut.i_ack, "wrong data owner after line");
+    dut.d_req = dut.sys_mem_ack = 0;
+    tick();
     // A coherent D miss can start anywhere in the line. Vary the
     // return delay, then keep every subsequent beat at one per cycle.
     for (unsigned first = 0; first < 4; ++first) {
