@@ -751,6 +751,7 @@ qsys_top soc_inst (
     extra_qsf += 'set_instance_assignment -name ALLOW_SYNCH_CTRL_USAGE OFF -to "u_model3|u_sound|u_m68k"\n'
     extra_qsf += f'set_global_assignment -name OPTIMIZATION_MODE "{OPTIMIZATION_MODE}"\n'
     extra_qsf += 'set_global_assignment -name GLOBAL_PLACEMENT_EFFORT "MAXIMUM EFFORT"\n'
+    extra_qsf += "set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 4.0\n"
     extra_qsf += "set_global_assignment -name VERILOG_MACRO QUARTUS=1\n"
     extra_qsf += "set_global_assignment -name SDC_FILE fes_mailbox/machine-clocks.sdc\n"
     qsf_path.write_text(qsf + extra_qsf)

@@ -323,20 +323,28 @@ module ppc603e_fpu
     // Nonzero subnormals always take the normalization path.
     wire xzero = !accepting && (issuing ? !ma[52] : (a_zero || (fusing && c_zero)));
     wire yzero = !accepting && (issuing ? !mb[52] : b_zero);
-    wire signed [13:0] ex = accepting ? $signed({3'd0, fra[62:52]}) : fusing ? product_exp : ea;
+    wire signed [13:0] staged_ex = fusing ? product_exp : ea;
+    wire signed [13:0] ex = accepting ? $signed({3'd0, fra[62:52]}) : staged_ex;
     wire signed [13:0] ey = accepting ? $signed({3'd0, frb[62:52]}) : eb;
     wire [109:0] mx = xzero ? 110'd0 : fusing ? product_mag : {accepting ? in_a : ma, 57'd0};
     wire [109:0] my = yzero ? 110'd0 : {accepting ? in_b : mb, 57'd0};
-    // my[56:0] is always zero, so mx >= my reduces to the upper 53 bits.
-    // When ex == ey (and !converting), distance and fine are 0, so the
-    // barrel shifter can run in parallel with the equal-exponent compare.
-    wire exp_gt = ex > ey;
-    wire exp_eq = ex == ey;
-    wire mx_ge_my = mx[109:57] >= my[109:57];
+    // Run the accepting (fra/frb) and staged (registered/product) compares in
+    // parallel so bypassed FPU results do not traverse the 110-bit source muxes
+    // before the 53-bit magnitude carry chain. When accepting && exp_eq,
+    // in_a[52] == in_b[52], so in_a >= in_b reduces to fra[51:0] >= frb[51:0].
+    wire accept_exp_gt = fra[62:52] > frb[62:52];
+    wire accept_exp_eq = fra[62:52] == frb[62:52];
+    wire accept_mag_ge = fra[51:0] >= frb[51:0];
+    wire staged_exp_gt = staged_ex > eb;
+    wire staged_exp_eq = staged_ex == eb;
+    wire staged_mag_ge = (fusing ? product_mag[109:57] : ma) >= mb;
+    wire exp_gt = accepting ? accept_exp_gt : staged_exp_gt;
+    wire exp_eq = accepting ? accept_exp_eq : staged_exp_eq;
+    wire mx_ge_my = accepting ? accept_mag_ge : staged_mag_ge;
     wire swap_neq = !xzero && (yzero || exp_gt);
     wire swap = swap_neq || (!xzero && exp_eq && mx_ge_my);
-    wire [13:0] exp_diff_xy = ex - ey;
-    wire [13:0] exp_diff_yx = ey - ex;
+    wire [13:0] exp_diff_xy = accepting ? ({3'd0, fra[62:52]} - {3'd0, frb[62:52]}) : (staged_ex - eb);
+    wire [13:0] exp_diff_yx = accepting ? ({3'd0, frb[62:52]} - {3'd0, fra[62:52]}) : (eb - staged_ex);
     wire [13:0] distance = (xzero || yzero || exp_eq) ? 14'd0 :
                            (exp_gt ? exp_diff_xy : exp_diff_yx);
     // Integer conversions share the alignment shifter with add/FMA.

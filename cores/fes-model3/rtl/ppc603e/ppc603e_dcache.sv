@@ -120,15 +120,13 @@ module ppc603e_dcache #(
     genvar w;
     generate
         for (w = 0; w < 4; w = w + 1) begin : g_way
-            ppc603e_sdpram #(.WIDTH(20), .DEPTH(128)) u_tag (
-                .clk   (clk),
-                .we    (tag_we[w]),
-                .waddr (req_set),
-                .wdata (req_ptag),
-                .re    (ram_re),
-                .raddr (tag_raddr),
-                .rdata (tag_q[w])
-            );
+            // Keep the 128x20 way tags in local MLAB arrays next to the tag
+            // comparators (tag_we in ST_FILL/ST_DCBZ_FILL and ram_re are disjoint).
+            (* ramstyle = "MLAB" *) logic [19:0] tag_mem [0:127];
+            always_ff @(posedge clk) begin
+                if (tag_we[w]) tag_mem[req_set] <= req_ptag;
+                if (ram_re)    tag_q[w] <= tag_mem[tag_raddr];
+            end
 
             ppc603e_sdpram #(.WIDTH(64), .DEPTH(512)) u_data (
                 .clk   (clk),
