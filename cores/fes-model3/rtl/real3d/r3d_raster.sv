@@ -113,6 +113,7 @@ module r3d_raster
     input  logic        fb_wr_ack,
 
     // Telemetry
+    output logic [21:0] raster_events,
     output logic [31:0] dbg_px_tested,
     output logic [31:0] dbg_px_passed_z,
     output logic [31:0] dbg_px_shaded
@@ -1836,6 +1837,30 @@ module r3d_raster
         end
     end
 
+    always_ff @(posedge clk) begin
+        raster_events[0] <= state == ST_IDLE && !tri_valid;
+        raster_events[1] <= state == ST_IDLE && tri_valid;
+        raster_events[2] <= state == ST_TRI_SETUP || (state == ST_FPU_WAIT && fpu_ret == ST_TRI_SETUP);
+        raster_events[3] <= state == ST_CLEAR_BULK;
+        raster_events[4] <= walking;
+        raster_events[5] <= walking && advance;
+        raster_events[6] <= drawing && !walking;
+        raster_events[7] <= issue;
+        raster_events[8] <= !walking && issue;
+        raster_events[9] <= dispatch;
+        raster_events[10] <= fb_rd_req && !fb_rd_ack;
+        raster_events[11] <= fb_wr_req && !fb_wr_ack;
+        raster_events[12] <= walking && !advance && consumed == returned;
+        raster_events[13] <= walking && !advance && head_valid && pass_z && !dispatch;
+        raster_events[14] <= drawing && state != ST_TRI_PX;
+        raster_events[15] <= state == ST_PX_SPOT || (state == ST_FPU_WAIT && fpu_ret == ST_PX_SPOT);
+        raster_events[16] <= state == ST_PX_COMB1 && !output_ready;
+        raster_events[17] <= state == ST_PX_LIGHT;
+        raster_events[18] <= state == ST_TRI_PX && !sample_pending && sent == received && consumed == returned;
+        raster_events[19] <= state == ST_TRI_PX && !sample_pending && sent != received;
+        raster_events[20] <= enqueue && !dispatch;
+        raster_events[21] <= state == ST_PX_LIGHT && spec_cnt != 0;
+    end
 endmodule
 
 // Resolve checkerboard transparency on the scan stream. Feed consecutive
