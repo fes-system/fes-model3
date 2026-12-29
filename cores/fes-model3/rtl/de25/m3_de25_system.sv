@@ -145,7 +145,10 @@ module m3_de25_system #(
     wire [7:0]  fb_rd_stencil;
 
     wire        fb_clr_req, fb_clr_is_fb, fb_clr_ack;
-    wire [8:0]  fb_clr_width;
+    wire [8:0]  fb_clr_left;
+    wire [8:0]  fb_clr_right;
+    wire [8:0]  fb_clr_top;
+    wire [8:0]  fb_clr_bottom;
     wire [31:0] fb_clr_rgba;
     wire [3:0]  tg_live_order, tg_scan_order, fb_frame_order;
     wire        fb_pending;
@@ -316,7 +319,10 @@ module m3_de25_system #(
         .fb_rd_stencil     (fb_rd_stencil),
         .fb_clr_req        (fb_clr_req),
         .fb_clr_is_fb      (fb_clr_is_fb),
-        .fb_clr_width      (fb_clr_width),
+        .fb_clr_left       (fb_clr_left),
+        .fb_clr_right      (fb_clr_right),
+        .fb_clr_top        (fb_clr_top),
+        .fb_clr_bottom     (fb_clr_bottom),
         .fb_clr_rgba       (fb_clr_rgba),
         .fb_clr_ack        (fb_clr_ack),
         .tg_live_order, .tg_scan_order, .fb_frame_order, .fb_pending,
@@ -487,7 +493,10 @@ module m3_de25_system #(
         .fb_wr_ack         (fb_wr_ack),
         .fb_clr_req        (fb_clr_req),
         .fb_clr_is_fb      (fb_clr_is_fb),
-        .fb_clr_width      (fb_clr_width),
+        .fb_clr_left       (fb_clr_left),
+        .fb_clr_right      (fb_clr_right),
+        .fb_clr_top        (fb_clr_top),
+        .fb_clr_bottom     (fb_clr_bottom),
         .fb_clr_rgba       (fb_clr_rgba),
         .fb_clr_ack        (fb_clr_ack),
         .fb_frame_start    (fb_frame_start),
