@@ -36,8 +36,9 @@ No ROM data is included.
 Bank B returns the complete aligned 32-byte line on every read, most
 significant word first. It holds the response through writes and until
 the next system read completes. The bus selects the word for the
-instruction, data or DMA client. On a data refill the CPU can request
-any of the four beats first and the bus wraps within the line.
+instruction, data or DMA client. The CPU requests the critical beat first
+on both instruction (eight words) and data (four doublewords) refills.
+The bus aligns the Bank B read and wraps the response within that line.
 
 While a read-ahead burst continues, a new access can use indices
 outside the remaining range. A partial write invalidates its index even

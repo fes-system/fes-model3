@@ -39,6 +39,9 @@ int main() {
 
     constexpr uint32_t addr = 0x10002500, alias = addr + 0x1000;
     uint32_t revision = 0;
+    auto refill_addr = [](uint32_t pa, unsigned beat) {
+        return (pa & ~31u) | ((pa + 4 * beat) & 31u);
+    };
     auto fetch = [&](uint32_t pa, int reads, int clocks = 0, uint32_t next = 0, int hint = -1) {
         dut.next_index = ((next ? next : pa + 4) >> 2) & 1023;
         dut.cpu_req = 1;
@@ -50,7 +53,7 @@ int main() {
             dut.eval();
             if (dut.mem_req) {
                 const uint32_t ma = dut.mem_addr << 2;
-                check(n < reads && ma == (reads == 8 ? (pa & ~31u) + 4 * n : pa),
+                check(n < reads && ma == (reads == 8 ? refill_addr(pa, n) : pa),
                       "unexpected external access", pa);
                 dut.mem_ack = c % 3 != 1;  // occasionally stall the refill
                 dut.mem_rdata = ma ^ revision;
@@ -68,10 +71,10 @@ int main() {
                 check(!clocks || c == clocks, "wrong hit latency", pa);
                 dut.cpu_req = dut.mem_ack = 0;
                 if (reads == 8) {
-                    check(n == int(1 + ((pa >> 2) & 7)), "late or early critical word", pa);
+                    check(n == 1, "late or early critical word", pa);
                     while (n < 8) {
                         dut.eval();
-                        uint32_t m = (pa & ~31u) + 4 * n;
+                        uint32_t m = refill_addr(pa, n);
                         check(dut.mem_req && dut.mem_addr == (m >> 2), "missing tail", pa);
                         dut.mem_ack = 1;
                         dut.mem_rdata = m ^ revision;
@@ -161,6 +164,12 @@ int main() {
     fetch(alias, 1);
     dut.ilock = 0;
     fetch(alias, 8);
+    // Every offset restarts on the first beat and installs all eight words.
+    for (unsigned first = 0; first < 8; ++first) {
+        uint32_t base = 0x30000 + 32 * first;
+        fetch(base + 4 * first, 8);
+        for (unsigned w = 0; w < 8; ++w) fetch(base + 4 * w, 0);
+    }
     // A translated successor can retire on each matching beat.
     // Divert to a physical alias, an inhibited fetch or an invalidated
     // line, and ensure the rest of the old line cannot leak through.
@@ -171,9 +180,10 @@ int main() {
         dut.mem_ack = 0;
         dut.eval();
         for (int i = 0; i < 10 && !dut.mem_req; ++i) tick();
-        for (unsigned w = 0; w < 8; ++w) {
+        for (unsigned beat = 0; beat < 8; ++beat) {
+            unsigned w = (beat + 1) & 7;
             uint32_t ma = (base >> 2) + w;
-            if (w >= 2 && (w < 4 || mode == 0))
+            if (beat < 3 || mode == 0)
                 dut.cpu_paddr = dut.cpu_vaddr = ma;
             if (w == 4 && mode) {
                 if (mode == 1) { dut.cpu_vaddr = ma; dut.cpu_paddr = ma + 1024; }
@@ -191,7 +201,7 @@ int main() {
             dut.mem_ack = 1;
             dut.mem_rdata = (ma << 2) ^ revision;
             dut.eval();
-            bool match = w && (w < 4 || !mode);
+            bool match = beat < 3 || !mode;
             check(bool(dut.cpu_ack) == match && (!match || dut.cpu_rdata == dut.mem_rdata),
                   "wrong instruction from streaming refill", base);
             tick();

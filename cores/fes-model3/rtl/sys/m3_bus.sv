@@ -268,6 +268,7 @@ module m3_bus (
     logic        tx_we;
     logic [31:3] tx_daddr;
     logic [7:0]  tx_dbe;
+    wire [2:0] first_i_word = {tx_daddr[4:3], (tx_dbe[7:4] == 4'd0)};
     logic [63:0] tx_dwdata;
     logic        beat_idx;    // 0=upper word [63:32], 1=lower word [31:0]
     logic        beat1_todo;
@@ -514,7 +515,8 @@ module m3_bus (
                             // Bank B can prefetch the remaining lines of a
                             // burst only on a line-aligned read. Rotate the
                             // 256-bit reply here, preserving that contract.
-                            sys_mem_addr   <= arb_sel == 2'd0 && d_fill && !swe ?
+                            sys_mem_addr   <= ((arb_sel == 2'd0 && d_fill && !swe) ||
+                                               (arb_sel == 2'd1 && i_fill)) ?
                                               {sra[23:2], 2'd0} : sra;
                             stream_word    <= {sa[4:3], 1'b0};
                             state          <= ST_SYS_MEM;
@@ -541,12 +543,12 @@ module m3_bus (
                         lower_word <= tx_dbe[7:4] == 4'd0;
                         reply_owner(owner);
                         // A cache fill holds its request even if invalidated
-                        // mid-transfer. Instruction refills start at word
-                        // zero. The first D beat can be any word pair.
-                        // MMIO, writebacks, DMA and scalar reads stay single.
-                        if (owner == 2'd1 && i_fill && i_addr[4:2] == 3'd0) begin
+                        // mid-transfer. Start at the requested word or
+                        // pair and wrap once. MMIO, writebacks, DMA and
+                        // scalar reads stay single.
+                        if (owner == 2'd1 && i_fill) begin
                             state       <= ST_STREAM;
-                            stream_word <= 3'd1;
+                            stream_word <= first_i_word + 3'd1;
                         end else if (owner == 2'd0 && d_fill && !sys_mem_we) begin
                             state       <= ST_STREAM;
                             stream_word <= {tx_daddr[4:3] + 2'd1, 1'b0};
@@ -564,7 +566,8 @@ module m3_bus (
                     if (owner == 2'd1) begin
                         i_ack_q     <= 1'b1;
                         stream_word <= stream_word + 3'd1;
-                        if (stream_word == 3'd7) state <= ST_IDLE;
+                        if (stream_word == first_i_word - 3'd1)
+                            state <= ST_IDLE;
                     end else begin
                         d_ack_q       <= 1'b1;
                         stream_word <= stream_word + 3'd2;

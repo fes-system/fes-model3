@@ -203,8 +203,8 @@ for the configuration of each fit.
   tag lookup. The next instruction can overlap a scalar load if it
   uses independent integer or floating-point operands.
   A coherent load miss starts the stream with the requested 64-bit beat,
-  then wraps within the line. The I-cache fills in word order and
-  releases the requested word as soon as it arrives. During either
+  then wraps within the line. The I-cache likewise starts with the
+  requested 32-bit instruction and wraps within the line. During either
   fill a subsequent cacheable read can consume a later beat when the
   translated address matches and no invalidation intervenes. Other
   requests wait for the line to drain. The tag becomes valid on the

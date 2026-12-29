@@ -43,7 +43,7 @@ module ppc603e_icache (
 
     // External 32-bit instruction bus
     output logic        mem_req,
-    output logic        mem_fill, // complete 32-byte line in ascending address order
+    output logic        mem_fill, // requested word first, wrapping within the 32-byte line
     output logic [31:2] mem_addr,
     input  logic        mem_ack,
     input  logic [31:0] mem_rdata,
@@ -70,6 +70,7 @@ module ppc603e_icache (
     logic [19:0] req_ptag;
     logic [1:0]  fill_way;
     logic [2:0]  fill_beat;
+    wire fill_last = fill_beat == req_word - 3'd1;
     logic [31:0] resp_data;
     logic        op_aborted;
 
@@ -346,14 +347,14 @@ module ppc603e_icache (
             // matches. Never reuse a killed, inhibited or invalidated
             // line for a successor. Finish all eight beats regardless.
             if (mem_ack && cpu_req && (fill_beat == req_word ||
-                (fill_beat > req_word && ice && !cpu_i_eff && !icbi_req &&
+                (ice && !cpu_i_eff && !icbi_req &&
                  !flash_inv && !op_aborted && cpu_paddr == mem_addr))) begin
                 cpu_ack   = 1'b1;
                 cpu_rdata = mem_rdata;
             end
             if (mem_ack && !op_aborted && !flash_inv) begin
                 data_we[fill_way] = 1'b1;
-                if (fill_beat == 3'd7) begin
+                if (fill_last) begin
                     tag_we[fill_way] = 1'b1;
                     meta_we          = 1'b1;
                     meta_wdata       = {valid_fill_next, next_plru(plru_q, fill_way)};
@@ -486,7 +487,7 @@ module ppc603e_icache (
                             state <= ST_BYPASS;
                         end else begin
                             fill_way  <= pick_victim(valid_q, plru_q);
-                            fill_beat <= 3'd0;
+                            fill_beat <= req_word;
                             state     <= ST_FILL;
                         end
                     end
@@ -495,7 +496,7 @@ module ppc603e_icache (
                 ST_FILL: begin
                     if (mem_ack) begin
                         stat_hit <= cpu_ack && fill_beat != req_word && !discard;
-                        if (fill_beat == 3'd7)
+                        if (fill_last)
                             state <= ST_IDLE;
                         else
                             fill_beat <= fill_beat + 3'd1;

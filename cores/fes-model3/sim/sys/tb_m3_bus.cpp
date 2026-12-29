@@ -63,6 +63,30 @@ int main(int argc, char** argv) {
         check(!dut.d_ack && !dut.sys_mem_req, "repeated critical word");
     }
     dut.rst = 1; tick(); dut.rst = 0;
+    // The bridge holds the initial address for the entire I burst.
+    // Bank B must still see one aligned read even for an odd first word.
+    for (unsigned first = 0; first < 8; ++first) {
+        dut.i_req = dut.i_fill = 1;
+        dut.i_addr = 0x40 + first;
+        for (unsigned w = 0; w < 8; ++w)
+            dut.sys_mem_line[7 - w] = 0xaaff0000u + w;
+        for (unsigned delay = 0; delay < 2 + first; ++delay) {
+            tick();
+            check(dut.sys_mem_req && dut.sys_mem_addr == 0x20 &&
+                  !dut.sys_mem_we && !dut.i_ack, "unaligned I refill or early ack");
+        }
+        dut.sys_mem_ack = 1;
+        for (unsigned k = 0; k < 8; ++k) {
+            tick();
+            check(dut.i_ack && !dut.sys_mem_req &&
+                  dut.i_rdata == 0xaaff0000u + ((first + k) & 7), "wrong wrapped I beat");
+            dut.sys_mem_ack = 0;
+        }
+        dut.i_req = dut.i_fill = 0;
+        tick();
+        check(!dut.i_ack && !dut.sys_mem_req, "repeated I beat");
+    }
+    dut.rst = 1; tick(); dut.rst = 0;
     // With ICE disabled, fixed CROM fetches may reuse the last
     // immutable line. Reads from another client displace that line.
     constexpr uint32_t rom = 0xffe20040u;
