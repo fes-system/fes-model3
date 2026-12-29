@@ -189,9 +189,9 @@ module r3d_top
     // -------------------------------------------------------------------------
     // Geometry engine
     // -------------------------------------------------------------------------
-    logic        g_start, g_busy, g_done, g_found_ov, g_found_lay;
+    logic        g_start, g_busy, g_done, g_found_ov;
     logic [1:0]  g_pri;
-    logic        g_ov, g_lay;
+    logic        g_ov;
     logic        g_mem_req, g_mem_ack;
     logic [1:0]  g_mem_region;
     logic [22:0] g_mem_addr;
@@ -207,11 +207,9 @@ module r3d_top
         .sun_clamp         (sun_clamp),
         .pass_pri          (g_pri),
         .pass_overlay      (g_ov),
-        .pass_layered      (g_lay),
         .busy              (g_busy),
         .done              (g_done),
         .found_overlay     (g_found_ov),
-        .found_layered     (g_found_lay),
         .ext_fpu_req       (g_fpu_req),
         .ext_fpu_op        (g_fpu_op),
         .ext_fpu_a         (g_fpu_a),
@@ -240,7 +238,7 @@ module r3d_top
         /* verilator lint_on PINCONNECTEMPTY */
     );
 
-    // Accumulate emitted triangles across all priority/overlay/layered passes of a frame.
+    // Accumulate all triangles, including per-viewport decals, across priorities and overlays.
     logic [31:0] frame_tris_out;
     assign dbg_tris_out = frame_tris_out;
     always_ff @(posedge clk) begin
@@ -540,8 +538,7 @@ module r3d_top
 
     // Sequencer state
     logic [1:0]  seq_pri;
-    logic        seq_ov, seq_lay;
-    logic        seen_ov, seen_lay;
+    logic        seq_ov;
     logic [15:0] los_x_tbl [0:3], los_y_tbl [0:3];
 
     // Pre-scan scratch for ambient/scroll fog and LOS
@@ -610,7 +607,6 @@ module r3d_top
             g_start     <= 1'b0;
             g_pri       <= 2'd0;
             g_ov        <= 1'b0;
-            g_lay       <= 1'b0;
             r_clear_ds  <= 1'b0;
             r_clear_fb  <= 1'b0;
             blocked     <= 1'b0;
@@ -623,9 +619,6 @@ module r3d_top
             pre_mem_addr  <= 23'd0;
             seq_pri     <= 2'd0;
             seq_ov      <= 1'b0;
-            seq_lay     <= 1'b0;
-            seen_ov     <= 1'b0;
-            seen_lay    <= 1'b0;
             pv_addr     <= 24'd0;
             pv_next     <= 24'd0;
             pv_step     <= 6'd0;
@@ -722,9 +715,6 @@ module r3d_top
                         end else begin
                             seq_pri    <= first_pri(pri_seen);
                             seq_ov     <= 1'b0;
-                            seq_lay    <= 1'b0;
-                            seen_ov    <= 1'b0;
-                            seen_lay   <= 1'b0;
                             r_clear_ds <= 1'b1;
                             state      <= ST_CLR_DS;
                         end
@@ -811,9 +801,6 @@ module r3d_top
                         end else begin
                             seq_pri    <= first_pri(pri_seen);
                             seq_ov     <= 1'b0;
-                            seq_lay    <= 1'b0;
-                            seen_ov    <= 1'b0;
-                            seen_lay   <= 1'b0;
                             r_clear_ds <= 1'b1;
                             state      <= ST_CLR_DS;
                         end
@@ -827,9 +814,6 @@ module r3d_top
                         end else begin
                             seq_pri    <= first_pri(pri_seen);
                             seq_ov     <= 1'b0;
-                            seq_lay    <= 1'b0;
-                            seen_ov    <= 1'b0;
-                            seen_lay   <= 1'b0;
                             r_clear_ds <= 1'b1;
                             state      <= ST_CLR_DS;
                         end
@@ -839,44 +823,29 @@ module r3d_top
                 ST_CLR_DS: begin
                     g_pri   <= seq_pri;
                     g_ov    <= seq_ov;
-                    g_lay   <= seq_lay;
                     g_start <= 1'b1;
                     state   <= ST_RUN_GEOM;
                 end
 
                 ST_RUN_GEOM: begin
-                    if (g_done) begin
-                        if (!seq_lay && g_found_ov) seen_ov <= 1'b1;
-                        if (!seq_lay) seen_lay <= g_found_lay;
-                        state <= ST_WAIT_RAST;
-                    end
+                    // g_found_ov stays valid through raster drain and LOS,
+                    // until geometry accepts the next start.
+                    if (g_done) state <= ST_WAIT_RAST;
                 end
 
                 ST_WAIT_RAST: begin
                     if (tri_drained) begin
-                        if (!seq_lay && seen_lay) begin
-                            seq_lay <= 1'b1;
-                            g_pri   <= seq_pri;
-                            g_ov    <= seq_ov;
-                            g_lay   <= 1'b1;
-                            g_start <= 1'b1;
-                            state   <= ST_RUN_GEOM;
-                        end else if (!seq_ov && (los_x_tbl[seq_pri] != 16'd0 || los_y_tbl[seq_pri] != 16'd0)) begin
+                        if (!seq_ov && (los_x_tbl[seq_pri] != 16'd0 || los_y_tbl[seq_pri] != 16'd0)) begin
                             r_los_pri     <= seq_pri;
                             r_los         <= 1'b1;
                             state         <= ST_RUN_LOS;
-                        end else if (!seq_ov && seen_ov) begin
+                        end else if (!seq_ov && g_found_ov) begin
                             seq_ov     <= 1'b1;
-                            seq_lay    <= 1'b0;
-                            seen_lay   <= 1'b0;
                             r_clear_ds <= 1'b1;
                             state      <= ST_CLR_DS;
                         end else if (has_next_pri(pri_seen, seq_pri)) begin
                             seq_pri    <= pick_next_pri(pri_seen, seq_pri);
                             seq_ov     <= 1'b0;
-                            seq_lay    <= 1'b0;
-                            seen_ov    <= 1'b0;
-                            seen_lay   <= 1'b0;
                             r_clear_ds <= 1'b1;
                             state      <= ST_CLR_DS;
                         end else begin
@@ -887,18 +856,13 @@ module r3d_top
 
                 ST_RUN_LOS: begin
                     if (r_done) begin
-                        if (seen_ov) begin
+                        if (g_found_ov) begin
                             seq_ov     <= 1'b1;
-                            seq_lay    <= 1'b0;
-                            seen_lay   <= 1'b0;
                             r_clear_ds <= 1'b1;
                             state      <= ST_CLR_DS;
                         end else if (has_next_pri(pri_seen, seq_pri)) begin
                             seq_pri    <= pick_next_pri(pri_seen, seq_pri);
                             seq_ov     <= 1'b0;
-                            seq_lay    <= 1'b0;
-                            seen_ov    <= 1'b0;
-                            seen_lay   <= 1'b0;
                             r_clear_ds <= 1'b1;
                             state      <= ST_CLR_DS;
                         end else begin

@@ -768,6 +768,85 @@ bool check_matrix_paths(const RefRenderer& r, std::string& msg) {
     return false;
 }
 
+// The decal in viewport zero and the ordinary quad in viewport one
+// have the same adjusted depth. The last writer must be viewport one.
+void build_viewport_order(RefRenderer& r) {
+    write_base_matrix(r, 0x1000);
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t model = 0x100 + i * 0x100;
+        write_cull_node(r, 0x100 + i * 32, 0x01000000u | model);
+        PolyCfg p;
+        p.is_quad = true;
+        p.layered = i == 0;
+        p.r = 0; p.g = i ? 0 : 255; p.b = i ? 255 : 0;
+        const float z = 2044.0f * (p.layered ? LAYER_DEPTH_BIAS : 1.0f);
+        p.v[0] = {-z,-z,-z};
+        p.v[1] = { z,-z,-z};
+        p.v[2] = { z, z,-z};
+        p.v[3] = {-z, z,-z};
+        write_poly(r, model, p);
+        VpCfg v;
+        v.w = v.h = 64;
+        v.b = -1; v.t = 1;
+        v.child = 0x100 + i * 32;
+        v.next = i ? 0x01000000 : 0x800040;
+        write_viewport(r, i * 64, v);
+    }
+}
+bool check_viewport_order(const RefRenderer& r, std::string& msg) {
+    if (pb(r.get_resolved_pixel(32,32)) == 255) return true;
+    msg = "later viewport did not cover the decal";
+    return false;
+}
+
+// A decal inherits both the previous viewport's last polygon and its
+// colour table. The other node overwrites both before the decal replay.
+// Exercise the same ordering in the high-priority overlay.
+void build_viewport_state(RefRenderer& r) {
+    write_base_matrix(r, 0x1000);
+    r.poly_ram[0x500] = 0x0000ff00;
+    r.poly_ram[0x600] = 0x00ff0000;
+    for (unsigned i = 0; i < 2; ++i) {
+        PolyCfg p;
+        p.is_quad = true;
+        p.high_pri = true;
+        p.rgb_color = false;
+        float x = i ? 0.0f : -4.0f;
+        p.v[0] = {x,     -4,-4};
+        p.v[1] = {x + 4, -4,-4};
+        p.v[2] = {x + 4,  4,-4};
+        p.v[3] = {x,      4,-4};
+        write_poly(r, 0x100 + i * 0x100, p);
+
+        VpCfg v;
+        v.x = i * 64;
+        v.w = v.h = 64;
+        v.b = -1; v.t = 1;
+        v.child = 0x100 + i * 32;
+        v.next = i ? 0x01000000 : 0x800040;
+        write_viewport(r, i * 64, v);
+        // Siblings run before the node body. Bit 28 permits the sibling
+        // pointer on the node that sets the colour table.
+        write_cull_node(r, v.child, 0x01000100 + i * 0x100, i ? 0x140 : 0x01000000,
+                        false, 0, 0, 0, 0, 0x7f, 100, 100, 0x10000000,
+                        0x500 + i * 0x100, true);
+    }
+    PolyCfg decal;
+    decal.is_quad = true;
+    decal.high_pri = true;
+    decal.rgb_color = false;
+    decal.shared = 0xf;
+    decal.layered = true;
+    write_poly(r, 0x300, decal);
+    write_cull_node(r, 0x140, 0x01000300);
+}
+bool check_viewport_state(const RefRenderer& r, std::string& msg) {
+    if (pg(r.get_resolved_pixel(80, 32)) == 255 &&
+        pr(r.get_resolved_pixel(112, 32)) == 255) return true;
+    msg = "shared decal or colour table was lost";
+    return false;
+}
+
 // --- Scene 4: tex_formats ---
 void build_tex_formats(RefRenderer& r) {
     // 16-bit T1RGB5 32x32 checker at (0,0) page 0
@@ -1229,6 +1308,8 @@ std::vector<SceneDesc> get_all_scenes() {
         { "gouraud_quad",  false, false, build_gouraud_quad,  check_gouraud_quad },
         { "matrix_paths",  false, false, build_matrix_paths,  check_matrix_paths },
         { "matrix_paths15", false, false, build_matrix_paths,  check_matrix_paths, true },
+        { "viewport_order", false, false, build_viewport_order, check_viewport_order },
+        { "viewport_state", false, false, build_viewport_state, check_viewport_state },
         { "cull_tree",     false, false, build_cull_tree,     check_cull_tree },
         { "tex_formats",   false, false, build_tex_formats,   check_tex_formats },
         { "mip_micro",     false, false, build_mip_micro,     check_mip_micro },

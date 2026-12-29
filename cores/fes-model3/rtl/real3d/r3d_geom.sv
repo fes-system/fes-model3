@@ -16,11 +16,9 @@ module r3d_geom
     input  logic         sun_clamp,
     input  logic [1:0]   pass_pri,
     input  logic         pass_overlay,
-    input  logic         pass_layered,
     output logic         busy,
     output logic         done,
     output logic         found_overlay,
-    output logic         found_layered,
 
     // Optional external shared FP32 ALU client port (active when EXT_FPU=1)
     output logic         ext_fpu_req,
@@ -212,7 +210,10 @@ module r3d_geom
     );
 
     // -------------------------------------------------------------------------
-    logic vc_bank;
+    logic [1:0] vc_bank, prev_bank, entry_bank;
+    logic [2:0] entry_count;
+    logic [23:0] entry_palette;
+    logic drawing_layer, layer_seen;
     logic [2:0] sh_src;
 
     // Viewport projection parameters
@@ -448,20 +449,41 @@ module r3d_geom
         if (alpha_valid[3]) poly_alpha_f <= alpha_scaled;
     end
 
-    // Two polygon pages with a separate RAM for each field. Shared
+    // Four polygon pages with a separate RAM for each field. Shared
     // vertices copy in one clock. Preserve their original raw UVs for
     // polygons that use a different texture scale.
     wire shared_read = state == ST_POLY_VERT_RD && sub_step == 0 &&
                        sh_src < 4 && poly_hdr[0][{3'd0, sh_src[1:0]}];
     wire tx_read = state == ST_TX_VERT && !sub_step[0] && sub_step[5:1] < {2'd0, poly_nverts};
-    wire [2:0] read_addr = shared_read ? {~vc_bank, sh_src[1:0]} : {vc_bank, sub_step[2:1]};
+    wire [3:0] read_addr = shared_read ? {prev_bank, sh_src[1:0]} : {vc_bank, sub_step[2:1]};
     logic [31:0] vertex [0:7];
     logic copy_q, copy_zero;
     logic [1:0] copy_index;
     logic [2:0] prev_count;
+    wire enter_view = state == ST_VP_MAT_INIT && step == 0 && sub_step == 0;
+    wire replay_view = state == ST_TRAV_POP && trav_sp == 0 && layer_seen && !drawing_layer;
+
     always_ff @(posedge clk) begin
-        if (rst) prev_count <= 3'd0;
-        else if (state == ST_POLY_NEXT) prev_count <= poly_nverts;
+        // Keep the entry polygon intact in the other pair of pages.
+        // The first polygon of either walk can use its shared vertices.
+        // A viewport with no polygons leaves the previous page untouched.
+        if (rst) begin
+            prev_count <= 3'd0;
+            prev_bank  <= 2'd0;
+            vc_bank    <= 2'd2;
+        end else if (enter_view) begin
+            entry_bank  <= prev_bank;
+            entry_count <= prev_count;
+            vc_bank     <= {~prev_bank[1], 1'b0};
+        end else if (replay_view) begin
+            prev_count <= entry_count;
+            prev_bank  <= entry_bank;
+            vc_bank[0] <= 1'b0;
+        end else if (state == ST_POLY_NEXT) begin
+            prev_count <= poly_nverts;
+            prev_bank  <= vc_bank;
+            vc_bank[0] <= ~vc_bank[0];
+        end
         copy_q <= !rst && shared_read;
         copy_zero <= sh_src >= prev_count;
         copy_index <= poly_vidx[1:0];
@@ -483,7 +505,7 @@ module r3d_geom
             assign fresh = attr_word && step == 6'd3;
             assign value = copy_q ? copied : mem_rdata;
         end
-        r3d_sdpram #(.WIDTH(32), .DEPTH(8), .RAM_STYLE("MLAB, no_rw_check")) u_bank (
+        r3d_sdpram #(.WIDTH(32), .DEPTH(16), .RAM_STYLE("MLAB, no_rw_check")) u_bank (
             .clk, .we(fresh || copy_q), .waddr({vc_bank, copy_q ? copy_index : (f == 7 ? poly_vidx[1:0] : dst_index[2])}),
             .wdata(value), .re(shared_read || tx_read), .raddr(read_addr), .rdata(vertex[f])
         );
@@ -888,7 +910,8 @@ module r3d_geom
             state             <= ST_IDLE;
             done              <= 1'b0;
             found_overlay     <= 1'b0;
-            found_layered     <= 1'b0;
+            drawing_layer     <= 1'b0;
+            layer_seen        <= 1'b0;
             reading_header    <= 1'b0;
             mem_req           <= 1'b0;
             mem_region        <= 2'd0;
@@ -922,7 +945,6 @@ module r3d_geom
             fpu_b_src         <= SRC_IMM;
             fpu_a_imm         <= 32'd0;
             fpu_b_imm         <= 32'd0;
-            vc_bank           <= 1'b0;
             sh_src            <= 3'd0;
             mat_sp            <= 7'd0;
             trav_sp           <= 10'd0;
@@ -1016,7 +1038,6 @@ module r3d_geom
                     tri_valid <= 1'b0;
                     if (start) begin
                         found_overlay     <= 1'b0;
-                        found_layered     <= 1'b0;
                         dbg_nodes_visited <= 32'd0;
                         dbg_nodes_culled  <= 32'd0;
                         dbg_tris_out      <= 32'd0;
@@ -1230,6 +1251,11 @@ module r3d_geom
                 end
 
                 ST_VP_MAT_INIT: begin
+                    if (enter_view) begin
+                        drawing_layer <= 1'b0;
+                        layer_seen    <= 1'b0;
+                        entry_palette <= color_table_addr;
+                    end
                     // Sequential init of Real3D Z,X,Y fix-up matrix in cur_mat (+ coord_rot when env_idx!=0)
                     if (sub_step == 6'd0) begin
                         mram_a_we    <= 1'b1;
@@ -1552,11 +1578,11 @@ module r3d_geom
                     pt_ref   = w0[28];
                     sib_addr = node_w[6][23:0];
                     if (!node_body_resume) begin
-                        dbg_nodes_visited <= dbg_nodes_visited + 32'd1;
+                        if (!drawing_layer) dbg_nodes_visited <= dbg_nodes_visited + 32'd1;
                         if (w0[1:0] == 2'd0) begin
                             state <= ST_TRAV_POP;
                         end else if (w0[9:8] == 2'b11) begin
-                            dbg_nodes_culled <= dbg_nodes_culled + 32'd1;
+                            if (!drawing_layer) dbg_nodes_culled <= dbg_nodes_culled + 32'd1;
                             state <= ST_TRAV_POP;
                         end else if ((!is_ctbl || pt_ref) && !node_w[6][24] && (sib_addr != 24'd0)) begin
                             // Visit sibling first, preserving this node to run its body afterward.
@@ -1793,7 +1819,7 @@ module r3d_geom
                             !mm_sum[31] &&
                             !r3d_float::fp32_is_nan(mm_sum) && mm_sum[30:0] > cull_r[30:0]) begin
                             mram_a_re <= 1'b0;
-                            dbg_nodes_culled <= dbg_nodes_culled + 32'd1;
+                            if (!drawing_layer) dbg_nodes_culled <= dbg_nodes_culled + 32'd1;
                             state <= ST_TRAV_POP;
                         end else if (sub_step == 14) begin
                             if (no_lod_tbl || (step15 && cur_disable_cull)) begin
@@ -1887,7 +1913,7 @@ module r3d_geom
                     case (sub_step)
                         6'd0: begin
                             if (fcmp_lt) begin
-                                dbg_nodes_culled <= dbg_nodes_culled + 32'd1;
+                                if (!drawing_layer) dbg_nodes_culled <= dbg_nodes_culled + 32'd1;
                                 state <= ST_TRAV_POP;
                             end else if (node_w[0][3]) begin
                                 step <= 6'd0;
@@ -2006,7 +2032,19 @@ module r3d_geom
                 // Traversal stack pop
                 // =============================================================
                 ST_TRAV_POP: begin
-                    if (trav_sp == 10'd0) begin
+                    if (replay_view) begin
+                        // The viewport and its root transform are still
+                        // live. Replay only this viewport for its decals
+                        // before the next viewport can change the depth.
+                        drawing_layer    <= 1'b1;
+                        color_table_addr <= entry_palette;
+                        cur_alpha        <= F32_ONE;
+                        cur_node_addr    <= vp_child_addr;
+                        node_body_resume <= 1'b0;
+                        step             <= 6'd0;
+                        sub_step         <= {3'd0, vp_child_kind};
+                        state            <= ST_DESC_PTR;
+                    end else if (trav_sp == 10'd0) begin
                         state <= ST_VP_NEXT;
                     end else begin
                         trav_sp <= trav_sp - 10'd1;
@@ -2139,9 +2177,10 @@ module r3d_geom
 
                         // Latch overlay/layered presence for pass skipping
                         if (poly_hdr[6][4]) found_overlay <= 1'b1;
-                        if (poly_hdr[6][3]) found_layered <= 1'b1;
+                        if (poly_hdr[6][3] && (poly_hdr[6][4] == pass_overlay))
+                            layer_seen <= 1'b1;
                         poly_match_pass <= (poly_hdr[6][4] == pass_overlay) &&
-                                           (poly_hdr[6][3] == pass_layered) &&
+                                           (poly_hdr[6][3] == drawing_layer) &&
                                            !(poly_hdr[0][9] && poly_hdr[0][8]) &&
                                            (a8 != 8'd0);
 
@@ -2537,7 +2576,6 @@ module r3d_geom
                 end
 
                 ST_POLY_NEXT: begin
-                    vc_bank <= ~vc_bank;
                     if (last_polygon) state <= ST_TRAV_POP;
                     else if (!poly_match_pass || poly_flip_pass || (reading_header && !header_last))
                         state <= ST_POLY_HDR_RD;

@@ -67,14 +67,13 @@ static UnpackedTri unpack_tri(const uint32_t* w) {
 }
 
 static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
-                              int pri, bool overlay, bool layered,
+                              int pri, bool overlay,
                               std::vector<UnpackedTri>& out_tris,
                               uint32_t& nodes_vis, uint32_t& nodes_cull,
-                              bool& found_ov, bool& found_lay, std::mt19937& rng) {
+                              bool& found_ov, std::mt19937& rng) {
     top->pass_pri = pri;
     top->step15 = ref.step15;
     top->pass_overlay = overlay ? 1 : 0;
-    top->pass_layered = layered ? 1 : 0;
     top->sun_clamp = 0;
     top->tri_ready = 1;
     top->vp_hold = 0;
@@ -144,7 +143,7 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
             out_tris.push_back(t);
             if (std::getenv("TRACE_GEOM")) {
                 std::printf("    [tri pri=%d ov=%d lay=%d] v0=(%.2f,%.2f,iw=%.3f,u=%.2f,v=%.2f,sh=%.2f) rgb=(%u,%u,%u)\n",
-                            pri, int(overlay), int(layered),
+                            pri, int(overlay), int(t.layered),
                             t.v[0].sx, t.v[0].sy, t.v[0].inv_w, t.v[0].u, t.v[0].v, t.v[0].shade,
                             t.r, t.g, t.b);
             }
@@ -156,11 +155,10 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
             nodes_vis = top->dbg_nodes_visited;
             nodes_cull = top->dbg_nodes_culled;
             found_ov = top->found_overlay;
-            found_lay = top->found_layered;
             return cycles;
         }
     }
-    std::fprintf(stderr, "TIMEOUT in r3d_geom pass pri=%d ov=%d lay=%d\n", pri, overlay, layered);
+    std::fprintf(stderr, "TIMEOUT in r3d_geom pass pri=%d ov=%d\n", pri, overlay);
     std::exit(2);
 }
 
@@ -189,17 +187,11 @@ int main(int argc, char** argv) {
         uint32_t total_nv = 0, total_nc = 0;
         for (int pri = 0; pri <= 3; pri++) {
             uint32_t nv = 0, nc = 0;
-            bool fov = false, flay = false;
-            total_cyc += run_geom_pass(top, ref, pri, false, false, got_tris, nv, nc, fov, flay, rng);
+            bool fov = false;
+            total_cyc += run_geom_pass(top, ref, pri, false, got_tris, nv, nc, fov, rng);
             total_nv += nv; total_nc += nc;
-            if (flay) {
-                total_cyc += run_geom_pass(top, ref, pri, false, true, got_tris, nv, nc, fov, flay, rng);
-            }
             if (fov) {
-                total_cyc += run_geom_pass(top, ref, pri, true, false, got_tris, nv, nc, fov, flay, rng);
-                if (flay) {
-                    total_cyc += run_geom_pass(top, ref, pri, true, true, got_tris, nv, nc, fov, flay, rng);
-                }
+                total_cyc += run_geom_pass(top, ref, pri, true, got_tris, nv, nc, fov, rng);
             }
         }
         bool ok = true;
