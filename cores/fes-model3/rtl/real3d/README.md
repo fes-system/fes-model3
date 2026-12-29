@@ -27,6 +27,8 @@ references; no source code or ROM data is copied or included.
 
 The sampler converts the projected coordinates to a parity bit and 26 fractional bits. A base level can be 1,024 texels wide. Its filter needs ten bits for the texel and eight bits for interpolation. A microtexture can add another factor of 256. Select the seven detail address bits and eight filter bits from the full coordinate after accounting for the scale on each axis. This keeps the original eight-bit filter weights and tap order.
 
+The cache has 64 two-way sets. The low three tile bits from each axis form the base index. Higher X bits select among rows and higher Y bits among columns, with the highest X bit and page bit spreading the two halves of the sheet and the two pages. Any aligned rectangle of 128 tiles with power-of-two dimensions uses both ways of every set. The eight remaining address bits form the tag.
+
 The sampler holds each request until the cache accepts it. One lookup can return all four neighbours inside a tile. At tile boundaries or wraps the sampler requests the necessary groups in order. Telemetry counts one hit or miss per lookup. A refill counts once.
 
 A FIFO with 31 usable slots separates tag lookup from data reads. Hits ahead of a miss can drain. The first request for a missing tile waits until the fill finishes, while subsequent lookups can use a forwarded tag. A group mask protects ways with outstanding reads from replacement. A second miss holds the lookup stage and supplies a hint on `tc_mem_next`. The bridge may ignore the hint. Only the normal request can complete a fill.
