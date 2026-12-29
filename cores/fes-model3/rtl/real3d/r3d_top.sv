@@ -100,6 +100,7 @@ module r3d_top
     output logic [31:0]  dbg_nodes_visited,
     output logic [31:0]  dbg_nodes_culled,
     output logic [31:0]  dbg_tris_out,
+    output logic [13:0]  lookup_events,
     output logic [31:0]  dbg_px_tested,
     output logic [31:0]  dbg_px_passed_z,
     output logic [31:0]  dbg_px_shaded,
@@ -881,4 +882,111 @@ module r3d_top
         end
     end
 
+    // Prototype policies observe accepted requests only. No feedback.
+    logic [13:0] diag_tile;
+    logic diag_req, diag_clear, old_req;
+    wire [7:0] shadow_miss;
+    always_ff @(posedge clk) begin
+        diag_tile <= {tc_req_page,tc_req_y[9:4],tc_req_x[10:4]};
+        diag_req <= tc_req_valid && !tc_busy;
+        diag_clear <= rst || txup_done;
+        old_req <= tc_mem_req;
+        lookup_events <= {frame_busy, txup_done, tc_mem_req, tc_req_valid && tc_busy,
+                          tc_mem_req && !old_req, diag_req, shadow_miss};
+    end
+    r3d_shadow_tags u_probe (
+        .clk, .reset(diag_clear), .tile(diag_tile), .accept(diag_req), .miss(shadow_miss));
+endmodule
+
+// Diagnostic only. Apply candidate set indices to the same sequence of
+// accepted tiles. The probes store tags alone and cannot affect the cache.
+module r3d_shadow_tags (
+    input  logic clk, reset, accept,
+    input  logic [13:0] tile,
+    output logic [7:0] miss
+);
+    wire [5:0] base = {tile[9:7],tile[2:0]};
+    wire [5:0] folded = {tile[3],tile[4],tile[5],tile[10],tile[11],tile[12]};
+    wire [5:0] pages = {tile[6],tile[13],2'd0,tile[13],tile[6]};
+    wire [5:0] mixed = {tile[4]^tile[11],tile[6]^tile[12]^tile[3],tile[10]^tile[4],
+                        tile[3]^tile[12]^tile[13],tile[5]^tile[11],tile[6]^tile[10]};
+    wire [5:0] set_n [0:4];
+    assign set_n[0] = base ^ {tile[3],tile[13:12],tile[6:4]};
+    assign set_n[1] = base ^ folded ^ pages;
+    assign set_n[2] = base ^ {tile[3],tile[4],tile[5],tile[6],tile[13],tile[12]};
+    assign set_n[3] = base ^ folded ^ pages ^ {tile[4],tile[5],tile[6],tile[11],tile[12],1'b0};
+    assign set_n[4] = base ^ mixed;
+    // The production cache scrubs 64 rows after reset or texture upload.
+    logic [6:0] scrub;
+    always_ff @(posedge clk) scrub <= reset ? '0 : scrub[6] ? scrub : scrub+7'd1;
+    for (genvar n=0; n<5; ++n) begin : gen_two
+        r3d_tag_trace #(.WAYS(2), .STYLE(n < 2 ? "M20K, no_rw_check" : "MLAB, no_rw_check"))
+            u_two (.clk, .reset, .accept, .scrub, .idx(set_n[n]),
+                   .key({tile[13:10],tile[6:3]}), .miss(miss[n]));
+    end
+    wire [6:0] d_idx = {tile[9:7],tile[3:0]} ^
+                       {tile[4],tile[5],tile[6],tile[13],tile[10],tile[11],tile[12]};
+    wire [1:0] direct_miss;
+    for (genvar n=0; n<2; ++n) begin : gen_one
+        r3d_tag_trace #(.WAYS(1),.STYLE("MLAB, no_rw_check"))
+            u_direct (.clk, .reset, .accept(accept && d_idx[6] == 1'(n)),
+                      .scrub, .idx(d_idx[5:0]), .key({tile[13:10],tile[6:4]}),
+                      .miss(direct_miss[n]));
+    end
+    assign miss[5] = |direct_miss;
+
+    wire [4:0] f_base = {tile[8:7],tile[2:0]};
+    wire [4:0] f_idx = f_base ^ {tile[3],tile[4],tile[9],tile[10],tile[11]} ^
+                       {tile[12],tile[13],tile[5],tile[6],tile[5]};
+    wire [4:0] g_idx = f_base ^ {tile[9]^tile[3],mixed[3:0]};
+    r3d_tag_trace #(.WAYS(4)) u_four_a (
+        .clk, .reset, .accept, .scrub, .idx(f_idx),
+        .key({tile[13:9],tile[6:3]}), .miss(miss[6]));
+    r3d_tag_trace #(.WAYS(4)) u_four_b (
+        .clk, .reset, .accept, .scrub, .idx(g_idx),
+        .key({tile[13:9],tile[6:3]}), .miss(miss[7]));
+endmodule
+
+// Update the recency order on every access. A same-address forwarding
+// register also covers a read at the same time as the preceding write.
+module r3d_tag_trace #(
+    parameter int WAYS=2,
+    parameter string STYLE="M20K, no_rw_check",
+    localparam int IW=WAYS == 4 ? 5 : 6,
+    localparam int TW=8+$clog2(WAYS),
+    localparam int BW=TW*WAYS
+) (
+    input logic clk, reset, accept,
+    input logic [6:0] scrub,
+    input logic [IW-1:0] idx,
+    input logic [TW-2:0] key,
+    output logic miss
+);
+    logic pending, bypass;
+    logic [IW-1:0] row;
+    logic [TW-1:0] tag;
+    logic [BW-1:0] raw, saved, update;
+    wire [BW-1:0] old = bypass ? saved : raw;
+    logic found;
+    always_comb begin
+        found = 1'b0;
+        update = '0;
+        for (int n=0;n<WAYS;++n) begin
+            if (n==0) update[n*TW +: TW] = tag;
+            else update[n*TW +: TW] = found ? old[n*TW +: TW] : old[(n-1)*TW +: TW];
+            if (tag == old[n*TW +: TW]) found = 1'b1;
+        end
+    end
+    always_ff @(posedge clk) begin
+        pending <= !reset && accept;
+        bypass <= pending && row==idx;
+        row <= idx;
+        tag <= {1'b1,key};
+        saved <= update;
+        miss <= pending && !reset && !found;
+    end
+    r3d_sdpram #(.WIDTH(BW),.DEPTH(1<<IW),.RAM_STYLE(STYLE)) u_ram (
+        .clk, .we(!scrub[6] || pending), .waddr(scrub[6] ? row : scrub[IW-1:0]),
+        .wdata(scrub[6] ? update : '0), .re(accept), .raddr(idx), .rdata(raw)
+    );
 endmodule

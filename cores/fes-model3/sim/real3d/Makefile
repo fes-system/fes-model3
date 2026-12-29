@@ -24,7 +24,7 @@ RCP_SIM   := $(BUILD)/fast_rcp/Vr3d_fast_rcp
 
 .PHONY: test ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-specular-lobe test-tex-upload test-geom test-tex-sample test-top test-top-bulk clean
 
-test: ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-specular-lobe test-tex-upload test-geom test-tex-sample test-top test-top-bulk
+test: ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-specular-lobe test-tex-upload test-geom test-tex-sample test-top test-top-bulk test-shadow
 
 $(REF_BIN): r3d_ref.hpp r3d_ref.cpp scenes.hpp scenes.cpp ref_main.cpp
 	@mkdir -p $(BUILD)
@@ -124,3 +124,12 @@ test-top-bulk: $(FILL_SIM)
 
 clean:
 	rm -rf $(BUILD)
+
+.PHONY: test-shadow
+test-shadow: $(BUILD)/shadow/Vr3d_shadow_tags
+	./$<
+
+$(BUILD)/shadow/Vr3d_shadow_tags: $(SRCS) tb_shadow.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --no-timing $(VFLAGS) --top-module r3d_shadow_tags \
+		-CFLAGS "-O2 -std=c++17" --Mdir $(BUILD)/shadow $(SRCS) $(abspath tb_shadow.cpp) > $(BUILD)/shadow.log || { tail -40 $(BUILD)/shadow.log; exit 1; }
