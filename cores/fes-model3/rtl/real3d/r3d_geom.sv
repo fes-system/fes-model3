@@ -522,7 +522,7 @@ module r3d_geom
     logic        cl_ram_re;
     logic [4:0]  cl_ram_raddr;
     logic        cl_bank;
-    logic        cl_fast;
+    logic        cl_direct;
     logic [2:0]  cl_plane;
     logic [3:0]  cl_nin, cl_nout, cl_i, cl_f, cl_emitted;
     logic [31:0] cl_t;
@@ -568,7 +568,12 @@ module r3d_geom
             fourth_iw <= projected.inv_w;
         end
     end
-    r3d_rcp_pipe divide (.clk, .a(cl_fields[2]), .q(inv));
+    // While clipping there are no vertices to project. Reuse the
+    // reciprocal pipeline and X multiplier for d0 / (d0 - d1).
+    wire edge_math = state == ST_TRI_CLIP && !lerping;
+    logic [31:0] cl_ratio;
+    logic [31:0] cl_diff;
+    r3d_rcp_pipe divide (.clk, .a(edge_math ? cl_diff : cl_fields[2]), .q(inv));
     always_ff @(posedge clk) begin
         inv_q[0] <= inv;
         for (int i = 1; i < 4; ++i) inv_q[i] <= inv_q[i-1];
@@ -578,7 +583,7 @@ module r3d_geom
     // and X viewport scale. Keep both roundings at each step.
     wire projecting = state == ST_TRI_DIV;
     wire [31:0] div_a[1:3], div_b[1:3];
-    assign div_a[1] = cl_fields[0];
+    assign div_a[1] = edge_math ? reg_a : cl_fields[0];
     assign div_a[2] = cl_fields[1];
     assign div_a[3] = rows[1];
     assign div_b[1] = inv;
@@ -590,8 +595,12 @@ module r3d_geom
             .clk, .we(mram_a_we), .waddr(mram_a_waddr), .wdata(mram_a_wdata),
             .re(state == ST_MM_STEP && mram_a_re),
             .raddr({mram_a_raddr[5:2], 2'(r)}), .rdata(value));
-        r3d_fp32_lane #(.MUL(1)) mul (.clk, .a(projecting ? div_a[r] : value),
-                                     .b(projecting ? div_b[r] : mram_b_rdata), .q(product));
+        wire use_div = projecting || (r == 1 && edge_math);
+        r3d_fp32_lane #(.MUL(1)) mul (.clk, .a(use_div ? div_a[r] : value),
+                                     .b(use_div ? div_b[r] : mram_b_rdata), .q(product));
+        if (r == 1) begin : gen_ratio
+            assign cl_ratio = product;
+        end
         always_ff @(posedge clk) first <= product;
         wire [31:0] biased = r == 3 ? product : f32_exp_sub(product, 5'd1);
         wire [31:0] offset = r == 3 ? vp_xf : F32_HALF;
@@ -812,12 +821,25 @@ module r3d_geom
     // Lerp A + (B-A)*t with the same three rounding points as the FPU.
     wire [31:0] cl_a_val = cvert_get(cl_prv_v, cl_f);
     wire [31:0] cl_b_val = cvert_get(cl_cur_v, cl_f);
-    logic [31:0] cl_a_q, cl_a_qq, cl_diff;
+    logic [31:0] cl_a_q, cl_a_qq;
     always_ff @(posedge clk) begin
         cl_a_q <= cl_a_val;
         cl_a_qq <= cl_a_q;
     end
-    r3d_fp32_lane lerp_diff (.clk, .a(cl_b_val), .b({~cl_a_val[31], cl_a_val[30:0]}), .q(cl_diff));
+    // Reuse the interpolation subtractor for the two plane distances
+    // and their difference before starting attribute interpolation.
+    // The FPU operand registers are free here. No request is sent.
+    task automatic plane_operands(input cvert_t v);
+        case (cl_plane)
+            3'd0: begin fpu_a <= v.cw; fpu_b <= {1'b1, R3D_NEAR_PLANE[30:0]}; end
+            3'd1: begin fpu_a <= v.cx; fpu_b <= v.cw; end
+            3'd2: begin fpu_a <= v.cw; fpu_b <= {~v.cx[31], v.cx[30:0]}; end
+            3'd3: begin fpu_a <= v.cy; fpu_b <= v.cw; end
+            default: begin fpu_a <= v.cw; fpu_b <= {~v.cy[31], v.cy[30:0]}; end
+        endcase
+    endtask
+    r3d_fp32_lane lerp_diff (.clk, .a(edge_math ? fpu_a : cl_b_val),
+                             .b(edge_math ? fpu_b : {~cl_a_val[31], cl_a_val[30:0]}), .q(cl_diff));
     // Clipping, matrix products and frustum tests never overlap.
     // The last two stages of A + (B-A)*t use row zero's existing
     // multiplier and adder, with exactly the same rounding points.
@@ -854,11 +876,11 @@ module r3d_geom
             // Start the chain with the closing edge. The first plane
             // reads the transformed vertices directly. Subsequent planes
             // consume the compacted list in the previous output bank.
-            cl_ram_re = sub_step <= 1 || (sub_step == 50 && cl_i + 4'd1 < cl_nin);
+            cl_ram_re = sub_step <= 1 || ((sub_step == 40 || sub_step == 50) && cl_i + 4'd1 < cl_nin);
             if (sub_step == 0) p_idx = cl_nin - 4'd1;
-            else if (sub_step == 50) p_idx = cl_i + 4'd1;
-            cl_ram_raddr = cl_plane == 0 ? {3'b100, tri_vmap(tri_idx[0], p_idx[1:0])} :
-                                           {1'b0, cl_bank, p_idx[2:0]};
+            else if (sub_step == 40 || sub_step == 50) p_idx = cl_i + 4'd1;
+            cl_ram_raddr = cl_direct ? {3'b100, tri_vmap(tri_idx[0], p_idx[1:0])} :
+                                       {1'b0, cl_bank, p_idx[2:0]};
         end else if (state == ST_TRI_DIV) begin
             case (sub_step)
                 6'd0, 6'd7, 6'd11: begin cl_ram_re = 1'b1; vi_rd = 2'd0; end
@@ -867,7 +889,7 @@ module r3d_geom
                 default: ;
             endcase
             ev = vi_rd == 2'd0 ? 4'd0 : cl_emitted + {2'd0, vi_rd};
-            cl_ram_raddr = cl_fast ? {1'b1, 2'b00, tri_vmap(tri_idx[0], vi_rd)} :
+            cl_ram_raddr = cl_direct ? {1'b1, 2'b00, tri_vmap(tri_idx[0], vi_rd)} :
                                      {1'b0, cl_bank, ev[2:0]};
             if (quad_prepared && (sub_step == 10 || sub_step == 14)) begin
                 cl_ram_re = 1'b1;
@@ -971,7 +993,7 @@ module r3d_geom
             cur_plist_addr    <= 24'd0;
             cur_plist_idx     <= 12'd0;
             cl_bank           <= 1'b0;
-            cl_fast           <= 1'b0;
+            cl_direct           <= 1'b0;
             cl_plane          <= 3'd0;
             cl_nin            <= 4'd0;
             cl_nout           <= 4'd0;
@@ -2362,19 +2384,27 @@ module r3d_geom
                         state <= ST_TRI_EMIT;
                     end else if (t_acc) begin
                         // Fast path: all 3 vertices inside all 5 frustum planes -> skip clipper banks
-                        cl_fast        <= 1'b1;
+                        cl_direct        <= 1'b1;
                         cl_nin         <= 4'd3;
                         cl_i           <= 4'd0;
                         sub_step       <= tri_idx == 0 ? 6'd7 : 6'd0;
                         state          <= ST_TRI_DIV;
                     end else begin
-                        cl_fast        <= 1'b0;
+                        // Skip the initial planes that would just copy
+                        // all three input vertices. After the first cut,
+                        // test every remaining plane on the rounded output.
+                        logic [3:0] inside_all;
+                        inside_all = inp0[3:0] & inp1[3:0] & inp2[3:0];
+                        cl_direct        <= 1'b1;
                         cl_bank        <= 1'b0;
                         cl_i           <= 4'd0;
                         cl_f           <= 4'd0;
                         cl_nin         <= 4'd3;
                         cl_nout        <= 4'd0;
-                        cl_plane       <= 3'd0;
+                        cl_plane       <= !inside_all[0] ? 3'd0 :
+                                          !inside_all[1] ? 3'd1 :
+                                          !inside_all[2] ? 3'd2 :
+                                          !inside_all[3] ? 3'd3 : 3'd4;
                         sub_step       <= 6'd0;
                         state          <= ST_TRI_CLIP;
                     end
@@ -2398,13 +2428,7 @@ module r3d_geom
                         prv_in = f32_in_plane(cl_prv_v, cl_plane);
                         if ((cur_in != prv_in) && (cl_nout < 4'd8)) begin
                             sub_step <= 6'd21;
-                            case (cl_plane)
-                                3'd0:    call_fpu(FP32_SUB, cl_prv_v.cw, R3D_NEAR_PLANE, ST_TRI_CLIP);
-                                3'd1:    call_fpu(FP32_ADD, cl_prv_v.cx, cl_prv_v.cw,    ST_TRI_CLIP);
-                                3'd2:    call_fpu(FP32_SUB, cl_prv_v.cw, cl_prv_v.cx,    ST_TRI_CLIP);
-                                3'd3:    call_fpu(FP32_ADD, cl_prv_v.cy, cl_prv_v.cw,    ST_TRI_CLIP);
-                                default: call_fpu(FP32_SUB, cl_prv_v.cw, cl_prv_v.cy,    ST_TRI_CLIP);
-                            endcase
+                            plane_operands(cl_prv_v);
                         end else if (cur_in && (cl_nout < 4'd8)) begin
                             cl_f     <= 4'd0;
                             sub_step <= 6'd40;
@@ -2412,37 +2436,33 @@ module r3d_geom
                             sub_step <= 6'd50;
                         end
                     end else if (sub_step == 6'd21) begin
-                        reg_a    <= fpu_res; // d_prv
+                        plane_operands(cl_cur_v);
                         sub_step <= 6'd22;
-                        case (cl_plane)
-                            3'd0:    call_fpu(FP32_SUB, cl_cur_v.cw, R3D_NEAR_PLANE, ST_TRI_CLIP);
-                            3'd1:    call_fpu(FP32_ADD, cl_cur_v.cx, cl_cur_v.cw,    ST_TRI_CLIP);
-                            3'd2:    call_fpu(FP32_SUB, cl_cur_v.cw, cl_cur_v.cx,    ST_TRI_CLIP);
-                            3'd3:    call_fpu(FP32_ADD, cl_cur_v.cy, cl_cur_v.cw,    ST_TRI_CLIP);
-                            default: call_fpu(FP32_SUB, cl_cur_v.cw, cl_cur_v.cy,    ST_TRI_CLIP);
-                        endcase
                     end else if (sub_step == 6'd22) begin
-                        reg_b    <= fpu_res; // d_cur
+                        reg_a    <= cl_diff; // d0
                         sub_step <= 6'd23;
-                        call_fpu(FP32_SUB, reg_a, fpu_res, ST_TRI_CLIP);
                     end else if (sub_step == 6'd23) begin
-                        if (fpu_res[30:23] == 8'd0) begin
-                            cl_t     <= F32_ZERO;
-                            cl_f     <= 4'd0;
-                            sub_step <= 6'd28;
-                        end else begin
-                            sub_step <= 6'd24;
-                            call_fpu(FP32_RCP, fpu_res, 32'd0, ST_TRI_CLIP);
-                        end
+                        fpu_a    <= reg_a;
+                        fpu_b    <= {~cl_diff[31], cl_diff[30:0]}; // -d1
+                        sub_step <= 6'd24;
                     end else if (sub_step == 6'd24) begin
                         sub_step <= 6'd25;
-                        call_fpu(FP32_MUL, reg_a, fpu_res, ST_TRI_CLIP);
                     end else if (sub_step == 6'd25) begin
-                        if (fpu_res[31])                         cl_t <= F32_ZERO;
-                        else if ({1'b0, fpu_res[30:0]} > F32_ONE) cl_t <= F32_ONE;
-                        else                                     cl_t <= fpu_res;
-                        cl_f     <= 4'd0;
-                        sub_step <= 6'd28;
+                        // Launch reciprocal on this edge. Keep the
+                        // original zero-denominator and clamp rules.
+                        cl_f <= 4'd0;
+                        if (cl_diff[30:23] == 8'd0) begin
+                            cl_t     <= F32_ZERO;
+                            sub_step <= 6'd28;
+                        end else sub_step <= 6'd26;
+                    end else if (sub_step == 6'd26) begin
+                        if (cl_f == 4'd7) begin // seven reciprocal clocks plus multiply
+                            if (cl_ratio[31])        cl_t <= F32_ZERO;
+                            else if (cl_ratio > F32_ONE) cl_t <= F32_ONE;
+                            else                     cl_t <= cl_ratio;
+                            cl_f     <= 4'd0;
+                            sub_step <= 6'd28;
+                        end else cl_f <= cl_f + 4'd1;
                     end else if (sub_step == 6'd28) begin
                         // Launch fields 0..8, retire them in cycles 3..11.
                         if (cl_f == 4'd11) begin
@@ -2456,12 +2476,18 @@ module r3d_geom
                         end else begin
                             sub_step <= 6'd50;
                         end
-                    end else if (sub_step == 6'd40) begin
-                        cl_nout  <= cl_nout + 4'd1;
-                        sub_step <= 6'd50;
-                    end else if (sub_step == 6'd50) begin
+                    end else if (sub_step == 6'd40 || sub_step == 6'd50) begin
+                        // The next read and this write target disjoint
+                        // banks. Count the last copy before closing a plane.
+                        if (copying) cl_nout <= cl_nout + 4'd1;
                         cl_prv_v <= cl_cur_v;
-                        if (cl_i + 4'd1 >= cl_nin) begin
+                        if (cl_i + 4'd1 < cl_nin) begin
+                            cl_i     <= cl_i + 4'd1;
+                            sub_step <= 6'd20;
+                        end else if (copying) begin
+                            sub_step <= 6'd50;
+                        end else begin
+                            cl_direct <= 1'b0;
                             if (cl_nout < 4'd3) begin
                                 if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
                                     tri_idx <= 2'd1; state <= ST_TRI_SETUP;
@@ -2484,9 +2510,6 @@ module r3d_geom
                                 cl_nout  <= 4'd0;
                                 sub_step <= 6'd0;
                             end
-                        end else begin
-                            cl_i     <= cl_i + 4'd1;
-                            sub_step <= 6'd20;
                         end
                     end
                 end

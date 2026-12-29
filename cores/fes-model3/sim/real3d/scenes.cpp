@@ -1125,6 +1125,39 @@ bool check_frustum_clip(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// Each side alone, then two successive sides, then the near plane.
+// End with an uncut quad to test direct projection after clipping.
+void build_clip_sides(RefRenderer& r) {
+    build_frustum_clip(r); // reuse its viewport, texture and model address
+    uint32_t pos = 0x100;
+    for (int i = 0; i < 10; ++i) {
+        const float left   = (i == 0 || i == 4 || i == 6) ? -9.0f : -1.0f;
+        const float right  = (i == 1 || i == 5 || i == 7) ? 11.0f :  1.0f;
+        const float bottom = (i == 2 || i == 4 || i == 5) ? -7.0f : -1.0f;
+        const float top    = (i == 3 || i == 6 || i == 7) ?  8.0f :  1.0f;
+        // Adjacent depths differ by one fixed-point unit. Avoid
+        // making texture comparisons depend on coplanar depth ties.
+        const float z0 = -4.0f - float(i) / 128.0f;
+        const float z = i == 8 ? 1.0f : z0;
+        PolyCfg q;
+        q.is_quad = q.textured = q.double_sided = true;
+        q.tex_fmt = 0;
+        q.tex_np_raw = 0x40000;
+        q.last = i == 9;
+        q.v[0] = { left,  bottom, z,     0, 0, 127, 0,  0,  0 };
+        q.v[1] = { right, bottom, z,     0, 0, 127, 0, 32,  0 };
+        q.v[2] = { right, top,    z0,    0, 0, 127, 0, 32, 32 };
+        q.v[3] = { left,  top,    z0,    0, 0, 127, 0,  0, 32 };
+        pos = write_poly(r, pos, q);
+    }
+}
+bool check_clip_sides(const RefRenderer& r, std::string& msg) {
+    if (r.stats.tris_submitted != 40 || r.stats.tris_clipped == 0 || !r.stats.pixels_shaded) {
+        msg = "expected clipping and shading of ten double-sided quads"; return false;
+    }
+    return true;
+}
+
 // Two viewports in one pass. Geometry reaches the second viewport while
 // the first quad is still drawing and its second triangle is queued.
 void build_viewport_queue(RefRenderer& r) {
@@ -1180,6 +1213,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "perf_bench",    false, false, build_perf_bench,    check_perf_bench },
         { "vertex_strip",  false, false, build_vertex_strip,  check_vertex_strip },
         { "frustum_clip",  false, false, build_frustum_clip,  check_frustum_clip },
+        { "clip_sides",    false, false, build_clip_sides,    check_clip_sides },
         { "viewport_queue", false, false, build_viewport_queue, check_viewport_queue },
         { "sample_grid", false, false, build_sample_grid, check_sample_grid },
         { "depth_pairs", false, false, build_depth_pairs, check_depth_pairs },
