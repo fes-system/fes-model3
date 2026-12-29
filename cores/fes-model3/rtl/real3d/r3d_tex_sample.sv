@@ -146,17 +146,25 @@ module r3d_tex_sample (
     // Wrap coordinates modulo two. Repeat only consumes the
     // fractional bits. Mirror and a detail texture at half scale
     // also use the parity bit. No other integer bits reach the taps.
-    function automatic logic [16:0] f32_to_q16(input logic [31:0] x);
-        logic [39:0] shifted;
-        logic [16:0] mag;
+    // A 1024-wide base needs 10 index bits and 8 filter bits.
+    // Micro scale can reach 256, requiring eight more bits before
+    // selecting the detail coordinates.
+    function automatic logic [26:0] f32_to_q26(input logic [31:0] x);
+        logic [49:0] shifted;
+        logic [26:0] mag;
         logic [7:0] dist_r;
         dist_r = 8'd150 - x[30:23];
-        shifted = {1'b1, x[22:0], 16'd0} >> dist_r[5:0];
-        mag = (dist_r > 8'd39) ? 17'd0 : shifted[16:0];
-        f32_to_q16 = x[31] ? -mag : mag;
+        shifted = {1'b1, x[22:0], 26'd0} >> dist_r[5:0];
+        mag = (dist_r > 8'd49) ? 27'd0 : shifted[26:0];
+        f32_to_q26 = x[31] ? -mag : mag;
     endfunction
 
-    // Compute approximate signed Q8.8 log2(x) for positive normal FP32 x
+    // Detail maps repeat over 128 texels. Keep exactly seven
+    // texel bits and eight filter bits after scaling by 2^(scale-2).
+    function automatic logic [18:0] micro_coord(input logic [26:0] uv, input logic [3:0] scale);
+        micro_coord = {1'b0, uv[(5'd13 - {1'b0, scale}) +: 15], 3'd0};
+    endfunction
+
     function automatic logic signed [15:0] f32_log2_q8(input logic [31:0] x);
         logic signed [9:0] e_unb;
         logic [7:0] frac;
@@ -190,37 +198,30 @@ module r3d_tex_sample (
         };
     endfunction
 
-    // Compute bilinear tap indices i0, i1 and Q0.8 frac from wrapped Q1.16 coord and log2(size)
+    // Compute bilinear tap indices i0, i1 and Q0.8 frac from wrapped Q1.18 coord and log2(size)
     task automatic calc_tex_loc(
         input  logic [1:0]         wmode,
         input  logic [3:0]         log_sz,  // 0..10 (size = 1 << log_sz)
-        input  logic [16:0]        q_coord,
+        input  logic [18:0]        q_coord,
         output logic [10:0]        i0,
         output logic [10:0]        i1,
         output logic [8:0]         frac_q8
     );
-        logic [16:0] s_q16;    // [0, 1.0] in Q1.16
-        logic [26:0] tc_full;  // s * size - 0.5 in signed Q11.16
-        logic signed [27:0] tc_s;
+        logic [18:0] s_q18;    // [0, 1.0] in Q1.18
+        logic [28:0] tc_full;  // unsigned s * size in Q11.18
+        logic signed [29:0] tc_s;
         logic signed [11:0] fl;
         logic [10:0] sz_mask;
         sz_mask = (11'd1 << log_sz) - 11'd1;
 
-        if (wmode == 2'd2) begin
-            // Mirror: odd integer flips frac
-            if (q_coord[16]) begin
-                s_q16 = (q_coord[15:0] == 16'd0) ? 17'h10000 : (17'h10000 - {1'b0, q_coord[15:0]});
-            end else begin
-                s_q16 = {1'b0, q_coord[15:0]};
-            end
-        end else begin
-            s_q16 = {1'b0, q_coord[15:0]};
-        end
+        // Mirror the fractional coordinate on odd intervals.
+        s_q18 = (wmode == 2'd2 && q_coord[18])
+                ? 19'h40000 - {1'b0, q_coord[17:0]} : {1'b0, q_coord[17:0]};
 
-        tc_full = {10'd0, s_q16} << log_sz;
-        tc_s    = $signed({1'b0, tc_full}) - 28'sd32768; // subtract 0.5 in Q16
-        fl      = tc_s[27:16];
-        frac_q8 = {1'b0, tc_s[15:8]};
+        tc_full = {10'd0, s_q18} << log_sz;
+        tc_s    = $signed({1'b0, tc_full}) - 30'sd131072; // subtract 0.5 in Q18
+        fl      = tc_s[29:18];
+        frac_q8 = {1'b0, tc_s[17:10]};
 
         if (wmode == 2'd0) begin
             // Repeat (modulo power-of-2 size)
@@ -251,10 +252,10 @@ module r3d_tex_sample (
 
     settings_t prep, cfg;
     logic prep_valid, prep_bad;
-    logic [16:0] prep_uq, r_uq, r_vq;
+    logic [26:0] prep_uq, r_uq, r_vq;
     logic signed [15:0] prep_log, r_lod_q8;
     logic [31:0] prep_v, prep_lb;
-    wire [16:0] q16_res = f32_to_q16(prep_valid ? prep_v : u_f32);
+    wire [26:0] q26_res = f32_to_q26(prep_valid ? prep_v : u_f32);
     wire signed [15:0] log2_res = f32_log2_q8(prep_valid ? prep_lb : inv_w_f32);
     assign busy = prep_valid;
 
@@ -273,7 +274,7 @@ module r3d_tex_sample (
     logic [8:0]         st_frac_l;
     logic [1:0]         loc_wu, loc_wv;
     logic [3:0]         loc_lu, loc_lv;
-    logic [16:0]        loc_qu, loc_qv;
+    logic [18:0]        loc_qu, loc_qv;
     logic [10:0]        loc_o0, loc_o1, loc_p0, loc_p1;
     logic [8:0]         loc_f, loc_g;
     logic [10:0]        st_cur_lx;
@@ -306,8 +307,8 @@ module r3d_tex_sample (
             loc_wv      = cfg.wv;
             loc_lu      = (({1'b0, cfg.twc} + 4'd5) > st_level) ? (({1'b0, cfg.twc} + 4'd5) - st_level) : 4'd0;
             loc_lv      = (({1'b0, cfg.thc} + 4'd5) > st_level) ? (({1'b0, cfg.thc} + 4'd5) - st_level) : 4'd0;
-            loc_qu      = r_uq;
-            loc_qv      = r_vq;
+            loc_qu      = r_uq[26:8];
+            loc_qv      = r_vq[26:8];
             st_cur_page = cfg.page;
             st_cur_lx   = mip_x_base(st_level) + (cfg.tx >> st_level);
             st_cur_ly   = mip_y_base(st_level) + (cfg.ty >> st_level);
@@ -316,8 +317,8 @@ module r3d_tex_sample (
             loc_wv      = 2'd0;
             loc_lu      = 4'd7;
             loc_lv      = 4'd7;
-            loc_qu      = (sc_sh_u >= 4'd2) ? (r_uq << (sc_sh_u - 4'd2)) : (r_uq >> 1);
-            loc_qv      = (sc_sh_v >= 4'd2) ? (r_vq << (sc_sh_v - 4'd2)) : (r_vq >> 1);
+            loc_qu      = micro_coord(r_uq, sc_sh_u);
+            loc_qv      = micro_coord(r_vq, sc_sh_v);
             st_cur_page = ~cfg.page;
             st_cur_lx   = cfg.mid[1] ? 11'd128 : 11'd0;
             st_cur_ly   = {1'b0, cfg.mid[2], cfg.mid[0], 7'd0};
@@ -383,7 +384,7 @@ module r3d_tex_sample (
                          tex_h_code >= 6 ? 3'd0 : tex_h_code,
                          tex_fmt, wrap_u, wrap_v, alpha_test, trans_edge,
                          texture_alpha, inverted, micro_tex, micro_id, micro_min_lod};
-                prep_uq <= q16_res;
+                prep_uq <= q26_res;
                 prep_v <= v_f32;
                 prep_lb <= lod_base_f32;
                 prep_log <= log2_res;
@@ -396,7 +397,7 @@ module r3d_tex_sample (
                 l_sum = (prep_log <<< 1) + log2_res;
                 cfg <= prep;
                 r_uq <= prep_uq;
-                r_vq <= q16_res;
+                r_vq <= q26_res;
                 r_lod_q8 <= prep_bad ? 16'sd0 : -l_sum;
                 prep_valid <= 1'b0;
                 pass <= 1'b0;
