@@ -768,6 +768,17 @@ bool check_matrix_paths(const RefRenderer& r, std::string& msg) {
     return false;
 }
 
+// A nonzero environment slot supplies an inverse transform. Its basis
+// cancels the coordinate fix-up, leaving the negated translation. Follow
+// it with alternating matrix loads, translations and basis resets.
+void build_matrix_env(RefRenderer& r) {
+    build_matrix_paths(r);
+    r.cull_hi[0x15] = 2;
+    const float env[12] = {0.0625f, -0.03125f, -0.25f, 0,1,0, 0,0,-1, -1,0,0};
+    for (unsigned i = 0; i < 12; ++i)
+        r.cull_lo[0x1000 + 24 + i] = f32_to_bits(env[i]);
+}
+
 // The decal in viewport zero and the ordinary quad in viewport one
 // have the same adjusted depth. The last writer must be viewport one.
 void build_viewport_order(RefRenderer& r) {
@@ -1308,6 +1319,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "gouraud_quad",  false, false, build_gouraud_quad,  check_gouraud_quad },
         { "matrix_paths",  false, false, build_matrix_paths,  check_matrix_paths },
         { "matrix_paths15", false, false, build_matrix_paths,  check_matrix_paths, true },
+        { "matrix_env", false, false, build_matrix_env, check_matrix_paths },
         { "viewport_order", false, false, build_viewport_order, check_viewport_order },
         { "viewport_state", false, false, build_viewport_state, check_viewport_state },
         { "cull_tree",     false, false, build_cull_tree,     check_cull_tree },
