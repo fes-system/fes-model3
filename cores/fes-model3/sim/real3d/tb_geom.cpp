@@ -242,6 +242,10 @@ int main(int argc, char** argv) {
                 ok = false;
                 reason = "node visited/culled count mismatch";
             }
+            if (ok && sc.name == "clip_sides" && (got_tris.size() != 29 || total_cyc >= 4600)) {
+                ok = false;
+                reason = "expected 29 clipped triangles in fewer than 4,600 clocks";
+            }
             if (ok && sc.name == "perf_bench" && total_cyc >= 105000) {
                 ok = false;
                 reason = "perf_bench exceeded 105k cycles";
