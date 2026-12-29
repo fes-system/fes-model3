@@ -97,7 +97,10 @@ module r3d_raster
     // Optional bulk clear command port (used when FAST_CLEAR=1)
     output logic        fb_clr_req,
     output logic        fb_clr_is_fb,
-    output logic [8:0]  fb_clr_width,
+    output logic [8:0]  fb_clr_left,
+    output logic [8:0]  fb_clr_right,
+    output logic [8:0]  fb_clr_top,
+    output logic [8:0]  fb_clr_bottom,
     output logic [31:0] fb_clr_rgba,
     input  logic        fb_clr_ack,
 
@@ -257,8 +260,6 @@ module r3d_raster
         ST_FB_WR_WAIT = 5'd3,
         ST_TRI_SETUP  = 5'd4,
         ST_TRI_PX     = 5'd5,
-        ST_PX_SHADE   = 5'd9,
-        ST_PX_LIGHT   = 5'd10,
         ST_PX_SPOT    = 5'd11,
         ST_PX_COMB1   = 5'd12,
         ST_PX_COMB2   = 5'd13,
@@ -365,9 +366,8 @@ module r3d_raster
     // Per-pixel working registers
     logic [31:0] conv_f_r, px_depth, px_vz_f, tex_colour;
     logic [9:0]  px_x, px_y;
-    logic [2:0]  spec_cnt;
-    logic [12:0] spec_sq_q;
-    logic signed [19:0] sp_lobe_q, fog_a_q, spec_q, sh_raw_q;
+    logic signed [19:0] spec_lobe_q;
+    logic signed [19:0] sp_lobe_q, fog_a_q, sh_raw_q;
     logic signed [19:0] col_r_q, col_g_q, col_b_q, col_a_q;
     logic signed [19:0] lr_q, lg_q, lb_q;
     logic [31:0] reg_a;
@@ -377,12 +377,12 @@ module r3d_raster
 
     // Fog rect scratch (8-bit integer only)
     logic [7:0]  fog_amb_r, fog_amb_g, fog_amb_b, fog_a_r, fog_inva;
-    // A clear leaves the left fb_clr_width pixels of every row
-    // identical, with zero marks. A fog pass contained in that region
-    // can use the previous colour without reading external memory.
-    // Keep the fill arguments until the next colour clear.
+    // Half-open bounds of the last uniform colour fill. A contained
+    // fog rectangle sees that same colour and no checkerboard marks.
+    // Neither a depth clear nor an overlapping second fog pass may
+    // expand the region we know to be uniform.
     logic bg_uniform;
-    logic fog_uniform, fog_bulk;
+    logic fog_uniform;
     wire [31:0] fog_dst = fog_uniform ? fb_clr_rgba : fb_rd_rgba;
 
     wire _unused_ok = &{1'b0, fog_rect_atten};
@@ -510,10 +510,6 @@ module r3d_raster
     wire signed [19:0] u8q_res2 = u8_to_q12(u8q_in2);
     wire signed [19:0] u8q_res3 = u8_to_q12(u8q_in3);
 
-    // Specular squaring next term (shared with mq1_a on final squaring cycle)
-    wire [25:0] spec_sq_prod = (26'(spec_sq_q) * 26'(spec_sq_q)) + 26'd2048;
-    wire [12:0] spec_sq_next = spec_sq_prod[24:12];
-
     // 5x shared mul_q12 lanes (was 14x) — scalar wires keep Verilator dependency graph acyclic
     logic signed [19:0] mq0_a, mq0_b, mq1_a, mq1_b, mq2_a, mq2_b, mq3_a, mq3_b, mq4_a, mq4_b;
     wire signed [19:0] mq0_res = mul_q12(mq0_a, mq0_b);
@@ -533,12 +529,8 @@ module r3d_raster
         mq2_a = 20'sd0; mq2_b = 20'sd0;
         mq3_a = 20'sd0; mq3_b = 20'sd0;
         case (state)
-            ST_PX_SHADE: begin
-                mq0_a = flat_spec_q; mq0_b = spec_gain_q;
-            end
-            ST_PX_LIGHT: begin
+            ST_PX_SPOT: begin
                 mq3_a = fog_int_q; mq3_b = fog_sum_clamped;
-                mq1_a = $signed({7'd0, spec_sq_next}); mq1_b = spec_gain_q;
             end
             ST_PX_COMB1: begin
                 mq0_a = u8q_res0; mq0_b = tri_cr_q;
@@ -563,8 +555,9 @@ module r3d_raster
                                   (sh_raw_q < -20'sd4096) ? -20'sd4096 : sh_raw_q;
     wire signed [19:0] comb1_sf_w = (sh_sun_q[19] && vp.sun_clamp) ? 20'sd0 : sh_sun_q;
     always_comb begin
-        mq4_a = comb1_sf_w;
-        mq4_b = sun_int_q;
+        // The second colour stage no longer needs the sunlight product.
+        mq4_a = (state == ST_PX_COMB2) ? spec_lobe_q : comb1_sf_w;
+        mq4_b = (state == ST_PX_COMB2) ? spec_gain_q : sun_int_q;
     end
 
     // Apply translucent negative-shade clamp in ST_PX_COMB2 on registered col_a_q.
@@ -886,7 +879,11 @@ module r3d_raster
     // Preserve the full depth path for exceptional exponents, where
     // a reciprocal may flush to zero or the lobe may be non-finite.
     wire use_spot = tri_spot_en && (inside_spot || vp.spot_extent[30:23] >= 8'd252);
-    wire special_light = tri_r.lighting && (tri_r.specular || sample_spot);
+    wire [12:0] smooth_lobe;
+    r3d_specular_lobe u_lobe (
+        .clk, .enable(take_sample), .shade(sample_meta.shade),
+        .shininess(tri_r.shininess), .lobe(smooth_lobe)
+    );
     // mul_fog samples vz at take_sample. Capture the result once,
     // even if the previous output holds COMB1 for several cycles.
     logic sampled;
@@ -1106,7 +1103,10 @@ module r3d_raster
             fb_clr_req      <= 1'b0;
             fb_clr_is_fb    <= 1'b0;
             bg_uniform      <= 1'b0;
-            fb_clr_width    <= 9'd496;
+            fb_clr_left   <= 9'd0;
+            fb_clr_right  <= 9'd496;
+            fb_clr_top    <= 9'd0;
+            fb_clr_bottom <= 9'd384;
             fb_clr_rgba     <= 32'd0;
             fb_wr_req       <= 1'b0;
             fb_wr_addr      <= 18'd0;
@@ -1140,10 +1140,10 @@ module r3d_raster
             cur_x <= 10'd0; cur_y <= 10'd0;
             clr_addr <= 18'd0; clr_end <= 18'd0; clr_is_fb <= 1'b0;
             conv_f_r <= 32'd0;
-            spec_cnt <= 3'd0; spec_sq_q <= 13'd0;
+            spec_lobe_q <= 20'sd0;
             los_pri_r <= 2'd0;
             tri_need_fd <= 1'b0; tri_fog_en <= 1'b0; tri_spot_en <= 1'b0; tri_orig_a_lt1 <= 1'b0;
-            sp_lobe_q <= 20'sd0; fog_a_q <= 20'sd0; spec_q <= 20'sd0; sh_raw_q <= 20'sd0;
+            sp_lobe_q <= 20'sd0; fog_a_q <= 20'sd0; sh_raw_q <= 20'sd0;
             col_r_q <= 20'sd0; col_g_q <= 20'sd0; col_b_q <= 20'sd0; col_a_q <= 20'sd0;
             lr_q <= 20'sd0; lg_q <= 20'sd0; lb_q <= 20'sd0;
         end else begin
@@ -1395,7 +1395,10 @@ module r3d_raster
                         if (FAST_CLEAR) begin
                             if (cmd_clear_fb) begin
                                 bg_uniform <= 1'b1;
-                                fb_clr_width <= 9'd496;
+                                fb_clr_left   <= 9'd0;
+                                fb_clr_right  <= 9'd496;
+                                fb_clr_top    <= 9'd0;
+                                fb_clr_bottom <= 9'd384;
                             end
                             fb_clr_req   <= 1'b1;
                             fb_clr_is_fb <= cmd_clear_fb;
@@ -1408,14 +1411,24 @@ module r3d_raster
                         end
                     end else if (cmd_fog_rect) begin
                         r3d_vp_t ve;
+                        logic [15:0] right, bottom;
                         ve = vp_load ? vp_in : vp;
+                        // X and the extents are unsigned. The viewport
+                        // origin Y = 384 - (raw_y + height) can be negative.
+                        // Compute both exclusive ends before clipping.
+                        right  = ve.vp_x + ve.vp_w;
+                        bottom = ve.vp_y + ve.vp_h;
                         cur_x <= ve.vp_x[9:0];
-                        cur_y <= ve.vp_y[9:0];
-                        max_x <= (ve.vp_x + ve.vp_w > 16'd496) ? 10'd495 : (ve.vp_x[9:0] + ve.vp_w[9:0] - 10'd1);
-                        max_y <= (ve.vp_y + ve.vp_h > 16'd384) ? 10'd383 : (ve.vp_y[9:0] + ve.vp_h[9:0] - 10'd1);
+                        cur_y <= ve.vp_y[15] ? 10'd0 : ve.vp_y[9:0];
+                        max_x <= right > 496 ? 10'd495 : right[9:0] - 10'd1;
+                        max_y <= bottom > 384 ? 10'd383 : bottom[9:0] - 10'd1;
                         min_x <= ve.vp_x[9:0];
                         step  <= 6'd0;
-                        state <= ST_FOG_CALC;
+                        if (ve.vp_w == 0 || ve.vp_h == 0 || ve.vp_x >= 496 ||
+                            $signed(ve.vp_y) >= 384 || $signed(bottom) <= 0)
+                            cmd_done <= 1'b1;
+                        else
+                            state <= ST_FOG_CALC;
                     end else if (cmd_los) begin
                         r3d_vp_t ve;
                         ve = vp_load ? vp_in : vp;
@@ -1565,32 +1578,6 @@ module r3d_raster
                     end
                 end
 
-                ST_PX_SHADE: begin
-                    step <= 6'd2;
-                    spec_cnt <= 0;
-                    if (tri_r.lighting && tri_r.specular && tri_r.smooth_shading) begin
-                        spec_sq_q <= sh_sun_q[19] ? 13'd0 : sh_sun_q[12:0];
-                        spec_cnt <= 3'd3 + {1'b0, tri_r.shininess};
-                        state <= ST_PX_LIGHT;
-                    end else begin
-                        if (tri_r.lighting && tri_r.specular) spec_q <= mq0_res;
-                        if (tri_fog_en) state <= ST_PX_LIGHT;
-                        else if (tri_r.lighting && sample_spot) state <= ST_PX_SPOT;
-                        else state <= ST_PX_COMB1;
-                    end
-                end
-
-                ST_PX_LIGHT: begin
-                    if (tri_fog_en) fog_a_q <= mq3_res;
-                    if (spec_cnt > 1) begin
-                        spec_sq_q <= spec_sq_next;
-                        spec_cnt <= spec_cnt - 3'd1;
-                    end else begin
-                        if (spec_cnt == 1) spec_q <= mq1_res;
-                        state <= (tri_r.lighting && sample_spot) ? ST_PX_SPOT : ST_PX_COMB1;
-                    end
-                end
-
                 // Apply the original FP32 depth attenuation to the exact ellipse weight.
                 ST_PX_SPOT: begin
                     case (step)
@@ -1598,6 +1585,9 @@ module r3d_raster
                             step <= 6'd3; call_fpu(FP32_CMP, {~px_vz_f[31], px_vz_f[30:0]}, vp.spot_start, ST_PX_SPOT);
                         end
                         6'd3: begin
+                            // The density product arrived while the FP32 comparison
+                            // ran. Save fog before the spotlight reuses conv_f_r.
+                            if (tri_fog_en) fog_a_q <= mq3_res;
                             if (vp.spot_extent[30:23] == 8'd0 || fpu_cmp[0]) begin
                                 sp_lobe_q <= 20'sd0;
                                 state     <= ST_PX_COMB1;
@@ -1645,6 +1635,9 @@ module r3d_raster
                     end
                     col_r_q <= cr; col_g_q <= cg; col_b_q <= cb; col_a_q <= ca;
                     base_l = mq4_res + amb_int_q;
+                    if (!tri_r.lighting || !tri_r.specular) spec_lobe_q <= 0;
+                    else if (tri_r.smooth_shading) spec_lobe_q <= $signed({7'd0, smooth_lobe});
+                    else spec_lobe_q <= flat_spec_q;
                     if (step15) begin
                         logic signed [19:0] tmp_r, tmp_g, tmp_b;
                         tmp_r = base_l + (vp.spot_col[2] ? sp_lobe_q : 20'sd0);
@@ -1662,23 +1655,21 @@ module r3d_raster
                 end
 
                 ST_PX_COMB2: begin
-                    // Specular and spotlight paths have already latched
-                    // fog before the shared converter is reused.
                     output_fog <= !tri_fog_en ? 13'd0 :
-                                  special_light ? fog_a_q[12:0] : mq3_res[12:0];
+                                  sample_spot ? fog_a_q[12:0] : mq3_res[12:0];
                     if (col_a_q < 20'sd128) begin // alpha < 1/32 (on registered col_a_q)
                         state <= ST_TRI_PX;
                     end else begin
                         if (tri_r.lighting || step15) begin
                             logic signed [19:0] dr, dg, db;
-                            dr = mq0_res + (tri_r.lighting ? spec_q : 20'sd0);
-                            dg = mq1_res + (tri_r.lighting ? spec_q : 20'sd0);
-                            db = mq2_res + (tri_r.lighting ? spec_q : 20'sd0);
+                            dr = mq0_res + mq4_res;
+                            dg = mq1_res + mq4_res;
+                            db = mq2_res + mq4_res;
                             col_r_q <= clamp01_q12(dr);
                             col_g_q <= clamp01_q12(dg);
                             col_b_q <= clamp01_q12(db);
-                            if (tri_r.lighting && tri_orig_a_lt1 && !spec_q[19] && (spec_q > col_a_q))
-                                col_a_q <= spec_q;
+                            if (tri_r.lighting && tri_orig_a_lt1 && !mq4_res[19] && (mq4_res > col_a_q))
+                                col_a_q <= mq4_res;
                         end else begin
                             col_r_q <= clamp01_q12(col_r_q);
                             col_g_q <= clamp01_q12(col_g_q);
@@ -1698,21 +1689,25 @@ module r3d_raster
                     fog_amb_b <= d255_res2;
                     fog_a_r   <= fog_rect_a;
                     fog_inva  <= 8'd255 - fog_rect_a;
-                    fog_uniform <= FAST_CLEAR && bg_uniform && max_x < {1'b0, fb_clr_width};
-                    fog_bulk <= cur_x == 0 && cur_y == 0 && max_y == 383;
+                    fog_uniform <= FAST_CLEAR && bg_uniform &&
+                                   cur_x >= {1'b0, fb_clr_left} && max_x < {1'b0, fb_clr_right} &&
+                                   cur_y >= {1'b0, fb_clr_top} && max_y < {1'b0, fb_clr_bottom};
                     step      <= 6'd0;
                     state     <= ST_FOG_LOOP;
                 end
 
                 ST_FOG_LOOP: begin
-                    if (fog_uniform && fog_bulk) begin
-                        fb_clr_width <= max_x[8:0] + 9'd1;
+                    if (fog_uniform) begin
+                        fb_clr_left   <= cur_x[8:0];
+                        fb_clr_right  <= max_x[8:0] + 9'd1;
+                        fb_clr_top    <= cur_y[8:0];
+                        fb_clr_bottom <= max_y[8:0] + 9'd1;
                         fb_clr_rgba  <= {d255_res0, d255_res1, d255_res2, d255_res3};
                         fb_clr_req   <= 1'b1;
                         fb_clr_is_fb <= 1'b1;
                         state        <= ST_CLEAR_BULK;
                     end else if (step == 6'd0) begin
-                        if (!fog_uniform) call_fb_rd(fb_idx_w, ST_FOG_LOOP, 1'b1);
+                        call_fb_rd(fb_idx_w, ST_FOG_LOOP, 1'b1);
                         step <= 6'd1;
                     end else if (step == 6'd1) begin
                         fb_wr_req     <= 1'b1;
@@ -1773,12 +1768,12 @@ module r3d_raster
                     sh_raw_q <= {{6{sample_meta.shade[13]}}, sample_meta.shade};
                     sp_lobe_q <= 0;
                     fog_a_q <= 0;
-                    spec_q <= 0;
-                    sample_spot <= use_spot;
+                    sample_spot <= tri_r.lighting && use_spot;
                     spot_weight <= inside_spot ? 7'd64 - radius_sq[6:0] : 7'd0;
-                    if (tri_r.lighting && (tri_r.specular || use_spot))
-                        state <= ST_PX_SHADE;
-                    else state <= ST_PX_COMB1;
+                    if (tri_r.lighting && use_spot) begin
+                        step <= 6'd2;
+                        state <= ST_PX_SPOT;
+                    end else state <= ST_PX_COMB1;
                 end
             end
 
@@ -2058,5 +2053,71 @@ module r3d_blk_to_f32 (
         else if (e <= 0) q = {total[31], 31'd0};
         else if (e >= 255) q = {total[31], 8'hff, 23'd0};
         else q = {total[31], e[7:0], total[22:0]};
+    end
+endmodule
+
+// Positive Q12 sunlight raised to 8, 16, 32 or 64. Each square has
+// its own rounding step. All four powers are monotone. For inputs
+// 0..1023 all four are zero, at 2047 the maxima are (16,0,0,0),
+// and at 3071 they are (409,41,0,0). Pack only the nonzero fields
+// for each input band in one 1024 x 68 ROM. Handle unity separately.
+module r3d_specular_lobe (
+    input  logic clk, enable,
+    input  logic signed [13:0] shade,
+    input  logic [1:0] shininess,
+    output logic [12:0] lobe
+);
+    function automatic integer unsigned rounded_power(
+        input integer unsigned x, input int squares
+    );
+        integer unsigned y;
+        y = x;
+        for (int k = 0; k < squares; ++k)
+            y = (y*y + 2048) >> 12;
+        return y;
+    endfunction
+
+    typedef struct packed {
+        logic [4:0]  low8;
+        logic [8:0]  mid8;
+        logic [5:0]  mid16;
+        logic [11:0] high8, high16, high32, high64;
+    } powers_t;
+    (* romstyle = "M20K" *) powers_t powers [0:1023];
+    initial begin
+        for (int i = 0; i < 1024; ++i) begin
+            powers[i] = {5'(rounded_power(i+1024, 3)),
+                         9'(rounded_power(i+2048, 3)), 6'(rounded_power(i+2048, 4)),
+                         12'(rounded_power(i+3072, 3)), 12'(rounded_power(i+3072, 4)),
+                         12'(rounded_power(i+3072, 5)), 12'(rounded_power(i+3072, 6))};
+        end
+    end
+
+    powers_t q;
+    logic [3:0] band;
+    logic [1:0] exponent;
+    always_ff @(posedge clk) begin
+        if (enable) begin
+            q <= powers[shade[9:0]];
+            band <= shade[13:10];
+            exponent <= shininess;
+        end
+    end
+    always_comb begin
+        case (band)
+            4'd1: lobe = exponent == 0 ? {8'd0, q.low8} : 13'd0;
+            4'd2: lobe = exponent == 0 ? {4'd0, q.mid8} :
+                         exponent == 1 ? {7'd0, q.mid16} : 13'd0;
+            4'd3: begin
+                case (exponent)
+                    2'd0: lobe = {1'b0, q.high8};
+                    2'd1: lobe = {1'b0, q.high16};
+                    2'd2: lobe = {1'b0, q.high32};
+                    default: lobe = {1'b0, q.high64};
+                endcase
+            end
+            4'd4, 4'd5, 4'd6, 4'd7: lobe = 13'd4096;
+            default: lobe = 13'd0;
+        endcase
     end
 endmodule
