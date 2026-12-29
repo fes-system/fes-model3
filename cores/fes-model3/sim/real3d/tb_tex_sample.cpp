@@ -234,30 +234,37 @@ static bool check_stream(Vtex_sample_tb_top* top, const std::vector<uint16_t>& t
     int wait = stall_first ? 120 : 0;
     unsigned row = 0;
     size_t tx = 0, rx = 0, pending = 0;
-    int anticipated = -1;
+    int anticipated = -1, filling = -1;
     unsigned confirmed = 0;
     const size_t count = tests.size() * 8;
     for (size_t cycle = 0; cycle < 500 * count; ++cycle) {
         top->req_valid = tx != count;
         if (tx < count) present(top, tests[tx % tests.size()]);
+        // A hint for the following tile can appear as soon as the
+        // new request starts, even before its first data beat.
+        if (top->mem_req && filling < 0 && anticipated >= 0)
+            wait = std::max(wait, 3);
         memory(top, tex_ram, wait, row, rng);
         top->clk = 0; top->eval();
-        // A hint identifies the next actual miss, not another tap
-        // in this fill. It stays valid until the current burst ends.
-        if (top->mem_req && row == 1 && top->mem_ack && anticipated >= 0) {
-            if (top->mem_addr != anticipated) {
-                std::fprintf(stderr, "expected tile %d, requested %u\n", anticipated, top->mem_addr);
-                return false;
+        if (top->mem_req && filling < 0) {
+            filling = top->mem_addr;
+            if (anticipated >= 0) {
+                if (filling != anticipated) {
+                    std::fprintf(stderr, "expected tile %d, requested %d\n", anticipated, filling);
+                    return false;
+                }
+                anticipated = -1;
+                ++confirmed;
             }
-            anticipated = -1;
-            ++confirmed;
         }
+        if (filling >= 0 && (!top->mem_req || top->mem_addr != filling)) return false;
         if (top->mem_next & 0x4000) {
             int tile = top->mem_next & 0x3fff;
-            if (!top->mem_req || tile == top->mem_addr ||
+            if (!top->mem_req || tile == filling ||
                 (anticipated >= 0 && anticipated != tile)) return false;
             anticipated = tile;
-        }
+        } else if (anticipated >= 0 && top->mem_req) return false;
+        if (top->mem_ack && top->mem_row == 15) filling = -1;
         if (top->req_valid && !top->busy) ++tx;
         top->clk = 1; top->eval();
         pending = std::max(pending, tx - rx);
@@ -269,7 +276,7 @@ static bool check_stream(Vtex_sample_tb_top* top, const std::vector<uint16_t>& t
         if (++rx == count) {
             std::printf("  stream: %zu ordered results, %zu outstanding, %u hints confirmed\n",
                         count, pending, confirmed);
-            return pending >= (stall_first ? 32u : 3u) && confirmed > 0 && anticipated == -1;
+            return pending >= (stall_first ? 32u : 3u) && confirmed > 0 && anticipated == -1 && filling == -1;
         }
     }
     std::fprintf(stderr, "stream timeout after %zu inputs and %zu responses\n", tx, rx);
@@ -338,6 +345,26 @@ int main(int argc, char** argv) {
     }
     tests.push_back({ "tile_page_wrap", 1, 2016, 992, 0, 0, 7, 0, 0, false, false, true, false,
                       false, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f });
+
+    // 1024-wide base levels need 18 fractional bits to locate
+    // a sample within 1/256 of a texel. The maximum micro scale
+    // advances by four detail texels per 1/65536 of a base UV.
+    for (int y : {383, 384, 385})
+        for (int x : {383, 384, 385})
+            tex_ram[y * SHEET_W + x] = (x == 384 && y == 384) ? 0x7fff : 0;
+    const float edge = (384.5f - 1.0f / 256) / 1024;
+    for (int wrap : {0, 1, 2}) {
+        for (float uv : {edge, edge - 2.0f, 2.0f - edge})
+            tests.push_back({"fine_base", 0, 0, 0, 5, 5, 0, wrap, wrap,
+                             false, false, false, false, false, 0, 0, uv, uv, 1.0f, 1.0f});
+    }
+    for (int lod : {0, 1, 2, 3}) {
+        const float span = 1024.0f * float(1 << (1 << lod));
+        for (float texel : {1.5f, 3.75f, 4.5f, -2.25f})
+            tests.push_back({"fine_micro", 0, 0, 0, 5, 5, 0, 0, 0,
+                             false, false, false, false, true, 2, lod,
+                             0.125f + texel / span, 0.25f + 1.5f / span, 1.0f, 256.0f});
+    }
 
     // Off-centre interpolation distinguishes even/odd row order,
     // a duplicated neighbour, and the two edges of the cache tile.
