@@ -401,7 +401,9 @@ module r3d_geom
     // Convert header and vertex words as the geometry port returns them.
     // The top 24 bits are exact binary fractions. The normal bytes use
     // (2*s+1)/255, except for unsigned fixed shade with specular enabled.
-    logic reading_header, last_polygon;
+    logic reading_header, last_polygon, reading_lod;
+    wire [23:0] lod_base = vp_lod_base + {14'd0, node_w[1][18:12], 3'b000};
+    wire [2:0] first_lod = node_w[0][3] ? 3'd0 : 3'd6;
     logic [31:0] tx_tex_np;
     wire hdr_word = reading_header && mem_ack;
     wire header_last = hdr_word && step == 6'd6;
@@ -846,12 +848,20 @@ module r3d_geom
     // The last two stages of A + (B-A)*t use row zero's existing
     // multiplier and adder, with exactly the same rounding points.
     wire lerp = state == ST_TRI_CLIP;
+    // The frustum pipeline needs no plane products until step 5.
+    // Use 0..1 for the two radii and 2..4 for the three squares. Match
+    // the scalar path's (x*x + y*y) + z*z, rounding each operation.
+    wire radius_cycle = frustum && sub_step < 2;
+    wire [31:0] radius = r3d_pf16_to_f32(sub_step[0] ? node_w[7][31:16] : node_w[7][15:0]);
+    wire [31:0] frust_term = radius_cycle ? cur_model_scale :
+                             sub_step < 5 ? mram_a_rdata : plane_term;
+    wire first_pair = frustum ? sub_step != 5 : mm_cycle[1:0] == 0;
     r3d_fp32_lane #(.MUL(1)) mm_mul (
-        .clk, .a(lerp ? cl_diff : mram_a_rdata),
-        .b(lerp ? cl_t : frustum ? plane_term : mram_b_rdata), .q(mm_product));
+        .clk, .a(lerp ? cl_diff : radius_cycle ? radius : mram_a_rdata),
+        .b(lerp ? cl_t : frustum ? frust_term : mram_b_rdata), .q(mm_product));
     always_ff @(posedge clk) mm_first <= mm_product;
     r3d_fp32_lane mm_add (
-        .clk, .a(lerp ? cl_a_qq : (frustum || mm_cycle[1:0] == 0) ? mm_first : mm_sum),
+        .clk, .a(lerp ? cl_a_qq : first_pair ? mm_first : mm_sum),
         .b(mm_product), .q(mm_sum));
     assign cl_lerp = mm_sum;
 
@@ -916,6 +926,7 @@ module r3d_geom
             drawing_layer     <= 1'b0;
             layer_seen        <= 1'b0;
             reading_header    <= 1'b0;
+            reading_lod       <= 1'b0;
             mem_req           <= 1'b0;
             mem_region        <= 2'd0;
             mem_addr          <= 23'd0;
@@ -1012,6 +1023,24 @@ module r3d_geom
             tstk_we   <= 1'b0;
             mram_a_we <= 1'b0;
             mram_b_we <= 1'b0;
+            // Fetch the detail table in parallel with reciprocal square
+            // root. A direct child uses only the last threshold and blend.
+            // ST_LOD_RD joins the two paths regardless of which ends first.
+            if (reading_lod && mem_ack) begin
+                logic [23:0] next_word;
+                next_word = lod_base + {18'd0, step + 6'd1};
+                mram_a_we    <= 1'b1;
+                mram_a_waddr <= scratch({3'b111, step[2:0]});
+                mram_a_wdata <= mem_rdata;
+                if (step == 6'd7) begin
+                    mem_req     <= 1'b0;
+                    reading_lod <= 1'b0;
+                end else begin
+                    step       <= step + 6'd1;
+                    mem_region <= cull_region(next_word);
+                    mem_addr   <= cull_offset(next_word);
+                end
+            end
             // The final orientation consumes the face normal at
             // sub-step 0. While the vertices transform, clip and
             // project, stream the next seven header words into the
@@ -1735,101 +1764,62 @@ module r3d_geom
                 end
 
                 ST_FRUST_CALC: begin
-                    // On Step 1.5 with non-unit modelScale, pre-scale cull_r and blend_r
-                    // using step=0..2 before launching the unmodified sub_step=0..14 pipeline.
-                    if (step15 && cur_model_scale != F32_ONE && step < 6'd3) begin
-                        mram_a_re <= 1'b0;
-                        if (step == 6'd0) begin
-                            step <= 6'd1;
-                            call_fpu(FP32_MUL, r3d_pf16_to_f32(node_w[7][15:0]), cur_model_scale, ST_FRUST_CALC);
-                        end else if (step == 6'd1) begin
-                            cull_r <= fpu_res;
-                            step   <= 6'd2;
-                            call_fpu(FP32_MUL, r3d_pf16_to_f32(node_w[7][31:16]), cur_model_scale, ST_FRUST_CALC);
-                        end else begin
-                            blend_r  <= fpu_res;
-                            step     <= 6'd3;
-                            sub_step <= 6'd0;
-                        end
-                    end else begin
-                        // Fetch the translation then the eight plane coefficients.
-                        // RAM reads take two clocks. Products at 6..13 yield
-                        // distances at 8, 10, 12 and 14. The radius is a
-                        // positive ProFloat, so positive ordered FP32 bit
-                        // patterns can be compared directly.
-                        sub_step <= sub_step + 6'd1;
-                        mram_a_re <= sub_step <= 6'd10;
-                        mram_a_raddr <= sub_step < 3 ? {mat_page, 2'b11, sub_step[1:0]} :
-                                                       scratch(6'd45 + sub_step);
-                        if (sub_step == 2) reg_a <= mram_a_rdata;
-                        if (sub_step == 3) reg_b <= mram_a_rdata;
-                        if (sub_step == 4) begin
-                            reg_c      <= mram_a_rdata;
-                            if (!(step15 && cur_model_scale != F32_ONE)) begin
-                                cull_r  <= r3d_pf16_to_f32(node_w[7][15:0]);
-                                blend_r <= r3d_pf16_to_f32(node_w[7][31:16]);
-                            end
-                            no_lod_tbl <= node_w[1][18:12] == 7'h7F;
-                        end
-                        if (sub_step >= 8 && !sub_step[0] &&
-                            !(step15 && cur_disable_cull) &&
-                            !mm_sum[31] &&
-                            !r3d_float::fp32_is_nan(mm_sum) && mm_sum[30:0] > cull_r[30:0]) begin
-                            mram_a_re <= 1'b0;
-                            if (!drawing_layer) dbg_nodes_culled <= dbg_nodes_culled + 32'd1;
-                            state <= ST_TRAV_POP;
-                        end else if (sub_step == 14) begin
-                            if (no_lod_tbl || (step15 && cur_disable_cull)) begin
-                                lod_scale <= F32_BIG;
-                                state     <= ST_LOD_EVAL;
-                            end else begin
-                                step <= 6'd0;
-                                call_mem(cull_region(vp_lod_base + {14'd0, node_w[1][18:12], 3'b000}),
-                                         cull_offset(vp_lod_base + {14'd0, node_w[1][18:12], 3'b000}), ST_LOD_RD);
-                            end
-                        end
+                    // Two clocks of RAM latency. Consume the translation
+                    // at 2..4, then four pairs of coefficients at 5..12.
+                    sub_step <= sub_step + 6'd1;
+                    mram_a_re <= sub_step <= 6'd10;
+                    mram_a_raddr <= sub_step < 3 ? {mat_page, 2'b11, sub_step[1:0]} :
+                                                   scratch(6'd45 + sub_step);
+                    if (sub_step == 1) cull_r  <= mm_product;
+                    if (sub_step == 2) blend_r <= mm_product;
+                    if (sub_step == 2) reg_a <= mram_a_rdata;
+                    if (sub_step == 3) reg_b <= mram_a_rdata;
+                    if (sub_step == 4) begin
+                        reg_c      <= mram_a_rdata;
+                        no_lod_tbl <= node_w[1][18:12] == 7'h7F;
                     end
-                end
-
-                ST_LOD_RD: if (mem_ack) begin
-                    mem_req <= 1'b0;
-                    mram_a_we    <= 1'b1;
-                    mram_a_waddr <= scratch({3'b111, step[2:0]});
-                    mram_a_wdata <= mem_rdata;
-                    if (step == 6'd7) begin
-                        sub_step <= 6'd0;
-                        state    <= ST_LOD_CALC;
-                    end else begin
-                        step <= step + 6'd1;
-                        call_mem(cull_region(vp_lod_base + {14'd0, node_w[1][18:12], 3'b000} + {18'd0, step + 6'd1}),
-                                 cull_offset(vp_lod_base + {14'd0, node_w[1][18:12], 3'b000} + {18'd0, step + 6'd1}), ST_LOD_RD);
+                    if (sub_step == 6) acc <= mm_sum;
+                    if (sub_step >= 8 && !sub_step[0] &&
+                        !(step15 && cur_disable_cull) &&
+                        !mm_sum[31] &&
+                        !r3d_float::fp32_is_nan(mm_sum) && mm_sum[30:0] > cull_r[30:0]) begin
+                        mram_a_re <= 1'b0;
+                        if (!drawing_layer) dbg_nodes_culled <= dbg_nodes_culled + 32'd1;
+                        state <= ST_TRAV_POP;
+                    end else if (sub_step == 14) begin
+                        if (no_lod_tbl || (step15 && cur_disable_cull)) begin
+                            lod_scale <= F32_BIG;
+                            state     <= ST_LOD_EVAL;
+                        end else begin
+                            logic [23:0] addr;
+                            addr = lod_base + {21'd0, first_lod};
+                            reading_lod <= 1'b1;
+                            step        <= {3'd0, first_lod};
+                            mem_req     <= 1'b1;
+                            mem_region  <= cull_region(addr);
+                            mem_addr    <= cull_offset(addr);
+                            if (acc[30:23] == 8'd0) begin
+                                lod_scale <= F32_BIG;
+                                state     <= ST_LOD_RD;
+                            end else begin
+                                sub_step <= 6'd0;
+                                call_fpu(FP32_RSQRT, acc, 32'd0, ST_LOD_CALC);
+                            end
+                        end
                     end
                 end
 
                 ST_LOD_CALC: begin
-                    case (sub_step)
-                        6'd0: begin sub_step <= 6'd1; call_fpu(FP32_MUL, reg_a, reg_a, ST_LOD_CALC); end
-                        6'd1: begin acc <= fpu_res; sub_step <= 6'd2; call_fpu(FP32_MUL, reg_b, reg_b, ST_LOD_CALC); end
-                        6'd2: begin sub_step <= 6'd3; call_fpu(FP32_ADD, acc, fpu_res, ST_LOD_CALC); end
-                        6'd3: begin acc <= fpu_res; sub_step <= 6'd4; call_fpu(FP32_MUL, reg_c, reg_c, ST_LOD_CALC); end
-                        6'd4: begin sub_step <= 6'd5; call_fpu(FP32_ADD, acc, fpu_res, ST_LOD_CALC); end
-                        6'd5: begin
-                            if (fpu_res[30:23] == 8'd0) begin
-                                lod_scale <= F32_BIG;
-                                state     <= ST_LOD_EVAL;
-                            end else begin
-                                sub_step <= 6'd6;
-                                call_fpu(FP32_RSQRT, fpu_res, 32'd0, ST_LOD_CALC);
-                            end
-                        end
-                        6'd6: begin sub_step <= 6'd7; call_fpu(FP32_MUL, blend_r, fpu_res, ST_LOD_CALC); end
-                        6'd7: begin
-                            lod_scale <= fpu_res[31] ? F32_ZERO : fpu_res;
-                            state     <= ST_LOD_EVAL;
-                        end
-                        default: state <= ST_LOD_EVAL;
-                    endcase
+                    if (sub_step == 0) begin
+                        sub_step <= 6'd1;
+                        call_fpu(FP32_MUL, blend_r, fpu_res, ST_LOD_CALC);
+                    end else begin
+                        lod_scale <= fpu_res[31] ? F32_ZERO : fpu_res;
+                        state     <= ST_LOD_RD;
+                    end
                 end
+
+                ST_LOD_RD: if (!reading_lod) state <= ST_LOD_EVAL;
 
                 ST_LOD_EVAL: begin
                     if (no_lod_tbl || (step15 && cur_disable_cull)) begin

@@ -104,6 +104,10 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
                 else if (reg == 3 && a < ref.vrom.size()) w = ref.vrom[a];
                 top->mem_rdata = w;
                 wait = int(rng() % 2);
+                // In lod_ranges15 make the second detail-table beat
+                // arrive after the reciprocal square root. The matching
+                // Step 1.0 read finishes while arithmetic is still busy.
+                if (ref.step15 && reg == 0 && a == 0x2008) wait = 80;
             } else {
                 wait--;
             }
@@ -246,6 +250,10 @@ int main(int argc, char** argv) {
                        (sc.name == "matrix_paths15" && total_cyc >= 14500))) {
                 ok = false;
                 reason = "matrix traversal exceeded its cycle budget";
+            }
+            if (ok && sc.name == "lod_ranges" && total_cyc >= 1070) {
+                ok = false;
+                reason = "LOD calculation did not overlap the table read";
             }
             if (ok && sc.name == "perf_bench" && total_cyc >= 105000) {
                 ok = false;
