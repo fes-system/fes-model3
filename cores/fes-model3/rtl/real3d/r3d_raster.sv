@@ -1330,10 +1330,10 @@ module r3d_raster
                     ps_idx <= 3'd0;
                     prep_step <= 6'd10;
                 end
-                // Plane storage belongs to the walker until it
-                // issues its last pixel. Shading and writes use
-                // the fragment queues, so setup can reuse it then.
-                6'd10: if (!walking) prep_step <= 6'd31;
+                // Plane storage belongs to the accepted triangle through
+                // setup and until the walker issues its last pixel. Shading
+                // and writes use the fragment queues, so setup can reuse it then.
+                6'd10: if (state == ST_IDLE || (drawing && !walking)) prep_step <= 6'd31;
                 // Start a new plane every three cycles. Five clocks
                 // fill the DSP pipeline, followed by three conversions
                 // per plane on the shared FP32 to block converter.
