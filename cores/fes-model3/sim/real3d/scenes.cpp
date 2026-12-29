@@ -1327,7 +1327,7 @@ bool check_frustum_clip(const RefRenderer& r, std::string& msg) {
 
 // Two viewports in one pass. Geometry reaches the second viewport while
 // the first quad is still drawing and its second triangle is queued.
-void build_viewport_queue(RefRenderer& r) {
+void queued_viewports(RefRenderer& r, int extra) {
     write_base_matrix(r, 0x1000, 0);
     for (int side = 0; side < 2; ++side) {
         PolyCfg p;
@@ -1339,8 +1339,26 @@ void build_viewport_queue(RefRenderer& r) {
         p.v[1] = {  3, -3, -5, 0,0,127, 0,0,0 };
         p.v[2] = {  3,  3, -5, 0,0,127, 0,0,0 };
         p.v[3] = { -3,  3, -5, 0,0,127, 0,0,0 };
-        const uint32_t addr = 0x100 + side * 0x100;
-        write_poly(r, addr, p);
+        const uint32_t addr = 0x100 + side * 0x10000;
+        const int small = side ? 0 : extra;
+        p.last = !small;
+        uint32_t tail = write_poly(r, addr, p);
+
+        // A long run of tiny triangles behind the first surface
+        // lets geometry catch the rasterizer. The second viewport
+        // must still start at its exact marker in the overflow.
+        p.is_quad = false;
+        p.r = 0;
+        p.b = 255;
+        for (int i = 0; i < small; ++i) {
+            float x = ((i % 40) - 20) / 16.0f;
+            float y = ((i / 40) - 16) / 16.0f;
+            p.v[0] = { x, y, -6 };
+            p.v[1] = { x + 0.03125f, y, -6 };
+            p.v[2] = { x, y + 0.03125f, -6 };
+            p.last = i == small - 1;
+            tail = write_poly(r, tail, p);
+        }
 
         VpCfg vp;
         vp.w = SCREEN_W / 2;
@@ -1351,6 +1369,8 @@ void build_viewport_queue(RefRenderer& r) {
         write_viewport(r, side * 0x40, vp);
     }
 }
+void build_viewport_queue(RefRenderer& r) { queued_viewports(r, 0); }
+void build_viewport_spill(RefRenderer& r) { queued_viewports(r, 1400); }
 bool check_viewport_queue(const RefRenderer& r, std::string& msg) {
     for (int dx : {-30, 30}) {
         const auto left = r.get_resolved_pixel(SCREEN_W / 4 + dx, SCREEN_H / 2);
@@ -1387,6 +1407,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "perf_bench",    false, false, build_perf_bench,    check_perf_bench },
         { "vertex_strip",  false, false, build_vertex_strip,  check_vertex_strip },
         { "frustum_clip",  false, false, build_frustum_clip,  check_frustum_clip },
+        { "viewport_spill", false, false, build_viewport_spill, check_viewport_queue },
         { "viewport_queue", false, false, build_viewport_queue, check_viewport_queue },
         { "sample_grid", false, false, build_sample_grid, check_sample_grid },
         { "depth_pairs", false, false, build_depth_pairs, check_depth_pairs },

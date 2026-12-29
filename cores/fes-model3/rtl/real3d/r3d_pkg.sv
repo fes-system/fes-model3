@@ -109,8 +109,9 @@ package r3d_pkg;
         logic [2:0]  micro_id;
         logic [1:0]  micro_min_lod;
         logic [3:0]  tex_fmt;
-        logic [10:0] tex_x;
-        logic [9:0]  tex_y;
+        // Texture origins are always aligned to 32 texels.
+        logic [10:5] tex_x;
+        logic [9:5]  tex_y;
         logic [2:0]  tex_w_code;
         logic [2:0]  tex_h_code;
         logic        tex_page;
@@ -125,7 +126,6 @@ package r3d_pkg;
         logic [31:0] col_a;       // float: (face_alpha / 255) * model_alpha
         logic [7:0]  orig_col_a;  // raw face_alpha 0..255
         logic [31:0] flat_spec_rz;
-        logic [31:0] proj_3_2;
     } r3d_tri_t;
 
 endpackage

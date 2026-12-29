@@ -27,8 +27,11 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 | `0x0280_0000` | 4 MiB | Real3D `poly_ram` (`r3d_mem` reg 2) | R/W |
 | `0x02C0_0000` | 1 MiB | Real3D `tex_fifo` (`r3d_mem` reg 4) | R/W |
 | `0x0300_0000` | 8 MiB | Real3D texture RAM, 16×16 tiles, 2 bytes per texel | R/W |
+| `0x0380_0000` | 1 MiB | Real3D triangle overflow, 8,192 records | None |
 | `0x0400_0000` | 32 MiB | Real3D VROM (`r3d_mem` reg 3) | R/O |
 | `0x0800_0000` | 128 MiB | Banked CROM (`sys_mem` reg 2) | R/O |
+
+The triangle ring uses four full-width 256-bit beats per record and its own posted write count. An external read is eligible only after every selected record has received its write responses. Single-record reads handle unaligned starts and short tails. Four-record reads always start on a 512-byte boundary. A guest reset still drains accepted AXI reads and discards any remaining triangle data. Sound keeps strict read priority.
 
 Depth/stencil and texture tiles both fit in one aligned 512-byte AXI burst. Tiles are stored left to right, then top to bottom, as are the pixels within each tile. There are 31 depth tiles per row and 128 texture tiles per row. The guest and renderer continue to issue linear writes. A raw Bank B dump sees the tiled order. All four colour slots have separate on-chip checkerboard marks, so a depth clear preserves already rendered translucent layers.
 

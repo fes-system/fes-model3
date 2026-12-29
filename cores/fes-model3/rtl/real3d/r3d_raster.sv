@@ -623,7 +623,7 @@ module r3d_raster
     r3d_fp32_lane #(.MUL(1)) mul_fx2 (.clk, .a(negate(y10)),.b(inv_area), .q(grad2[1]));
     r3d_fp32_lane #(.MUL(1)) mul_fy1 (.clk, .a(x02),        .b(inv_area), .q(grad1[2]));
     r3d_fp32_lane #(.MUL(1)) mul_fy2 (.clk, .a(x10),        .b(inv_area), .q(grad2[2]));
-    r3d_fp32_lane #(.MUL(1)) depth_scale (.clk, .a(tri_r.proj_3_2), .b(z_bias_f), .q(dz_scale_f));
+    r3d_fp32_lane #(.MUL(1)) depth_scale (.clk, .a(R3D_NEAR_PLANE), .b(z_bias_f), .q(dz_scale_f));
 
     // One attribute every three clocks. The three independent gradients
     // retain the scalar order base + ((factor1*d1) + (factor2*d2)).
@@ -943,8 +943,8 @@ module r3d_raster
     // The RAM head stays stable until the sampler accepts the request.
     assign ts_req_valid     = enqueue && tri_r.textured;
     assign ts_tex_page      = tri_r.tex_page;
-    assign ts_tex_x         = tri_r.tex_x;
-    assign ts_tex_y         = tri_r.tex_y;
+    assign ts_tex_x         = {tri_r.tex_x, 5'b0};
+    assign ts_tex_y         = {tri_r.tex_y, 5'b0};
     assign ts_tex_w_code    = tri_r.tex_w_code;
     assign ts_tex_h_code    = tri_r.tex_h_code;
     assign ts_tex_fmt       = tri_r.tex_fmt;
@@ -1781,7 +1781,6 @@ module r3d_raster
             // by PREP_READY. Keep its lighting and texture state until
             // the last pixel has been written.
             if (start_preview) begin
-                tri_r.proj_3_2 <= tri_in.proj_3_2;
                 z_bias_f <= tri_in.layered ? R3D_LAYER_DEPTH_BIAS : F32_ONE;
                 tri_need_fd <= prep_need_fd;
                 min_x <= prep_min_x; min_y <= prep_min_y;

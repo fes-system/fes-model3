@@ -6,6 +6,7 @@
 #include "scenes.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -116,6 +117,9 @@ static void fog_pair(r3d_ref::RefRenderer& r, unsigned x, unsigned y) {
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     auto* top = new Vr3d_top;
+    top->tri_wr_grant = top->tri_rd_valid = top->tri_rd_last = 0;
+    top->tri_wr_pending = 0;
+    std::vector<std::array<uint32_t, 8>> spill(32768);
     top->rst = 1;
     top->step15 = 0;
     top->txup_direct_en = 0;
@@ -351,6 +355,7 @@ int main(int argc, char** argv) {
         uint32_t held_read = 0;
         uint32_t held_addr = 0, held_colour = 0, held_depth = 0;
         unsigned held_mark = 0, held_stencil = 0;
+        unsigned sent = 0, received = 0, burst = 0;
         uint64_t cycles = 0;
         bool done = false;
         const uint64_t max_cyc = (sc.name == "perf_bench" || sc.name == "frustum_clip") ? 100000000ull : 40000000ull;
@@ -439,10 +444,39 @@ int main(int argc, char** argv) {
                 top->fb_wr_ack = 1;
             }
 
+            // The queue unit test covers delayed B responses. Here
+            // every granted write is immediately visible. Stall on
+            // both sides and insert twelve clocks before each burst.
+            top->tri_wr_grant = cycles % 3 != 0;
+            top->tri_rd_valid = top->tri_rd_last = 0;
+            if (top->tri_rd_req && cycles % 7 != 0) {
+                if (burst++ >= 12) {
+                    const unsigned beat = burst - 13;
+                    const auto &data = spill.at(top->tri_rd_addr * 4 + beat);
+                    for (int j = 0; j < 8; ++j) top->tri_rd_data[j] = data[j];
+                    top->tri_rd_valid = 1;
+                    ++received;
+                    if (beat == (top->tri_rd_four ? 15u : 3u)) {
+                        top->tri_rd_last = 1;
+                        burst = 0;
+                    }
+                }
+            }
             top->clk = 0; top->eval();
+            if (top->tri_wr_req && top->tri_wr_grant) {
+                auto &data = spill.at(top->tri_wr_addr);
+                for (int j = 0; j < 8; ++j) data[j] = top->tri_wr_data[j];
+                ++sent;
+            }
             top->clk = 1; top->eval();
             cycles++;
             if (top->frame_done) { done = true; break; }
+        }
+        top->tri_wr_grant = top->tri_rd_valid = top->tri_rd_last = 0;
+        if (sent != received || burst || (sc.name == "viewport_spill" && sent < 2048)) {
+            std::fprintf(stderr, "%s overflow sent %u beats, returned %u\n",
+                         sc.name.c_str(), sent, received);
+            return 1;
         }
         if (done && !scan_frame(top, fb)) { std::fprintf(stderr, "incorrect scan length\n"); return 1; }
         if (!done) {

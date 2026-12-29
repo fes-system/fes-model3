@@ -53,6 +53,19 @@ module r3d_top
     output logic [1:0]   tex_be,
     input  logic         tex_ack,
 
+    // Overflow for the on-chip triangle FIFO
+    output logic         tri_wr_req,
+    output logic [14:0]  tri_wr_addr,
+    output logic [255:0] tri_wr_data,
+    input  logic         tri_wr_grant,
+    input  logic [5:0]   tri_wr_pending,
+    output logic         tri_rd_req,
+    output logic [12:0]  tri_rd_addr,
+    output logic         tri_rd_four,
+    input  logic         tri_rd_valid,
+    input  logic [255:0] tri_rd_data,
+    input  logic         tri_rd_last,
+
     // tex_ram 16x16 tile refill port (for texture cache)
     output logic         tc_mem_req,
     output logic [13:0]  tc_mem_addr,
@@ -485,11 +498,11 @@ module r3d_top
     // Keep the new viewport in the geometry registers and mark the first
     // triangle that needs it. Geometry can enqueue all of its triangles
     // before waiting at the next viewport. No wide viewport RAM or mux.
-    logic [9:0] tri_wr, tri_rd;
+    logic [13:0] tri_wr, tri_rd;
     logic vp_pending;
-    logic [9:0] vp_first;
+    logic [13:0] vp_first;
     wire tri_empty = tri_wr == tri_rd;
-    wire tri_full = (tri_wr[9] != tri_rd[9]) && (tri_wr[8:0] == tri_rd[8:0]);
+    logic front_available, queue_ready;
     // During a depth clear only the write channel is active. Geometry
     // can queue the next viewport, but rasterization must wait for the
     // final write response, even if the whole list fits in the FIFO.
@@ -502,28 +515,27 @@ module r3d_top
     wire no_triangles = tri_empty && !r_tri_valid;
     wire tri_drained = no_triangles && !r_busy && !clearing;
     wire change_vp = vp_hold && tri_rd == vp_first;
-    assign g_tri_ready = state == ST_RUN_GEOM && !tri_full;
+    assign g_tri_ready = state == ST_RUN_GEOM && queue_ready;
     wire tri_push = g_tri_valid && g_tri_ready;
-    wire tri_fetch = !clearing && !tri_empty && (!r_tri_valid || r_tri_ready) &&
+    wire tri_fetch = !clearing && front_available && (!r_tri_valid || r_tri_ready) &&
                      (!change_vp || (!r_tri_valid && !r_busy));
 
-    r3d_sdpram #(.WIDTH($bits(r3d_tri_t)), .DEPTH(512), .RAM_STYLE("M20K, no_rw_check"))
-    tri_fifo (
-        .clk, .we(tri_push), .waddr(tri_wr[8:0]), .wdata(g_tri_out),
-        .re(tri_fetch), .raddr(tri_rd[8:0]), .rdata(r_tri_in)
+    r3d_tri_queue tri_fifo (
+        .clk, .rst,
+        .push_valid(g_tri_valid && state == ST_RUN_GEOM), .push_ready(queue_ready),
+        .data_in(g_tri_out), .tail(tri_wr), .head(tri_rd),
+        .available(front_available), .fetch(tri_fetch), .data_out(r_tri_in),
+        .tri_wr_req, .tri_wr_addr, .tri_wr_data, .tri_wr_grant, .tri_wr_pending,
+        .tri_rd_req, .tri_rd_addr, .tri_rd_four, .tri_rd_valid, .tri_rd_data, .tri_rd_last
     );
 
     always_ff @(posedge clk) begin
         if (rst) begin
-            tri_wr      <= '0;
-            tri_rd      <= '0;
             r_tri_valid <= 1'b0;
             vp_pending  <= 1'b1;
             vp_hold     <= 1'b0;
             vp_first    <= '0;
         end else begin
-            if (tri_push) tri_wr <= tri_wr + 1'b1;
-            if (tri_fetch) tri_rd <= tri_rd + 1'b1;
             if (tri_fetch || r_tri_ready) r_tri_valid <= tri_fetch;
             if (g_start || g_vp_valid) vp_pending <= 1'b1;
             else if (tri_push) vp_pending <= 1'b0;
@@ -881,4 +893,101 @@ module r3d_top
         end
     end
 
+endmodule
+
+// A triangle occupies four 256-bit beats. Keep the oldest 512 entries
+// on chip. When the rasterizer falls behind, the producer can append up
+// to 8192 more to an ordered ring in Bank B. A viewport marker uses the
+// sequence number, independent of which memory holds its first triangle.
+module r3d_tri_queue
+    import r3d_pkg::*;
+(
+    input  logic clk, rst,
+    input  logic push_valid,
+    output logic push_ready,
+    input  r3d_tri_t data_in,
+    output logic [13:0] tail, head,
+    output logic available,
+    input  logic fetch,
+    output r3d_tri_t data_out,
+
+    output logic         tri_wr_req,
+    output logic [14:0]  tri_wr_addr,
+    output logic [255:0] tri_wr_data,
+    input  logic         tri_wr_grant,
+    input  logic [5:0]   tri_wr_pending,
+    output logic         tri_rd_req,
+    output logic [12:0]  tri_rd_addr,
+    output logic         tri_rd_four,
+    input  logic         tri_rd_valid,
+    input  logic [255:0] tri_rd_data,
+    input  logic         tri_rd_last
+);
+    // head..resident are available, resident..tail are in external
+    // memory or still waiting for their write responses. Never advance
+    // any pointer until all four words of its entry have transferred.
+    logic [13:0] resident;
+    logic [1:0] word_out, word_in;
+    wire [13:0] backlog = tail - resident;
+    wire [9:0] used = resident[9:0] - head[9:0];
+    wire direct = !used[9] && backlog == 0 && word_out == 0;
+    wire [1023:0] record_in = {4'd0, data_in};
+    wire [1023:0] record_out;
+    assign data_out = r3d_tri_t'(record_out);
+    assign available = head != resident;
+
+    // Before the first grant the producer may use a newly freed local
+    // slot. After it, stay on the same record until the final grant.
+    assign tri_wr_req  = push_valid && !direct && !backlog[13];
+    assign tri_wr_addr = {tail[12:0], word_out};
+    assign tri_wr_data = record_in[{word_out, 8'd0} +: 256];
+    wire send = tri_wr_req && tri_wr_grant;
+    assign push_ready = direct || (send && &word_out);
+    wire local_push = push_valid && direct;
+
+    // All posted writes share an AXI ID. Subtract every outstanding
+    // word, including any from a partial tail or a previous guest, so
+    // every burst reads only complete, acknowledged records. Read four
+    // at a time when aligned. A single record also drains a short tail.
+    wire [15:0] queued_words = {backlog, 2'b00};
+    wire [15:0] unsettled = {10'd0, tri_wr_pending};
+    wire one_ready = queued_words >= unsettled + 16'd4;
+    wire four_ready = queued_words >= unsettled + 16'd16;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            head        <= '0;
+            tail        <= '0;
+            resident    <= '0;
+            word_out    <= '0;
+            word_in     <= '0;
+            tri_rd_req  <= 1'b0;
+            tri_rd_addr <= '0;
+            tri_rd_four <= 1'b0;
+        end else begin
+            if (fetch) head <= head + 1'b1;
+            if (push_valid && push_ready) tail <= tail + 1'b1;
+            if (send) word_out <= word_out + 1'b1;
+            if (local_push || (tri_rd_valid && &word_in))
+                resident <= resident + 1'b1;
+            if (!tri_rd_req && !used[9] && one_ready) begin
+                tri_rd_req  <= 1'b1;
+                tri_rd_addr <= resident[12:0];
+                tri_rd_four <= resident[1:0] == 0 && used <= 10'd508 && four_ready;
+            end
+            if (tri_rd_valid) begin
+                word_in <= word_in + 1'b1;
+                if (tri_rd_last) tri_rd_req <= 1'b0;
+            end
+        end
+    end
+    // A direct push writes all four banks in the same cycle. The return
+    // path has exclusive use of the write ports while the ring drains.
+    for (genvar n = 0; n < 4; ++n) begin : gen_bank
+        wire write_bank = local_push || (tri_rd_valid && word_in == 2'(n));
+        r3d_sdpram #(.WIDTH(256), .DEPTH(512), .RAM_STYLE("M20K, no_rw_check")) bank (
+            .clk, .we(write_bank), .waddr(resident[8:0]),
+            .wdata(tri_rd_valid ? tri_rd_data : record_in[n*256 +: 256]),
+            .re(fetch), .raddr(head[8:0]), .rdata(record_out[n*256 +: 256])
+        );
+    end
 endmodule

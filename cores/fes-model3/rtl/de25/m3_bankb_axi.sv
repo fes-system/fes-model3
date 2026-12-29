@@ -68,6 +68,18 @@ module m3_bankb_axi (
     input  logic [1:0]   tex_be,
     output logic         tex_ack,
 
+    input  logic         tri_wr_req,
+    input  logic [14:0]  tri_wr_addr,
+    input  logic [255:0] tri_wr_data,
+    output logic         tri_wr_grant,
+    output logic [5:0]   tri_wr_pending,
+    input  logic         tri_rd_req,
+    input  logic [12:0]  tri_rd_addr,
+    input  logic         tri_rd_four,
+    output logic         tri_rd_valid,
+    output logic [255:0] tri_rd_data,
+    output logic         tri_rd_last,
+
     input  logic         tc_mem_req,
     input  logic [13:0]  tc_mem_addr,
     input  logic [14:0]  tc_mem_next,
@@ -262,6 +274,8 @@ module m3_bankb_axi (
     localparam logic [3:0] CLS_SND    = 4'd7;
     localparam logic [3:0] CLS_LDR    = 4'd8;
     localparam logic [3:0] CLS_LOG    = 4'd9;
+    localparam logic [3:0] CLS_TRI    = 4'd10;
+    localparam logic [7:0] TRI_BASE   = 8'h38;  // 1 MiB, immediately above texture RAM
 
     // -------------------------------------------------------------------------
     // A draw and the live tile layers for that draw reach the display
@@ -523,7 +537,7 @@ module m3_bankb_axi (
     logic [5:0] b_cnt;
 
     // Per-class (0..8) and per-FB-slot (0..3) outstanding write counters
-    logic [5:0] wr_cls_cnt  [0:9];
+    logic [5:0] wr_cls_cnt  [0:10];
     logic [5:0] slot_wr_cnt [0:3];
     // Depth writes carry the low tile bits in the otherwise unused
     // slot field. A miss only needs to drain its own group of tiles.
@@ -554,7 +568,8 @@ module m3_bankb_axi (
         RD_FBS_FILL  = 4'd8,
         RD_TC_FILL   = 4'd9,
         RD_R3D_FILL  = 4'd10,
-        RD_VERIFY    = 4'd11
+        RD_VERIFY    = 4'd11,
+        RD_TRI_FILL  = 4'd12
     } rd_state_t;
 
     typedef enum logic [2:0] {
@@ -575,12 +590,14 @@ module m3_bankb_axi (
         RCL_TGP    = 4'd6,
         RCL_SND    = 4'd7,
         RCL_LDR    = 4'd8,
-        RCL_MAP    = 4'd9
+        RCL_MAP    = 4'd9,
+        RCL_TRI    = 4'd10
     } rclient_t;
 
     rd_state_t  rd_state;
     wr_state_t  wr_state;
     rclient_t   rd_client;
+    logic tri_aborted;
     // All clients use ARID zero. Replies follow the current owner,
     // then held (AR accepted), then queued (AR may still be stalled).
     // Only the oldest request can consume R data. Keep the second
@@ -604,7 +621,7 @@ module m3_bankb_axi (
     wire sys_outstanding = sys_follow || queued == NEXT_SYS ||
         ((rd_state == RD_AR || rd_state == RD_R) && rd_client == RCL_SYS);
     logic [2:0] rd_rr_ptr;
-    logic [6:0] wr_mask;
+    logic [7:0] wr_mask;
     logic       wf_push_c;
     logic [3:0] wf_push_cls_c;
 
@@ -616,7 +633,7 @@ module m3_bankb_axi (
     logic [1:0]  rd_scan_slot_r;
     logic [12:0] rd_scan_tag_r;
 
-    wire stream_active = rd_state == RD_R3D_FILL || rd_state == RD_TC_FILL ||
+    wire stream_active = rd_state == RD_TRI_FILL || rd_state == RD_R3D_FILL || rd_state == RD_TC_FILL ||
                          rd_state == RD_FBS_FILL ||
                         (rd_state == RD_FBDS_FILL && !rd_fb_need_rgba_r);
 
@@ -1182,12 +1199,12 @@ module m3_bankb_axi (
     wire allow_graphics = !wait_for_turn && (stream_active || ordinary_read);
     wire allow_depth = !wait_for_turn &&
                        (rd_state == RD_R3D_FILL || rd_state == RD_TC_FILL ||
-                        rd_state == RD_FBS_FILL || ordinary_read);
+                        rd_state == RD_FBS_FILL || rd_state == RD_TRI_FILL || ordinary_read);
     wire allow_system = stream_active || (ordinary_read && rd_client != RCL_SYS);
 
     // snd_rd_elig gets strict read priority in RD_IDLE ahead of rd_pick.
     wire [7:0] rd_elig_v = {
-        1'b0, tgp_rd_elig, tgv_rd_elig, fbs_rd_elig, fb_rd_elig,
+        tri_rd_req && !axi_fault, tgp_rd_elig, tgv_rd_elig, fbs_rd_elig, fb_rd_elig,
         tc_rd_elig, r3d_rd_elig, sys_rd_elig
     };
 
@@ -1206,25 +1223,34 @@ module m3_bankb_axi (
         end
     end
 
-    // Write-push arbiter (round-robin among 7 guest write clients)
+    // The local queue has reserved room for the entire burst. Drain a
+    // reset transaction on AXI without handing its tail to a new guest.
+    assign tri_rd_valid = rd_state == RD_TRI_FILL && axi_rvalid && axi_rready &&
+                          !tri_aborted && !guest_rst && memory_ready &&
+                          !axi_fault && axi_rresp == 0 && axi_rlast == (rd_fill_cnt == 0);
+    assign tri_rd_data = axi_rdata;
+    assign tri_rd_last = axi_rlast;
+
+    // Write-push arbiter (round-robin among 8 guest write clients)
     wire clearing = wr_state == WR_CLR_BURST || interleaved;
-    wire [6:0] wr_reqv = {
+    wire [7:0] wr_reqv = {
+        tri_wr_req && !axi_fault,
         req_snd_wr && !snd_fill_busy, req_tgp_wr, req_tgv_wr, req_fb_wr && (!clearing || background), req_tex, req_r3d_wr, req_sys_wr && sys_port_free
     };
 
     // Prefer clients above the last winner. If none are waiting,
     // start again from client zero. Keep the low two grants on the
     // direct path back to the CPU and geometry host.
-    wire [6:0] wr_above = wr_reqv & wr_mask;
-    wire [6:0] wr_choices = |wr_above ? wr_above : wr_reqv;
+    wire [7:0] wr_above = wr_reqv & wr_mask;
+    wire [7:0] wr_choices = |wr_above ? wr_above : wr_reqv;
     wire wr_found = |wr_reqv;
     logic [2:0] wr_pick;
     always_comb begin
         wr_pick = 3'd0;
-        for (int i = 6; i >= 0; --i)
+        for (int i = 7; i >= 0; --i)
             if (wr_choices[i]) wr_pick = 3'(i);
     end
-    wire [6:0] wr_mask_next = 7'h7f << (wr_pick == 3'd6 ? 3'd0 : wr_pick + 3'd1);
+    wire [7:0] wr_mask_next = 8'hff << (wr_pick + 3'd1);
 
     wire can_push_wr   = memory_ready && !guest_rst && !req_ldr && !ldr_wr_inflight &&
                          !ldr_rd_inflight && (clearing ||
@@ -1324,10 +1350,19 @@ module m3_bankb_axi (
                                           {16{snd_mem_wdata}}};
                     end
                 end
-                default: ;
+                3'd7: begin
+                    wf_push_c      = 1'b1;
+                    wf_push_cls_c  = CLS_TRI;
+                    wf_push_data_c = {2'd0, CLS_TRI, TRI_BASE, tri_wr_addr, 32'hffff_ffff, tri_wr_data};
+                end
             endcase
         end
     end
+
+    // Spill writes use all eight lanes, with one credit returned per
+    // B response. The FIFO reserves the RAM slot at this grant.
+    assign tri_wr_grant = wf_push_c && wf_push_cls_c == CLS_TRI;
+    assign tri_wr_pending = wr_cls_cnt[CLS_TRI];
 
     // Never suppress wf_re on clr_pending or req_ldr: can_push_wr stops new guest
     // writes while wf_mem strictly drains to zero before clear/loader runs.
@@ -1459,7 +1494,7 @@ module m3_bankb_axi (
         assign accumulated[4*n +: 4] = next_mask[4*n +: 4] | {4{prior_lanes[n]}};
         wire [31:0] value = rst ? 32'd0 : stage_clear ? clr_color :
                             stage_loader ? (ldr_clear_beat ? 32'd0 : ldr_wdata) :
-                            wf_push_data_c[32*(n%2) +: 32];
+                            wf_push_data_c[32*n +: 32];
         always_ff @(posedge clk) begin
             if (rst || stage_loader || stage_clear || (wf_push_c && lanes[n]))
                 data[data_slot] <= value;
@@ -1685,10 +1720,11 @@ module m3_bankb_axi (
             background        <= 1'b0;
             rd_client         <= RCL_SYS;
             rd_rr_ptr         <= 3'd0;
-            wr_mask           <= 7'h7f;
+            wr_mask           <= 8'hff;
             rd_beat           <= 23'd0;
             rd_sub            <= 4'd0;
             rd_fill_cnt       <= 4'd0;
+            tri_aborted       <= 1'b0;
             rd_fb_addr_r      <= 18'd0;
             rd_ds_addr_r      <= 18'd0;
             rd_fb_need_rgba_r <= 1'b0;
@@ -1748,7 +1784,7 @@ module m3_bankb_axi (
             for (int i = 0; i < 4; i++) sys_wr_cnt[i] <= 6'd0;
             for (int i = 0; i < 4; i++) snd_wr_cnt[i] <= 6'd0;
             for (int i = 0; i < 4; i++) ds_wr_cnt[i] <= 6'd0;
-            for (int i = 0; i < 10; i++) wr_cls_cnt[i]  <= 6'd0;
+            for (int i = 0; i < 11; i++) wr_cls_cnt[i]  <= 6'd0;
             for (int i = 0; i < 4; i++) slot_wr_cnt[i] <= 6'd0;
             fb_ds_pend        <= 1'b0;
             fb_ds_pend_addr   <= 18'd0;
@@ -2240,7 +2276,7 @@ module m3_bankb_axi (
                     default: ;
                 endcase
 
-                for (int c = 0; c < 10; c++) begin
+                for (int c = 0; c < 11; c++) begin
                     logic ci, cd;
                     ci = cnt_inc_cls && (inc_cls == 4'(c));
                     cd = cnt_dec_cls && (dec_cls == 4'(c));
@@ -2287,6 +2323,7 @@ module m3_bankb_axi (
             if (sys_outstanding && (guest_rst || !memory_ready))
                 sys_aborted <= 1'b1;
             if (guest_rst || !memory_ready) begin
+                if (rd_client == RCL_TRI) tri_aborted <= 1'b1;
                 if (depth_reserved) ds_fill_error <= 1'b1;
                 if (snd_outstanding) snd_aborted <= 1'b1;
                 if (held == NEXT_GEO || queued == NEXT_GEO || (rd_state == RD_AR && rd_client == RCL_R3D))
@@ -2497,7 +2534,15 @@ module m3_bankb_axi (
                                     axi_arvalid <= 1'b1;
                                     rd_state    <= RD_AR;
                                 end
-                                3'd7: ; // snd_rd handled strictly ahead of rd_pick
+                                3'd7: begin // triangle overflow, one or four aligned records
+                                    rd_client   <= RCL_TRI;
+                                    rd_fill_cnt <= tri_rd_four ? 4'd15 : 4'd3;
+                                    tri_aborted <= 1'b0;
+                                    axi_araddr  <= {TRI_BASE, tri_rd_addr, 7'd0};
+                                    axi_arlen   <= tri_rd_four ? 8'd15 : 8'd3;
+                                    axi_arvalid <= 1'b1;
+                                    rd_state    <= RD_AR;
+                                end
                                 default: ;
                             endcase
                             end
@@ -2556,6 +2601,7 @@ module m3_bankb_axi (
                         end else if (rd_client == RCL_FB_SCN || rd_client == RCL_MAP) rd_state <= RD_FBS_FILL;
                         else if (rd_client == RCL_R3D)    rd_state <= RD_R3D_FILL;
                         else if (rd_client == RCL_TC)     rd_state <= RD_TC_FILL;
+                        else if (rd_client == RCL_TRI)    rd_state <= RD_TRI_FILL;
                         else                              rd_state <= RD_R;
                     end
                 end
@@ -2601,6 +2647,15 @@ module m3_bankb_axi (
                             rd_beat[5 +: PF_BITS] <= rd_beat[5 +: PF_BITS] + 1'b1;
                         end else rd_state <= RD_IDLE;
                     end
+                end
+
+                RD_TRI_FILL: if (axi_rvalid && axi_rready) begin
+                    if (axi_rresp != 0 || axi_rlast != (rd_fill_cnt == 0))
+                        axi_fault <= 1'b1;
+                    if (axi_rlast) begin
+                        axi_rready <= 1'b0;
+                        rd_state   <= RD_IDLE;
+                    end else rd_fill_cnt <= rd_fill_cnt - 1'b1;
                 end
 
                 RD_R3D_FILL: begin
