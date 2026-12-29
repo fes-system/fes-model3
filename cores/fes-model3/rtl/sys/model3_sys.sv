@@ -485,11 +485,11 @@ module model3_sys #(
         .dbg_if_kill_o    (dbg_if_kill),
         .dbg_pc_o           (dbg_pc),
         .dbg_inst_o         (dbg_inst),
-        .dbg_srr0_o         (dbg_srr0),
-        .dbg_srr1_o         (dbg_srr1),
-        .dbg_dar_o          (dbg_dar),
-        .dbg_dsisr_o        (dbg_dsisr),
-        .dbg_lr_o           (dbg_lr)
+        .dbg_srr0_o         (exc_srr0),
+        .dbg_srr1_o         (exc_srr1),
+        .dbg_dar_o          (exc_dar),
+        .dbg_dsisr_o        (exc_dsisr),
+        .dbg_lr_o           (exc_lr)
     );
 
     ppc603e #(
@@ -815,7 +815,23 @@ module model3_sys #(
     // -------------------------------------------------------------------------
     // System Bus Fabric
     // -------------------------------------------------------------------------
+    // Diagnostic only. Preserve the architectural values on checkstop.
+    logic [31:0] exc_srr0, i_service;
+    assign dbg_srr0 = checkstop ? exc_srr0 : i_service;
+    logic [31:0] exc_srr1, d_service;
+    assign dbg_srr1 = checkstop ? exc_srr1 : d_service;
+    logic [31:0] exc_dar, line_reads;
+    assign dbg_dar = checkstop ? exc_dar : line_reads;
+    logic [31:0] exc_dsisr, short_reads;
+    assign dbg_dsisr = checkstop ? exc_dsisr : short_reads;
+    logic [31:0] exc_lr, next_reads;
+    assign dbg_lr = checkstop ? exc_lr : next_reads;
     m3_bus u_bus (
+        .i_service,
+        .d_service,
+        .line_reads,
+        .short_reads,
+        .next_reads,
         .clk                (clk),
         .rst                (rst),
         .d_req              (ppc_d_req),

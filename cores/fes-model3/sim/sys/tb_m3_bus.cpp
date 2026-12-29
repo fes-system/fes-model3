@@ -95,6 +95,38 @@ int main(int argc, char** argv) {
         tick();
         check(!dut.d_ack && !dut.sys_mem_req, "repeated critical word");
     }
+    check(dut.i_service == 5 && dut.d_service == 18 && dut.line_reads == 0x10004 &&
+          dut.short_reads == 1 && !dut.next_reads, "scalar or stream counted");
+    dut.rst = 1; tick(); dut.rst = 0;
+    check(!dut.i_service && !dut.d_service && !dut.line_reads &&
+          !dut.short_reads && !dut.next_reads, "service reset");
+    // Interleave channels with independent next-line histories. The
+    // acknowledgement is included and response beats are excluded.
+    auto sample = [&](bool fetch, unsigned line, unsigned duration) {
+        dut.i_req = dut.i_fill = fetch;
+        dut.d_req = dut.d_fill = !fetch;
+        dut.d_we = 0;
+        dut.i_addr = line << 3;
+        dut.d_addr = line << 2;
+        tick();
+        for (unsigned j = 0; j < duration; ++j) {
+            check(dut.sys_mem_req, "service dropped");
+            dut.sys_mem_ack = j + 1 == duration;
+            tick();
+        }
+        dut.sys_mem_ack = 0;
+        for (int j = 1; j < 4; ++j) tick();
+        dut.i_req = dut.d_req = dut.i_fill = dut.d_fill = 0;
+        tick();
+    };
+    sample(true, 64, 2);
+    sample(false, 23, 3);
+    sample(true, 65, 4);
+    sample(false, 24, 37);
+    sample(true, 33, 3);
+    check(dut.i_service == 9 && dut.d_service == 40 &&
+          dut.line_reads == 0x30002 && dut.short_reads == 0x20001 &&
+          dut.next_reads == 0x10001, "service counters");
     dut.rst = 1; tick(); dut.rst = 0;
     // With ICE disabled, fixed CROM fetches may reuse the last
     // immutable line. Reads from another client displace that line.

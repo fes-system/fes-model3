@@ -11,6 +11,11 @@ module m3_bus (
     input  logic        clk,
     input  logic        rst,
 
+    // Diagnostic only. Read both counters in a pair in a single word.
+    output logic [31:0] i_service,
+    output logic [31:0] d_service,
+    output logic [31:0] line_reads, short_reads, next_reads,
+
     // Master 0: PPC 603e data port (64-bit BE)
     input  logic        d_req,
     input  logic        d_fill,
@@ -329,6 +334,56 @@ module m3_bus (
             if (!arb_valid && reqv[cand]) begin
                 arb_valid = 1'b1;
                 arb_sel   = cand;
+            end
+        end
+    end
+
+    // A grant registered on the previous edge owns all cycles from
+    // sys_mem_req through sys_mem_ack inclusive. No traffic from stores,
+    // scalar reads, DMA, or the three remaining stream beats is included.
+    // The primary buffer takes two cycles, a resident read-ahead line
+    // takes three in the absence of contention. Count short responses by
+    // latency without assuming the source of a delayed response.
+    wire i_service_now = sys_mem_req && !sys_mem_we && owner == 1 && i_fill;
+    wire d_service_now = sys_mem_req && !sys_mem_we && owner == 0 && d_fill;
+    logic [1:0] age;
+    logic [23:0] i_next, d_next;
+    logic i_seen, d_seen;
+    wire [23:0] current_line = {sys_mem_region, sys_mem_addr[23:2]};
+    wire [23:0] following_line = {sys_mem_region, sys_mem_addr[23:2] + 22'd1};
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            i_service <= 0;
+            d_service <= 0;
+            line_reads <= 0;
+            short_reads <= 0;
+            next_reads <= 0;
+            age <= 0;
+            i_seen <= 0;
+            d_seen <= 0;
+            i_next <= 0;
+            d_next <= 0;
+        end else begin
+            if (i_service_now) i_service <= i_service + 1'd1;
+            if (d_service_now) d_service <= d_service + 1'd1;
+            if (!(i_service_now || d_service_now) || sys_mem_ack)
+                age <= 0;
+            else if (!(&age)) age <= age + 1'd1;
+            if (i_service_now && sys_mem_ack) begin
+                line_reads[31:16] <= line_reads[31:16] + 1'd1;
+                if (!(&age)) short_reads[31:16] <= short_reads[31:16] + 1'd1;
+                if (i_seen && i_next == current_line)
+                    next_reads[31:16] <= next_reads[31:16] + 1'd1;
+                i_seen <= 1;
+                i_next <= following_line;
+            end
+            if (d_service_now && sys_mem_ack) begin
+                line_reads[15:0] <= line_reads[15:0] + 1'd1;
+                if (!(&age)) short_reads[15:0] <= short_reads[15:0] + 1'd1;
+                if (d_seen && d_next == current_line)
+                    next_reads[15:0] <= next_reads[15:0] + 1'd1;
+                d_seen <= 1;
+                d_next <= following_line;
             end
         end
     end
