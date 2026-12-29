@@ -70,6 +70,25 @@ static const r3d_ref::SceneDesc& base_scene(const char* name) {
     std::exit(EXIT_FAILURE);
 }
 
+// Smooth shininess 3 on the left, flat specular on the right.
+// A spotlight at a pixel centre reuses the fog converter. The
+// right quad also tests the effect of specular on polygon alpha.
+static void gloss_fog(r3d_ref::RefRenderer& r) {
+    base_scene("lighting_spec").build(r);
+    r.poly_ram[0x106] |= 3u << 5;
+    r.poly_ram[0x200] |= 0x80u;
+    r.poly_ram[0x201] &= ~8u;
+    r.poly_ram[0x206] &= ~0x00800000u;
+    r.poly_ram[0x206] |= 16u << 18;
+    r.cull_hi[0x22] = 0x104060;
+    r.cull_hi[0x23] = 0x3dc00000;  // 0.09375
+    r.cull_hi[0x1d] = (2048u << 16) | (192u * 8 + 4);
+    r.cull_hi[0x1e] = (2048u << 16) | (215u * 8 + 4);
+    r.cull_hi[0x1f] = 0x41800000;  // 16
+    r.cull_hi[0x20] |= 4u << 11;
+    r.cull_hi[0x21] = 0x3f800000;  // 1
+}
+
 static void fog_window(r3d_ref::RefRenderer& r, unsigned x, unsigned y, unsigned w, unsigned h) {
     base_scene("flat_tri").build(r);
     r.cull_hi[1] = 0x01000000u;
@@ -145,23 +164,13 @@ int main(int argc, char** argv) {
         }
     };
     auto scenes = r3d_ref::get_all_scenes();
-    // Smooth shininess 3 on the left, flat specular on the right.
-    // A spotlight at a pixel centre reuses the fog converter. The
-    // right quad also tests the effect of specular on polygon alpha.
-    scenes.push_back({"gloss_fog", false, false, [](r3d_ref::RefRenderer& r) {
-        base_scene("lighting_spec").build(r);
-        r.poly_ram[0x106] |= 3u << 5;
-        r.poly_ram[0x200] |= 0x80u;
-        r.poly_ram[0x201] &= ~8u;
-        r.poly_ram[0x206] &= ~0x00800000u;
-        r.poly_ram[0x206] |= 16u << 18;
-        r.cull_hi[0x22] = 0x104060;
-        r.cull_hi[0x23] = 0x3dc00000;  // 0.09375
-        r.cull_hi[0x1d] = (2048u << 16) | (192u * 8 + 4);
-        r.cull_hi[0x1e] = (2048u << 16) | (215u * 8 + 4);
-        r.cull_hi[0x1f] = 0x41800000;  // 16
-        r.cull_hi[0x20] |= 4u << 11;
-        r.cull_hi[0x21] = 0x3f800000;  // 1
+    scenes.push_back({"gloss_fog", false, false, gloss_fog, nullptr});
+    scenes.push_back({"gloss_window", false, false, [](r3d_ref::RefRenderer& r) {
+        gloss_fog(r);
+        r.cull_hi[0x14] = (288u << 18) | (488u << 2);
+        r.cull_hi[0x1a] = (52u << 20) | (5u << 4);
+        r.cull_hi[0x20] |= 154;
+        r.cull_hi[0x25] = 0xb50000;
     }, nullptr});
     const auto& flat = base_scene("flat_tri");
     scenes.push_back({"block_culling", false, true, flat.build});
@@ -497,6 +506,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "gloss_fog exceeded its cycle budget\n");
                 ok = false;
             }
+        }
+        if (sc.name == "gloss_window") {
+            if (max_diff > 1 || fog_fills != (bulk ? 1u : 0u)) ok = false;
         }
         if (sc.name == "fog_window" || sc.name == "fog_nested" ||
             sc.name == "fog_overlap" || sc.name == "fog_clipped" || sc.name == "fog_empty") {
