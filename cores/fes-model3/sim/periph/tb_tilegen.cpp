@@ -23,7 +23,8 @@ static void tick(Vm3_tilegen* t) {
 // Service one outstanding row, including a draw that was left
 // waiting for VRAM during an overlapping compositor check.
 static int finish_line(Vm3_tilegen* t, const std::vector<uint32_t>& vram,
-                       const std::vector<uint16_t>& pal, bool stall = false) {
+                       const std::vector<uint16_t>& pal, bool stall = false, bool delayed = false) {
+    unsigned wait = 0;
     int cyc = 0;
     bool held = false;
     unsigned held_addr = 0;
@@ -38,7 +39,15 @@ static int finish_line(Vm3_tilegen* t, const std::vector<uint32_t>& vram,
             return -1;
         }
         t->vram_rdata = 0xdeadbeef;
-        if (t->vram_req && (!stall || (cyc % 7) >= 4)) {
+        // Delayed mode models fast name reads and alternating short and
+        // long pattern accesses. Keep the port held until the response.
+        if (delayed && t->vram_req && !held) {
+            unsigned a = t->vram_addr;
+            wait = a >= 0x3D800 ? 1 : (a & 1) ? 2 : 18;
+        }
+        if (wait) {
+            --wait;
+        } else if (t->vram_req && (!stall || (cyc % 7) >= 4)) {
             t->vram_rdata = vram[t->vram_addr];
             t->vram_ack = 1;
         }
@@ -403,6 +412,68 @@ int main(int argc, char** argv) {
                         pass ? "opaque line" : "warm reset", short_rows);
         }
     }
+
+    // Check transitions between tiles, plane pairs and pixel widths.
+    // Randomise transparency so stale pixels on either layer stay visible.
+    unsigned seed = 0x51cadab1;
+    auto random_word = [&]() {
+        seed = 1664525u * seed + 1013904223u;
+        return seed ^ (seed >> 16);
+    };
+    for (auto& v : vram) v = random_word();
+    for (auto& v : pal) v = uint16_t(random_word());
+    const unsigned start_seed = seed;
+    unsigned cycles[3] = {};
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        seed = start_seed;
+        for (unsigned n = 0; n < 32; ++n) {
+            regs.fill(0);
+            unsigned order = random_word() & 15;
+            unsigned width = (n & 15);
+            regs[0x08] = (width << 12) | (order << 8);
+            for (unsigned i = 0; i < 4; ++i) {
+                unsigned enabled = n < 16 ? 1 : random_word() & 1;
+                regs[0x18+i] = (enabled << 31) | (random_word() & 0x01ff81ffu);
+            }
+            t->tg_scan_order = order;
+            for (unsigned i = 0; i < regs.size(); ++i) reg_wr(t, i * 4, regs[i]);
+            for (int y : {0, 7}) {
+                t->line_y = y;
+                t->line_start = 1;
+                tick(t);
+                t->line_start = 0;
+                int clocks = finish_line(t, vram, pal, mode == 1, mode == 2);
+                if (clocks < 0 || !t->line_done || t->pal_req || t->vram_req) return 1;
+                cycles[mode] += unsigned(clocks);
+                t->comp_page = y & 1;
+                for (int x = 0; x < 496; ++x) {
+                    uint32_t rgba = random_word();
+                    t->comp_x = x;
+                    t->comp_re = 1;
+                    t->r3d_rgba = rgba;
+                    tick(t);
+                    t->comp_re = 0;
+                    tick(t);
+                    uint32_t expected = ref_render_pixel(vram, pal, regs, y, x, rgba);
+                    if (expected != t->comp_rgb) {
+                        if (bad++ < 5) std::fprintf(stderr,
+                            "FAIL: pattern mode %u trial %u row %d x %d got %06x expected %06x\n",
+                            mode, n, y, x, unsigned(t->comp_rgb), expected);
+                    }
+                }
+            }
+        }
+    }
+    std::printf("  mixed-width 192 rows, %u immediate / %u stalls / %u delayed cycles\n",
+                cycles[0], cycles[1], cycles[2]);
+
+#ifdef STREAM_PALETTE
+    // Serial fetch then emit needs over 167k cycles on the same 64 rows.
+    if (cycles[2] > 145000) {
+        std::fprintf(stderr, "FAIL: pattern fetch no longer overlaps palette reads\n");
+        return 1;
+    }
+#endif
 
     delete t;
     bool ok = (bad == 0) && timing_ok && skip_ok;

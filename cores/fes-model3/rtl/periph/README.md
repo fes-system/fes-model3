@@ -29,6 +29,15 @@ cd cores/fes-model3/sim/periph
 make test
 ```
 
+Tilegen requests only the pattern words intersecting the visible part
+of a tile pair. While it issues pixels from one word to the palette it
+can fetch the next. A single holding register absorbs an early response.
+The fetch position stays fixed until the emitter accepts the word.
+The emitter keeps its own X position, colour offset selection and priority.
+This preserves the last pixels when the next pair already selects another
+layer. The DE25 palette takes one request per clock. With an external
+palette, the emitter advances on acknowledgement.
+
 Targets: `lint` (all 10 modules, `-Wall`, 0 warnings), `test-tilegen`, `test-53c810`, `test-periph`.
 Out-of-context Agilex 5 fit results live in
 [`cores/fes-model3/fit/periph/RESULTS.md`](../../fit/periph/RESULTS.md).
