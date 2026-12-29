@@ -9,7 +9,6 @@
 
 module model3_sys #(
     parameter int          CYCLES_PER_LINE = 2706,
-    parameter int          RETIRE_PER_LINE = 0,
     parameter int          CYCLES_PER_SEC  = 66_000_000,
     parameter int          USART_TX_CYCLES = 21120,
     parameter logic [31:0] PVR_VAL         = 32'h0007_1202,
@@ -204,11 +203,11 @@ module model3_sys #(
 );
 
     // -------------------------------------------------------------------------
-    // Timebase / RTC / Tilegen line tick dividers (PPC pacing in ppc_clk)
+    // Timebase / RTC / Tilegen line tick dividers
     // -------------------------------------------------------------------------
     logic        tb_tick;
-    logic        ppc_power_halted;
-    logic        ppc_rst, ppc_step15, ppc_int_n_sync, ppc_next_vbl, ppc_line_tick;
+    logic        unused_power_halted;
+    logic        ppc_rst, ppc_step15, ppc_int_n_sync;
     logic        ppc_snoop_inv_en;
     logic [6:0]  ppc_snoop_inv_set;
     logic        cpu_checkstop, cpu_dbg_retire;
@@ -220,7 +219,6 @@ module model3_sys #(
     logic [26:0] rtc_div;
     logic        rtc_tick_1hz;
     logic        tg_line_tick;
-    logic        tg_line_tick_br, tg_line_tick_clk;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -235,45 +233,12 @@ module model3_sys #(
         end
     end
 
-    generate
-        if (RETIRE_PER_LINE == 0) begin : g_clk_pace
-            logic [15:0] line_div;
-            m3_ppc_timebase #(.CYCLES_PER_SEC(CYCLES_PER_SEC)) u_timebase (
-                .clk(ppc_clk), .rst(ppc_rst), .tb_tick
-            );
-
-            always_ff @(posedge clk) begin
-                if (rst) begin
-                    line_div         <= 16'd0;
-                    tg_line_tick_clk <= 1'b0;
-                end else if (line_div + 16'd1 >= 16'(CYCLES_PER_LINE)) begin
-                    line_div         <= 16'd0;
-                    tg_line_tick_clk <= 1'b1;
-                end else begin
-                    line_div         <= line_div + 16'd1;
-                    tg_line_tick_clk <= 1'b0;
-                end
-            end
-            assign ppc_line_tick = 1'b0;
-            assign tg_line_tick  = tg_line_tick_clk;
-        end else begin : g_retire_pace
-            // The registered line tick advances Tilegen on the next
-            // edge. Active line 383 starts the VBL interrupt period.
-            // Run retire pacing in ppc_clk (150 MHz -> 1.5x wall-clock floor).
-            localparam int CYCLES_PER_LINE_PPC = (CYCLES_PER_LINE * 3) / 2;
-            m3_retire_pacer #(
-                .CYCLES_PER_LINE(CYCLES_PER_LINE_PPC), .RETIRE_PER_LINE(RETIRE_PER_LINE),
-                .CYCLES_PER_SEC(CYCLES_PER_SEC)
-            ) u_pacer (
-                .clk(ppc_clk), .rst(ppc_rst), .step15(ppc_step15),
-                .retire(cpu_dbg_retire), .halted(ppc_power_halted),
-                .next_vbl(ppc_next_vbl),
-                .tb_tick, .line_tick(ppc_line_tick)
-            );
-            assign tg_line_tick_clk = 1'b0;
-            assign tg_line_tick     = tg_line_tick_br;
-        end
-    endgenerate
+    m3_timing #(
+        .CYCLES_PER_LINE(CYCLES_PER_LINE), .CYCLES_PER_SEC(CYCLES_PER_SEC)
+    ) u_timing (
+        .clk, .rst, .line_tick(tg_line_tick),
+        .ppc_clk, .ppc_rst, .tb_tick
+    );
 
     // -------------------------------------------------------------------------
     // Internal interconnects
@@ -415,13 +380,11 @@ module model3_sys #(
         .rst                (rst),
         .step15_i           (step15),
         .int_n_i            (ppc_int_n),
-        .next_vbl_i         (tg_in_active && tg_active_y == 9'd382),
         .snoop_inv_en_i     (scsi_dma_ack && scsi_dma_we && (scsi_dma_addr[31:23] == 9'd0)),
         .snoop_inv_set_i    (scsi_dma_addr[11:5]),
         .ppc_rst_o          (ppc_rst),
         .ppc_step15_o       (ppc_step15),
         .ppc_int_n_o        (ppc_int_n_sync),
-        .ppc_next_vbl_o     (ppc_next_vbl),
         .ppc_snoop_inv_en_o (ppc_snoop_inv_en),
         .ppc_snoop_inv_set_o(ppc_snoop_inv_set),
         .cpu_i_req          (cpu_i_req),
@@ -452,8 +415,6 @@ module model3_sys #(
         .bus_d_wdata        (ppc_d_wdata),
         .bus_d_ack          (ppc_d_ack),
         .bus_d_rdata        (ppc_d_rdata),
-        .ppc_line_tick_i    (ppc_line_tick),
-        .line_tick_o        (tg_line_tick_br),
         .cpu_checkstop_i    (cpu_checkstop),
         .cpu_dbg_retire_i   (cpu_dbg_retire),
         .cpu_dbg_ic_hit_i   (cpu_dbg_ic_hit),
@@ -511,7 +472,7 @@ module model3_sys #(
         .tb_tick     (tb_tick),
         .step15      (ppc_step15),
         .checkstop    (cpu_checkstop),
-        .power_halted (ppc_power_halted),
+        .power_halted (unused_power_halted),
         .i_req       (cpu_i_req),
         .i_fill      (cpu_i_fill),
         .i_addr      (cpu_i_addr),
@@ -1265,54 +1226,32 @@ module model3_sys #(
 
 endmodule
 
-// Keep the full instruction budget on every scanline, including the
-// interval between the programmed ping-pong line and VBL. A late line
-// can use up the idle time on a subsequent fast line in the same frame.
-// Discard remaining lateness at VBL, so no frame can run ahead of the
-// native period or borrow time from an earlier, slower frame.
-module m3_retire_pacer #(
-    parameter int CYCLES_PER_LINE = 6150,
-    parameter int RETIRE_PER_LINE = 1600,
-    parameter int CYCLES_PER_SEC = 100_000_000
+// Tilegen and the PowerPC timers both measure elapsed time. The beam
+// stays in the machine domain even when the CPU stalls or sleeps.
+module m3_timing #(
+    parameter int CYCLES_PER_LINE = 4100,
+    parameter int CYCLES_PER_SEC  = 100_000_000
 ) (
-    input  logic clk, rst, step15,
-    input  logic retire, halted, next_vbl,
-    output logic tb_tick, line_tick
+    input  logic clk, rst,
+    output logic line_tick,
+    input  logic ppc_clk, ppc_rst,
+    output logic tb_tick
 );
-    m3_ppc_timebase #(.CYCLES_PER_SEC(CYCLES_PER_SEC)) u_timebase (
-        .clk, .rst, .tb_tick
-    );
-
-    localparam int RETIRE_PER_LINE_15 = (RETIRE_PER_LINE * 3) / 2;
-    localparam int WALL_BITS = $clog2(424 * CYCLES_PER_LINE + 1);
-    localparam int RET_BITS  = $clog2(RETIRE_PER_LINE_15 + 1);
-    logic [WALL_BITS-1:0] elapsed;
-    logic [RET_BITS-1:0]  retired;
-
-    // Saturation during a long memory stall can only discard lateness.
-    wire [WALL_BITS-1:0] clocks = (&elapsed) ? elapsed : elapsed + 1'b1;
-    wire [RET_BITS-1:0]  target_retires = step15 ? RET_BITS'(RETIRE_PER_LINE_15)
-                                                 : RET_BITS'(RETIRE_PER_LINE);
-    // Keep raster interrupts alive during DOZE/NAP/SLEEP.
-    wire step = (retire || halted) && retired < target_retires;
-    wire [RET_BITS-1:0] count = step ? retired + 1'b1 : retired;
-    wire advance = clocks >= WALL_BITS'(CYCLES_PER_LINE) &&
-                   count >= target_retires;
-
+    localparam int LINE_BITS = CYCLES_PER_LINE > 1 ? $clog2(CYCLES_PER_LINE) : 1;
+    logic [LINE_BITS-1:0] line_div;
     always_ff @(posedge clk) begin
         if (rst) begin
-            elapsed   <= '0;
-            retired   <= '0;
+            line_div  <= '0;
             line_tick <= 1'b0;
         end else begin
-            line_tick <= advance;
-            retired   <= advance ? '0 : count;
-            if (advance)
-                elapsed <= next_vbl ? '0 : clocks - WALL_BITS'(CYCLES_PER_LINE);
-            else
-                elapsed <= clocks;
+            line_tick <= line_div == LINE_BITS'(CYCLES_PER_LINE - 1);
+            line_div  <= line_div == LINE_BITS'(CYCLES_PER_LINE - 1) ? '0 : line_div + 1'd1;
         end
     end
+
+    m3_ppc_timebase #(.CYCLES_PER_SEC(CYCLES_PER_SEC)) u_timebase (
+        .clk(ppc_clk), .rst(ppc_rst), .tb_tick
+    );
 endmodule
 
 module m3_ppc_timebase #(

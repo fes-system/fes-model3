@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Focused regression test for model3_sys retire-paced timing (RETIRE_PER_LINE=16,
-// CYCLES_PER_LINE=32) and Tilegen register decode boundary (!a[7] at 0xF118_00xx):
-//   1. TB tracks elapsed time under varying memory stalls. This test uses
-//      a 66 MHz machine clock and one 16.5 MHz tick per four machine cycles.
-//   2. Each VBL interval has at least 424 * CYCLES_PER_LINE clocks and
-//      424 * RETIRE_PER_LINE instructions while the CPU is running.
-//   3. Writing 0xF118_0088 does not alias pp_line at 0xF118_0008, and reading
-//      0xF118_0088 does not return the register value stored at 0xF118_0008.
+// Exercise the real Tilegen, interrupt controller and 603e in both modes.
+// Use 32 clocks per line for this test and a 66 MHz machine clock, giving
+// one 16.5 MHz timebase tick per four machine clocks. Change the memory
+// latency between frames and check the raster even during power saving.
+// Writing Tilegen 0x88 must not alias the ping-pong line at 0x08.
 
 #include "Vmodel3_sys.h"
 #include "verilated.h"
@@ -51,7 +48,7 @@ struct Asm {
     void mtspr(uint32_t spr, int rs) {
         emit((31u << 26) | (uint32_t(rs) << 21) | ((spr & 0x1Fu) << 16) | (((spr >> 5) & 0x1Fu) << 11) | (467u << 1));
     }
-    void cmpwi(int ra, int16_t si) { emit((11u << 26) | (uint32_t(ra) << 16) | uint16_t(si)); }
+    void cmpwi(uint32_t bf, int ra, int16_t si) { emit((11u << 26) | (bf << 23) | (uint32_t(ra) << 16) | uint16_t(si)); }
     void rfi() { emit((19u << 26) | (50u << 1)); }
     void sync() { emit((31u << 26) | (598u << 1)); }
     void isync() { emit((19u << 26) | (150u << 1)); }
@@ -59,7 +56,7 @@ struct Asm {
     void nop() { ori(0, 0, 0); }
     void b(const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, false, 0, 0}); emit(0); }
     void beq(const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, true, 12, 2}); emit(0); }
-    void blt(const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, true, 12, 0}); emit(0); }
+    void blt(uint32_t bf, const std::string& lbl) { fixups.push_back({uint32_t(words.size()), lbl, true, 12, 4 * bf}); emit(0); }
 
     void resolve() {
         for (const auto& f : fixups) {
@@ -93,8 +90,8 @@ int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
 
     constexpr uint32_t CYC_PER_LINE = 32;
-    constexpr uint32_t RET_PER_LINE = 16;
     constexpr uint32_t LINES_PER_FRAME = 424;
+    constexpr uint32_t frame_clocks = LINES_PER_FRAME * CYC_PER_LINE;
 
     std::vector<uint8_t> main_ram(8u * 1024 * 1024, 0);
     std::vector<uint8_t> fixed_crom(8u * 1024 * 1024, 0);
@@ -136,10 +133,12 @@ int main(int argc, char** argv) {
     boot.ori(3, 3, 0x8000u); // EE=1
     boot.mtmsr(3);
     boot.label("spin");
-    boot.cmpwi(20, 4);
-    boot.blt("spin");
+    // The IRQ handler compares in CR0. If it interrupts between these
+    // instructions, the resumed branch must still use the loop condition.
+    boot.cmpwi(1, 20, 4);
+    boot.blt(1, "spin");
 
-    // 3. Phase 2: DOZE + MSR[POW]=1 -> DEC (0x0900) wakeup under retire pacing.
+    // 3. Phase 2: DOZE + MSR[POW]=1 -> DEC (0x0900) wakeup.
     //    Mask and ack VBL first so only DEC can wake the CPU.
     boot.li(3, 0x00);
     boot.stb(3, 0x0014, 11);
@@ -163,7 +162,7 @@ int main(int argc, char** argv) {
     boot.li32(3, 0xD02E0900u);
     boot.stw(3, 0x000C, 12);
 
-    // 4. Phase 3: DOZE + MSR[POW]=1 -> VBL (0x0500) wakeup under retire pacing.
+    // 4. Phase 3: DOZE + MSR[POW]=1 -> VBL (0x0500) wakeup.
     //    DEC was set to 0x7FFF_FFFF in the 0x0900 handler; re-enable VBL only.
     boot.li(3, 0x02);
     boot.stb(3, 0x0014, 11);
@@ -209,6 +208,8 @@ int main(int argc, char** argv) {
     irq.li(4, 4);
     irq.emit((31u << 26) | (0u << 23) | (20u << 16) | (4u << 11) | (0u << 1));
     irq.beq("s4");
+    irq.mfspr(6, 26u);
+    irq.stw(6, 0x0044, 12); // SRR0 from the VBL wakeup at 0x1054
     irq.rfi();
     irq.label("s1"); irq.stw(3, 0x0010, 12); irq.rfi();
     irq.label("s2"); irq.stw(3, 0x0014, 12); irq.rfi();
@@ -267,7 +268,6 @@ int main(int argc, char** argv) {
 
     auto run_mode = [&](bool s15) {
         const char* pfx = s15 ? "s15_" : "s10_";
-        const uint32_t ret_per_line = s15 ? ((RET_PER_LINE * 3u) / 2u) : RET_PER_LINE;
         std::fill(main_ram.begin(), main_ram.end(), 0);
         std::fill(backup_ram.begin(), backup_ram.end(), 0);
 
@@ -290,11 +290,27 @@ int main(int argc, char** argv) {
         uint64_t retired = 0;
         uint64_t cyc = 0;
         uint32_t stall_cnt = 0;
-        std::vector<uint64_t> vbl_ret;
+        uint32_t blanks = 0;
         std::vector<uint64_t> vbl_cyc;
         uint32_t prev_irq_cnt = 0;
         uint64_t cur_idle_gap = 0;
         uint64_t max_idle_gap = 0;
+
+        auto check_raster = [&]() {
+            // The machine divider registers its pulse one edge before
+            // Tilegen consumes it. cyc is zero based, so line 1 starts
+            // at cyc == CYC_PER_LINE. Check both edges on every frame.
+            const uint32_t line = (cyc / CYC_PER_LINE) % LINES_PER_FRAME;
+            const bool blank = line < 25 || line >= 409;
+            if (bool(top->dbg_vblank) != blank) {
+                std::fprintf(stderr, "%s raster drift at clock %llu, line %u, blank=%d\n",
+                             pfx, (unsigned long long)cyc, line, int(top->dbg_vblank));
+                fails++;
+                return false;
+            }
+            if (line == 409 && cyc % CYC_PER_LINE == 0) blanks++;
+            return true;
+        };
 
         // Vary memory latency between VBlank interrupts.
         const uint64_t max_cycles = 500000ull;
@@ -341,6 +357,8 @@ int main(int argc, char** argv) {
 
             step_clk();
 
+            if (!check_raster()) return;
+
             if (top->dbg_retire) {
                 retired += top->dbg_retire;
                 cur_idle_gap = 0;
@@ -350,7 +368,6 @@ int main(int argc, char** argv) {
             }
             uint32_t cur_cnt = get_be32(main_ram, 0x1014);
             if (cur_cnt > prev_irq_cnt) {
-                vbl_ret.push_back(retired);
                 vbl_cyc.push_back(cyc);
                 prev_irq_cnt = cur_cnt;
             }
@@ -372,9 +389,8 @@ int main(int argc, char** argv) {
         chk(cname("tg_reg_0x88_no_decode").c_str(),   rd_88 != rd_08 && rd_88 != bswap32(0x00000099u), rd_88, 0);
 
         chk(cname("vbl_4_irqs_seen").c_str(), prev_irq_cnt >= 4, prev_irq_cnt, 4);
-        if (prev_irq_cnt >= 4) {
-            uint64_t min_cyc = uint64_t(LINES_PER_FRAME) * CYC_PER_LINE;
-            uint64_t min_ret = uint64_t(LINES_PER_FRAME) * ret_per_line;
+        chk(cname("raster_blanks").c_str(), blanks >= 4, blanks, 4);
+        if (vbl_cyc.size() >= 4) {
             for (int j = 1; j <= 3; j++) {
                 const uint32_t ticks = get_be32(main_ram, 0x1020 + 4*j) -
                                        get_be32(main_ram, 0x1020 + 4*(j-1));
@@ -384,11 +400,12 @@ int main(int argc, char** argv) {
                 // count. A change in the bus stalls affects this short gap.
                 chk(cname("tb_elapsed").c_str(), ticks + 2 >= expected && ticks <= expected + 2,
                     ticks, expected);
-                chk(cname("vbl_cyc_floor").c_str(), delta + 24 >= min_cyc, delta, min_cyc);
+                // IRQ service can move slightly with the outstanding
+                // access. It cannot consume or skip a raster period.
+                chk(cname("irq_period").c_str(),
+                    delta + 24 >= frame_clocks && delta <= frame_clocks + 24,
+                    delta, frame_clocks);
             }
-            chk(cname("vbl_ret_floor_1_2").c_str(), (vbl_ret[1] - vbl_ret[0]) + 16 >= min_ret, uint32_t(vbl_ret[1] - vbl_ret[0]), uint32_t(min_ret));
-            chk(cname("vbl_ret_floor_2_3").c_str(), (vbl_ret[2] - vbl_ret[1]) + 16 >= min_ret, uint32_t(vbl_ret[2] - vbl_ret[1]), uint32_t(min_ret));
-            chk(cname("vbl_ret_floor_3_4").c_str(), (vbl_ret[3] - vbl_ret[2]) + 16 >= min_ret, uint32_t(vbl_ret[3] - vbl_ret[2]), uint32_t(min_ret));
         }
 
         uint32_t dec_vec      = get_be32(main_ram, 0x1040);
@@ -399,8 +416,27 @@ int main(int argc, char** argv) {
         chk(cname("pow_dec_srr0").c_str(),     dec_srr0 == boot.labels["pow_dec_wake_pc"], dec_srr0, boot.labels["pow_dec_wake_pc"]);
         chk(cname("pow_dec_sentinel").c_str(), dec_sentinel == 0xD02E0900u, dec_sentinel, 0xD02E0900u);
         chk(cname("pow_vbl_irq_seen").c_str(), prev_irq_cnt >= 5, prev_irq_cnt, 5);
+        chk(cname("pow_vbl_srr0").c_str(), get_be32(main_ram, 0x1054) == boot.labels["pow_vbl_wake_pc"],
+            get_be32(main_ram, 0x1054), boot.labels["pow_vbl_wake_pc"]);
         chk(cname("pow_vbl_sentinel").c_str(), vbl_sentinel == 0xD02E0500u, vbl_sentinel, 0xD02E0500u);
         chk(cname("pow_halted_gap").c_str(),   max_idle_gap >= 50, uint32_t(max_idle_gap), 50);
+        // Hold the final fetch outstanding for two complete rasters.
+        // No instructions can finish in the second frame.
+        const auto initial_blanks = blanks;
+        top->sys_mem_ack = 0;
+        uint32_t held = 0, progress = 0;
+        for (unsigned i = 0; i < 2 * frame_clocks; ++i) {
+            ++cyc;
+            step_clk();
+            if (!check_raster()) return;
+            if (i >= frame_clocks) {
+                held += top->sys_mem_req;
+                progress += top->dbg_retire;
+            }
+        }
+        chk(cname("held_request").c_str(), held == frame_clocks, held, frame_clocks);
+        chk(cname("held_retired").c_str(), progress == 0, progress, 0);
+        chk(cname("held_blanks").c_str(), blanks == initial_blanks + 2, blanks - initial_blanks, 2);
         std::printf("  [mode %s] cyc=%llu retired=%llu\n", s15 ? "step15" : "step10",
                     (unsigned long long)cyc, (unsigned long long)retired);
     };
@@ -409,6 +445,6 @@ int main(int argc, char** argv) {
     run_mode(true);
 
     delete top;
-    std::printf("%s: tb_retire_pace (%d failures)\n", fails ? "FAIL" : "PASS", fails);
+    std::printf("%s: tb_raster (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;
 }

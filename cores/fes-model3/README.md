@@ -13,8 +13,9 @@ Status: sealed DE25-Nano package (`150.0 MHz` `ppc_clk` / `100.0 MHz`
   Step 1.5 Real3D switches).
 
 Both steps use the same 150 MHz CPU clock and 100 MHz machine clock.
-A line needs at least 1,600 retirements on Step 1.0 or 2,400 on Step 1.5,
-including idle credit while halted. These minima do not cap CPU throughput.
+Tilegen advances every 4,100 machine clocks, even during CPU stalls or
+power saving. Its 424 lines give a 17.384 ms frame (57.52 Hz). Display
+refresh and the rate of completed 3D scenes are measured separately.
 The guest timebase and decrementer run at 16.5 MHz in both modes.
 
 See the top-level [README.md](../../README.md) for the directory map, and the

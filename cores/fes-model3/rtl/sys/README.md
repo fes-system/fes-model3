@@ -108,31 +108,28 @@ loader write waits one cycle for its row before issue.
 On DE25-Nano, a single 3-output IOPLL (`boards/de25nano/model3/machine_pll.ip`,
 registered in `boards/de25nano/model3/model_clocks.py`, `1500 MHz` VCO from
 `CLOCK1_50`) produces `100.0 MHz` `machine_clk`, `12.295082 MHz`
-`machine_audio_clk`, and `150.0 MHz` `ppc_clk`. `u_cpu` and `m3_retire_pacer`
-run on `ppc_clk`; `m3_ppc_bridge.sv` connects them synchronously to the `100 MHz`
-system bus with no `set_false_path` or clock-group cuts.
+`machine_audio_clk`, and `150.0 MHz` `ppc_clk`. `u_cpu` runs on `ppc_clk`.
+`m3_ppc_bridge.sv` connects it synchronously to the 100 MHz system bus
+with no `set_false_path` or clock-group cuts.
 
-The DE25 uses 4,100 machine clocks (6,150 `ppc_clk` clocks) per line and
-424 lines per frame. A line must also account for at least 1,600 retired
-instructions on Step 1.0 or 2,400 on Step 1.5. The CPU may keep working
-after reaching this minimum. During power saving, each halted CPU clock
-counts toward the minimum so a raster interrupt can wake the CPU.
+`m3_timing` advances Tilegen once per 4,100 machine clocks on DE25.
+Both steppings have 424 lines per frame (17.384 ms, 57.52 Hz). For
+a ping-pong interrupt at active line 239, the VBlank interrupt at
+active line 383 follows 144 lines (5.904 ms) later. The line divider
+runs entirely in the machine domain. CPU stalls, power saving and
+changes in instruction mix cannot move those deadlines. Software can
+still miss a deadline, and the 60 Hz display can repeat a scene.
+Check the draw, render and scanout counters to measure fresh frames.
 
 The PowerPC timebase and decrementer run at a quarter of the 66 MHz
 guest bus clock in both modes. `m3_ppc_timebase` generates 11 enables
 per 100 CPU clocks on DE25, giving 16.5 MHz or 286,836 ticks in a
 nominal frame. The fractional count persists across scanlines and
 frames. Time also advances through memory stalls, power saving and
-late frames. The VF3 arcade experiment in `trzy/model3` reads TBL at
+render overruns. The VF3 arcade experiment in `trzy/model3` reads TBL at
 frame flips in `experiments/vf3/src/patch_flush.S`. Successive flip
 timestamps in `experiments/vf3/results/flush/results.txt` differ by
 286,831 and 286,844 ticks on that Step 1.0 board.
-
-A slow line leaves its excess clocks available to subsequent lines in
-the same VBlank interval. The next interval starts with zero credit.
-This keeps the native frame period as a lower bound while preserving
-the instruction budget between the ping-pong line and VBlank.
-The unpaced simulation mode uses the line divider directly.
 
 ## Simulation
 
@@ -147,9 +144,11 @@ mainboard subsystems end-to-end, including 53C810A DMA, external interrupts,
 Real3D texture uploads + triangle render + LOS, Tilegen 2D foreground/background
 compositing, and 496×384 frame capture).
 
-`test-native-pace` checks the DE25 line deadlines and accumulated ticks
-in both modes. `test-retire-pace` reads TBL from a synthetic interrupt
-handler under varying memory stalls and checks DEC and VBlank wakeups.
+`test-native-pace` checks every line strobe and timebase pulse at the
+DE25 clock ratio, including independent reset release. `test-raster`
+reads TBL from a synthetic interrupt handler in both CPU modes. It checks
+DEC and VBlank wakeups and the Tilegen blank level under varying memory
+stalls, including a full frame with no instructions retired.
 
 Optional local-only ROM-zip smoke mode (not invoked by `make test`):
 
