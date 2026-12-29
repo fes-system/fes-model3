@@ -226,11 +226,12 @@ if {[get_collection_size $i2s_data] == 1 && [get_collection_size $i2s_launch] ==
 }
 
 # Model 3 Bank B calibration & reset 2-FF synchronizers in golden_top.v.
-set m3_cal_launch [get_registers -nowarn {u_m3_cal|r_cal_done_rst_n}]
+set m3_cal_launch [get_registers -nowarn {u_m3_cal|calibrated}]
 set m3_cal_first [get_pins -compatibility_mode -nocase -nowarn {m3_cal_done_sync[0]|d}]
-if {[get_collection_size $m3_cal_launch] == 1 && [get_collection_size $m3_cal_first] == 1} {
-    set_false_path -from $m3_cal_launch -to $m3_cal_first
+if {[get_collection_size $m3_cal_launch] != 1 || [get_collection_size $m3_cal_first] != 1} {
+    error "DE25 Model 3 LPDDR4B calibration synchronizer endpoints changed (src=[get_collection_size $m3_cal_launch] d=[get_collection_size $m3_cal_first])"
 }
+set_false_path -from $m3_cal_launch -to $m3_cal_first
 foreach head {m3_top_rst_sync[0] m3_pll_lock_sync[0] m3_cal_rst_sync[0] m3_cal_lock_sync[0]} {
     set first_d [get_pins -compatibility_mode -nocase -nowarn "${head}|d"]
     if {[get_collection_size $first_d] == 1} {
