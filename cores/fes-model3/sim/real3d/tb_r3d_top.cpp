@@ -70,6 +70,30 @@ static const r3d_ref::SceneDesc& base_scene(const char* name) {
     std::exit(EXIT_FAILURE);
 }
 
+static void fog_window(r3d_ref::RefRenderer& r, unsigned x, unsigned y, unsigned w, unsigned h) {
+    base_scene("flat_tri").build(r);
+    r.cull_hi[1] = 0x01000000u;
+    r.cull_hi[2] = 0;
+    r.cull_hi[0x14] = (h << 18) | (w << 2);
+    r.cull_hi[0x1a] = (y << 20) | (x << 4);
+    r.cull_hi[0x20] = 119;
+    r.cull_hi[0x22] = 0x2050d0;
+    r.cull_hi[0x23] = 0x3d000000;
+    r.cull_hi[0x25] = 0xb50000;
+}
+
+// Ambient fog first, then scroll fog over part of its viewport.
+static void fog_pair(r3d_ref::RefRenderer& r, unsigned x, unsigned y) {
+    fog_window(r, x, y, 65, 33);
+    for (int i = 0; i < 0x26; ++i) r.cull_lo[0x400 + i] = r.cull_hi[i];
+    r.cull_hi[1] = 0x400;
+    r.cull_hi[0x14] = (128u << 18) | (144u << 2);
+    r.cull_hi[0x1a] = (52u << 20) | (8u << 4);
+    r.cull_hi[0x20] = 0;
+    r.cull_hi[0x22] = 0;
+    r.cull_hi[0x25] = 0x800000;
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     auto* top = new Vr3d_top;
@@ -100,7 +124,7 @@ int main(int argc, char** argv) {
     };
     FbMem fb;
     const bool bulk = argc > 1 && std::strcmp(argv[1], "--bulk") == 0;
-    unsigned fill_count = 0;
+    unsigned fill_count = 0, fog_fills = 0;
     auto serve_clear = [&] {
         top->fb_clr_ack = top->fb_clr_req;
         if (!top->fb_clr_req) return;
@@ -108,11 +132,15 @@ int main(int argc, char** argv) {
             std::fill(fb.depth.begin(), fb.depth.end(), 0);
             std::fill(fb.stencil.begin(), fb.stencil.end(), 0);
         } else {
-            if (top->fb_clr_width > W) std::abort();
-            if (top->fb_clr_width == W - 1 && top->fb_clr_rgba != 0) ++fill_count;
-            for (int y = 0; y < H; ++y) {
-                std::fill_n(fb.rgba.begin() + y * W, top->fb_clr_width, top->fb_clr_rgba);
-                std::fill_n(fb.mark.begin() + y * W, top->fb_clr_width, 0);
+            const int x0 = top->fb_clr_left, x1 = top->fb_clr_right;
+            const int y0 = top->fb_clr_top, y1 = top->fb_clr_bottom;
+            if (x0 >= x1 || x1 > W || y0 >= y1 || y1 > H) std::abort();
+            if (x0 == 0 && x1 == W - 1 && y0 == 0 && y1 == H && top->fb_clr_rgba != 0)
+                ++fill_count;
+            if (x0 || x1 != W || y0 || y1 != H) ++fog_fills;
+            for (int y = y0; y < y1; ++y) {
+                std::fill_n(fb.rgba.begin() + y * W + x0, x1 - x0, top->fb_clr_rgba);
+                std::fill_n(fb.mark.begin() + y * W + x0, x1 - x0, 0);
             }
         }
     };
@@ -131,6 +159,23 @@ int main(int argc, char** argv) {
         r.cull_hi[0x22] = 0x2050d0;
         r.cull_hi[0x23] = 0x3d000000;
         r.cull_hi[0x25] = 0xb50000;
+    }, nullptr});
+    // Letterboxed with both edges between write lanes. The top
+    // and bottom each fall inside a 16-beat AXI burst.
+    scenes.push_back({"fog_window", false, false, [](r3d_ref::RefRenderer& r) {
+        fog_window(r, 3, 52, 481, 289);
+    }, nullptr});
+    scenes.push_back({"fog_clipped", false, false, [](r3d_ref::RefRenderer& r) {
+        fog_window(r, 456, 363, 64, 128); // crosses the top and right edges
+    }, nullptr});
+    scenes.push_back({"fog_empty", false, false, [](r3d_ref::RefRenderer& r) {
+        fog_window(r, 0, 384, 496, 8);
+    }, nullptr});
+    scenes.push_back({"fog_nested", false, false, [](r3d_ref::RefRenderer& r) {
+        fog_pair(r, 8, 52); // shares two boundaries with the first fill
+    }, nullptr});
+    scenes.push_back({"fog_overlap", false, false, [](r3d_ref::RefRenderer& r) {
+        fog_pair(r, 7, 51); // crosses the left and bottom boundaries
     }, nullptr});
     // Tilt the near red quad so adjacent pixels require different fog
     // products, including when write backpressure holds a previous colour.
@@ -272,6 +317,7 @@ int main(int argc, char** argv) {
         const bool stall_depth = std::getenv("R3D_STALL_DEPTH") != nullptr;
         std::vector<uint8_t> visits;
         if (sc.name == "depth_pairs") visits.resize(W * H);
+        fog_fills = 0;
         unsigned depth_wait = 0, write_wait = 0;
         uint32_t held_read = 0;
         uint32_t held_addr = 0, held_colour = 0, held_depth = 0;
@@ -425,6 +471,12 @@ int main(int argc, char** argv) {
         if ((sc.name == "sample_grid" || sc.name == "specular_fpu_race") && bad_px != 0) ok = false;
         if ((sc.name == "spot_grid" || sc.name == "span_grid" || sc.name == "edge_units") &&
             max_diff != 0) ok = false;
+        if (sc.name == "fog_window" || sc.name == "fog_nested" ||
+            sc.name == "fog_overlap" || sc.name == "fog_clipped" || sc.name == "fog_empty") {
+            const unsigned fills = sc.name == "fog_empty" ? 0 : sc.name == "fog_nested" ? 2 : 1;
+            if (max_diff > 1 || fog_fills != (bulk ? fills : 0)) ok = false;
+            if (bulk && sc.name != "fog_overlap" && cycles >= 1000) ok = false;
+        }
         if (!stall_depth && sc.name == "perf_bench" && cycles > 1738400) {
             std::fprintf(stderr, "synthetic scene exceeded one 4100 x 424 clock frame\n");
             ok = false;
@@ -650,8 +702,8 @@ int main(int argc, char** argv) {
         std::printf("  scan_edges_%d   %s  max_d=%d\n", pass, ok ? "PASS" : "FAIL", delta);
     }
 
-    if (bulk && !fill_count) {
-        std::fprintf(stderr, "Masked fog fill was never issued\n");
+    if (bulk && fill_count != 1) {
+        std::fprintf(stderr, "Missing or repeated masked fog fill\n");
         ++fails;
     }
 
