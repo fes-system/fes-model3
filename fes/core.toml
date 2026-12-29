@@ -42,5 +42,5 @@ quartus_role = "DE25 LPDDR4 Sega Model 3 Step 1.0 package producer"
 version = "26.3.0"
 edition = "pro"
 device_family = "agilex5"
-seeds = [2]
+seeds = [1]
 threads = 2
