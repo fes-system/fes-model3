@@ -82,6 +82,9 @@ constexpr uint32_t kRegDBus     = kRegBase + 0x94;
 constexpr uint32_t kRegR3dClock = kRegBase + 0x98;
 constexpr uint32_t kRegLsuStall = kRegBase + 0xE0;
 constexpr uint32_t kRegFpuStall = kRegBase + 0xE4;
+constexpr uint32_t kRegIfWait   = kRegBase + 0xE8;
+constexpr uint32_t kRegIfLsu    = kRegBase + 0xEC;
+constexpr uint32_t kRegIfKill   = kRegBase + 0xF0;
 
 constexpr uint32_t kCmdRun      = 0x52554E21u; // "RUN!"
 constexpr uint32_t kCmdStop     = 0x53544F50u; // "STOP"
@@ -161,9 +164,14 @@ void print_perf(M3Bridge& b) {
     const uint32_t r3d = b.read32(kRegR3dClock);
     const uint32_t lsu = b.read32(kRegLsuStall);
     const uint32_t fpu = b.read32(kRegFpuStall);
+    const uint32_t if_wait = b.read32(kRegIfWait);
+    const uint32_t if_lsu = b.read32(kRegIfLsu);
+    const uint32_t if_kill = b.read32(kRegIfKill);
     std::printf("VSYNC=%u VBL=%u DRAW=%u IC_HIT=%u IC_MISS=%u DC_HIT=%u DC_MISS=%u "
-                "IBUS=%u DBUS=%u R3D_CLK=%u LSU_WAIT=%u FPU_WAIT=%u\n",
-                vsync, tg & 0xFFFFu, tg >> 16, ic_hit, ic_miss, dc_hit, dc_miss, ibus, dbus, r3d, lsu, fpu);
+                "IBUS=%u DBUS=%u R3D_CLK=%u LSU_WAIT=%u FPU_WAIT=%u "
+                "IF_WAIT=%u IF_LSU=%u IF_KILL=%u\n",
+                vsync, tg & 0xFFFFu, tg >> 16, ic_hit, ic_miss, dc_hit, dc_miss, ibus, dbus, r3d, lsu, fpu,
+                if_wait, if_lsu, if_kill);
 }
 
 void print_probe(M3Bridge& b) {

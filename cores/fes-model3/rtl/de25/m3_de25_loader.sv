@@ -48,6 +48,9 @@
 //     0xA8 (RW) : CFG              = {31'd0, step15} (writable while !running, reset 0)
 //     0xE0 (R)  : LSU_WAIT     = clocks stalled in EX for memory operations
 //     0xE4 (R)  : FPU_WAIT     = clocks stalled in EX or ID waiting for FP
+//     0xE8 (R)  : IF_WAIT      = unanswered fetch with decode free
+//     0xEC (R)  : IF_LSU       = unanswered fetch during LSU_WAIT
+//     0xF0 (R)  : IF_KILL      = refill demand responses discarded on redirect
 
 module m3_de25_loader #(
     parameter int CLEAR_MAIN_BEATS = 262144,  // 8 MiB @ 32 B/beat (0x0000_0000..0x007F_FFFF)
@@ -107,6 +110,9 @@ module m3_de25_loader #(
     input  logic        dbg_dbus,
     input  logic [3:0]  dbg_lsu_stall,
     input  logic [3:0]  dbg_fpu_stall,
+    input  logic [3:0]  dbg_if_wait,
+    input  logic [3:0]  dbg_if_lsu,
+    input  logic [3:0]  dbg_if_kill,
     input  logic        dbg_render_busy,
     input  logic        dbg_draw,
     input  logic        dbg_vblank,
@@ -304,6 +310,7 @@ module m3_de25_loader #(
     logic [31:0] ic_hit_count, ic_miss_count, dc_hit_count, dc_miss_count;
     logic [31:0] ibus_count, dbus_count, render_busy_count;
     logic [31:0] lsu_wait_count, fpu_wait_count;
+    logic [31:0] if_wait_count, if_lsu_count, if_kill_count;
     logic [15:0] draws, vblanks;
     logic was_blank;
     wire clear_perf = rst || !running || guest_hold || memory_reset || !memory_ready ||
@@ -322,6 +329,9 @@ module m3_de25_loader #(
             render_busy_count <= 32'd0;
             lsu_wait_count    <= 32'd0;
             fpu_wait_count    <= 32'd0;
+            if_wait_count    <= 32'd0;
+            if_lsu_count    <= 32'd0;
+            if_kill_count    <= 32'd0;
         end else begin
             if (dbg_draw) draws <= draws + 16'd1;
             if (dbg_vblank && !was_blank) vblanks <= vblanks + 16'd1;
@@ -333,6 +343,9 @@ module m3_de25_loader #(
             if (dbg_dbus)        dbus_count <= dbus_count + 32'd1;
             lsu_wait_count    <= lsu_wait_count + {28'd0, dbg_lsu_stall};
             fpu_wait_count    <= fpu_wait_count + {28'd0, dbg_fpu_stall};
+            if_wait_count    <= if_wait_count + {28'd0, dbg_if_wait};
+            if_lsu_count    <= if_lsu_count + {28'd0, dbg_if_lsu};
+            if_kill_count    <= if_kill_count + {28'd0, dbg_if_kill};
             if (dbg_render_busy) render_busy_count <= render_busy_count + 32'd1;
         end
     end
@@ -481,6 +494,9 @@ module m3_de25_loader #(
                         8'hA8: host_readdata <= {31'd0, cfg_step15_reg};
                         8'hE0: host_readdata <= lsu_wait_count;
                         8'hE4: host_readdata <= fpu_wait_count;
+                        8'hE8: host_readdata <= if_wait_count;
+                        8'hEC: host_readdata <= if_lsu_count;
+                        8'hF0: host_readdata <= if_kill_count;
                         default: host_readdata <= 32'h0000_0000;
                     endcase
                 end else if (mem_blocked_wr) begin

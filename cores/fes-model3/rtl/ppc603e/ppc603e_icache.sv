@@ -50,7 +50,8 @@ module ppc603e_icache (
 
     // Optional performance stat pulses
     output logic        stat_hit,
-    output logic        stat_miss
+    output logic        stat_miss,
+    output logic        demand_return
 );
 
     typedef enum logic [2:0] {
@@ -65,11 +66,14 @@ module ppc603e_icache (
 
     state_t      state;
     assign mem_fill = state == ST_FILL;
+
     logic [6:0]  req_set;
     logic [2:0]  req_word;
     logic [19:0] req_ptag;
     logic [1:0]  fill_way;
     logic [2:0]  fill_beat;
+    // Only the word that initiated this fill, never a streamed successor.
+    assign demand_return = mem_fill && mem_ack && cpu_req && fill_beat == req_word;
     logic [31:0] resp_data;
     logic        op_aborted;
 

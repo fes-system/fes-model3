@@ -58,6 +58,7 @@ int main() {
                 dut.eval();
             }
             const bool ack = dut.cpu_ack;
+            check(bool(dut.demand_return) == (ack && reads == 8), "wrong demand marker", pa);
             if (ack && hint >= 0)
                 check((dut.branch_hint & 0x8000 ? dut.branch_hint : 0) == hint,
                       "wrong local branch prediction", pa);
@@ -76,7 +77,7 @@ int main() {
                         dut.mem_ack = 1;
                         dut.mem_rdata = m ^ revision;
                         dut.eval();
-                        check(!dut.cpu_ack, "unsolicited tail response", pa);
+                        check(!dut.cpu_ack && !dut.demand_return, "unsolicited tail response", pa);
                         tick();
                         dut.mem_ack = 0;
                         ++n;
@@ -191,6 +192,7 @@ int main() {
             dut.mem_ack = 1;
             dut.mem_rdata = (ma << 2) ^ revision;
             dut.eval();
+            check(bool(dut.demand_return) == (w == 1), "stream counted as demand", base);
             bool match = w && (w < 4 || !mode);
             check(bool(dut.cpu_ack) == match && (!match || dut.cpu_rdata == dut.mem_rdata),
                   "wrong instruction from streaming refill", base);

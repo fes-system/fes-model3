@@ -53,7 +53,10 @@ out-of-context Quartus Pro 26.3 fit across all four Agilex 5 corners
 - **Trace and cache stats.** `dbg_retire`, `dbg_pc[31:0]`, and `dbg_inst[31:0]`
   pulse for one cycle on each retired instruction (not on faulting
   instructions). `dbg_ic_hit`, `dbg_ic_miss`, `dbg_dc_hit`, and `dbg_dc_miss`
-  pulse for one cycle on each cache lookup outcome.
+  pulse for one cycle on each cache lookup outcome. The registered
+  `dbg_if_wait`, `dbg_if_lsu` and `dbg_if_kill` outputs separate fetch
+  waits, load/store overlap and discarded refill demands. See the
+  [DE25 counter definitions](../de25/README.md#frame-counters).
 
 DE25 uses synchronous `3:2` `ppc_clk : machine_clk` operation at
 `150/100 MHz` for both Step 1.0 and Step 1.5. The

@@ -130,5 +130,20 @@ The compositor scans one row while Tilegen fills the next. If a row takes longer
 | 0x88, 0x8C | DC_HIT, DC_MISS | PPC data cache lookups. |
 | 0x90, 0x94 | IBUS, DBUS | Machine clocks with an instruction or data memory request asserted, including the acknowledgement clock. The two ports can overlap. |
 | 0x98 | R3D_CLK | Machine clocks spent rendering a frame, excluding standalone texture upload. |
+| 0xE0, 0xE4 | LSU_WAIT, FPU_WAIT | PPC clocks stalled for memory or floating point. |
+| 0xE8 | IF_WAIT | PPC clocks with a live unanswered instruction request, both fetch buffers empty and decode free to advance. |
+| 0xEC | IF_LSU | Same unanswered fetch condition during LSU_WAIT instead of free decode. |
+| 0xF0 | IF_KILL | Demand words of instruction line fills discarded on return due to a current or earlier redirect. |
 
-The performance counters at 0x80 through 0x98 are 32 bits wide. These and the two Tilegen counters clear with RENDER and FRESH. The raster beacon counts refreshes of the output timing generator. Use CPU-HDMI worker status to check the number of composites actually presented, skipped frames, slot races and underflows. Physical signal integrity is outside these measurements.
+The performance counters at 0x80 through 0x98 and 0xE0 through 0xF0 are 32 bits wide. These and the two Tilegen counters clear with RENDER and FRESH. The raster beacon counts refreshes of the output timing generator. Use CPU-HDMI worker status to check the number of composites actually presented, skipped frames, slot races and underflows. Physical signal integrity is outside these measurements.
+
+IF_WAIT and IF_LSU exclude killed requests and redirect edges. A stalled
+decode for another reason counts in neither. LSU_WAIT minus IF_LSU gives
+memory stalls without this fetch overlap. These are observations of pipeline
+state, not a prediction of cycles saved. IF_KILL counts responses, including
+ones that still populate the cache. It excludes hits, bypass reads, cancelled
+tag lookups and successors served from the tail of a fill.
+
+The three fetch events are registered one PPC cycle before the bridge counts
+them. Read differences over a window with unsigned 32-bit subtraction. Reads
+of separate registers are not atomic.
