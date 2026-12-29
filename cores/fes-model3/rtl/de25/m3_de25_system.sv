@@ -216,6 +216,7 @@ module m3_de25_system #(
     // Telemetry wires
     wire [3:0]  dbg_ic_hit, dbg_ic_miss, dbg_dc_hit, dbg_dc_miss;
     wire [3:0]  dbg_lsu_stall, dbg_fpu_stall;
+    wire [3:0]  dbg_if_wait, dbg_if_lsu, dbg_if_kill;
     wire        dbg_ibus, dbg_dbus, dbg_render_busy, dbg_draw, dbg_vblank;
     wire [3:0]  dbg_retire;
     wire        dbg_ppc_int_n, dbg_r3d_busy, dbg_scsi_busy;
@@ -368,6 +369,7 @@ module m3_de25_system #(
         .checkstop         (checkstop),
         .dbg_ic_hit, .dbg_ic_miss, .dbg_dc_hit, .dbg_dc_miss,
         .dbg_lsu_stall, .dbg_fpu_stall,
+        .dbg_if_wait, .dbg_if_lsu, .dbg_if_kill,
         .dbg_ibus, .dbg_dbus, .dbg_render_busy, .dbg_draw, .dbg_vblank,
         .dbg_retire        (dbg_retire),
         .dbg_pc            (dbg_pc),
@@ -655,6 +657,7 @@ module m3_de25_system #(
         .beacon_frame      (beacon_word[31:10]),
         .dbg_ic_hit, .dbg_ic_miss, .dbg_dc_hit, .dbg_dc_miss,
         .dbg_lsu_stall, .dbg_fpu_stall,
+        .dbg_if_wait, .dbg_if_lsu, .dbg_if_kill,
         .dbg_ibus, .dbg_dbus, .dbg_render_busy, .dbg_draw, .dbg_vblank,
         .dbg_retire        (dbg_retire),
         .dbg_pc            (dbg_pc),

@@ -50,6 +50,7 @@ struct LoaderTB {
         top.beacon_valid = top.beacon_frame = 0;
         top.dbg_ic_hit = top.dbg_ic_miss = top.dbg_dc_hit = top.dbg_dc_miss = 0;
         top.dbg_lsu_stall = top.dbg_fpu_stall = 0;
+        top.dbg_if_wait = top.dbg_if_lsu = top.dbg_if_kill = 0;
         top.dbg_ibus = top.dbg_dbus = top.dbg_render_busy = 0;
         top.dbg_draw = top.dbg_vblank = 0;
         top.dbg_retire = 0;
@@ -209,6 +210,9 @@ int main(int argc, char** argv) {
         tb.top.dbg_render_busy = i < 7;
         tb.top.dbg_lsu_stall = i < 3;
         tb.top.dbg_fpu_stall = i == 5;
+        tb.top.dbg_if_wait = i == 3 || i == 4 ? 2 : 0;
+        tb.top.dbg_if_lsu = i < 2;
+        tb.top.dbg_if_kill = i == 3;
         tb.tick();
         tb.top.beacon_valid = 0;
         tb.top.beacon_frame = 1;
@@ -223,14 +227,22 @@ int main(int argc, char** argv) {
     for (unsigned i = 0; i < 48; ++i) {
         tb.top.dbg_lsu_stall = 2;
         tb.top.dbg_fpu_stall = 2;
+        tb.top.dbg_if_lsu = 2;
         tb.tick();
     }
+    tb.top.dbg_if_lsu = 0;
     tb.top.dbg_lsu_stall = 0;
     tb.top.dbg_fpu_stall = 0;
     auto lsu_delta = tb.read_reg(kRegBase + 0xE0);
     auto fpu_delta = tb.read_reg(kRegBase + 0xE4);
     tb.check("lsu_stall_delta_96", lsu_delta == 99, lsu_delta, 99);
     tb.check("fpu_stall_delta_96", fpu_delta == 97, fpu_delta, 97);
+    auto wait = tb.read_reg(kRegBase + 0xE8);
+    auto overlap = tb.read_reg(kRegBase + 0xEC);
+    auto killed = tb.read_reg(kRegBase + 0xF0);
+    tb.check("if_wait", wait == 4, wait, 4);
+    tb.check("if_lsu", overlap == 98, overlap, 98);
+    tb.check("if_kill", killed == 1, killed, 1);
     uint32_t raster = tb.read_reg(kRegBase + 0x78);
     tb.check("beacon_hold", raster == 0x3ffffe, raster, 0x3ffffe);
     uint32_t events = tb.read_reg(kRegBase + 0x7C);
@@ -250,6 +262,10 @@ int main(int argc, char** argv) {
     for (unsigned offset = 0x7C; offset <= 0x98; offset += 4) {
         uint32_t n = tb.read_reg(kRegBase + offset);
         tb.check("stop_clears_events", n == 0, n, 0);
+    }
+    for (unsigned offset = 0xE0; offset <= 0xF0; offset += 4) {
+        uint32_t n = tb.read_reg(kRegBase + offset);
+        tb.check("stop_clears_stalls", n == 0, n, 0);
     }
     raster = tb.read_reg(kRegBase + 0x78);
     tb.check("beacon_survives_stop", raster == 0x3ffffe, raster, 0x3ffffe);

@@ -980,6 +980,7 @@ int main(int argc, char** argv) {
     auto latest_mark = m.fb_mark, scan_mark = m.fb_mark;
     bool rendered = false, scanning_render = false;
     uint64_t retired = 0;
+    uint64_t if_wait = 0, if_lsu = 0, if_kill = 0, lsu = 0, misses = 0;
     uint64_t scsi_busy_cyc = 0;
     uint64_t irq_low_cyc = 0;
     uint32_t max_tris_out = 0;
@@ -1162,6 +1163,11 @@ int main(int argc, char** argv) {
 
         if (top->midi_tx_valid && top->midi_tx_ready) midi_rx.push_back(uint8_t(top->midi_tx_data));
         if (top->dbg_retire) { retired += top->dbg_retire; last_pc = top->dbg_pc; }
+        if_wait += top->dbg_if_wait;
+        if_lsu += top->dbg_if_lsu;
+        if_kill += top->dbg_if_kill;
+        lsu += top->dbg_lsu_stall;
+        misses += top->dbg_ic_miss;
         if (top->dbg_r3d_busy) r3d_seen = true;
         if (top->dbg_tris_out > max_tris_out) max_tris_out = top->dbg_tris_out;
         if (top->dbg_scsi_busy) scsi_busy_cyc++;
@@ -1251,6 +1257,11 @@ int main(int argc, char** argv) {
     chk("midi_usart_tx_0x90", !midi_rx.empty() && midi_rx[0] == 0x90u, midi_rx.empty() ? 0 : midi_rx[0]);
     uint32_t dcoh  = SysMem::get_be32(m.backup_ram, 0x1C);
     auto result = [&](int off) { return SysMem::get_be32(m.main_ram, ISSUE_DATA + off); };
+    // A snapshot can cover two CPU cycles. Allow a pending sample at
+    // either boundary when comparing the registered events with live LSU.
+    chk("fetch_wait", if_wait > 0 && if_wait + if_lsu <= 2 * cyc, if_wait);
+    chk("fetch_overlap", if_lsu > 0 && if_lsu <= lsu + 1, if_lsu);
+    chk("discarded_demands", if_kill > 0 && if_kill <= misses, if_kill);
     chk("i_refill_one_system_read", code_reads == 1, code_reads);
     chk("d_refill_one_system_read", fills == 1, fills);
     chk("post_store_count", stores == 23 && delay == 0, stores);

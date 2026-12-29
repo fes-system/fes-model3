@@ -211,6 +211,7 @@ int main(int argc, char **argv) {
     uint32_t tb_div = 0;
     uint64_t retired = 0;
     uint64_t ic_hits = 0, ic_misses = 0, dc_hits = 0, dc_misses = 0;
+    uint64_t fetch_wait = 0, fetch_overlap = 0, fetch_kill = 0;
     uint32_t mb_val = 0, mb_detail = 0;
 
     uint64_t cyc = 0;
@@ -297,7 +298,20 @@ int main(int argc, char **argv) {
             d_armed = false;
         }
 
-        tick(&dut);
+        dut.clk = 0;
+        dut.eval();
+        const bool lsu_stalled = dut.dbg_lsu_stall;
+        const bool fill_ack = dut.i_ack && dut.i_fill;
+        dut.clk = 1;
+        dut.eval();
+        if ((dut.dbg_if_wait && lsu_stalled) || (dut.dbg_if_lsu && !lsu_stalled) ||
+            (dut.dbg_if_kill && !fill_ack)) {
+            std::cerr << "invalid fetch event at " << cyc << "\n";
+            return 1;
+        }
+        fetch_wait += dut.dbg_if_wait;
+        fetch_overlap += dut.dbg_if_lsu;
+        fetch_kill += dut.dbg_if_kill;
         if (dut.dbg_ic_hit)  ic_hits++;
         if (dut.dbg_ic_miss) ic_misses++;
         if (dut.dbg_dc_hit)  dc_hits++;
@@ -354,6 +368,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (fetch_kill > ic_misses) {
+        std::cerr << "discarded more demand responses than I-cache misses\n";
+        return 1;
+    }
+    if (opt_stats)
+        std::cout << "fetch wait=" << fetch_wait << " overlap=" << fetch_overlap
+                  << " killed=" << fetch_kill << "\n";
     if (has_expect) {
         if (mb_val != expect_val) {
             std::cerr << "FAIL (" << mode << "): got=0x" << std::hex << mb_val

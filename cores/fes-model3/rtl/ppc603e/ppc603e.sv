@@ -58,6 +58,9 @@ module ppc603e
     output logic        dbg_dc_miss,
     output logic        dbg_lsu_stall,
     output logic        dbg_fpu_stall,
+    output logic        dbg_if_wait,
+    output logic        dbg_if_lsu,
+    output logic        dbg_if_kill,
     output logic [31:0] dbg_srr0,
     output logic [31:0] dbg_srr1,
     output logic [31:0] dbg_dar,
@@ -227,7 +230,7 @@ module ppc603e
     logic        prior_drained, simple_mem;
 
     // Internal cache-side buses
-    logic        ic_cpu_req, ic_cpu_ack;
+    logic        ic_cpu_req, ic_cpu_ack, ic_demand_return;
     logic [31:0] ic_cpu_rdata;
     logic        icbi_req, icbi_ack;
     logic [6:0]  icbi_vidx;
@@ -748,7 +751,8 @@ module ppc603e
         .mem_ack   (i_ack),
         .mem_rdata (i_rdata),
         .stat_hit  (dbg_ic_hit),
-        .stat_miss (dbg_ic_miss)
+        .stat_miss (dbg_ic_miss),
+        .demand_return (ic_demand_return)
     );
 
     // VIPT data and tag lookup can run on the address-generation
@@ -1513,6 +1517,17 @@ module ppc603e
     // -------------------------------------------------------------------------
     // Instruction fetch output signals (hold req/addr until ack)
     assign ic_cpu_req = i_active && !checkstop_r;
+
+    // Passive samples, one CPU edge before the bridge counts them. A valid
+    // ID instruction can advance on this edge. Count a missing replacement
+    // only if neither buffer can supply it. Split off latency hidden by LSU.
+    wire fetch_wait = ic_cpu_req && !ic_cpu_ack && !i_kill && !ex_redirect &&
+                      !if_buf_valid && !if_fault_buf_valid;
+    always_ff @(posedge clk) begin
+        dbg_if_wait <= !rst && fetch_wait && !id_stall;
+        dbg_if_lsu  <= !rst && fetch_wait && dbg_lsu_stall;
+        dbg_if_kill <= !rst && ic_demand_return && (i_kill || ex_redirect);
+    end
 
     // -------------------------------------------------------------------------
     // Pipeline sequential logic
