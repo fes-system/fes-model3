@@ -223,6 +223,19 @@ int main(int argc, char** argv) {
         t->io_reg_req = 0;
         return v;
     };
+
+    // Verify 93C46 RY/BY# busy-low then ready-high handshake after WRITE.
+    eep_send_bits(t, 0x130u, 9); eep_clk(t, 0, 0); // EWEN
+    eep_send_bits(t, (0x5u << 22) | (6u << 16) | 0xCAFEu, 25);
+    io_wr(t, 0, 0x01); // CS=0, bank=1
+    io_wr(t, 0, 0x51); // CS=1, DI=0, TCK=0, bank=1
+    bool saw_busy = ((io_rd_tick(1) & 0x20u) == 0);
+    bool saw_ready = false;
+    for (int i = 0; i < 6; i++) {
+        if ((io_rd_tick(1) & 0x20u) != 0) { saw_ready = true; break; }
+    }
+    uint16_t got_ryby = eep_read_word(t, 6);
+    chk("93c46_ryby_busy_then_ready", saw_busy && saw_ready && got_ryby == 0xCAFEu);
     io_wr(t, 0xF, 0x00);
     bool adc_ok = true;
     const uint8_t exp_adc[9] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x00};

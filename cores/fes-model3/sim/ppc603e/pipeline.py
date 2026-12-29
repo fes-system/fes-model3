@@ -59,6 +59,28 @@ def segments():
         0x7C632A14,              # add r3,r3,r5
     ])
 
+    # 32-bit MPC603e ignores the L bit (inst[21]) on integer compares.
+    boot.extend([
+        *load(16, 0x80000001),
+        *load(17, 0x00000001),
+    ])
+    for inst, mask, exp in [
+        ((31 << 26) | (0 << 23) | (1 << 21) | (16 << 16) | (17 << 11) | (0 << 1), 0xE0000000, 0x80000000),  # cmp cr0,L=1,r16,r17
+        ((31 << 26) | (6 << 23) | (1 << 21) | (16 << 16) | (17 << 11) | (0 << 1), 0x000000E0, 0x00000080),  # cmp cr6,L=1,r16,r17
+        ((31 << 26) | (0 << 23) | (1 << 21) | (16 << 16) | (17 << 11) | (32 << 1), 0xE0000000, 0x40000000), # cmpl cr0,L=1,r16,r17
+        (d(11, 1, 16, 0), 0xE0000000, 0x80000000),                                                          # cmpi cr0,L=1,r16,0
+        (d(10, 1, 16, 1), 0xE0000000, 0x40000000),                                                          # cmpli cr0,L=1,r16,1
+        (d(10, 1, 17, 1), 0xE0000000, 0x20000000),                                                          # cmpli cr0,L=1,r17,1
+    ]:
+        boot.extend([
+            inst,
+            0x7DC00026,                                                             # mfcr r14
+            *load(15, mask),
+            (31 << 26) | (14 << 21) | (14 << 16) | (15 << 11) | (28 << 1),         # and r14,r14,r15
+            *load(13, exp),
+            0x7F0E6808,                                                             # twne r14,r13
+        ])
+
     # Subtract one after cancelling 4..15 bits. Exactly halfway
     # rounds to even. Adding just one low bit to the double operand
     # must round up, even after shifting by three nibbles.
