@@ -453,6 +453,10 @@ int main(int argc, char** argv) {
                 ok = false;
             }
         }
+        if (sc.name == "thin_strips" && (max_diff != 0 || (!stall_depth && cycles > (bulk ? 27000 : 788500)))) {
+            std::fprintf(stderr, "thin strips changed pixels or exceeded the cycle budget\n");
+            ok = false;
+        }
         if (!stall_depth && sc.name == "perf_bench" && cycles > 1738400) {
             std::fprintf(stderr, "synthetic scene exceeded one 4100 x 424 clock frame\n");
             ok = false;

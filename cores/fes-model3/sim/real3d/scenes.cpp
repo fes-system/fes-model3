@@ -393,10 +393,8 @@ bool check_vertex_strip(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
-// Subpixel strips. A pair meets exactly on a sample column
-// and another pair on a sample row. The strips crossing x=112 and
-// y=112 fall strictly between centres, even across a pixel boundary.
-void build_sample_grid(RefRenderer& r) {
+template<class Fill>
+void write_strips(RefRenderer& r, Fill fill) {
     uint32_t addr = 0x100;
     auto strip = [&](float l, float b, float right, float t, bool last = false) {
         PolyCfg p;
@@ -410,12 +408,7 @@ void build_sample_grid(RefRenderer& r) {
         p.v[3] = {pos(l), pos(t), -8};
         addr = write_poly(r, addr, p);
     };
-    strip(96.25f, 64, 96.5f, 128);
-    strip(96.5f, 64, 96.75f, 128);
-    strip(111.75f, 64, 112.25f, 128);
-    strip(144, 96.25f, 208, 96.5f);
-    strip(144, 96.5f, 208, 96.75f);
-    strip(144, 111.75f, 208, 112.25f, true);
+    fill(strip);
     write_cull_node(r, 0x100, 0x01000100u);
     VpCfg vp;
     vp.w = vp.h = 256;
@@ -423,6 +416,45 @@ void build_sample_grid(RefRenderer& r) {
     vp.b = -1;
     vp.t = 1;
     setup_basic_vp(r, vp, 0x100);
+}
+
+// Subpixel strips. A pair meets exactly on a sample column
+// and another pair on a sample row. The strips crossing x=112 and
+// y=112 fall strictly between centres, even across a pixel boundary.
+void build_sample_grid(RefRenderer& r) {
+    write_strips(r, [](auto strip) {
+        strip(96.25f, 64, 96.5f, 128);
+        strip(96.5f, 64, 96.75f, 128);
+        strip(111.75f, 64, 112.25f, 128);
+        strip(144, 96.25f, 208, 96.5f);
+        strip(144, 96.5f, 208, 96.75f);
+        strip(144, 111.75f, 208, 112.25f, true);
+    });
+}
+
+void build_thin_strips(RefRenderer& r) {
+    write_strips(r, [](auto strip) {
+        // Place rejected strips between the two visible rectangles per
+        // row. Include exactly degenerate triangles and narrow ones.
+        for (int i = 0; i < 16; ++i) {
+            const float y = 16.0f + 12.0f * i;
+            strip(8, y, 72, y + 6);
+            for (int j = 0; j < 5; ++j) {
+                float x = 112.0f + 8.0f * j;
+                strip(x - 0.125f, y, x + 0.125f, y + 6);
+            }
+            strip(168, y, 168, y + 6);
+            strip(184, y, 248, y + 6, i == 15);
+        }
+    });
+}
+
+bool check_thin_strips(const RefRenderer& r, std::string& msg) {
+    if (r.stats.pixels_shaded != 16u * 2u * 64u * 6u) {
+        msg = "visible strips or rejection count wrong";
+        return false;
+    }
+    return true;
 }
 
 bool check_sample_grid(const RefRenderer& r, std::string& msg) {
@@ -1222,6 +1254,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "vrom_alias",    false, false, build_vrom_tri<0x800100>, check_flat_tri },
         { "vrom_header",   false, false, build_vrom_tri<0x7FFFFD>, check_flat_tri },
         { "vrom_vertex",   false, false, build_vrom_tri<0x7FFFF8>, check_flat_tri },
+        { "thin_strips", false, false, build_thin_strips, check_thin_strips },
         { "vrom_end",      false, false, build_vrom_tri<0xFFFFF8>, check_vrom_end },
     };
 }

@@ -385,7 +385,10 @@ module r3d_raster
     wire _unused_ok = &{1'b0, fog_rect_atten};
 
     assign busy      = (state != ST_IDLE);
-    assign tri_ready = state == ST_IDLE && (prep_step == PREP_READY || prep_step == PREP_SKIP);
+    // A rejected triangle never uses the active planes or shader.
+    // Release it while the previous draw finishes so the next set of
+    // coordinates can be prepared. Visible work still waits for IDLE.
+    assign tri_ready = prep_step == PREP_SKIP || (state == ST_IDLE && prep_step == PREP_READY);
 
 
     // -------------------------------------------------------------------------
