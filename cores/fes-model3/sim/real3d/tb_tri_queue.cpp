@@ -149,6 +149,19 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < 515; ++i) tick(false, true, false, true, false, true);
     check(word == 3, "missing partial write");
     tick(true, false, false, false, false, false);
+    // Abandon an incomplete refill after each possible partial word
+    // count. A stale high part must never reach the next guest.
+    for (unsigned cut = 1; cut <= 3; ++cut) {
+        while (pushed < 516) tick(false, true, false, true, true, false);
+        while (!remaining) tick(false, false, true, true, true, false);
+        for (unsigned j = 0; j < cut; ++j)
+            tick(false, false, true, true, true, true);
+        check((rx & 3) == cut, "missing partial refill");
+        tick(true, false, false, false, false, false);
+        while (pushed < 517) tick(false, true, false, true, true, true);
+        drain();
+        tick(true, false, false, false, false, false);
+    }
     for (unsigned j = 0; j < 8; ++j) {
         for (int i = 0; i < 55000; ++i)
             tick(false, (rng() & 7) != 0, rng() % 17 == 0, rng() & 1, rng() % 3 == 0, rng() & 1);

@@ -1263,7 +1263,13 @@ module m3_bankb_axi (
 
     // Combinational drive for wf_push / wf_re / fbds_* / fbs_* RAM ports
     logic [1:0] wf_push_slot_c;
-    logic [316:0] wf_push_data_c;
+    // Select the ordinary 64-bit lane pair once. Only a triangle
+    // spill supplies a different payload to all eight lanes.
+    struct packed {
+        logic [28:0] header;
+        logic [31:0] mask;
+        logic [63:0] pair_data;
+    } wf_push_data_c;
     wire [27:0] wf_dsa  = {8'h18, fb_ds_pend_addr, 2'b00};
     wire [31:0] wf_dsd  = pack_ds(fb_wr_depth, fb_wr_stencil[7]);
 
@@ -1272,7 +1278,7 @@ module m3_bankb_axi (
         wf_push_c      = 1'b0;
         wf_push_cls_c  = CLS_SYS;
         wf_push_slot_c = 2'd0;
-        wf_push_data_c = 317'd0;
+        wf_push_data_c = '0;
 
         if (fb_ds_pend && (wf_cnt < 5'd16)) begin
             wf_push_c      = 1'b1;
@@ -1280,7 +1286,7 @@ module m3_bankb_axi (
             wf_push_slot_c = fb_ds_pend_addr[8:7];
             wf_push_data_c = {wf_push_slot_c, CLS_FB_DS, wf_dsa[27:5],
                               (32'h0000_000F << {wf_dsa[4:2], 2'b00}),
-                              {8{fb_ds_pend_data}}};
+                              {2{fb_ds_pend_data}}};
         end else if (can_push_wr && wr_found && (wf_cnt < 5'd16)) begin
             unique case (wr_pick)
                 3'd0: begin // sys_wr
@@ -1290,7 +1296,7 @@ module m3_bankb_axi (
                         wf_push_slot_c = sys_group;
                         wf_push_data_c = {sys_group, CLS_SYS, sys_byte_addr[27:5],
                                           ({24'd0, swap8(sys_mem_be)} << {sys_byte_addr[4:3], 3'b000}),
-                                          {4{swap64(sys_mem_wdata)}}};
+                                          swap64(sys_mem_wdata)};
                     end
                 end
                 3'd1: begin // r3d_wr
@@ -1298,7 +1304,7 @@ module m3_bankb_axi (
                         wf_push_c      = 1'b1;
                         wf_push_cls_c  = log_entry ? CLS_LOG : CLS_R3D;
                         wf_push_data_c = {2'd0, wf_push_cls_c, r3d_byte_addr[27:5],
-                                          geo_mask, {4{geo_high, r3d_mem_wdata[31:0]}}};
+                                          geo_mask, geo_high, r3d_mem_wdata[31:0]};
                     end
                 end
                 3'd2: begin // tex_wr
@@ -1306,7 +1312,7 @@ module m3_bankb_axi (
                     wf_push_cls_c  = CLS_TEX;
                     wf_push_data_c = {2'd0, CLS_TEX, tex_byte_addr[27:5],
                                       ({30'd0, tex_be} << {tex_byte_addr[4:1], 1'b0}),
-                                      {16{tex_wdata}}};
+                                      {4{tex_wdata}}};
                 end
                 3'd3: begin // fb_wr
                     if (fb_wr_rgba_we) begin
@@ -1316,7 +1322,7 @@ module m3_bankb_axi (
                             wf_push_slot_c = work_slot;
                             wf_push_data_c = {work_slot, CLS_FB_COL, fb_wr_col_byte[27:5],
                                               (32'h0000_000F << {fb_wr_col_byte[4:2], 2'b00}),
-                                              {8{fb_wr_rgba}}};
+                                              {2{fb_wr_rgba}}};
                         end
                     end else if (fb_wr_ds_we) begin
                         wf_push_c      = 1'b1;
@@ -1324,7 +1330,7 @@ module m3_bankb_axi (
                         wf_push_slot_c = ds_write[8:7];
                         wf_push_data_c = {wf_push_slot_c, CLS_FB_DS, fb_wr_ds_byte[27:5],
                                           (32'h0000_000F << {fb_wr_ds_byte[4:2], 2'b00}),
-                                          {8{wf_dsd}}};
+                                          {2{wf_dsd}}};
                     end
                 end
                 3'd4: begin // tgv_wr
@@ -1332,14 +1338,14 @@ module m3_bankb_axi (
                     wf_push_cls_c  = CLS_TGV;
                     wf_push_data_c = {2'd0, CLS_TGV, tgv_byte_addr[27:5],
                                       ({28'd0, tg_vram_be} << {tgv_byte_addr[4:2], 2'b00}),
-                                      {8{tg_vram_wdata}}};
+                                      {2{tg_vram_wdata}}};
                 end
                 3'd5: begin // tgp_wr
                     wf_push_c      = 1'b1;
                     wf_push_cls_c  = CLS_TGP;
                     wf_push_data_c = {2'd0, CLS_TGP, tgp_byte_addr[27:5],
                                       ({28'd0, tg_pal_be} << {tgp_byte_addr[4:2], 2'b00}),
-                                      {8{tg_pal_wdata}}};
+                                      {2{tg_pal_wdata}}};
                 end
                 3'd6: begin // snd_wr
                     if (!snd_ro) begin
@@ -1348,13 +1354,13 @@ module m3_bankb_axi (
                         wf_push_slot_c = snd_group;
                         wf_push_data_c = {snd_group, CLS_SND, snd_byte_addr[27:5],
                                           ({30'd0, snd_mem_be} << {snd_byte_addr[4:1], 1'b0}),
-                                          {16{snd_mem_wdata}}};
+                                          {4{snd_mem_wdata}}};
                     end
                 end
                 3'd7: begin
                     wf_push_c      = 1'b1;
                     wf_push_cls_c  = CLS_TRI;
-                    wf_push_data_c = {2'd0, CLS_TRI, TRI_BASE, tri_wr_addr, 32'hffff_ffff, tri_wr_data};
+                    wf_push_data_c = {2'd0, CLS_TRI, TRI_BASE, tri_wr_addr, 32'hffff_ffff, 64'd0};
                 end
             endcase
         end
@@ -1383,7 +1389,7 @@ module m3_bankb_axi (
     // depth address multiplier out of the arbiter-to-FIFO address path.
     wire [22:0] col_beat = fb_wr_col_byte[27:5];
     wire [22:0] ds_beat = fb_ds_pend ? wf_dsa[27:5] : fb_wr_ds_byte[27:5];
-    wire [31:0] next_mask = wf_push_data_c[287:256];
+    wire [31:0] next_mask = wf_push_data_c.mask;
     wire add_col = wf_push_c && wf_push_cls_c == CLS_FB_COL;
     wire add_ds = wf_push_c && wf_push_cls_c == CLS_FB_DS;
     wire join_col = col_group.active && add_col && col_beat == col_group.beat;
@@ -1401,7 +1407,7 @@ module m3_bankb_axi (
     (* ramstyle = "M20K, no_rw_check" *) logic [60:0] headers [0:15];
     wire [31:0] accumulated;
     always_ff @(posedge clk) begin
-        if (wf_push_c) headers[insert_at] <= {wf_push_data_c[316:288], accumulated};
+        if (wf_push_c) headers[insert_at] <= {wf_push_data_c.header, accumulated};
         if (wf_re) wf_q[316:256] <= headers[wf_rd_ptr];
     end
     // Bounded from the first pixel even for continuous writes to one
@@ -1489,13 +1495,15 @@ module m3_bankb_axi (
         if (rst || !req_ldr || !ldr_we || !memory_ready) loader_staged <= 1'b0;
         else if (stage_loader) loader_staged <= 1'b1;
     end
+    wire [63:0] shared_data = rst ? 64'd0 : stage_clear ? {2{clr_color}} :
+                              stage_loader ? (ldr_clear_beat ? 64'd0 : {2{ldr_wdata}}) :
+                              wf_push_data_c.pair_data;
     for (genvar n = 0; n < 8; n++) begin : gen_wf_lane
         (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] data [0:18];
         assign lanes[n] = |next_mask[4*n +: 4];
         assign accumulated[4*n +: 4] = next_mask[4*n +: 4] | {4{prior_lanes[n]}};
-        wire [31:0] value = rst ? 32'd0 : stage_clear ? clr_color :
-                            stage_loader ? (ldr_clear_beat ? 32'd0 : ldr_wdata) :
-                            wf_push_data_c[32*n +: 32];
+        wire [31:0] value = !rst && tri_wr_grant ? tri_wr_data[32*n +: 32] :
+                            shared_data[32*(n%2) +: 32];
         always_ff @(posedge clk) begin
             if (rst || stage_loader || stage_clear || (wf_push_c && lanes[n]))
                 data[data_slot] <= value;

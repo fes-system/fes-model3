@@ -982,14 +982,30 @@ module r3d_tri_queue
             end
         end
     end
-    // A direct push writes all four banks in the same cycle. The return
-    // path has exclusive use of the write ports while the ring drains.
+    // Store 240 bits per beat in six 40-bit M20Ks. Collect the 16
+    // remaining bits per beat in two more M20Ks shared by all four
+    // banks. Direct pushes still take one cycle. A refill commits
+    // these bits with the last word, before the entry becomes visible.
+    logic [47:0] saved_high;
+    wire [63:0] high_in, high_out;
     for (genvar n = 0; n < 4; ++n) begin : gen_bank
         wire write_bank = local_push || (tri_rd_valid && word_in == 2'(n));
-        r3d_sdpram #(.WIDTH(256), .DEPTH(512), .RAM_STYLE("M20K, no_rw_check")) bank (
+        r3d_sdpram #(.WIDTH(240), .DEPTH(512), .RAM_STYLE("M20K, no_rw_check")) bank (
             .clk, .we(write_bank), .waddr(resident[8:0]),
-            .wdata(tri_rd_valid ? tri_rd_data : record_in[n*256 +: 256]),
-            .re(fetch), .raddr(head[8:0]), .rdata(record_out[n*256 +: 256])
+            .wdata(tri_rd_valid ? tri_rd_data[239:0] : record_in[n*256 +: 240]),
+            .re(fetch), .raddr(head[8:0]), .rdata(record_out[n*256 +: 240])
         );
+        assign high_in[n*16 +: 16] = record_in[n*256 + 240 +: 16];
+        assign record_out[n*256 + 240 +: 16] = high_out[n*16 +: 16];
+        if (n < 3) begin : gen_save
+            always_ff @(posedge clk)
+                if (tri_rd_valid && word_in == 2'(n))
+                    saved_high[n*16 +: 16] <= tri_rd_data[255:240];
+        end
     end
+    r3d_sdpram #(.WIDTH(64), .DEPTH(512), .RAM_STYLE("M20K, no_rw_check")) high_bank (
+        .clk, .we(local_push || (tri_rd_valid && &word_in)), .waddr(resident[8:0]),
+        .wdata(tri_rd_valid ? {tri_rd_data[255:240], saved_high} : high_in),
+        .re(fetch), .raddr(head[8:0]), .rdata(high_out)
+    );
 endmodule
