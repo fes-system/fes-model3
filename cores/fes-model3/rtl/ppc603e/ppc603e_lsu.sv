@@ -275,8 +275,11 @@ module ppc603e_lsu
     // 4 KiB page, including a wrap from set 31 to 0. Preselect that
     // set only on beats which cannot accept a new scalar instruction.
     wire [3:0] first_fit = 4'd8 - {1'b0, cur_ea[2:0]};
+    logic       single_fit_q;
+    logic [2:0] ld_rot_q;
+    logic [7:0] accum_be_q;
     wire continuing = state == ST_MULT || state == ST_STR_RD || state == ST_STR_WR ||
-                      (state == ST_REQ && !split_second && nbytes_single[3:0] > first_fit);
+                      (state == ST_REQ && !single_fit_q);
     assign dtlb_raddr = continuing ? cur_ea[16:12] + 5'd1 : ea[16:12];
 
     // BAT mappings and segment exceptions take precedence over a
@@ -315,7 +318,7 @@ module ppc603e_lsu
     assign dtlb_pp   = dtlb_ent[1:0];
 
     assign dtlb_hit_way = dtlb_m1;
-    assign dtlb_hit_upd = (state == ST_XLATE) && !(rexlating ? dbat_hit : start_dbat_hit_q) &&
+    assign dtlb_hit_upd = (state == ST_XLATE) && dr_en && !(rexlating ? dbat_hit : start_dbat_hit_q) &&
                           !mixed_segments && !cur_sr_t && dtlb_hit &&
                           !(cur_is_store ? !pte_can_write(cur_key, dtlb_pp) : !pte_can_read(cur_key, dtlb_pp)) &&
                           !(cur_is_store && !dtlb_c);
@@ -324,18 +327,15 @@ module ppc603e_lsu
     // d_rdata never shares mux/barrel logic with store data.
     logic        st_req_we;
     logic [3:0]  sent_bytes;
-    logic [2:0]  keep_bytes;
-    logic [2:0]  st_rot_amt, ld_rot_amt;
+    logic [2:0]  st_rot_amt;
     logic [63:0] st_packed, st_rot_out, ld_rot_out;
-    logic [7:0]  st_mask, merge_be;
+    logic [7:0]  st_mask;
     logic [63:0] ld_word, ld_fp_single;
     logic [31:0] ld_int_raw, ld_int_fmt;
 
     assign st_req_we  = (cur_op == LSU_STORE) || (cur_op == LSU_STWCX) ||
                         (cur_op == LSU_FSTORE) || (cur_op == LSU_STFIWX);
     assign sent_bytes = nbytes_single[3:0] - {1'b0, byte_off};
-    assign keep_bytes = 3'(4'd8 - sent_bytes);
-    assign merge_be   = 8'hFF << keep_bytes;
 
     always_comb begin
         unique case (cur_size)
@@ -350,14 +350,12 @@ module ppc603e_lsu
     wire [127:0] st_repeated_word = {st_packed, st_packed};
     assign st_rot_out = st_repeated_word[{1'b0, st_rot_amt, 3'b000} +: 64];
 
-    assign ld_rot_amt = split_second ? sent_bytes[2:0] : 3'(4'd8 - {1'b0, cur_ea[2:0]});
     wire [127:0] ld_repeated_word = {d_rdata, d_rdata};
-    assign ld_rot_out = ld_repeated_word[{1'b0, ld_rot_amt, 3'b000} +: 64];
+    assign ld_rot_out = ld_repeated_word[{1'b0, ld_rot_q, 3'b000} +: 64];
 
-    wire [7:0] accum_be = split_second ? merge_be : 8'h00;
     always_comb begin
         for (int i = 0; i < 8; i++)
-            ld_word[63 - 8*i -: 8] = accum_be[7 - i] ? fp_accum[63 - 8*i -: 8] : ld_rot_out[63 - 8*i -: 8];
+            ld_word[63 - 8*i -: 8] = accum_be_q[7 - i] ? fp_accum[63 - 8*i -: 8] : ld_rot_out[63 - 8*i -: 8];
     end
     assign ld_fp_single = fp_single_to_double_load(ld_word[63:32]);
     assign ld_int_raw   = (cur_size == 2'd0) ? {24'd0, ld_word[63:56]} :
@@ -491,8 +489,7 @@ module ppc603e_lsu
 
     // On the last beat of a regular load/store only the registered
     // writeback remains. Permission checks are already complete.
-    assign last_ack = ((state == ST_REQ) || bat_lookup_q) && d_ack &&
-                      (split_second || nbytes_single[3:0] <= first_fit);
+    assign last_ack = ((state == ST_REQ) || bat_lookup_q) && d_ack && single_fit_q;
 
     task automatic finish_word();
         if (cur_op == LSU_FLOAD) begin
@@ -535,6 +532,9 @@ module ppc603e_lsu
             dcbz_beat    <= 2'd0;
             byte_off     <= 3'd0;
             split_second <= 1'b0;
+            single_fit_q <= 1'b1;
+            ld_rot_q     <= 3'd0;
+            accum_be_q   <= 8'h00;
             res_valid    <= 1'b0;
             res_addr     <= 30'd0;
             rf_we        <= 1'b0;
@@ -593,6 +593,9 @@ module ppc603e_lsu
                 fp_accum     <= 64'd0;
                 byte_idx     <= 7'd0;
                 split_second <= 1'b0;
+                single_fit_q <= start_single_beat;
+                ld_rot_q     <= 3'(4'd8 - {1'b0, ea[2:0]});
+                accum_be_q   <= 8'h00;
                 byte_off     <= 3'd0;
                 dcbz_beat    <= 2'd0;
 
@@ -635,16 +638,10 @@ module ppc603e_lsu
                             align_dsisr <= align_dsisr_from_inst(inst);
                             res_valid   <= 1'b0;
                             done        <= 1'b1;
-                        end else if (dr_en) begin
-                            // Translate first so DSI fires before checking reservation (p178).
-                            state     <= ST_XLATE;
-                        end else if (res_valid && res_addr == ea[31:2]) begin
-                            res_valid <= 1'b0;
-                            state     <= ST_REQ;
                         end else begin
-                            res_valid <= 1'b0;
-                            stwcx_ok  <= 1'b0;
-                            done      <= 1'b1;
+                            // Check 30-bit reservation against cur_pa/translated PA in ST_XLATE
+                            // so the 32-bit EA carry + 30-bit compare stays off GPR -> ST_REQ.
+                            state <= ST_XLATE;
                         end
                     end
                     LSU_LMW, LSU_STMW: begin
@@ -708,7 +705,16 @@ module ppc603e_lsu
                     xlate_bat_ok   = rexlating ? bat_ok    : start_bat_ok_q;
                     xlate_bat_pa   = rexlating ? dbat_pa   : {bat_pa_q, cur_ea[16:0]};
                     xlate_bat_wimg = rexlating ? dbat_wimg : bat_wimg_q;
-                    if (xlate_bat_hit) begin
+                    if (!dr_en) begin
+                        res_valid <= 1'b0;
+                        if (res_valid && res_addr == cur_pa[31:2]) begin
+                            state <= ST_REQ;
+                        end else begin
+                            stwcx_ok <= 1'b0;
+                            done     <= 1'b1;
+                            state    <= ST_IDLE;
+                        end
+                    end else if (xlate_bat_hit) begin
                         if (!xlate_bat_ok) begin
                             dsi_exc     <= 1'b1;
                             align_dar   <= cur_ea;
@@ -798,7 +804,7 @@ module ppc603e_lsu
                 ST_REQ: begin
                     if (d_ack) begin
                         if (!split_second) begin
-                            if (nbytes_single <= {28'd0, first_fit}) begin
+                            if (single_fit_q) begin
                                 // Fits in one 64-bit beat.
                                 finish_word();
                             end else begin
@@ -809,6 +815,8 @@ module ppc603e_lsu
                                 byte_off     <= 3'(int'(nbytes_single) - int'(first_fit));
                                 cur_ea       <= next_ea;
                                 split_second <= 1'b1;
+                                single_fit_q <= 1'b1;
+                                accum_be_q   <= 8'hFF << cur_ea[2:0];
                                 if (dr_en && (next_ea[31:12] != cur_ea[31:12])) begin
                                     rexlating <= 1'b1;
                                     state     <= ST_XLATE;

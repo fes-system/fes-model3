@@ -380,7 +380,7 @@ module ppc603e_fpu
     // can require the full packer.
     task automatic finish_normal(
         input logic negative,
-        input logic signed [13:0] power,
+        input logic [10:0] biased_exp,
         input logic [23:0] fraction_guard,
         input logic tail
     );
@@ -394,7 +394,7 @@ module ppc603e_fpu
                 2'd2: inc = !negative && inexact;
                 2'd3: inc = negative && inexact;
             endcase
-            biased = {11'(power + 14'sd1023), fraction_guard[23:1]} + 34'(inc);
+            biased = {biased_exp, fraction_guard[23:1]} + 34'(inc);
             fin_res      <= {negative, biased, 29'd0};
             fin_flags    <= 32'(inexact) << FPSCR_XX;
             fin_fr       <= inc;
@@ -410,6 +410,7 @@ module ppc603e_fpu
 
     // Place a leading bit from the upper five positions above the
     // retained fraction. All lower digits contribute to sticky.
+    // Precompute the 5 biased exponents from base in parallel with add_sum.
     task automatic finish_sum(
         input logic negative,
         input logic signed [13:0] base,
@@ -417,16 +418,21 @@ module ppc603e_fpu
         input logic sticky
     );
         logic [27:0] bits;
-        logic signed [13:0] power;
+        logic [10:0] b_p1, b_p0, b_m1, b_m2, b_m3, b_exp;
         begin
+            b_p1 = 11'(base + 14'sd1024);
+            b_p0 = 11'(base + 14'sd1023);
+            b_m1 = 11'(base + 14'sd1022);
+            b_m2 = 11'(base + 14'sd1021);
+            b_m3 = 11'(base + 14'sd1020);
             unique casez (mag[28:24])
-                5'b1????: begin bits = mag[27:0]; power = base + 14'sd1; end
-                5'b01???: begin bits = {mag[26:0], 1'd0}; power = base; end
-                5'b001??: begin bits = {mag[25:0], 2'd0}; power = base - 14'sd1; end
-                5'b0001?: begin bits = {mag[24:0], 3'd0}; power = base - 14'sd2; end
-                default:  begin bits = {mag[23:0], 4'd0}; power = base - 14'sd3; end
+                5'b1????: begin bits = mag[27:0];         b_exp = b_p1; end
+                5'b01???: begin bits = {mag[26:0], 1'd0}; b_exp = b_p0; end
+                5'b001??: begin bits = {mag[25:0], 2'd0}; b_exp = b_m1; end
+                5'b0001?: begin bits = {mag[24:0], 3'd0}; b_exp = b_m2; end
+                default:  begin bits = {mag[23:0], 4'd0}; b_exp = b_m3; end
             endcase
-            finish_normal(negative, power, bits[27:4], sticky || |bits[3:0]);
+            finish_normal(negative, b_exp, bits[27:4], sticky || |bits[3:0]);
         end
     endtask
 
@@ -1056,12 +1062,18 @@ module ppc603e_fpu
                     //   add (al_sub=0):             hi + lo
                     //   sub, acc_sticky=0 (exact):  hi + ~lo + 1 = hi - lo
                     //   sub, acc_sticky=1 (borrow): hi + ~lo + 0 = hi - lo - 1
+                    // Carry-free anticipation of |add_sum[81:0] and exact zero difference
+                    // keeps the 82/112-bit reductions off the 113-bit carry chain at 150 MHz.
                     logic [112:0] add_sum;
+                    logic         low82_nz, sub_exact_zero;
                     add_sum = {1'b0, acc_b} +
                               {1'b0, al_sub ? ~acc_a : acc_a} +
                               {112'd0, (al_sub && !acc_sticky)};
+                    low82_nz = al_sub ? (acc_b[81:0] != acc_a[81:0]) :
+                                        ((acc_b[81:0] ^ acc_a[81:0]) != {acc_b[80:0] | acc_a[80:0], 1'b0});
+                    sub_exact_zero = al_sub && !acc_sticky && (acc_b == acc_a);
                     acc_a <= add_sum[111:0];
-                    if (al_sub && (add_sum[111:0] == 112'd0) && !acc_sticky)
+                    if (sub_exact_zero)
                         sign_a <= (cur_fpscr[1:0] == 2'd3) ^ cur_neg_all; // RM gives -0; fnm* negates
                     else
                         sign_a <= sign_b;
@@ -1094,9 +1106,9 @@ module ppc603e_fpu
                         fast_sign   = sign_b;
                         fast_exp    = exp_b;
                         fast_mag    = add_sum[110:82];
-                        fast_sticky = acc_sticky || |add_sum[81:0];
-                    end else if (cur_single && al_sub && add_sum[111:0] == 0 && !acc_sticky) begin
-                        finish_normal((cur_fpscr[1:0] == 2'd3) ^ cur_neg_all, -14'sd1023, 24'd0, 1'b0);
+                        fast_sticky = acc_sticky || low82_nz;
+                    end else if (cur_single && sub_exact_zero) begin
+                        finish_normal((cur_fpscr[1:0] == 2'd3) ^ cur_neg_all, 11'd0, 24'd0, 1'b0);
                     end
                 end
 
