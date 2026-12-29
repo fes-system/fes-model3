@@ -3,7 +3,7 @@
 Clean-room full mainboard integration (Milestone M3b) combining:
 
 - `ppc603e` (M1): PowerPC 603e integer + IEEE FP64 FPU + MMU + L1 caches (`150.0 MHz` `ppc_clk` on DE25; `step15` selects `PVR=0x00060103` and default `HID1=0xC000_0000`)
-- `m3_ppc_bridge.sv`: Self-aligning synchronous `3:2` (`150.0 MHz` `ppc_clk` ↔ `100.0 MHz` `clk`) FF-to-FF bridge with 0 combinational LUTs across the `3.333 ns` cross-domain edge pair, 0 false paths, streaming 8-beat I-cache and 4-beat D-cache refills, `snoop_inv_*`, `int_n`, `step15`, `line_tick`, and 4-bit delta-accumulated telemetry counters
+- `m3_ppc_bridge.sv`: Self-aligning synchronous `3:2` (`150.0 MHz` `ppc_clk` ↔ `100.0 MHz` `clk`) FF-to-FF bridge with 0 combinational LUTs across the `3.333 ns` cross-domain edge pair, 0 false paths, four 64-bit beats per instruction or data line, `snoop_inv_*`, `int_n`, `step15`, `line_tick`, and 4-bit delta-accumulated telemetry counters
 - `r3d_top` (M2): Real3D Mercury Step 1.0 / Step 1.5 renderer
 - `m3_periph_top` (M3a): Tilegen + compositor, NCR 53C810A SCRIPTS DMA, MPC105
   PCI bridge, 10-device Step 1.0 JTAG chain, `315-5649` I/O + `93C46` EEPROM,
@@ -35,9 +35,21 @@ No ROM data is included.
 
 Bank B returns the complete aligned 32-byte line on every read, most
 significant word first. It holds the response through writes and until
-the next system read completes. The bus selects the word for the
-instruction, data or DMA client. On a data refill the CPU can request
-any of the four beats first and the bus wraps within the line.
+the next system read completes. On an aligned instruction refill the
+bridge captures the first pair of words on the Bank B acknowledgement
+edge and the remaining three pairs on successive machine clocks.
+The machine request finishes after the fourth pair. Another master can
+then use the bus while the CPU drains the last words. IBUS counts
+machine request cycles and excludes those local tail cycles.
+
+The bridge accepts each pair on a non-duplicate phase. With an empty
+queue the CPU consumes the high word directly and buffers the low word.
+Otherwise it consumes the oldest buffered word and appends the pair.
+At 3:2 the queue holds at most three words. The CPU receives all eight
+words on consecutive edges even when a redirect or invalidation causes
+the cache to discard the result. Scalar fetches and peripheral accesses
+keep their word replies. On a data refill the CPU can request any of
+the four beats first and the bus wraps within the line.
 
 While a read-ahead burst continues, a new access can use indices
 outside the remaining range. A partial write invalidates its index even
