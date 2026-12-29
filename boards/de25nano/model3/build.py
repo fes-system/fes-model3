@@ -754,7 +754,6 @@ qsys_top soc_inst (
     extra_qsf += 'set_global_assignment -name GLOBAL_PLACEMENT_EFFORT "MAXIMUM EFFORT"\n'
     extra_qsf += "set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 4.0\n"
     extra_qsf += "set_global_assignment -name TDC_AGGRESSIVE_HOLD_CLOSURE_EFFORT ON\n"
-    extra_qsf += "set_global_assignment -name ROUTER_TIMING_OPTIMIZATION_LEVEL MAXIMUM\n"
     extra_qsf += "set_global_assignment -name VERILOG_MACRO QUARTUS=1\n"
     extra_qsf += "set_global_assignment -name SDC_FILE fes_mailbox/machine-clocks.sdc\n"
     qsf_path.write_text(qsf + extra_qsf)
