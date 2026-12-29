@@ -19,6 +19,7 @@ from boards.de25nano.producers.build_machine_package import ABI, Machine, Source
 from boards.de25nano.producers.build_menu_package import execution_environment, execution_inputs  # noqa: F401
 
 RECIPE = "boards/de25nano/producers/build_model3_package.py"
+SEED = 2
 SOURCE_NOTICE = SourceNotice(
     license="GPL-3.0-or-later",
     summary=(
@@ -59,12 +60,21 @@ def _authenticate_tools(root, *, cache_root=None):
     return MACHINE.authenticate(root)
 
 
-create_build_record = MACHINE.create_build_record
+def create_build_record(*arguments, seed=SEED, **keywords):
+    return MACHINE.create_build_record(*arguments, seed=seed, **keywords)
+
+
 manifest = MACHINE.manifest
-build = MACHINE.build
+
+
+def build(*arguments, seed=SEED, **keywords):
+    return MACHINE.build(*arguments, seed=seed, **keywords)
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not any(argument == "--seed" or argument.startswith("--seed=") for argument in argv):
+        argv += ["--seed", str(SEED)]
     MACHINE.main(__doc__, argv)
 
 
