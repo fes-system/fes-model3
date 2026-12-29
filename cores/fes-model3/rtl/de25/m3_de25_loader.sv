@@ -46,6 +46,13 @@
 //     0xA0 (RW) : INPUT_ADC_HI = in_adc[63:32] (ch7..ch4, reset 0x8080_8080)
 //     0xA4 (R)  : DBG_SND_OVERRUNS = {16'd0, dbg_snd_overruns}
 //     0xA8 (RW) : CFG              = {31'd0, step15} (writable while !running, reset 0)
+// Diagnostic cache profile, sampled on the CPU clock. See rtl/ppc603e/README.md.
+//     0xAC (R)  : VICTIM2      = fills matching the last two evictions
+//     0xB0 (R)  : VICTIM8      = fills matching the last eight evictions
+//     0xB4 (R)  : D_FILL       = LSU_WAIT during a D-cache refill request
+//     0xB8 (R)  : D_BREAD      = LSU_WAIT during a bypass read
+//     0xBC (R)  : D_BWRITE     = LSU_WAIT during a bypass write
+//     0xC0 (R)  : D_WT         = LSU_WAIT during a write-through request
 //     0xE0 (R)  : LSU_WAIT     = clocks stalled in EX for memory operations
 //     0xE4 (R)  : FPU_WAIT     = clocks stalled in EX or ID waiting for FP
 //     0xE8 (R)  : IF_WAIT      = unanswered fetch with decode free
@@ -113,6 +120,12 @@ module m3_de25_loader #(
     input  logic [3:0]  dbg_if_wait,
     input  logic [3:0]  dbg_if_lsu,
     input  logic [3:0]  dbg_if_kill,
+    input  logic [3:0]  dbg_victim2,
+    input  logic [3:0]  dbg_victim8,
+    input  logic [3:0]  dbg_d_fill,
+    input  logic [3:0]  dbg_d_bread,
+    input  logic [3:0]  dbg_d_bwrite,
+    input  logic [3:0]  dbg_d_wt,
     input  logic        dbg_render_busy,
     input  logic        dbg_draw,
     input  logic        dbg_vblank,
@@ -311,6 +324,7 @@ module m3_de25_loader #(
     logic [31:0] ibus_count, dbus_count, render_busy_count;
     logic [31:0] lsu_wait_count, fpu_wait_count;
     logic [31:0] if_wait_count, if_lsu_count, if_kill_count;
+    logic [31:0] victim2_count, victim8_count, d_fill_count, d_bread_count, d_bwrite_count, d_wt_count;
     logic [15:0] draws, vblanks;
     logic was_blank;
     wire clear_perf = rst || !running || guest_hold || memory_reset || !memory_ready ||
@@ -332,6 +346,12 @@ module m3_de25_loader #(
             if_wait_count    <= 32'd0;
             if_lsu_count    <= 32'd0;
             if_kill_count    <= 32'd0;
+            victim2_count    <= 32'd0;
+            victim8_count    <= 32'd0;
+            d_fill_count    <= 32'd0;
+            d_bread_count    <= 32'd0;
+            d_bwrite_count    <= 32'd0;
+            d_wt_count    <= 32'd0;
         end else begin
             if (dbg_draw) draws <= draws + 16'd1;
             if (dbg_vblank && !was_blank) vblanks <= vblanks + 16'd1;
@@ -346,6 +366,12 @@ module m3_de25_loader #(
             if_wait_count    <= if_wait_count + {28'd0, dbg_if_wait};
             if_lsu_count    <= if_lsu_count + {28'd0, dbg_if_lsu};
             if_kill_count    <= if_kill_count + {28'd0, dbg_if_kill};
+            victim2_count    <= victim2_count + {28'd0, dbg_victim2};
+            victim8_count    <= victim8_count + {28'd0, dbg_victim8};
+            d_fill_count    <= d_fill_count + {28'd0, dbg_d_fill};
+            d_bread_count    <= d_bread_count + {28'd0, dbg_d_bread};
+            d_bwrite_count    <= d_bwrite_count + {28'd0, dbg_d_bwrite};
+            d_wt_count    <= d_wt_count + {28'd0, dbg_d_wt};
             if (dbg_render_busy) render_busy_count <= render_busy_count + 32'd1;
         end
     end
@@ -497,6 +523,12 @@ module m3_de25_loader #(
                         8'hE8: host_readdata <= if_wait_count;
                         8'hEC: host_readdata <= if_lsu_count;
                         8'hF0: host_readdata <= if_kill_count;
+                        8'hAC: host_readdata <= victim2_count;
+                        8'hB0: host_readdata <= victim8_count;
+                        8'hB4: host_readdata <= d_fill_count;
+                        8'hB8: host_readdata <= d_bread_count;
+                        8'hBC: host_readdata <= d_bwrite_count;
+                        8'hC0: host_readdata <= d_wt_count;
                         default: host_readdata <= 32'h0000_0000;
                     endcase
                 end else if (mem_blocked_wr) begin

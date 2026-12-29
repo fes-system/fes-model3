@@ -80,6 +80,12 @@ module m3_ppc_bridge (
     input  logic        cpu_dbg_if_wait_i,
     input  logic        cpu_dbg_if_lsu_i,
     input  logic        cpu_dbg_if_kill_i,
+    input  logic        cpu_dbg_victim2_i,
+    input  logic        cpu_dbg_victim8_i,
+    input  logic        cpu_dbg_d_fill_i,
+    input  logic        cpu_dbg_d_bread_i,
+    input  logic        cpu_dbg_d_bwrite_i,
+    input  logic        cpu_dbg_d_wt_i,
     input  logic [31:0] cpu_dbg_pc_i,
     input  logic [31:0] cpu_dbg_inst_i,
     input  logic [31:0] cpu_dbg_srr0_i,
@@ -99,6 +105,12 @@ module m3_ppc_bridge (
     output logic [3:0]  dbg_if_wait_o,
     output logic [3:0]  dbg_if_lsu_o,
     output logic [3:0]  dbg_if_kill_o,
+    output logic [3:0]  dbg_victim2_o,
+    output logic [3:0]  dbg_victim8_o,
+    output logic [3:0]  dbg_d_fill_o,
+    output logic [3:0]  dbg_d_bread_o,
+    output logic [3:0]  dbg_d_bwrite_o,
+    output logic [3:0]  dbg_d_wt_o,
     output logic [31:0] dbg_pc_o,
     output logic [31:0] dbg_inst_o,
     output logic [31:0] dbg_srr0_o,
@@ -211,9 +223,13 @@ module m3_ppc_bridge (
     logic [3:0]  p_ev_ret_cnt, p_ev_ich_cnt, p_ev_icm_cnt, p_ev_dch_cnt;
     logic [3:0]  p_ev_dcm_cnt, p_ev_lsu_cnt, p_ev_fpu_cnt;
     logic [3:0] p_ev_if_wait_cnt, p_ev_if_lsu_cnt, p_ev_if_kill_cnt;
+    logic [3:0] p_ev_victim2_cnt, p_ev_victim8_cnt, p_ev_d_fill_cnt;
+    logic [3:0] p_ev_d_bread_cnt, p_ev_d_bwrite_cnt, p_ev_d_wt_cnt;
     (* preserve *) logic [3:0] p_ev_ret_ff, p_ev_ich_ff, p_ev_icm_ff, p_ev_dch_ff;
     (* preserve *) logic [3:0] p_ev_dcm_ff, p_ev_lsu_ff, p_ev_fpu_ff;
     (* preserve *) logic [3:0] p_ev_if_wait_ff, p_ev_if_lsu_ff, p_ev_if_kill_ff;
+    (* preserve *) logic [3:0] p_ev_victim2_ff, p_ev_victim8_ff, p_ev_d_fill_ff;
+    (* preserve *) logic [3:0] p_ev_d_bread_ff, p_ev_d_bwrite_ff, p_ev_d_wt_ff;
 
     (* preserve *) logic        p_checkstop_ff;
     (* preserve *) logic [31:0] p_dbg_pc_ff, p_dbg_inst_ff, p_dbg_srr0_ff, p_dbg_srr1_ff;
@@ -244,6 +260,12 @@ module m3_ppc_bridge (
             p_ev_if_wait_cnt   <= 4'd0;
             p_ev_if_lsu_cnt   <= 4'd0;
             p_ev_if_kill_cnt   <= 4'd0;
+            p_ev_victim2_cnt   <= 4'd0;
+            p_ev_victim8_cnt   <= 4'd0;
+            p_ev_d_fill_cnt   <= 4'd0;
+            p_ev_d_bread_cnt   <= 4'd0;
+            p_ev_d_bwrite_cnt   <= 4'd0;
+            p_ev_d_wt_cnt   <= 4'd0;
             p_ev_ret_ff    <= 4'd0;
             p_ev_ich_ff    <= 4'd0;
             p_ev_icm_ff    <= 4'd0;
@@ -254,6 +276,12 @@ module m3_ppc_bridge (
             p_ev_if_wait_ff    <= 4'd0;
             p_ev_if_lsu_ff    <= 4'd0;
             p_ev_if_kill_ff    <= 4'd0;
+            p_ev_victim2_ff    <= 4'd0;
+            p_ev_victim8_ff    <= 4'd0;
+            p_ev_d_fill_ff    <= 4'd0;
+            p_ev_d_bread_ff    <= 4'd0;
+            p_ev_d_bwrite_ff    <= 4'd0;
+            p_ev_d_wt_ff    <= 4'd0;
 
             p_checkstop_ff <= 1'b0;
             p_dbg_pc_ff    <= 32'd0;
@@ -310,6 +338,12 @@ module m3_ppc_bridge (
             if (cpu_dbg_if_wait_i) p_ev_if_wait_cnt <= p_ev_if_wait_cnt + 4'd1;
             if (cpu_dbg_if_lsu_i) p_ev_if_lsu_cnt <= p_ev_if_lsu_cnt + 4'd1;
             if (cpu_dbg_if_kill_i) p_ev_if_kill_cnt <= p_ev_if_kill_cnt + 4'd1;
+            if (cpu_dbg_victim2_i) p_ev_victim2_cnt <= p_ev_victim2_cnt + 4'd1;
+            if (cpu_dbg_victim8_i) p_ev_victim8_cnt <= p_ev_victim8_cnt + 4'd1;
+            if (cpu_dbg_d_fill_i) p_ev_d_fill_cnt <= p_ev_d_fill_cnt + 4'd1;
+            if (cpu_dbg_d_bread_i) p_ev_d_bread_cnt <= p_ev_d_bread_cnt + 4'd1;
+            if (cpu_dbg_d_bwrite_i) p_ev_d_bwrite_cnt <= p_ev_d_bwrite_cnt + 4'd1;
+            if (cpu_dbg_d_wt_i) p_ev_d_wt_cnt <= p_ev_d_wt_cnt + 4'd1;
 
             if (!ph_p0) begin
                 p_ev_ret_ff    <= p_ev_ret_cnt + {3'd0, cpu_dbg_retire_i};
@@ -322,6 +356,12 @@ module m3_ppc_bridge (
                 p_ev_if_wait_ff    <= p_ev_if_wait_cnt + {3'd0, cpu_dbg_if_wait_i};
                 p_ev_if_lsu_ff    <= p_ev_if_lsu_cnt + {3'd0, cpu_dbg_if_lsu_i};
                 p_ev_if_kill_ff    <= p_ev_if_kill_cnt + {3'd0, cpu_dbg_if_kill_i};
+                p_ev_victim2_ff    <= p_ev_victim2_cnt + {3'd0, cpu_dbg_victim2_i};
+                p_ev_victim8_ff    <= p_ev_victim8_cnt + {3'd0, cpu_dbg_victim8_i};
+                p_ev_d_fill_ff    <= p_ev_d_fill_cnt + {3'd0, cpu_dbg_d_fill_i};
+                p_ev_d_bread_ff    <= p_ev_d_bread_cnt + {3'd0, cpu_dbg_d_bread_i};
+                p_ev_d_bwrite_ff    <= p_ev_d_bwrite_cnt + {3'd0, cpu_dbg_d_bwrite_i};
+                p_ev_d_wt_ff    <= p_ev_d_wt_cnt + {3'd0, cpu_dbg_d_wt_i};
                 p_checkstop_ff <= cpu_checkstop_i;
                 p_dbg_pc_ff    <= cpu_dbg_pc_i;
                 p_dbg_inst_ff  <= cpu_dbg_inst_i;
@@ -345,6 +385,8 @@ module m3_ppc_bridge (
     (* preserve *) logic [3:0]  m_ev_ret_cap, m_ev_ich_cap, m_ev_icm_cap, m_ev_dch_cap;
     (* preserve *) logic [3:0]  m_ev_dcm_cap, m_ev_lsu_cap, m_ev_fpu_cap;
     (* preserve *) logic [3:0] m_ev_if_wait_cap, m_ev_if_lsu_cap, m_ev_if_kill_cap;
+    (* preserve *) logic [3:0] m_ev_victim2_cap, m_ev_victim8_cap, m_ev_d_fill_cap;
+    (* preserve *) logic [3:0] m_ev_d_bread_cap, m_ev_d_bwrite_cap, m_ev_d_wt_cap;
     (* preserve *) logic        m_checkstop_cap;
     (* preserve *) logic [31:0] m_dbg_pc_cap, m_dbg_inst_cap, m_dbg_srr0_cap, m_dbg_srr1_cap;
     (* preserve *) logic [31:0] m_dbg_dar_cap, m_dbg_dsisr_cap, m_dbg_lr_cap;
@@ -374,6 +416,12 @@ module m3_ppc_bridge (
         m_ev_if_wait_cap    <= p_ev_if_wait_ff;
         m_ev_if_lsu_cap    <= p_ev_if_lsu_ff;
         m_ev_if_kill_cap    <= p_ev_if_kill_ff;
+        m_ev_victim2_cap    <= p_ev_victim2_ff;
+        m_ev_victim8_cap    <= p_ev_victim8_ff;
+        m_ev_d_fill_cap    <= p_ev_d_fill_ff;
+        m_ev_d_bread_cap    <= p_ev_d_bread_ff;
+        m_ev_d_bwrite_cap    <= p_ev_d_bwrite_ff;
+        m_ev_d_wt_cap    <= p_ev_d_wt_ff;
         m_checkstop_cap <= p_checkstop_ff;
         m_dbg_pc_cap    <= p_dbg_pc_ff;
         m_dbg_inst_cap  <= p_dbg_inst_ff;
@@ -393,6 +441,8 @@ module m3_ppc_bridge (
     logic [3:0]  m_ev_ret_seen, m_ev_ich_seen, m_ev_icm_seen, m_ev_dch_seen;
     logic [3:0]  m_ev_dcm_seen, m_ev_lsu_seen, m_ev_fpu_seen;
     logic [3:0] m_ev_if_wait_seen, m_ev_if_lsu_seen, m_ev_if_kill_seen;
+    logic [3:0] m_ev_victim2_seen, m_ev_victim8_seen, m_ev_d_fill_seen;
+    logic [3:0] m_ev_d_bread_seen, m_ev_d_bwrite_seen, m_ev_d_wt_seen;
 
     wire i_new = (m_i_req_tog_cap != m_i_done_tog);
     wire d_new = (m_d_req_tog_cap != m_d_done_tog);
@@ -424,6 +474,12 @@ module m3_ppc_bridge (
     assign dbg_if_wait_o = rst ? 4'd0 : (m_ev_if_wait_cap - m_ev_if_wait_seen);
     assign dbg_if_lsu_o = rst ? 4'd0 : (m_ev_if_lsu_cap - m_ev_if_lsu_seen);
     assign dbg_if_kill_o = rst ? 4'd0 : (m_ev_if_kill_cap - m_ev_if_kill_seen);
+    assign dbg_victim2_o = rst ? 4'd0 : (m_ev_victim2_cap - m_ev_victim2_seen);
+    assign dbg_victim8_o = rst ? 4'd0 : (m_ev_victim8_cap - m_ev_victim8_seen);
+    assign dbg_d_fill_o = rst ? 4'd0 : (m_ev_d_fill_cap - m_ev_d_fill_seen);
+    assign dbg_d_bread_o = rst ? 4'd0 : (m_ev_d_bread_cap - m_ev_d_bread_seen);
+    assign dbg_d_bwrite_o = rst ? 4'd0 : (m_ev_d_bwrite_cap - m_ev_d_bwrite_seen);
+    assign dbg_d_wt_o = rst ? 4'd0 : (m_ev_d_wt_cap - m_ev_d_wt_seen);
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -450,6 +506,12 @@ module m3_ppc_bridge (
             m_ev_if_wait_seen   <= m_ev_if_wait_cap;
             m_ev_if_lsu_seen   <= m_ev_if_lsu_cap;
             m_ev_if_kill_seen   <= m_ev_if_kill_cap;
+            m_ev_victim2_seen   <= m_ev_victim2_cap;
+            m_ev_victim8_seen   <= m_ev_victim8_cap;
+            m_ev_d_fill_seen   <= m_ev_d_fill_cap;
+            m_ev_d_bread_seen   <= m_ev_d_bread_cap;
+            m_ev_d_bwrite_seen   <= m_ev_d_bwrite_cap;
+            m_ev_d_wt_seen   <= m_ev_d_wt_cap;
         end else begin
             m_i_ack_ff      <= 1'b0;
             m_d_ack_ff      <= 1'b0;
@@ -496,6 +558,12 @@ module m3_ppc_bridge (
             m_ev_if_wait_seen <= m_ev_if_wait_cap;
             m_ev_if_lsu_seen <= m_ev_if_lsu_cap;
             m_ev_if_kill_seen <= m_ev_if_kill_cap;
+            m_ev_victim2_seen <= m_ev_victim2_cap;
+            m_ev_victim8_seen <= m_ev_victim8_cap;
+            m_ev_d_fill_seen <= m_ev_d_fill_cap;
+            m_ev_d_bread_seen <= m_ev_d_bread_cap;
+            m_ev_d_bwrite_seen <= m_ev_d_bwrite_cap;
+            m_ev_d_wt_seen <= m_ev_d_wt_cap;
         end
     end
 

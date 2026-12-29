@@ -3,6 +3,7 @@
 #include "Vppc603e_icache.h"
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <cstdlib>
 
 static void check(bool ok, const char* message, uint32_t addr) {
@@ -90,6 +91,41 @@ int main() {
         check(false, "fetch timed out", pa);
     };
 
+    // Fill one set, then evict its first way. Vary the distance in
+    // valid replacements and invalidate the displaced physical line.
+    for (int age : {1, 2, 3, 8, 9, 0, -1}) {
+        dut.flash_inv = 1;
+        tick();
+        dut.flash_inv = 0;
+        idle(128);
+        for (int n = 0; n < 4 + (age > 0 ? age : 1); ++n) {
+            fetch(addr + n * 4096, 8);
+            check(!dut.victim2 && !dut.victim8, "false victim hit", addr);
+        }
+        if (age == 0) {
+            dut.icbi_vidx = (addr >> 5) & 127;
+            dut.icbi_ptag = addr >> 12;
+            dut.icbi_req = 1;
+            for (int i = 0; i < 10 && !dut.icbi_ack; ++i) tick();
+            check(dut.icbi_ack, "victim icbi timed out", addr);
+            dut.icbi_req = 0;
+            tick();
+        } else if (age < 0) {
+            dut.flash_inv = 1;
+            tick();
+            dut.flash_inv = 0;
+            idle(128);
+        }
+        fetch(addr, 8);
+        check(bool(dut.victim2) == (age > 0 && age <= 2), "two-entry FIFO", addr);
+        check(bool(dut.victim8) == (age > 0 && age <= 8), "eight-entry FIFO", addr);
+        idle(1);
+        check(!dut.victim2 && !dut.victim8, "repeated victim pulse", addr);
+    }
+    dut.flash_inv = 1;
+    tick();
+    dut.flash_inv = 0;
+    idle(128);
     fetch(addr + 12, 8);
     fetch(addr, 0, 2);
     for (int w = 1; w <= 7; ++w) fetch(addr + 4 * w, 0, 1);

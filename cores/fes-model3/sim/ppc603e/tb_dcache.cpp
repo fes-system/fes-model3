@@ -61,7 +61,7 @@ int main() {
             d.mem_ack = 0;
             d.eval();
             for (int gap = 0; gap < 3; ++gap) {
-                check(d.mem_req && !d.mem_we && d.mem_fill && d.mem_addr == base + n,
+                check(d.port_class == 1 && d.mem_req && !d.mem_we && d.mem_fill && d.mem_addr == base + n,
                       "bad fill address");
                 check(!d.cpu_ack, "early ack during fill stall");
                 tick();
@@ -91,7 +91,7 @@ int main() {
     };
     auto held = [&](uint32_t addr) {
         d.eval();
-        check(d.store_pending && d.mem_req && d.mem_we && d.mem_addr == (addr >> 3) &&
+        check(d.port_class == 8 && d.store_pending && d.mem_req && d.mem_we && d.mem_addr == (addr >> 3) &&
               d.mem_be == 0x81 && d.mem_wdata == word, "posted payload changed");
     };
     auto store = [&](uint32_t addr) {
@@ -235,7 +235,7 @@ int main() {
     d.mem_ack = 0;
     for (int i = 0; i < 3; ++i) {
         d.eval();
-        check(d.store_pending && d.mem_req && d.mem_we && !d.cpu_ack &&
+        check(d.port_class == 8 && d.store_pending && d.mem_req && d.mem_we && !d.cpu_ack &&
               d.mem_addr == (c >> 3) && d.mem_wdata == other && d.mem_be == 0x72,
               "last payload changed");
         tick();
@@ -320,7 +320,7 @@ int main() {
     tick();
     d.mem_ack = 0;
     d.eval();
-    check(d.mem_req && !d.mem_we && d.mem_addr == (b >> 3) && !d.cpu_ack, "lost bypass");
+    check(d.mem_req && !d.mem_we && d.mem_addr == (b >> 3) && !d.cpu_ack && d.port_class == 2, "lost bypass");
     d.mem_rdata = data;
     d.mem_ack = 1;
     d.eval();
@@ -441,5 +441,8 @@ int main() {
     tick();
     d.cpu_cmo = 0;
     fill(b, word);
+    d.cpu_wimg = 4;
+    request(a, true);
+    check(d.port_class == 4 && d.mem_req && d.mem_we, "bypass write class");
     std::puts("PASS: posted stores, concurrent loads, snoop and bypass");
 }

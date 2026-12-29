@@ -53,6 +53,7 @@ module ppc603e_dcache #(
 
     // Optional performance stat pulses
     output logic        stat_hit,
+    output logic [3:0]  port_class,
     output logic        stat_miss
 );
 
@@ -477,6 +478,20 @@ module ppc603e_dcache #(
             mem_we   = 1'b1;
             mem_addr = older_addr;
             mem_be   = older_be;
+        end
+    end
+
+    // One-hot external port activity. A posted store can own the
+    // port even when the current request is a load or a bypass.
+    always_comb begin
+        port_class = '0;
+        if (mem_req) begin
+            if (older || store_pending || wt_issue)
+                port_class[3] = 1'b1;
+            else if (state == ST_FILL)
+                port_class[0] = 1'b1;
+            else if (state == ST_BYPASS || bypass_now)
+                port_class[2:1] = {mem_we, !mem_we};
         end
     end
 

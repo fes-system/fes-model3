@@ -176,6 +176,12 @@ module model3_sys #(
     output logic [3:0]  dbg_if_wait,
     output logic [3:0]  dbg_if_lsu,
     output logic [3:0]  dbg_if_kill,
+    output logic [3:0]  dbg_victim2,
+    output logic [3:0]  dbg_victim8,
+    output logic [3:0]  dbg_d_fill,
+    output logic [3:0]  dbg_d_bread,
+    output logic [3:0]  dbg_d_bwrite,
+    output logic [3:0]  dbg_d_wt,
     output logic        dbg_ibus,
     output logic        dbg_dbus,
     output logic        dbg_render_busy,
@@ -215,6 +221,8 @@ module model3_sys #(
     logic        cpu_dbg_ic_hit, cpu_dbg_ic_miss, cpu_dbg_dc_hit, cpu_dbg_dc_miss;
     logic        cpu_dbg_lsu_stall, cpu_dbg_fpu_stall;
     logic        cpu_dbg_if_wait, cpu_dbg_if_lsu, cpu_dbg_if_kill;
+    logic        cpu_dbg_victim2, cpu_dbg_victim8, cpu_dbg_d_fill;
+    logic        cpu_dbg_d_bread, cpu_dbg_d_bwrite, cpu_dbg_d_wt;
     logic [31:0] cpu_dbg_pc, cpu_dbg_inst, cpu_dbg_srr0, cpu_dbg_srr1;
     logic [31:0] cpu_dbg_dar, cpu_dbg_dsisr, cpu_dbg_lr;
     logic [26:0] rtc_div;
@@ -462,6 +470,12 @@ module model3_sys #(
         .cpu_dbg_if_wait_i(cpu_dbg_if_wait),
         .cpu_dbg_if_lsu_i(cpu_dbg_if_lsu),
         .cpu_dbg_if_kill_i(cpu_dbg_if_kill),
+        .cpu_dbg_victim2_i(cpu_dbg_victim2),
+        .cpu_dbg_victim8_i(cpu_dbg_victim8),
+        .cpu_dbg_d_fill_i(cpu_dbg_d_fill),
+        .cpu_dbg_d_bread_i(cpu_dbg_d_bread),
+        .cpu_dbg_d_bwrite_i(cpu_dbg_d_bwrite),
+        .cpu_dbg_d_wt_i(cpu_dbg_d_wt),
         .cpu_dbg_pc_i       (cpu_dbg_pc),
         .cpu_dbg_inst_i     (cpu_dbg_inst),
         .cpu_dbg_srr0_i     (cpu_dbg_srr0),
@@ -480,6 +494,12 @@ module model3_sys #(
         .dbg_if_wait_o    (dbg_if_wait),
         .dbg_if_lsu_o    (dbg_if_lsu),
         .dbg_if_kill_o    (dbg_if_kill),
+        .dbg_victim2_o    (dbg_victim2),
+        .dbg_victim8_o    (dbg_victim8),
+        .dbg_d_fill_o    (dbg_d_fill),
+        .dbg_d_bread_o    (dbg_d_bread),
+        .dbg_d_bwrite_o    (dbg_d_bwrite),
+        .dbg_d_wt_o    (dbg_d_wt),
         .dbg_pc_o           (dbg_pc),
         .dbg_inst_o         (dbg_inst),
         .dbg_srr0_o         (dbg_srr0),
@@ -536,6 +556,12 @@ module model3_sys #(
         .dbg_if_wait(cpu_dbg_if_wait),
         .dbg_if_lsu(cpu_dbg_if_lsu),
         .dbg_if_kill(cpu_dbg_if_kill),
+        .dbg_victim2(cpu_dbg_victim2),
+        .dbg_victim8(cpu_dbg_victim8),
+        .dbg_d_fill(cpu_dbg_d_fill),
+        .dbg_d_bread(cpu_dbg_d_bread),
+        .dbg_d_bwrite(cpu_dbg_d_bwrite),
+        .dbg_d_wt(cpu_dbg_d_wt),
         .dbg_srr0    (cpu_dbg_srr0),
         .dbg_srr1    (cpu_dbg_srr1),
         .dbg_dar     (cpu_dbg_dar),

@@ -371,3 +371,22 @@ Final fit (`4b6ec11`): **383.0 ALMs** under the 9,000-ALM budget, **+1.156 ns**
 worst setup slack, **+0.009 ns** worst hold slack, **+4.468 ns** worst min pulse
 slack across all 4 published corners (`Slow fix4 100C`, `Slow fix4 0C`,
 `Slow fix4a 0C`, `Fast fix4 0C`).
+
+## Diagnostic cache profile
+
+This experiment observes normal execution. The instruction cache keeps the
+physical tag and set of each valid line it replaces. The two FIFO windows
+share eight slots. A completed refill counts once in each matching window,
+removes that line and inserts any valid victim. An icbi removes the named
+line even when absent from L1. Removed slots age out without compaction.
+A flash invalidate clears both windows. Neither buffer supplies instructions.
+Their counts include committed line installations after redirects. They
+measure reuse opportunities under the existing replacement order.
+
+The four D-cache counters partition the subset of LSU_WAIT cycles with
+refill, bypass read, bypass write or write-through port activity. They
+include the acknowledgement cycle if the LSU still stalls then. An older
+posted write owns the port ahead of a newer bypass. A concurrent request
+need not cause the stall. The remainder includes internal pipeline work,
+hits, maintenance and any other cycles outside those classes. Do not add
+these counts to LSU_WAIT or use them as a measure of DRAM saturation.

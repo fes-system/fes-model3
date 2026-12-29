@@ -51,6 +51,12 @@ struct LoaderTB {
         top.dbg_ic_hit = top.dbg_ic_miss = top.dbg_dc_hit = top.dbg_dc_miss = 0;
         top.dbg_lsu_stall = top.dbg_fpu_stall = 0;
         top.dbg_if_wait = top.dbg_if_lsu = top.dbg_if_kill = 0;
+        top.dbg_d_wt = 0;
+        top.dbg_d_bwrite = 0;
+        top.dbg_d_bread = 0;
+        top.dbg_d_fill = 0;
+        top.dbg_victim8 = 0;
+        top.dbg_victim2 = 0;
         top.dbg_ibus = top.dbg_dbus = top.dbg_render_busy = 0;
         top.dbg_draw = top.dbg_vblank = 0;
         top.dbg_retire = 0;
@@ -213,6 +219,12 @@ int main(int argc, char** argv) {
         tb.top.dbg_if_wait = i == 3 || i == 4 ? 2 : 0;
         tb.top.dbg_if_lsu = i < 2;
         tb.top.dbg_if_kill = i == 3;
+        tb.top.dbg_d_wt = i == 1 ? 6 : 0;
+        tb.top.dbg_d_bwrite = i == 1 ? 5 : 0;
+        tb.top.dbg_d_bread = i == 1 ? 4 : 0;
+        tb.top.dbg_d_fill = i == 1 ? 3 : 0;
+        tb.top.dbg_victim8 = i == 1 ? 2 : 0;
+        tb.top.dbg_victim2 = i == 1 ? 1 : 0;
         tb.tick();
         tb.top.beacon_valid = 0;
         tb.top.beacon_frame = 1;
@@ -239,6 +251,10 @@ int main(int argc, char** argv) {
     tb.check("fpu_stall_delta_96", fpu_delta == 97, fpu_delta, 97);
     auto wait = tb.read_reg(kRegBase + 0xE8);
     auto overlap = tb.read_reg(kRegBase + 0xEC);
+    for (unsigned i = 0; i < 6; ++i) {
+        auto n = tb.read_reg(kRegBase + 0xAC + 4*i);
+        tb.check("cache_profile", n == i + 1, n, i + 1);
+    }
     auto killed = tb.read_reg(kRegBase + 0xF0);
     tb.check("if_wait", wait == 4, wait, 4);
     tb.check("if_lsu", overlap == 98, overlap, 98);
@@ -262,6 +278,10 @@ int main(int argc, char** argv) {
     for (unsigned offset = 0x7C; offset <= 0x98; offset += 4) {
         uint32_t n = tb.read_reg(kRegBase + offset);
         tb.check("stop_clears_events", n == 0, n, 0);
+    }
+    for (unsigned offset = 0xAC; offset <= 0xC0; offset += 4) {
+        auto n = tb.read_reg(kRegBase + offset);
+        tb.check("stop_clears_profile", n == 0, n, 0);
     }
     for (unsigned offset = 0xE0; offset <= 0xF0; offset += 4) {
         uint32_t n = tb.read_reg(kRegBase + offset);

@@ -51,6 +51,7 @@ module ppc603e_icache (
     // Optional performance stat pulses
     output logic        stat_hit,
     output logic        stat_miss,
+    output logic        victim2, victim8,
     output logic        demand_return
 );
 
@@ -272,6 +273,38 @@ module ppc603e_icache (
             way_peek_idx[i]  = w_take ? way_hint[i][9:0] : next_index;
             way_dir_idx[i]   = {cpu_vaddr[13:12] ^ (w_take ? way_hint[i][11:10] : 2'b00), way_peek_idx[i]};
             way_dir_eq_wr[i] = (way_dir_idx[i] == write_index);
+        end
+    end
+
+    // Diagnostic only. Model a FIFO of the last eight valid evictions.
+    // The tags and metadata hold their lookup values through the last
+    // fill beat. A swap removes the requested line and shifts in the
+    // displaced one. Invalidations leave holes until they age out.
+    logic [26:0] evicted [0:7];
+    logic [7:0] occupied, matches_line;
+    always_comb begin
+        for (int i = 0; i < 8; i++)
+            matches_line[i] = occupied[i] && evicted[i] == {req_ptag, req_set};
+    end
+
+    always_ff @(posedge clk) begin
+        victim2 <= 1'b0;
+        victim8 <= 1'b0;
+        if (rst || flash_inv) begin
+            occupied <= '0;
+        end else if (state == ST_ICBI_TAG) begin
+            occupied <= occupied & ~matches_line;
+        end else if (|tag_we) begin
+            victim2 <= |matches_line[1:0];
+            victim8 <= |matches_line;
+            if (valid_q[fill_way]) begin
+                occupied <= {occupied[6:0] & ~matches_line[6:0], 1'b1};
+                evicted[0] <= {tag_q[fill_way], req_set};
+                for (int i = 1; i < 8; i++)
+                    evicted[i] <= evicted[i-1];
+            end else begin
+                occupied <= occupied & ~matches_line;
+            end
         end
     end
 

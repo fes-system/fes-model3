@@ -61,6 +61,12 @@ module ppc603e
     output logic        dbg_if_wait,
     output logic        dbg_if_lsu,
     output logic        dbg_if_kill,
+    output logic        dbg_victim2,
+    output logic        dbg_victim8,
+    output logic        dbg_d_fill,
+    output logic        dbg_d_bread,
+    output logic        dbg_d_bwrite,
+    output logic        dbg_d_wt,
     output logic [31:0] dbg_srr0,
     output logic [31:0] dbg_srr1,
     output logic [31:0] dbg_dar,
@@ -752,6 +758,8 @@ module ppc603e
         .mem_rdata (i_rdata),
         .stat_hit  (dbg_ic_hit),
         .stat_miss (dbg_ic_miss),
+        .victim2 (dbg_victim2),
+        .victim8 (dbg_victim8),
         .demand_return (ic_demand_return)
     );
 
@@ -767,6 +775,7 @@ module ppc603e
     wire post_ok = COHERENT_WT && dc_cpu_paddr[31:23] == 9'd0 &&
                    (mem_ahead || simple_mem);
 
+    logic [3:0] dc_port_class;
     ppc603e_dcache #(
         .COHERENT_WT (COHERENT_WT)
     ) u_dcache (
@@ -803,6 +812,7 @@ module ppc603e
         .mem_ack   (d_ack),
         .mem_rdata (d_rdata),
         .stat_hit  (dbg_dc_hit),
+        .port_class (dc_port_class),
         .stat_miss (dbg_dc_miss)
     );
 
@@ -1527,6 +1537,10 @@ module ppc603e
         dbg_if_wait <= !rst && fetch_wait && !id_stall;
         dbg_if_lsu  <= !rst && fetch_wait && dbg_lsu_stall;
         dbg_if_kill <= !rst && ic_demand_return && (i_kill || ex_redirect);
+        dbg_d_fill <= !rst && dbg_lsu_stall && dc_port_class[0];
+        dbg_d_bread <= !rst && dbg_lsu_stall && dc_port_class[1];
+        dbg_d_bwrite <= !rst && dbg_lsu_stall && dc_port_class[2];
+        dbg_d_wt <= !rst && dbg_lsu_stall && dc_port_class[3];
     end
 
     // -------------------------------------------------------------------------
