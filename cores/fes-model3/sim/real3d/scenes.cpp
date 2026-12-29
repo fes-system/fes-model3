@@ -1023,6 +1023,51 @@ bool check_mip_micro(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// Exercise all 64 gain codes, both shading modes and all four powers.
+// With a quarter-strength sun even the highest highlight stays below
+// saturation. Change the gain between adjacent quads.
+void build_specular_gain(RefRenderer& r) {
+    uint32_t tail = 0x100;
+    for (unsigned i = 0; i < 512; ++i) {
+        PolyCfg p;
+        p.last = i == 511;
+        p.is_quad = p.spec_en = p.light_en = true;
+        p.smooth = i & 1;
+        p.shininess = (i >> 1) & 3;
+        p.spec_val = (37 * i + (i >> 3)) & 63;
+        p.r = p.g = p.b = 0;
+        const float x = 0.1875f * (int(i & 31) - 16);
+        const float y = 0.25f * (int(i >> 5) - 8);
+        p.v[0] = {x, y};
+        p.v[1] = {x + 0.125f, y};
+        p.v[2] = {x + 0.125f, y + 0.125f};
+        p.v[3] = {x, y + 0.125f};
+        tail = write_poly(r, tail, p);
+    }
+    write_cull_node(r, 0x100, 0x01000100u);
+    VpCfg v;
+    v.sun_z = 1.0f;
+    v.sun_int = 0.25f;
+    v.amb_int = 0.0f;
+    setup_basic_vp(r, v, 0x100);
+}
+
+bool check_specular_gain(const RefRenderer& r, std::string& msg) {
+    for (unsigned i = 0; i < 512; ++i) {
+        const float mult[4] = {1.6f, 1.6f, 2.4f, 3.2f};
+        const int x = 248 + int(62 * (0.1875f * (int(i & 31) - 16) + 0.0625f));
+        const int y = 192 - int(62 * (0.25f * (int(i >> 5) - 8) + 0.0625f));
+        const float strength = (i & 1) ? mult[(i >> 1) & 3] : 1.0f;
+        const int gain = (37 * i + (i >> 3)) & 63;
+        const int expected = int(std::lround(255 * 0.25f * strength * gain / 63));
+        if (std::abs(int(pr(r.get_resolved_pixel(x, y))) - expected) > 1) {
+            msg = "specular gain mismatch at quad " + std::to_string(i);
+            return false;
+        }
+    }
+    return true;
+}
+
 // --- Scene 6: lighting_spec ---
 void build_lighting_spec(RefRenderer& r) {
     // Smooth quad with specular vs unlit quad
@@ -1379,6 +1424,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "cull_tree",     false, false, build_cull_tree,     check_cull_tree },
         { "tex_formats",   false, false, build_tex_formats,   check_tex_formats },
         { "mip_micro",     false, false, build_mip_micro,     check_mip_micro },
+        { "specular_gain", false, false, build_specular_gain, check_specular_gain },
         { "lighting_spec", false, false, build_lighting_spec, check_lighting_spec },
         { "spot_grid", false, false, build_spot_grid, check_spot_grid },
         { "fog_layers",    false, false, build_fog_layers,    check_fog_layers },
