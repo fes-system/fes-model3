@@ -117,6 +117,24 @@ int main(int argc, char** argv) {
         }
     };
     auto scenes = r3d_ref::get_all_scenes();
+    // Smooth shininess 3 on the left, flat specular on the right.
+    // A spotlight at a pixel centre reuses the fog converter. The
+    // right quad also tests the effect of specular on polygon alpha.
+    scenes.push_back({"gloss_fog", false, false, [](r3d_ref::RefRenderer& r) {
+        base_scene("lighting_spec").build(r);
+        r.poly_ram[0x106] |= 3u << 5;
+        r.poly_ram[0x200] |= 0x80u;
+        r.poly_ram[0x201] &= ~8u;
+        r.poly_ram[0x206] &= ~0x00800000u;
+        r.poly_ram[0x206] |= 16u << 18;
+        r.cull_hi[0x22] = 0x104060;
+        r.cull_hi[0x23] = 0x3dc00000;  // 0.09375
+        r.cull_hi[0x1d] = (2048u << 16) | (192u * 8 + 4);
+        r.cull_hi[0x1e] = (2048u << 16) | (215u * 8 + 4);
+        r.cull_hi[0x1f] = 0x41800000;  // 16
+        r.cull_hi[0x20] |= 4u << 11;
+        r.cull_hi[0x21] = 0x3f800000;  // 1
+    }, nullptr});
     const auto& flat = base_scene("flat_tri");
     scenes.push_back({"block_culling", false, true, flat.build});
     // A non-aligned right edge leaves the last column transparent.
@@ -425,6 +443,15 @@ int main(int argc, char** argv) {
         if ((sc.name == "sample_grid" || sc.name == "specular_fpu_race") && bad_px != 0) ok = false;
         if ((sc.name == "spot_grid" || sc.name == "span_grid" || sc.name == "edge_units") &&
             max_diff != 0) ok = false;
+        if (sc.name == "gloss_fog") {
+            if (max_diff > 1) ok = false;
+            // Allow 100k clocks including triangle setup and drain.
+            // Per-pixel clearing adds 761,521 clocks in the slow mode.
+            if (!stall_depth && cycles > (bulk ? 100000u : 865000u)) {
+                std::fprintf(stderr, "gloss_fog exceeded its cycle budget\n");
+                ok = false;
+            }
+        }
         if (!stall_depth && sc.name == "perf_bench" && cycles > 1738400) {
             std::fprintf(stderr, "synthetic scene exceeded one 4100 x 424 clock frame\n");
             ok = false;
