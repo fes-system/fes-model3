@@ -56,6 +56,12 @@ package r3d_float;
         else                    fp32_scale_exp = {sgn, e[7:0], x[22:0]};
     endfunction
 
+    // Multiplication by +2 is exact until overflow. Keep the scalar
+    // multiplier's flush-to-zero, sign and canonical NaN handling.
+    function automatic logic [31:0] fp32_twice(input logic [31:0] x);
+        return fp32_is_nan(x) ? 32'h7fc0_0000 : fp32_scale_exp(x[31], x, 10'sd1);
+    endfunction
+
 endpackage
 
 // One independently rounded operation per clock. No fused MAC or

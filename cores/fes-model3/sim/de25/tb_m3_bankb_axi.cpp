@@ -56,7 +56,8 @@ int main(int argc, char** argv) {
     top->fb_wr_req = 0; top->fb_wr_addr = 0; top->fb_wr_rgba_we = 0; top->fb_wr_rgba = 0;
     top->fb_wr_mark = 0; top->fb_wr_ds_we = 0; top->fb_wr_depth = 0; top->fb_wr_stencil = 0;
     top->fb_clr_req = 0; top->fb_clr_is_fb = 0;
-    top->fb_clr_width = 496; top->fb_clr_rgba = 0;
+    top->fb_clr_left = 0; top->fb_clr_right = 496;
+    top->fb_clr_top = 0; top->fb_clr_bottom = 384; top->fb_clr_rgba = 0;
     top->fb_frame_start = 0; top->fb_frame_done = 0; top->fb_scan_sof = 0;
     top->fb_scan_req = 0; top->fb_scan_addr = 0;
     top->fb_flush = 0; top->fb_vblank = 0;
@@ -258,7 +259,7 @@ int main(int argc, char** argv) {
         top->fb_clr_req = 1;
         top->fb_clr_is_fb = 1;
         top->fb_clr_rgba = 0x1234ABCD;
-        top->fb_clr_width = 137;
+        top->fb_clr_right = 137;
         top->sys_mem_we = 1;
         top->sys_mem_be = 0xFF;
         b_delay = 113;
@@ -311,12 +312,22 @@ int main(int argc, char** argv) {
     }
     // Rows are 62 beats and bursts are 16 beats. Verify the strobe
     // tracks the row across burst boundaries and data/address stalls.
-    for (unsigned width : {1u, 243u, 488u, 495u, 496u}) {
+    struct Rect { unsigned left, right, top, bottom; };
+    const Rect fills[] = {
+        {0, 1, 0, 384}, {0, 243, 0, 384}, {0, 488, 0, 384},
+        {0, 495, 0, 384}, {0, 496, 0, 384}, {3, 484, 43, 332},
+        {0, 496, 48, 336}, {495, 496, 383, 384}, {5, 6, 9, 10},
+        {13, 22, 0, 1}, {8, 24, 1, 384}
+    };
+    for (const Rect& r : fills) {
         unsigned beats = 0;
         bool ok = true;
         top->fb_clr_req = 1;
         top->fb_clr_is_fb = 1;
-        top->fb_clr_width = width;
+        top->fb_clr_left = r.left;
+        top->fb_clr_right = r.right;
+        top->fb_clr_top = r.top;
+        top->fb_clr_bottom = r.bottom;
         top->fb_clr_rgba = 0x13572468;
         for (int i = 0; i < 90000 && !top->fb_clr_ack; ++i) {
             top->axi_awready = (i % 41 >= 19);
@@ -325,18 +336,21 @@ int main(int argc, char** argv) {
                 for (unsigned j = 0; j < 8; ++j) {
                     const unsigned x = beats % 62 * 8 + j;
                     ok &= top->axi_wdata[j] == 0x13572468u;
-                    ok &= ((top->axi_wstrb >> (j * 4)) & 15u) == (x < width ? 15u : 0u);
+                    const unsigned y = beats / 62;
+                    bool inside = x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+                    ok &= ((top->axi_wstrb >> (j * 4)) & 15u) == (inside ? 15u : 0u);
                 }
                 if (top->axi_wready) ++beats;
             }
             tick();
         }
-        chk("masked_fill", ok && top->fb_clr_ack && beats == 62 * 384, width);
+        chk("masked_fill", ok && top->fb_clr_ack && beats == 62 * 384, r.right - r.left);
         top->fb_clr_req = 0;
         top->axi_awready = top->axi_wready = 1;
         tick();
     }
-    top->fb_clr_width = 496;
+    top->fb_clr_left = 0; top->fb_clr_right = 496;
+    top->fb_clr_top = 0; top->fb_clr_bottom = 384;
     top->fb_clr_rgba = 0;
 
 

@@ -116,14 +116,20 @@ int main(int argc, char** argv) {
         };
         std::mt19937 vectors(0x51a1u);
         for (int i = 0; i < 8192; ++i) input.push_back(vectors());
-        std::vector<uint32_t> expected;
+        std::vector<uint32_t> expected, doubled;
         uint32_t flags;
         for (auto v : input) expected.push_back(run_op(top, 3, v, 0, flags));
+        for (auto v : input) doubled.push_back(run_op(top, 2, v, 0x40000000u, flags));
         constexpr size_t latency = 7;
         for (size_t i = 0; i < input.size() + latency - 1; ++i) {
             top->a = i < input.size() ? input[i] : 0;
             top->clk = 0; top->eval();
             top->clk = 1; top->eval();
+            if (i < input.size() && top->twice != doubled[i]) {
+                if (++fails <= 10)
+                    std::fprintf(stderr, "twice a=%08x got=%08x scalar=%08x\n",
+                                 input[i], top->twice, doubled[i]);
+            }
             if (i + 1 < latency) continue;
             const size_t j = i + 1 - latency;
             if (top->reciprocal != expected[j]) {
@@ -132,7 +138,7 @@ int main(int argc, char** argv) {
                                  input[j], top->reciprocal, expected[j]);
             }
         }
-        std::printf("  RCP pipe: %zu back-to-back operands\n", input.size());
+        std::printf("  Double and RCP pipes: %zu back-to-back operands\n", input.size());
     }
 
     // 3: RCP (<= 2e-6 rel err)

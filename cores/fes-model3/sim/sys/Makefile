@@ -49,7 +49,7 @@ ALL_SRCS := $(PPC_SRCS) $(R3D_SRCS) $(PERIPH_SRCS) $(SYS_SRCS)
 INC_FLAGS := -I$(PPC_DIR) -I$(R3D_DIR) -I$(PERIPH_DIR) -I$(SYS_DIR)
 LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM $(INC_FLAGS)
 
-.PHONY: all lint test test-sys test-retire-pace test-native-pace test-r3d-host test-bus clean
+.PHONY: all lint test test-sys test-raster test-native-pace test-r3d-host test-bus test-bridge clean
 
 all: test
 
@@ -67,24 +67,33 @@ test-sys:
 		|| { tail -40 $(BUILD)/sys.log; exit 1; }
 	./$(BUILD)/sys/Vmodel3_sys
 
-test-retire-pace:
-	@mkdir -p $(BUILD)/retire_pace
+test-raster:
+	@mkdir -p $(BUILD)/raster
 	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
 		$(LINT_FLAGS) --top-module model3_sys \
-		-GCYCLES_PER_LINE=32 -GRETIRE_PER_LINE=16 \
+		-GCYCLES_PER_LINE=32 \
 		-CFLAGS "-O2 -std=c++17" \
-		--Mdir $(BUILD)/retire_pace $(ALL_SRCS) $(CURDIR)/tb_retire_pace.cpp > $(BUILD)/retire_pace.log \
-		|| { tail -40 $(BUILD)/retire_pace.log; exit 1; }
-	./$(BUILD)/retire_pace/Vmodel3_sys
+		--Mdir $(BUILD)/raster $(ALL_SRCS) $(CURDIR)/tb_raster.cpp > $(BUILD)/raster.log \
+		|| { tail -40 $(BUILD)/raster.log; exit 1; }
+	./$(BUILD)/raster/Vmodel3_sys
 
 test-native-pace:
 	@mkdir -p $(BUILD)/native_pace
 	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
-		$(LINT_FLAGS) --top-module m3_retire_pacer \
+		$(LINT_FLAGS) --top-module m3_timing \
 		-CFLAGS "-O2 -std=c++17" \
 		--Mdir $(BUILD)/native_pace $(ALL_SRCS) $(CURDIR)/tb_native_pace.cpp > $(BUILD)/native_pace.log \
 		|| { tail -40 $(BUILD)/native_pace.log; exit 1; }
-	./$(BUILD)/native_pace/Vm3_retire_pacer
+	./$(BUILD)/native_pace/Vm3_timing
+
+test-bridge:
+	@mkdir -p $(BUILD)/bridge
+	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
+		$(LINT_FLAGS) --top-module m3_ppc_bridge \
+		-CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/bridge $(SYS_DIR)/m3_ppc_bridge.sv $(CURDIR)/tb_m3_ppc_bridge.cpp > $(BUILD)/bridge.log \
+		|| { tail -40 $(BUILD)/bridge.log; exit 1; }
+	./$(BUILD)/bridge/Vm3_ppc_bridge
 
 test-bus:
 	@mkdir -p $(BUILD)/bus
@@ -104,7 +113,7 @@ test-r3d-host:
 		|| { tail -40 $(BUILD)/r3d_host.log; exit 1; }
 	./$(BUILD)/r3d_host/Vm3_r3d_host
 
-test: lint test-sys test-bus test-r3d-host test-retire-pace test-native-pace
+test: lint test-sys test-bus test-bridge test-r3d-host test-raster test-native-pace
 
 clean:
 	rm -rf $(BUILD)

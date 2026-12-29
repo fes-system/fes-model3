@@ -3,7 +3,7 @@
 Clean-room full mainboard integration (Milestone M3b) combining:
 
 - `ppc603e` (M1): PowerPC 603e integer + IEEE FP64 FPU + MMU + L1 caches (`150.0 MHz` `ppc_clk` on DE25; `step15` selects `PVR=0x00060103` and default `HID1=0xC000_0000`)
-- `m3_ppc_bridge.sv`: Self-aligning synchronous `3:2` (`150.0 MHz` `ppc_clk` ↔ `100.0 MHz` `clk`) FF-to-FF bridge with 0 combinational LUTs across the `3.333 ns` cross-domain edge pair, 0 false paths, streaming 8-beat I-cache and 4-beat D-cache refills, `snoop_inv_*`, `int_n`, `step15`, `line_tick`, and 4-bit delta-accumulated telemetry counters
+- `m3_ppc_bridge.sv`: Self-aligning synchronous `3:2` (`150.0 MHz` `ppc_clk` ↔ `100.0 MHz` `clk`) FF-to-FF bridge with 0 combinational LUTs across the `3.333 ns` cross-domain edge pair, 0 false paths, four 64-bit beats per instruction or data line, `snoop_inv_*`, `int_n`, `step15`, `line_tick`, and 4-bit delta-accumulated telemetry counters
 - `r3d_top` (M2): Real3D Mercury Step 1.0 / Step 1.5 renderer
 - `m3_periph_top` (M3a): Tilegen + compositor, NCR 53C810A SCRIPTS DMA, MPC105
   PCI bridge, 10-device Step 1.0 JTAG chain, `315-5649` I/O + `93C46` EEPROM,
@@ -35,9 +35,21 @@ No ROM data is included.
 
 Bank B returns the complete aligned 32-byte line on every read, most
 significant word first. It holds the response through writes and until
-the next system read completes. The bus selects the word for the
-instruction, data or DMA client. On a data refill the CPU can request
-any of the four beats first and the bus wraps within the line.
+the next system read completes. On an aligned instruction refill the
+bridge captures the first pair of words on the Bank B acknowledgement
+edge and the remaining three pairs on successive machine clocks.
+The machine request finishes after the fourth pair. Another master can
+then use the bus while the CPU drains the last words. IBUS counts
+machine request cycles and excludes those local tail cycles.
+
+The bridge accepts each pair on a non-duplicate phase. With an empty
+queue the CPU consumes the high word directly and buffers the low word.
+Otherwise it consumes the oldest buffered word and appends the pair.
+At 3:2 the queue holds at most three words. The CPU receives all eight
+words on consecutive edges even when a redirect or invalidation causes
+the cache to discard the result. Scalar fetches and peripheral accesses
+keep their word replies. On a data refill the CPU can request any of
+the four beats first and the bus wraps within the line.
 
 While a read-ahead burst continues, a new access can use indices
 outside the remaining range. A partial write invalidates its index even
@@ -96,31 +108,29 @@ loader write waits one cycle for its row before issue.
 On DE25-Nano, a single 3-output IOPLL (`boards/de25nano/model3/machine_pll.ip`,
 registered in `boards/de25nano/model3/model_clocks.py`, `1500 MHz` VCO from
 `CLOCK1_50`) produces `100.0 MHz` `machine_clk`, `12.295082 MHz`
-`machine_audio_clk`, and `150.0 MHz` `ppc_clk`. `u_cpu` and `m3_retire_pacer`
-run on `ppc_clk`; `m3_ppc_bridge.sv` connects them synchronously to the `100 MHz`
-system bus with no `set_false_path` or clock-group cuts.
+`machine_audio_clk`, and `150.0 MHz` `ppc_clk`. `u_cpu` runs on `ppc_clk`.
+`m3_ppc_bridge.sv` connects it synchronously to the 100 MHz system bus
+with no `set_false_path` or clock-group cuts.
 
-The DE25 uses 4,100 machine clocks (6,150 `ppc_clk` clocks) per line and
-424 lines per frame. A line must also account for at least 1,600 retired
-instructions on Step 1.0 or 2,400 on Step 1.5. The CPU may keep working
-after reaching this minimum. During power saving, each halted CPU clock
-counts toward the minimum so a raster interrupt can wake the CPU.
+`m3_timing` advances Tilegen once per 4,100 machine clocks on DE25.
+Both steppings have 424 lines per frame (17.384 ms, 57.52 Hz). With
+the ping-pong line programmed to 239, Tilegen emits the flip pulse
+144 lines (5.904 ms) before the VBlank interrupt at active line 383.
+Real3D can defer work if the previous frame is still busy.
+The line divider runs entirely in the machine domain. CPU stalls,
+power saving and changes in instruction mix cannot move those deadlines.
+Software can still miss a deadline, and the 60 Hz display can repeat a scene.
+Check the draw, render and scanout counters to measure fresh frames.
 
 The PowerPC timebase and decrementer run at a quarter of the 66 MHz
 guest bus clock in both modes. `m3_ppc_timebase` generates 11 enables
 per 100 CPU clocks on DE25, giving 16.5 MHz or 286,836 ticks in a
 nominal frame. The fractional count persists across scanlines and
 frames. Time also advances through memory stalls, power saving and
-late frames. The VF3 arcade experiment in `trzy/model3` reads TBL at
+render overruns. The VF3 arcade experiment in `trzy/model3` reads TBL at
 frame flips in `experiments/vf3/src/patch_flush.S`. Successive flip
 timestamps in `experiments/vf3/results/flush/results.txt` differ by
 286,831 and 286,844 ticks on that Step 1.0 board.
-
-A slow line leaves its excess clocks available to subsequent lines in
-the same VBlank interval. The next interval starts with zero credit.
-This keeps the native frame period as a lower bound while preserving
-the instruction budget between the ping-pong line and VBlank.
-The unpaced simulation mode uses the line divider directly.
 
 ## Simulation
 
@@ -135,9 +145,11 @@ mainboard subsystems end-to-end, including 53C810A DMA, external interrupts,
 Real3D texture uploads + triangle render + LOS, Tilegen 2D foreground/background
 compositing, and 496×384 frame capture).
 
-`test-native-pace` checks the DE25 line deadlines and accumulated ticks
-in both modes. `test-retire-pace` reads TBL from a synthetic interrupt
-handler under varying memory stalls and checks DEC and VBlank wakeups.
+`test-native-pace` checks every line strobe and timebase pulse at the
+DE25 clock ratio, including independent reset release. `test-raster`
+reads TBL from a synthetic interrupt handler in both CPU modes. It checks
+DEC and VBlank wakeups and the Tilegen blank level under varying memory
+stalls, including a full frame with no instructions retired.
 
 Optional local-only ROM-zip smoke mode (not invoked by `make test`):
 

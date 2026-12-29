@@ -19,11 +19,12 @@ TXSP_SIM := $(BUILD)/tex_sample/Vtex_sample_tb_top
 TOP_SIM  := $(BUILD)/top/Vr3d_top
 FILL_SIM := $(BUILD)/top_bulk/Vr3d_top
 BLK_SIM  := $(BUILD)/blk/Vr3d_blk_to_f32
+LOBE_SIM  := $(BUILD)/lobe/Vr3d_specular_lobe
 RCP_SIM   := $(BUILD)/fast_rcp/Vr3d_fast_rcp
 
-.PHONY: test ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-tex-upload test-geom test-tex-sample test-top test-top-bulk clean
+.PHONY: test ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-specular-lobe test-tex-upload test-geom test-tex-sample test-top test-top-bulk clean
 
-test: ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-tex-upload test-geom test-tex-sample test-top test-top-bulk
+test: ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-specular-lobe test-tex-upload test-geom test-tex-sample test-top test-top-bulk
 
 $(REF_BIN): r3d_ref.hpp r3d_ref.cpp scenes.hpp scenes.cpp ref_main.cpp
 	@mkdir -p $(BUILD)
@@ -69,6 +70,15 @@ $(RCP_SIM): $(RTL)/r3d_fast_rcp.sv $(RTL)/r3d_fast_rcp_lut.svh tb_fast_rcp.cpp
 
 test-fast-rcp: $(RCP_SIM)
 	./$(RCP_SIM)
+
+$(LOBE_SIM): $(RTL)/r3d_raster.sv $(RTL)/r3d_pkg.sv tb_specular_lobe.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --no-timing $(VFLAGS) \
+		--top-module r3d_specular_lobe -CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/lobe $(RTL)/r3d_pkg.sv $(RTL)/r3d_raster.sv $(abspath tb_specular_lobe.cpp) > $(BUILD)/lobe.log || { tail -40 $(BUILD)/lobe.log; exit 1; }
+
+test-specular-lobe: $(LOBE_SIM)
+	./$(LOBE_SIM)
 
 $(TXUP_SIM): $(RTL)/r3d_tex_upload.sv tb_tex_upload.cpp r3d_ref.hpp r3d_ref.cpp
 	@mkdir -p $(BUILD)

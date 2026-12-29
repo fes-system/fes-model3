@@ -54,7 +54,9 @@ A depth miss can follow a scan burst because its return lane comes from the tile
 
 A read near the end of a polygon or VROM cache line can start an idle 512-byte fetch of the next line. The hint stops at a 4 MiB boundary. Update log replay looks ahead from the fifth beat of each line and stops at the 2 MiB limit. Writes to separate cull and polygon addresses can continue during a log fill. The destination write can also fetch the next four entries from a resident line. A competing write invalidates a speculative fill even on its last beat.
 
-After the first depth clear, the write engine can clear the unused colour slot between foreground writes. It excludes the scan slot, the render slot and all completed images waiting for display. Each issued burst finishes both AXI channels, even if a new frame starts. The next frame can reuse this clear only for a full-width transparent fill of the prepared slot, after all 1,488 bursts and their write responses have drained. A partial preparation still requires the regular clear. The first 13 data beats of each clear burst also clear the corresponding 13 ten-bit words of checkerboard marks.
+After the first depth clear, the write engine can clear the unused colour slot between foreground writes. It excludes the scan slot, the render slot and all completed images waiting for display. Each issued burst finishes both AXI channels, even if a new frame starts. The next frame can reuse this clear only for a full-surface transparent fill of the prepared slot, after all 1,488 bursts and their write responses have drained. A partial preparation still requires the regular clear. The first 13 data beats of each full colour clear burst also clear the corresponding 13 ten-bit words of checkerboard marks.
+
+Fog fills use the same burst addresses. The colour writer counts 62 accepted beats per scanline across burst boundaries and enables only lanes inside the requested rectangle. A partial fill preserves checkerboard marks. The rasterizer issues it only over a uniform region whose marks the frame clear has already reset.
 
 ## Avalon-MM Host Map (`host_address[28:0]`)
 

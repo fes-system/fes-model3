@@ -94,11 +94,14 @@ module m3_bankb_axi (
     input  logic [7:0]   fb_wr_stencil,
     output logic         fb_wr_ack,
 
-    // Colour fills cover [0, width) on each of the 384 rows before
+    // Colour fills cover [left, right) x [top, bottom) before
     // geometry. A depth clear always covers the entire surface.
     input  logic         fb_clr_req,
     input  logic         fb_clr_is_fb,
-    input  logic [8:0]   fb_clr_width,
+    input  logic [8:0]   fb_clr_left,
+    input  logic [8:0]   fb_clr_right,
+    input  logic [8:0]   fb_clr_top,
+    input  logic [8:0]   fb_clr_bottom,
     input  logic [31:0]  fb_clr_rgba,
     output logic         fb_clr_ack,
     input  logic         fb_frame_start,
@@ -640,15 +643,19 @@ module m3_bankb_axi (
     logic [11:0] clr_burst_rem;
     logic [27:5] clr_next_beat;
     logic [31:0] clr_color;
-    logic [8:0]  clr_width;
+    logic [8:0]  clr_left, clr_right, clr_top, clr_bottom, clr_row;
+    wire full_clear = clr_left == 0 && clr_right == 496 && clr_top == 0 && clr_bottom == 384;
     logic [5:0]  clr_word;
     // Beats are contiguous across burst boundaries. Count 62 per
     // row, advancing only when the data channel accepts a beat.
     wire [5:0] clr_next_word = (clr_word == 6'd61) ? 6'd0 : clr_word + 6'd1;
     wire [5:0] clr_issue_word = axi_wvalid ? clr_next_word : clr_word;
+    wire [8:0] clr_issue_row = axi_wvalid && clr_word == 6'd61 ? clr_row + 9'd1 : clr_row;
+    wire in_row = clr_issue_row >= clr_top && clr_issue_row < clr_bottom;
     wire [31:0] clr_strobe;
     for (genvar lane = 0; lane < 8; ++lane) begin : gen_clr_strobe
-        assign clr_strobe[4*lane +: 4] = {4{{clr_issue_word, 3'(lane)} < clr_width}};
+        wire [8:0] x = {clr_issue_word, 3'(lane)};
+        assign clr_strobe[4*lane +: 4] = {4{in_row && x >= clr_left && x < clr_right}};
     end
     logic        clr_is_fb_r;
     logic        clr_pending, interleaved;
@@ -1592,7 +1599,9 @@ module m3_bankb_axi (
         return pixel[6:3] < 4'd13 ? {1'b0, pixel[2:0]} : {3'b100, pixel[0]};
     endfunction
 
-    wire mark_clear = wr_state == WR_CLR_BURST && (background || clr_is_fb_r) &&
+    // Partial fills are only issued over a uniform, unmarked region
+    // before triangle drawing. Leave all other marks untouched.
+    wire mark_clear = wr_state == WR_CLR_BURST && (background || (clr_is_fb_r && full_clear)) &&
                       axi_wvalid && axi_wready && clr_beat_cnt < 4'd13;
     wire mark_write = wf_push_c && wf_push_cls_c == CLS_FB_COL;
     wire [14:0] clear_word = mark_word({axi_awaddr[19:9], clr_beat_cnt, 3'd0});
@@ -1931,7 +1940,11 @@ module m3_bankb_axi (
                         clr_pending <= 1'b1;
                         clr_is_fb_r <= fb_clr_is_fb;
                         clr_color <= fb_clr_is_fb ? fb_clr_rgba : 32'd0;
-                        clr_width <= fb_clr_is_fb ? fb_clr_width : 9'd496;
+                        clr_left   <= fb_clr_is_fb ? fb_clr_left   : 9'd0;
+                        clr_right  <= fb_clr_is_fb ? fb_clr_right  : 9'd496;
+                        clr_top    <= fb_clr_is_fb ? fb_clr_top    : 9'd0;
+                        clr_bottom <= fb_clr_is_fb ? fb_clr_bottom : 9'd384;
+                        clr_row  <= 9'd0;
                         clr_word <= 6'd0;
                     end
                 end
@@ -2108,7 +2121,7 @@ module m3_bankb_axi (
                             if (clr_is_fb_r) begin
                                 fbc_buf_v     <= 1'b0;
                                 clr_next_beat <= {6'b0001_11, work_slot, 15'd0};
-                                clr_burst_rem <= prepared && clr_color == 0 && clr_width == 9'd496 ?
+                                clr_burst_rem <= prepared && clr_color == 0 && full_clear ?
                                                  12'd0 : 12'd1488; // 1488 x 16 x 8 px = 190,464
                             end else begin
                                 fbds_valid    <= 64'd0;
@@ -2157,6 +2170,7 @@ module m3_bankb_axi (
                             if (axi_wvalid && axi_wready) begin
                                 if (!background) begin
                                     clr_word <= clr_next_word;
+                                    clr_row  <= clr_issue_row;
                                     axi_wstrb <= clr_strobe;
                                 end
                                 if (clr_beat_cnt == 4'd15) begin
