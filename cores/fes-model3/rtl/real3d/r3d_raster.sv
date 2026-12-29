@@ -330,13 +330,17 @@ module r3d_raster
     wire [31:0] edge_fp;
     r3d_blk_to_f32 edge_cvt (.clk, .b({{8{edge_input[31]}}, edge_input}), .e_max(10'd155), .q(edge_fp));
     logic signed [31:0] sx_q[0:2], sy_q[0:2];
-    logic signed [39:0] e_row[0:2], e_cur[0:2], e_dx[0:2], e_dy[0:2];
+    // Every x or y step is a multiple of 256. The seed's low
+    // byte never changes, so only the signed upper part needs
+    // to move. A zero upper part covers a sample when that byte
+    // is positive or the edge includes its top-left tie.
+    logic signed [39:8] e_row[0:2], e_cur[0:2], e_dx[0:2], e_dy[0:2];
     logic signed [39:0] blk_row[0:6], blk_cur[0:6], blk_dx[0:6], blk_dy[0:6];
     logic [9:0]  blk_exp[0:6];
     logic signed [23:0] sm_a0, sm_b0, sm_a1, sm_b1;
     logic signed [47:0] sm_p0, sm_p1;
     logic signed [31:0] sm_dy;
-    logic        tl[0:2];
+    logic        accept_zero[0:2];
     logic [31:0] z_bias_f, dz_scale_f;
     logic [2:0]  ps_idx;
     logic        tri_need_fd, tri_fog_en, tri_spot_en, tri_orig_a_lt1;
@@ -668,11 +672,6 @@ module r3d_raster
     wire [9:0] e2 = f32_eff_exp(result[2], 10'd9);
     wire [9:0] plane_exp = (e0 > e1) ? ((e0 > e2) ? e0 : e2) : ((e1 > e2) ? e1 : e2);
 
-    // Single shared pixel-advance adder bank (was duplicated 7x via advance_pixel task)
-    // Within a triangle the walker visits every pixel at most once.
-    // Reserve a slot at depth issue, then join the variable-latency
-    // response and the fixed-latency perspective results in order.
-    // The entire pipe drains before accepting a new triangle or command.
     // Clamp shade to [-1,1] before queueing. Truncate the unsigned
     // significand before restoring its sign, as in f32_to_blk at Q12.
     function automatic logic signed [13:0] shade_q12(input logic [31:0] x);
@@ -701,23 +700,34 @@ module r3d_raster
     logic drawing, walking;
     // Use the unused depth in the existing M20Ks to absorb
     // short texture bursts while the depth walker keeps issuing.
+    // Reserve one slot per sample and join the variable-latency depth
+    // reply with its fixed-latency perspective result in order. Pointers
+    // persist across triangle boundaries because the queue can already
+    // contain calculations for the next triangle.
     localparam int FRAG_BITS = 7;
     logic [FRAG_BITS-1:0] reserved, calculated, returned, consumed;
     logic [2:0] covered;
     for (genvar edge_i = 0; edge_i < 3; ++edge_i) begin : gen_inside
-        assign covered[edge_i] = e_cur[edge_i] > 0 || (e_cur[edge_i] == 0 && tl[edge_i]);
+        assign covered[edge_i] = e_cur[edge_i] > 0 || (e_cur[edge_i] == 0 && accept_zero[edge_i]);
     end
     wire face_ok = !blk_cur[0][39] && |blk_cur[0] &&
                    (!tri_need_fd || blk_cur[6][39] || !(|blk_cur[6]));
     wire has_room = (reserved + 1'b1) != consumed;
-    wire issue = walking && &covered && face_ok && has_room;
+    // After the last active sample, use otherwise idle normalization
+    // stages for the next prepared triangle. The old draw owns depth
+    // requests up to its frozen end. No address goes to memory early.
+    logic preview, preview_valid, preview_done;
+    logic [FRAG_BITS-1:0] boundary;
+    wire [FRAG_BITS-1:0] active_end = preview ? boundary : reserved;
+    wire visiting = walking || (drawing && preview_valid && !preview_done);
+    wire issue = visiting && &covered && face_ok && has_room;
     // Buffer each covered address under the same reservation as its
     // attributes. A busy read port need not stall span traversal.
     // Bypass an empty queue, including on an acknowledgement edge.
     // Both the address and selection hold until the reply.
     logic [FRAG_BITS-1:0] requested;
-    wire waiting = requested != reserved;
-    wire launch_depth = drawing && (!fb_rd_req || fb_rd_ack) && (waiting || issue);
+    wire waiting = requested != active_end;
+    wire launch_depth = drawing && (!fb_rd_req || fb_rd_ack) && (waiting || (issue && walking));
     logic queued;
     logic [17:0] queued_addr;
     r3d_sdpram #(.WIDTH(18), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_addresses (
@@ -725,15 +735,33 @@ module r3d_raster
         .re(launch_depth && waiting), .raddr(requested), .rdata(queued_addr));
     assign fb_rd_addr = queued ? queued_addr : direct_addr;
     always_ff @(posedge clk) begin
-        if (rst || !drawing) begin
+        if (rst) begin
             requested <= '0;
+            queued <= 1'b0;
+        end else if (!drawing) begin
             queued <= 1'b0;
         end else if (launch_depth) begin
             requested <= requested + 1'b1;
             queued <= waiting;
         end
     end
-    wire advance = walking && (issue || !(&covered) || !face_ok);
+    // The head stays stable until tri_ready. Give the last plane one
+    // clock to finish writing its delta RAM before advancing. Keep a
+    // completed walk marked through setup, even for an empty triangle.
+    wire start_preview = drawing && !walking && tri_valid && prep_step == PREP_READY && !preview;
+    always_ff @(posedge clk) begin
+        if (rst || (tri_valid && tri_ready)) begin
+            preview <= 1'b0;
+            preview_valid <= 1'b0;
+        end else begin
+            if (start_preview) preview <= 1'b1;
+            preview_valid <= preview;
+        end
+    end
+    wire advance = visiting && (issue || !(&covered) || !face_ok);
+    always_ff @(posedge clk) begin
+        if (start_preview) boundary <= reserved;
+    end
 
     // All six lanes now accept consecutive fragments. Coordinates and
     // unscaled attributes have the same fixed delay through the block
@@ -900,7 +928,7 @@ module r3d_raster
         .re(fetch), .raddr(consumed), .rdata(old_depth));
 
     always_ff @(posedge clk) begin
-        if (rst || !drawing) begin
+        if (rst) begin
             reserved <= 0;
             calculated <= 0;
             returned <= 0;
@@ -943,62 +971,115 @@ module r3d_raster
     // A negative decreasing edge stays outside for the rest of the
     // row. Bound both operands to leave room for every remaining step
     // even for malformed coordinates. At most 495 * 2^29 < 2^38.
-    wire [2:0] past_span, before_span;
+    wire [2:0] past_span, before_short, before_long;
+    wire [2:0] lower_rows, rising_edge;
+    // The next six clocks of setup have the edge slopes but no walk.
+    // Calculate the 3 and 15 step thresholds for one edge at a time,
+    // starting with the short distance at phase 31.
+    logic [24:0] limits [0:5];
+    wire [20:0] slope = prep_step < 6'd33 ? prep_e_dx[0][28:8] :
+                        prep_step < 6'd35 ? prep_e_dx[1][28:8] : prep_e_dx[2][28:8];
+    wire [24:0] stride = {4'd0, slope};
+    always_ff @(posedge clk) begin
+        if (prep_step >= 6'd31 && prep_step <= 6'd36) begin
+            limits[5] <= (prep_step[0] ? stride << 2 : stride << 4) - stride;
+            for (int j = 0; j < 5; j++) limits[j] <= limits[j+1];
+        end
+    end
     for (genvar i = 0; i < 3; ++i) begin : gen_span
         // The current sample may be on the very last covered column.
         // If E is nonnegative but strictly below -dx, do not visit the
-        // next (negative) sample. A strict comparison on high bits
-        // rounds conservatively, including at a top-left tie.
+        // next (negative) sample. Compare against -dx-1 so a
+        // boundary tie still reaches the coverage test.
         wire last_column = !e_cur[i][39] && !(|e_cur[i][38:29]) &&
-                           e_cur[i][28:9] < ~e_dx[i][28:9];
+                           e_cur[i][28:8] <= ~e_dx[i][28:8];
         assign past_span[i] = (&e_cur[i][39:38] || last_column) && &e_dx[i][39:29];
-        // For a negative edge, ~edge = -edge-1. Compare rounded-down
-        // distances in units of 8192. Strict inequality guarantees
-        // -edge-1 >= 8*dx even with the discarded bits. Nonnegative dx
-        // then leaves the edge strictly negative throughout the skip.
-        assign before_span[i] = e_cur[i][39] && !e_dx[i][39] &&
-            ({3'b0, ~e_cur[i][38:13]} > e_dx[i][38:10]);
+        // To skip four or sixteen samples, one rising edge must
+        // stay negative through E + 3*dx or E + 15*dx. In units
+        // of 256, a 21-bit slope needs at most 25 bits for 15*dx.
+        wire [24:0] dist3 = limits[2*i];
+        wire [24:0] dist15 = limits[2*i+1];
+        // For a negative upper part, ~E is the exact number of
+        // whole units we may add while remaining strictly outside.
+        wire rising = e_cur[i][39] && !(|e_dx[i][39:29]);
+        wire [30:0] distance = ~e_cur[i][38:8];
+        // With E < 0 and dx >= 0 a point to the left cannot be inside
+        // this edge. When dy < 0 the same holds for all remaining rows.
+        // Keep 40-bit signed arithmetic in range even at the opposite
+        // corner. 128 + 495 + 383 is below 1024, in units of 2^29.
+        assign lower_rows[i] = &e_cur[i][39:36] && &e_dy[i][39:29];
+        assign rising_edge[i] = rising;
+        assign before_short[i] = rising && distance >= {6'd0, dist3};
+        assign before_long[i] = rising && distance >= {6'd0, dist15};
     end
-    wire skip_eight = (|before_span) && (cur_x + 10'd8 <= max_x);
-    wire adv_x_lt = (cur_x < max_x) && !(|past_span);
+    wire skip_sixteen = |before_long;
+    wire skip_four = |before_short;
+    wire save_start = skip_sixteen ? |(before_long & lower_rows) :
+        skip_four ? |(before_short & lower_rows) : |(rising_edge & lower_rows);
+    wire [10:0] x1 = {1'b0, cur_x} + 11'd1;
+    wire [10:0] x4 = {1'b0, cur_x} + 11'd4;
+    wire [10:0] x16 = {1'b0, cur_x} + 11'd16;
+    wire [10:0] forward_x = skip_sixteen ? x16 : skip_four ? x4 : x1;
+    wire adv_x_lt = !(|past_span) && (forward_x <= {1'b0, max_x});
     wire adv_y_lt = (cur_y < max_y);
-    wire signed [39:0] e_next[0:2];
+    always_ff @(posedge clk) begin
+        if (rst || start_preview || (!preview && state == ST_IDLE)) preview_done <= 1'b0;
+        else if (preview && advance && !adv_x_lt && !adv_y_lt) preview_done <= 1'b1;
+    end
+    wire signed [39:8] e_next[0:2];
     wire signed [39:0] blk_next[0:6];
     // U, V, LOD, shade and view Z do not determine coverage. Delay
-    // their stepping by one clock to select dx, dy or dx*8 in RAM.
+    // their stepping by one clock to select dx, dy or dx*4 in RAM.
     // The converter's alignment with the reciprocal then needs one
     // fewer delay. Keep inverse W and face-dot on the issue edge.
-    logic step_plane, across, store_long;
+    // Use all four addresses in each plane. A plane stores its own
+    // dx and dy, then receives the two shifts in the next two cycles.
+    // The latter write can overlap the dx of the next active plane.
+    logic step_plane, across, store_long, store_last, new_start;
     logic [2:0] long_plane;
     logic [39:0] long_delta;
     wire put_dx = prep_step == 6'd38;
     wire put_dy = prep_step == 6'd39;
     wire [2:0] plane_to_write = store_long ? long_plane : ps_idx;
     wire [1:0] delta_index = store_long ? 2'd2 : {1'b0, put_dy};
-    wire [1:0] pixel_step = !adv_x_lt ? 2'd1 : {skip_eight, 1'b0};
+    wire [1:0] pixel_step = !adv_x_lt ? 2'd1 : {skip_sixteen || skip_four, skip_sixteen};
     always_ff @(posedge clk) begin
         step_plane <= !rst && advance && (adv_x_lt || adv_y_lt);
         across <= adv_x_lt;
+        new_start <= adv_x_lt && save_start;
+        // Plane zero has no delta RAM. Its slot can coincide with
+        // plane 4's dx when the triangle has lighting but no texture.
+        store_last <= !rst && store_long && long_plane != 0;
         store_long <= !rst && put_dy;
         if (put_dx) begin
             long_plane <= ps_idx;
-            long_delta <= prep_blk_in_res << 3;
+            long_delta <= prep_blk_in_res << 2;
         end
     end
     generate
         for (genvar ej = 0; ej < 3; ej++) begin : g_e_add
-            wire signed [39:0] step_x = skip_eight ? e_dx[ej] <<< 3 : e_dx[ej];
+            wire signed [39:8] step_x = skip_sixteen ? e_dx[ej] <<< 4 :
+                skip_four ? e_dx[ej] <<< 2 : e_dx[ej];
             assign e_next[ej] = (adv_x_lt ? e_cur[ej] : e_row[ej]) + (adv_x_lt ? step_x : e_dy[ej]);
         end
         for (genvar bk = 0; bk < 7; bk++) begin : g_blk_add
             if (bk == 0 || bk == 6) begin : g_test
-                wire signed [39:0] step_x = skip_eight ? blk_dx[bk] <<< 3 : blk_dx[bk];
+                wire signed [39:0] step_x = skip_sixteen ? blk_dx[bk] <<< 4 :
+                    skip_four ? blk_dx[bk] <<< 2 : blk_dx[bk];
                 assign blk_next[bk] = (adv_x_lt ? blk_cur[bk] : blk_row[bk]) + (adv_x_lt ? step_x : blk_dy[bk]);
             end else begin : g_delayed
                 wire signed [39:0] delta;
+                // Texture planes 1, 2 and 3 are enabled together.
+                // Plane 4 can be absent, so 5 has an independent bus.
+                wire final_step = store_last && (bk == 5 ? long_plane == 5 :
+                                    long_plane[0] == (bk % 2 == 1));
+                wire wr = final_step ? long_plane == 3'(bk) :
+                    (put_dx || put_dy || store_long) && plane_to_write == 3'(bk);
+                wire [39:0] word = final_step ? long_delta << 2 :
+                                   store_long ? long_delta : prep_blk_in_res;
                 r3d_sdpram #(.WIDTH(40), .DEPTH(4), .RAM_STYLE("M20K, no_rw_check")) u_step (
-                    .clk, .we(!rst && (put_dx || put_dy || store_long) && plane_to_write == 3'(bk)),
-                    .waddr(delta_index), .wdata(store_long ? long_delta : prep_blk_in_res),
+                    .clk, .we(!rst && wr),
+                    .waddr(final_step ? 2'd3 : delta_index), .wdata(word),
                     .re(advance && !rst), .raddr(pixel_step), .rdata(delta));
                 assign blk_next[bk] = (across ? blk_cur[bk] : blk_row[bk]) + delta;
             end
@@ -1052,8 +1133,8 @@ module r3d_raster
             end
             for (int i = 0; i < 3; i++) begin
                 sx_q[i] <= 32'sd0; sy_q[i] <= 32'sd0;
-                e_row[i] <= 40'sd0; e_cur[i] <= 40'sd0; e_dx[i] <= 40'sd0; e_dy[i] <= 40'sd0;
-                tl[i] <= 1'b0;
+                e_row[i] <= '0; e_cur[i] <= '0; e_dx[i] <= '0; e_dy[i] <= '0;
+                accept_zero[i] <= 1'b0;
             end
             min_x <= 10'd0; max_x <= 10'd0; min_y <= 10'd0; max_y <= 10'd0;
             cur_x <= 10'd0; cur_y <= 10'd0;
@@ -1068,7 +1149,7 @@ module r3d_raster
         end else begin
             cmd_done <= 1'b0;
             if (drawing) begin
-                if (walking && &covered && (!face_ok || issue))
+                if (visiting && &covered && (!face_ok || issue))
                     dbg_px_tested <= dbg_px_tested + 32'd1;
                 if (dispatch) dbg_px_passed_z <= dbg_px_passed_z + 32'd1;
                 if (z_ack) fb_rd_req <= 1'b0;
@@ -1365,13 +1446,15 @@ module r3d_raster
                         amb_int_q  <= prep_amb_int_q;
                         fog_start_q <= prep_fog_start_q;
                         flat_spec_q <= prep_flat_spec_q;
-                        min_x <= prep_min_x; min_y <= prep_min_y;
-                        max_x <= prep_max_x; max_y <= prep_max_y;
-                        cur_x <= prep_min_x; cur_y <= prep_min_y;
-                        for (int j = 0; j < 3; ++j) begin
-                            e_row[j] <= prep_e_row[j]; e_cur[j] <= prep_e_row[j];
-                            e_dx[j] <= prep_e_dx[j]; e_dy[j] <= prep_e_dy[j];
-                            tl[j] <= prep_tl[j];
+                        if (!preview) begin
+                            min_x <= prep_min_x; min_y <= prep_min_y;
+                            max_x <= prep_max_x; max_y <= prep_max_y;
+                            cur_x <= prep_min_x; cur_y <= prep_min_y;
+                            for (int j = 0; j < 3; ++j) begin
+                                e_row[j] <= prep_e_row[j][39:8]; e_cur[j] <= prep_e_row[j][39:8];
+                                e_dx[j] <= prep_e_dx[j][39:8]; e_dy[j] <= prep_e_dy[j][39:8];
+                                accept_zero[j] <= (|prep_e_row[j][7:0]) || prep_tl[j];
+                            end
                         end
                         step <= 6'd24;
                         state <= ST_TRI_SETUP;
@@ -1438,7 +1521,7 @@ module r3d_raster
                                 step <= 6'd25;
                                 call_fpu(FP32_ITOF, {26'd0, tri_r.spec_val}, 32'd0, ST_TRI_SETUP);
                             end else begin
-                                walking <= 1'b1;
+                                walking <= !preview_done;
                                 drawing <= 1'b1;
                                 state <= ST_TRI_PX;
                             end
@@ -1465,7 +1548,7 @@ module r3d_raster
                         end
                         6'd29: begin
                             spec_gain_q <= q12_conv_res;
-                            walking <= 1'b1;
+                            walking <= !preview_done;
                             drawing <= 1'b1;
                             state <= ST_TRI_PX;
                         end
@@ -1475,7 +1558,7 @@ module r3d_raster
 
                 // =============================================================
                 ST_TRI_PX: begin
-                    if (!walking && consumed == reserved && !head_valid &&
+                    if (!walking && consumed == active_end && !head_valid &&
                                  !sample_pending && sent == shaded && !output_valid && !fb_wr_req) begin
                         drawing <= 1'b0;
                         state <= ST_IDLE;
@@ -1699,15 +1782,37 @@ module r3d_raster
                 end
             end
 
+            // The previous triangle has finished perspective conversion
+            // by PREP_READY. Keep its lighting and texture state until
+            // the last pixel has been written.
+            if (start_preview) begin
+                tri_r.proj_3_2 <= tri_in.proj_3_2;
+                z_bias_f <= tri_in.layered ? R3D_LAYER_DEPTH_BIAS : F32_ONE;
+                tri_need_fd <= prep_need_fd;
+                min_x <= prep_min_x; min_y <= prep_min_y;
+                max_x <= prep_max_x; max_y <= prep_max_y;
+                cur_x <= prep_min_x; cur_y <= prep_min_y;
+                for (int j = 0; j < 3; ++j) begin
+                    e_row[j] <= prep_e_row[j][39:8]; e_cur[j] <= prep_e_row[j][39:8];
+                    e_dx[j] <= prep_e_dx[j][39:8]; e_dy[j] <= prep_e_dy[j][39:8];
+                    accept_zero[j] <= (|prep_e_row[j][7:0]) || prep_tl[j];
+                end
+            end
             if (step_plane) begin
                 for (int bk = 1; bk <= 5; bk++) begin
-                    if (!across) blk_row[bk] <= blk_next[bk];
+                    if (!across || new_start) blk_row[bk] <= blk_next[bk];
                     blk_cur[bk] <= blk_next[bk];
                 end
             end
             if (advance) begin
                 if (adv_x_lt) begin
-                    cur_x <= cur_x + (skip_eight ? 10'd8 : 10'd1);
+                    cur_x <= forward_x[9:0];
+                    if (save_start) begin
+                        min_x <= forward_x[9:0];
+                        for (int ej = 0; ej < 3; ej++) e_row[ej] <= e_next[ej];
+                        for (int bk = 0; bk < 7; bk++)
+                            if (bk == 0 || bk == 6) blk_row[bk] <= blk_next[bk];
+                    end
                     for (int ej = 0; ej < 3; ej++) e_cur[ej]   <= e_next[ej];
                     for (int bk = 0; bk < 7; bk++)
                         if (bk == 0 || bk == 6) blk_cur[bk] <= blk_next[bk];
