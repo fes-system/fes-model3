@@ -216,11 +216,9 @@ int main(int argc, char** argv) {
             z = (uint32_t(-5 * 128) << 8) | (z & 255u);
         }
     }, nullptr});
-    // Regression: queue alternating specular visible (z=-4.00) and occluded
-    // (z=-6.00) triangles ahead of 400 finite-LOD culling nodes (< 512 trav_sp)
-    // so u_geom hammers the shared u_fpu with FP32_RSQRT while u_rast is still in
-    // ST_TRI_SETUP. Without holding prep_step==10 through ST_TRI_SETUP, the
-    // successor overwrites blk_* planes mid-setup and drops/corrupts pixels.
+    // Alternate visible and occluded specular triangles ahead of 400
+    // finite-LOD nodes. Preparing the next gain must neither disturb
+    // geometry's shared FPU operations nor overwrite active planes.
     scenes.push_back({"specular_fpu_race", false, false, [](r3d_ref::RefRenderer& r) {
         auto f2b = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; };
         auto pv = [](float v) { return uint32_t(int32_t(std::lround(v * 128.0f))) << 8; };
@@ -293,7 +291,7 @@ int main(int argc, char** argv) {
             float cy = -1.10f + float(k / 4) * 0.48f;
             p = write_tri(p, cx, cy, cx + 0.32f, cy, cx + 0.32f, cy + 0.28f, -4.00f, 220, 20, 20, true, false);
         }
-        // Trailing z=-6.00 successor so Red_15 also contends in ST_TRI_SETUP
+        // A final occluded triangle prepares while the last visible one draws.
         write_tri(p, -1.60f, 0.95f, -1.52f, 0.95f, -1.52f, 1.03f, -6.00f, 20, 40, 220, true, true);
         // Dark-green backdrop at z=-4.60 (depth 0.2174 < pre-occluder 0.2222 < Red 0.2500)
         uint32_t bp = 0x1800u;
@@ -501,6 +499,13 @@ int main(int argc, char** argv) {
              sc.name == "viewport_order" || sc.name == "viewport_state") && bad_px != 0) ok = false;
         if ((sc.name == "spot_grid" || sc.name == "span_grid" || sc.name == "edge_units") &&
             max_diff != 0) ok = false;
+        if (sc.name == "specular_gain") {
+            if (max_diff > 1 || ref.stats.pixels_shaded != 31744u) ok = false;
+            if (bulk && !stall_depth && cycles > 80000u) {
+                std::fprintf(stderr, "specular_gain exceeded its cycle budget\n");
+                ok = false;
+            }
+        }
         if (sc.name == "gloss_fog") {
             if (max_diff > 1) ok = false;
             // Allow 100k clocks including triangle setup and drain.
