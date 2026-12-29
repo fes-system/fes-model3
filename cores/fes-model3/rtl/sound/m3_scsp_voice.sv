@@ -373,6 +373,14 @@ module m3_scsp_voice
     logic signed [31:0] fm_shf_c;
     logic signed [31:0] interp_num_c;
     logic signed [31:0] att_mul_c;
+    logic signed [15:0] att_lhs_c;
+    logic               att_en_c;
+    logic signed [31:0] mvol_in_l_c;
+    logic signed [31:0] mvol_in_r_c;
+    logic signed [45:0] mvol_sl_c;
+    logic signed [45:0] mvol_sr_c;
+    logic signed [15:0] mvol_clamp_l_c;
+    logic signed [15:0] mvol_clamp_r_c;
 
     always_comb begin
         // Fetch sr[6..7] first (ld_idx==0) so inactive slots can fast-skip
@@ -399,14 +407,27 @@ module m3_scsp_voice
         fm_shf_c     = $signed({{16{fm_sum_c[16]}}, fm_sum_c[16:1]}) <<< 10;
         interp_num_c = 32'($signed(pcm_p1) * $signed({1'b0, 15'd16384 - {1'b0, cur_addr_r[13:0]}})
                          + $signed(pcm_p2) * $signed({2'b00, cur_addr_r[13:0]}));
-        att_mul_c    = 32'sd0;
-        if (state == ST_SL_ATT_EG)     att_mul_c = $signed(smp_raw_r)  * $signed({1'b0, att_rq});
-        else if (state == ST_SL_STACK) att_mul_c = $signed(smp_eg_r)   * $signed({1'b0, att_rq});
-        else if (state == ST_SL_MIXS)  att_mul_c = $signed(smp_eg_r)   * $signed({1'b0, att_rq});
-        else if (state == ST_SL_DIR_L || state == ST_SL_DIR_R)
-                                       att_mul_c = $signed(smp_eg_r)   * $signed({1'b0, att_rq});
-        else if (state == ST_EF_L || state == ST_EF_R)
-                                       att_mul_c = $signed(ef_val_lat) * $signed({1'b0, att_rq});
+        att_lhs_c = 16'sd0;
+        att_en_c  = 1'b0;
+        if (state == ST_SL_ATT_EG) begin
+            att_lhs_c = smp_raw_r;
+            att_en_c  = 1'b1;
+        end else if (state == ST_SL_STACK || state == ST_SL_MIXS ||
+                     state == ST_SL_DIR_L || state == ST_SL_DIR_R) begin
+            att_lhs_c = smp_eg_r;
+            att_en_c  = 1'b1;
+        end else if (state == ST_EF_L || state == ST_EF_R) begin
+            att_lhs_c = ef_val_lat;
+            att_en_c  = 1'b1;
+        end
+        att_mul_c = att_en_c ? ($signed(att_lhs_c) * $signed({1'b0, att_rq})) : 32'sd0;
+
+        mvol_in_l_c    = (state == ST_MVOL_1) ? out_l[1] : out_l[0];
+        mvol_in_r_c    = (state == ST_MVOL_1) ? out_r[1] : out_r[0];
+        mvol_sl_c      = $signed({{14{mvol_in_l_c[31]}}, mvol_in_l_c}) * $signed({33'd0, att_rq});
+        mvol_sr_c      = $signed({{14{mvol_in_r_c[31]}}, mvol_in_r_c}) * $signed({33'd0, att_rq});
+        mvol_clamp_l_c = scsp_clamp16(mvol_sl_c[45:14]);
+        mvol_clamp_r_c = scsp_clamp16(mvol_sr_c[45:14]);
     end
 
     // Fetch the next slot a pair at a time. Latch each pair on or
@@ -1084,13 +1105,9 @@ module m3_scsp_voice
                     if (!att_wait) begin
                         att_wait <= 1'b1;
                     end else begin
-                        // 46-bit signed product prevents overflow before >>> 14 clamp (Codex P2 #3)
-                        logic signed [45:0] sl_w, sr_w;
                         att_wait   <= 1'b0;
-                        sl_w        = $signed({{14{out_l[0][31]}}, out_l[0]}) * $signed({33'd0, att_rq});
-                        sr_w        = $signed({{14{out_r[0][31]}}, out_r[0]}) * $signed({33'd0, att_rq});
-                        final_l[0] <= scsp_clamp16(sl_w[45:14]);
-                        final_r[0] <= scsp_clamp16(sr_w[45:14]);
+                        final_l[0] <= mvol_clamp_l_c;
+                        final_r[0] <= mvol_clamp_r_c;
                         state      <= ST_MVOL_1;
                     end
                 end
@@ -1099,12 +1116,9 @@ module m3_scsp_voice
                     if (!att_wait) begin
                         att_wait <= 1'b1;
                     end else begin
-                        logic signed [45:0] sl_w, sr_w;
                         att_wait   <= 1'b0;
-                        sl_w        = $signed({{14{out_l[1][31]}}, out_l[1]}) * $signed({33'd0, att_rq});
-                        sr_w        = $signed({{14{out_r[1][31]}}, out_r[1]}) * $signed({33'd0, att_rq});
-                        final_l[1] <= scsp_clamp16(sl_w[45:14]);
-                        final_r[1] <= scsp_clamp16(sr_w[45:14]);
+                        final_l[1] <= mvol_clamp_l_c;
+                        final_r[1] <= mvol_clamp_r_c;
                         state      <= ST_OUTPUT;
                     end
                 end
