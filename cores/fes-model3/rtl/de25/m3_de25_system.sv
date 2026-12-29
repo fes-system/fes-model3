@@ -12,7 +12,7 @@
 
 module m3_de25_system #(
     parameter int          CYCLES_PER_LINE  = 4100,
-    parameter int          RETIRE_PER_LINE  = 1600,
+    parameter int          RETIRE_PER_LINE  = 0, // Diagnostic only. Independent raster, same TB and DEC.
     parameter int          CYCLES_PER_SEC   = 100_000_000,
     parameter int          USART_TX_CYCLES  = 32000,
     parameter int          CLEAR_MAIN_BEATS = 262144,
