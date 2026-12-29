@@ -76,6 +76,7 @@ module m3_r3d_host (
     output logic        r3d_frame_start,
     output logic        r3d_block_culling,
     output logic [3:0]  fb_frame_order,
+    output logic [9:0]  host_events,
     output logic        fb_pending,
     input  logic        r3d_frame_busy,
     input  logic [31:0] los_val [0:3],
@@ -549,4 +550,16 @@ module m3_r3d_host (
         end
     end
 
+    always_ff @(posedge clk) begin
+        host_events[0] <= upd_draining;
+        host_events[1] <= state == ST_UPD_DRAIN_WR && fifo_mem_ack;
+        host_events[2] <= upd_logging;
+        host_events[3] <= !r3d_frame_busy && fb_pending;
+        host_events[4] <= !r3d_frame_busy && txup_busy;
+        host_events[5] <= !r3d_frame_busy && fb_pending && (txup_busy || flush_pend) && !upd_draining;
+        host_events[6] <= !r3d_frame_busy && fb_pending && upd_draining;
+        host_events[7] <= r3d_frame_busy && fb_pending;
+        host_events[8] <= r3d_frame_busy && fb_pending && upd_replayed;
+        host_events[9] <= r3d_frame_busy && !txup_busy && !upd_replayed && (upd_drain_force || !pp_flipped);
+    end
 endmodule

@@ -189,6 +189,7 @@ module model3_sys #(
     output logic [31:0] dbg_nodes_visited,
     output logic [31:0] dbg_nodes_culled,
     output logic [31:0] dbg_tris_out,
+    output logic [27:0] phase_events,
     output logic [31:0] dbg_px_tested,
     output logic [31:0] dbg_px_passed_z,
     output logic [31:0] dbg_px_shaded,
@@ -362,6 +363,11 @@ module model3_sys #(
     logic        txup_start, txup_busy, txup_done, txup_src_fifo, txup_direct_en;
     logic [31:0] txup_direct_hdr;
     logic [23:0] txup_vrom_addr;
+    wire [17:0] walk_events;
+    wire [9:0] host_events;
+    always_ff @(posedge clk) begin
+        phase_events <= {host_events[9] && walk_events[8], host_events[8:0], walk_events};
+    end
     logic        r3d_frame_start, r3d_frame_busy, r3d_frame_done;
     logic        r3d_block_culling;
     logic [31:0] los_val [0:3];
@@ -590,6 +596,7 @@ module model3_sys #(
         .dbg_nodes_visited (dbg_nodes_visited),
         .dbg_nodes_culled  (dbg_nodes_culled),
         .dbg_tris_out      (dbg_tris_out),
+        .walk_events,
         .dbg_px_tested     (dbg_px_tested),
         .dbg_px_passed_z   (dbg_px_passed_z),
         .dbg_px_shaded     (dbg_px_shaded),
@@ -771,6 +778,7 @@ module model3_sys #(
         .txup_done           (txup_done),
         .r3d_frame_start     (r3d_frame_start),
         .r3d_block_culling   (r3d_block_culling),
+        .host_events,
         .tg_live_order, .fb_frame_order, .fb_pending,
         .r3d_frame_busy      (r3d_frame_busy),
         .los_val             (los_val),

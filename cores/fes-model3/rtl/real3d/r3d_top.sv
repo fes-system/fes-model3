@@ -100,6 +100,7 @@ module r3d_top
     output logic [31:0]  dbg_nodes_visited,
     output logic [31:0]  dbg_nodes_culled,
     output logic [31:0]  dbg_tris_out,
+    output logic [17:0]  walk_events,
     output logic [31:0]  dbg_px_tested,
     output logic [31:0]  dbg_px_passed_z,
     output logic [31:0]  dbg_px_shaded,
@@ -917,4 +918,31 @@ module r3d_top
         end
     end
 
+    // Attribute the raster drain to the successor of this geometry pass.
+    wire more = (!seq_lay && seen_lay) || (!seq_ov && seen_ov) ||
+                has_next_pri(pri_seen, seq_pri);
+    wire empty_now = state == ST_RUN_GEOM && !r_tri_valid && !r_busy;
+    logic pass_tri;
+    always_ff @(posedge clk) begin
+        if (rst || g_start) pass_tri <= 1'b0;
+        else if (tri_push) pass_tri <= 1'b1;
+        walk_events[0] <= frame_busy;
+        walk_events[1] <= empty_now;
+        walk_events[2] <= empty_now && g_lay;
+        walk_events[3] <= empty_now && g_ov;
+        walk_events[4] <= empty_now && g_lay && g_ov;
+        walk_events[5] <= g_tri_valid && !g_tri_ready;
+        walk_events[6] <= state == ST_RUN_GEOM && g_lay;
+        walk_events[7] <= state == ST_RUN_GEOM && g_ov;
+        walk_events[8] <= state == ST_WAIT_RAST && !more;
+        walk_events[9] <= state == ST_WAIT_RAST && more;
+        walk_events[10] <= state == ST_WAIT_RAST && !seq_lay && seen_lay;
+        walk_events[11] <= state == ST_WAIT_RAST && (seq_lay || !seen_lay) && !seq_ov && seen_ov;
+        walk_events[12] <= tri_push;
+        walk_events[13] <= clearing;
+        walk_events[14] <= state == ST_RUN_GEOM && g_lay && !pass_tri;
+        walk_events[15] <= state == ST_RUN_GEOM && g_lay && !g_ov;
+        walk_events[16] <= g_busy;
+        walk_events[17] <= state == ST_RUN_GEOM && !g_lay && !g_ov;
+    end
 endmodule
