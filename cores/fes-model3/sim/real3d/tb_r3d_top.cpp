@@ -497,7 +497,8 @@ int main(int argc, char** argv) {
             if (max_diff != 0 || uint64_t(pairs) != ref.stats.pixels_shaded ||
                 std::count(visits.begin(), visits.end(), 1) != 0) ok = false;
         }
-        if ((sc.name == "sample_grid" || sc.name == "specular_fpu_race") && bad_px != 0) ok = false;
+        if ((sc.name == "sample_grid" || sc.name == "specular_fpu_race" ||
+             sc.name == "viewport_order" || sc.name == "viewport_state") && bad_px != 0) ok = false;
         if ((sc.name == "spot_grid" || sc.name == "span_grid" || sc.name == "edge_units") &&
             max_diff != 0) ok = false;
         if (sc.name == "gloss_fog") {
