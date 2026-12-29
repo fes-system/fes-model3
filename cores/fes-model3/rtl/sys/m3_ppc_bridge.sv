@@ -20,7 +20,6 @@ module m3_ppc_bridge (
     // System-domain control & interrupts (clk)
     input  logic        step15_i,
     input  logic        int_n_i,
-    input  logic        next_vbl_i,
     input  logic        snoop_inv_en_i,
     input  logic [6:0]  snoop_inv_set_i,
 
@@ -28,7 +27,6 @@ module m3_ppc_bridge (
     output logic        ppc_rst_o,
     output logic        ppc_step15_o,
     output logic        ppc_int_n_o,
-    output logic        ppc_next_vbl_o,
     output logic        ppc_snoop_inv_en_o,
     output logic [6:0]  ppc_snoop_inv_set_o,
 
@@ -65,10 +63,6 @@ module m3_ppc_bridge (
     output logic [63:0] bus_d_wdata,
     input  logic        bus_d_ack,
     input  logic [63:0] bus_d_rdata,
-
-    // Pacer line_tick (ppc_clk -> clk)
-    input  logic        ppc_line_tick_i,
-    output logic        line_tick_o,
 
     // CPU debug & telemetry (ppc_clk -> clk)
     input  logic        cpu_checkstop_i,
@@ -139,7 +133,6 @@ module m3_ppc_bridge (
     (* preserve *) logic        m_rst_ff;
     (* preserve *) logic        m_step15_ff;
     (* preserve *) logic        m_int_n_ff;
-    (* preserve *) logic        m_next_vbl_ff;
     (* preserve *) logic        m_snoop_en_ff;
     (* preserve *) logic [6:0]  m_snoop_set_ff;
     (* preserve *) logic        m_i_ack_ff;
@@ -152,7 +145,6 @@ module m3_ppc_bridge (
     (* preserve *) logic        p_rst_cap_ff;
     (* preserve *) logic        p_step15_cap_ff;
     (* preserve *) logic        p_int_n_cap_ff;
-    (* preserve *) logic        p_next_vbl_cap_ff;
     (* preserve *) logic        p_snoop_en_cap_ff;
     (* preserve *) logic [6:0]  p_snoop_set_cap_ff;
     (* preserve *) logic        p_i_ack_cap_ff;
@@ -167,7 +159,6 @@ module m3_ppc_bridge (
         p_rst_cap_ff       <= m_rst_ff;
         p_step15_cap_ff    <= m_step15_ff;
         p_int_n_cap_ff     <= m_int_n_ff;
-        p_next_vbl_cap_ff  <= m_next_vbl_ff;
         p_snoop_en_cap_ff  <= m_snoop_en_ff;
         p_snoop_set_cap_ff <= m_snoop_set_ff;
         p_i_ack_cap_ff     <= m_i_ack_ff;
@@ -181,7 +172,6 @@ module m3_ppc_bridge (
         ppc_rst_o      <= p_rst_cap_ff;
         ppc_step15_o   <= p_step15_cap_ff;
         ppc_int_n_o    <= p_int_n_cap_ff;
-        ppc_next_vbl_o <= p_next_vbl_cap_ff;
     end
 
     // Deduplicate M1's double capture (valid in ph_p2 and duplicated in ph_p0'):
@@ -234,10 +224,6 @@ module m3_ppc_bridge (
     assign cpu_d_ack   = p_d_busy && p_d_ack_cap_ff && !ph_p0;
     assign cpu_d_rdata = p_d_rdata_cap_ff;
 
-    // Line-tick pending flag + toggle crossing (1 pulse every ~6150 ppc_clk cycles)
-    logic        p_line_pend;
-    (* preserve *) logic p_line_tog_ff;
-
     // Free-running 4-bit event counters for telemetry pulses (exact delta)
     logic [3:0]  p_ev_ret_cnt, p_ev_ich_cnt, p_ev_icm_cnt, p_ev_dch_cnt;
     logic [3:0]  p_ev_dcm_cnt, p_ev_lsu_cnt, p_ev_fpu_cnt;
@@ -261,9 +247,6 @@ module m3_ppc_bridge (
             p_d_beats_rem  <= 2'd0;
             p_d_req_tog_ff <= 1'b0;
             p_d_pay_ff     <= 103'd0;
-
-            p_line_pend    <= 1'b0;
-            p_line_tog_ff  <= 1'b0;
 
             p_ev_ret_cnt   <= 4'd0;
             p_ev_ich_cnt   <= 4'd0;
@@ -317,19 +300,6 @@ module m3_ppc_bridge (
                 p_d_req_tog_ff <= ~p_d_req_tog_ff;
             end
 
-            // Line tick toggle
-            if (ppc_line_tick_i) begin
-                if (!ph_p0) begin
-                    p_line_tog_ff <= ~p_line_tog_ff;
-                    p_line_pend   <= 1'b0;
-                end else begin
-                    p_line_pend   <= 1'b1;
-                end
-            end else if (p_line_pend && !ph_p0) begin
-                p_line_tog_ff <= ~p_line_tog_ff;
-                p_line_pend   <= 1'b0;
-            end
-
             // Accumulate 150 MHz telemetry events, snapshot on !ph_p0
             if (cpu_dbg_retire_i)    p_ev_ret_cnt <= p_ev_ret_cnt + 4'd1;
             if (cpu_dbg_ic_hit_i)    p_ev_ich_cnt <= p_ev_ich_cnt + 4'd1;
@@ -372,7 +342,6 @@ module m3_ppc_bridge (
     (* preserve *) logic [30:0] m_i_pay_cap;
     (* preserve *) logic        m_d_req_tog_cap;
     (* preserve *) logic [102:0] m_d_pay_cap;
-    (* preserve *) logic        m_line_tog_cap;
     (* preserve *) logic [3:0]  m_ev_ret_cap, m_ev_ich_cap, m_ev_icm_cap, m_ev_dch_cap;
     (* preserve *) logic [3:0]  m_ev_dcm_cap, m_ev_lsu_cap, m_ev_fpu_cap;
     (* preserve *) logic [3:0] m_ev_if_wait_cap, m_ev_if_lsu_cap, m_ev_if_kill_cap;
@@ -385,7 +354,6 @@ module m3_ppc_bridge (
         m_rst_ff       <= rst;
         m_step15_ff    <= step15_i;
         m_int_n_ff     <= int_n_i;
-        m_next_vbl_ff  <= next_vbl_i;
         m_snoop_en_ff  <= snoop_inv_en_i;
         m_snoop_set_ff <= snoop_inv_set_i;
 
@@ -394,7 +362,6 @@ module m3_ppc_bridge (
         m_i_pay_cap     <= p_i_pay_ff;
         m_d_req_tog_cap <= p_d_req_tog_ff;
         m_d_pay_cap     <= p_d_pay_ff;
-        m_line_tog_cap  <= p_line_tog_ff;
         m_ev_ret_cap    <= p_ev_ret_ff;
         m_ev_ich_cap    <= p_ev_ich_ff;
         m_ev_icm_cap    <= p_ev_icm_ff;
@@ -419,7 +386,6 @@ module m3_ppc_bridge (
     logic [2:0]  m_i_beats_rem;
     logic        m_d_done_tog, m_d_active;
     logic [1:0]  m_d_beats_rem;
-    logic        m_line_tog_prev;
 
     logic [3:0]  m_ev_ret_seen, m_ev_ich_seen, m_ev_icm_seen, m_ev_dch_seen;
     logic [3:0]  m_ev_dcm_seen, m_ev_lsu_seen, m_ev_fpu_seen;
@@ -434,7 +400,6 @@ module m3_ppc_bridge (
     assign bus_d_req = !rst && d_new;
     assign {bus_d_fill, bus_d_we, bus_d_addr, bus_d_be, bus_d_wdata} = m_d_pay_cap;
 
-    assign line_tick_o   = !rst && (m_line_tog_cap != m_line_tog_prev);
     assign checkstop_o   = m_checkstop_cap;
     assign dbg_pc_o      = m_dbg_pc_cap;
     assign dbg_inst_o    = m_dbg_inst_cap;
@@ -471,7 +436,6 @@ module m3_ppc_bridge (
             m_d_ack_ff      <= 1'b0;
             m_d_rdata_ff    <= 64'd0;
 
-            m_line_tog_prev <= m_line_tog_cap;
             m_ev_ret_seen   <= m_ev_ret_cap;
             m_ev_ich_seen   <= m_ev_ich_cap;
             m_ev_icm_seen   <= m_ev_icm_cap;
@@ -486,7 +450,6 @@ module m3_ppc_bridge (
             m_i_ack_ff      <= 1'b0;
             m_i_pair_ff     <= 1'b0;
             m_d_ack_ff      <= 1'b0;
-            m_line_tog_prev <= m_line_tog_cap;
 
             // Count words, including single replies from the peripheral
             // path. Release the grant after the fourth instruction pair.

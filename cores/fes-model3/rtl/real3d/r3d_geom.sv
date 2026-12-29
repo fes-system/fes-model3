@@ -684,7 +684,8 @@ module r3d_geom
     logic [31:0] vfnorm_z_scaled;
     r3d_fp32_lane #(.MUL(1)) scale_vfnz (.clk, .a(poly_vfnorm[2]), .b(inv_model_scale), .q(vfnorm_z_scaled));
     r3d_fp32_lane #(.MUL(1)) spec_mul (.clk, .a(sun), .b(vfnorm_z_scaled), .q(spec_z));
-    r3d_fp32_lane #(.MUL(1)) spec_scale (.clk, .a(spec_z), .b(F32_TWO), .q(spec_twice));
+    // Keep the pipeline stage without spending a DSP on a power of two.
+    always_ff @(posedge clk) spec_twice <= r3d_float::fp32_twice(spec_z);
     r3d_fp32_lane spec_sub (.clk, .a(spec_twice), .b({~vp_cfg.sun_dir_z[31], vp_cfg.sun_dir_z[30:0]}), .q(spec_rz));
 
     logic [31:0] px, py, pzx, pzy, clip_x, clip_y, face_dot, lod, lod_bias;

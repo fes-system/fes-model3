@@ -1,72 +1,59 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Independent cumulative deadlines at the DE25 settings. Check the
-// instruction and timebase budgets on every line, including recovery.
-#include "Vm3_retire_pacer.h"
+// Check every machine and PowerPC edge with the DE25 PLL ratio.
+#include "Vm3_timing.h"
 #include "verilated.h"
 #include <cstdio>
 
-static int run(unsigned mode) {
-    Vm3_retire_pacer dut;
-    auto edge = [&]() {
-        dut.clk = 0; dut.eval();
-        dut.clk = 1; dut.eval();
-    };
-    constexpr unsigned clocks = 6150, lines = 424;
-    unsigned short_lines = 0;
-    const unsigned budget = mode ? 2400 : 1600;
-    dut.step15 = mode;
-    unsigned total = 0, ticks = 0;
-    dut.rst = 1;
-    dut.retire = dut.halted = dut.next_vbl = 0;
-    edge();
-    if (dut.tb_tick || dut.line_tick) return 1;
-    dut.rst = 0;
-    for (unsigned frame = 0; frame < 5; frame++) {
-        unsigned elapsed = 0, pp_steps = 0;
-        for (unsigned y = 0; y < lines; y++) {
-            // Line zero here begins with the interrupt on active line 383.
-            dut.next_vbl = y == lines - 1;
-            unsigned stall = 0;
-            if (frame == 1 && (y == 0 || y == 280)) stall = 18000;
-            if (frame == 2 && dut.next_vbl) stall = 20000;
-            if (frame == 4 && y % 17 == 0) stall = 4200;
-            unsigned steps = 0;
-            const unsigned start = elapsed;
-            do {
-                dut.halted = frame == 4 && y % 7 == 0;
-                dut.retire = !dut.halted && elapsed - start >= stall && (elapsed & 1);
-                steps += dut.retire || dut.halted;
-                edge();
-                elapsed++;
-                total++;
-                ticks += dut.tb_tick;
-                bool due = elapsed >= (y + 1) * clocks && steps >= budget;
-                if (bool(dut.line_tick) != due || ticks != total * 11 / 100) {
-                    std::fprintf(stderr, "FAIL frame=%u y=%u elapsed=%u steps=%u TB=%u tick=%u\n",
-                                 frame, y, elapsed, steps, ticks, dut.line_tick);
-                    return 1;
-                }
-            } while (!dut.line_tick);
-            if (elapsed - start < clocks) short_lines++;
-            if (y >= lines - 144) pp_steps += steps;
-        }
-        if (pp_steps < 144 * budget || (frame != 2 && elapsed != lines * clocks) ||
-            (frame == 2 && elapsed <= lines * clocks)) {
-            std::fprintf(stderr, "FAIL frame=%u clocks=%u pp_steps=%u\n", frame, elapsed, pp_steps);
-            return 1;
-        }
-        if (frame == 0 && ticks != 286836) return 1;
-        std::printf("  step1.%u frame %u clocks=%u pp_steps=%u cumulative_tb=%u\n",
-                    mode * 5, frame, elapsed, pp_steps, ticks);
-    }
-    if (!short_lines) return 1;
-    std::printf("  step1.%u recovery lines=%u\n", mode * 5, short_lines);
-    return 0;
-}
-
 int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
-    if (run(0) || run(1)) return 1;
-    std::printf("PASS: native deadlines\n");
+    Vm3_timing dut;
+    constexpr unsigned clocks = 4100, lines = 424;
+    unsigned machine = 0, cpu = 0, ticks = 0, rows = 0;
+    auto edge = [&](bool m, bool p) {
+        dut.clk = 0; dut.ppc_clk = 0; dut.eval();
+        dut.clk = m; dut.ppc_clk = p; dut.eval();
+        if (m) {
+            machine = dut.rst ? 0 : machine + 1;
+            const bool due = machine && machine % clocks == 0;
+            if (bool(dut.line_tick) != due) return false;
+            if (dut.rst) rows = 0;
+            else rows += dut.line_tick;
+        }
+        if (p) {
+            cpu = dut.ppc_rst ? 0 : cpu + 1;
+            ticks = dut.ppc_rst ? 0 : ticks + dut.tb_tick;
+            if (ticks != cpu * 11 / 100) return false;
+        }
+        return true;
+    };
+    auto period = [&]() {
+        return edge(true, true) && edge(false, true) &&
+               edge(true, false) && edge(false, true);
+    };
+    dut.rst = dut.ppc_rst = 1;
+    if (!period()) return 1;
+    // The bridge releases PPC reset separately. Neither reset can
+    // change the phase of a running timer in the opposite domain.
+    dut.rst = 0;
+    for (unsigned i = 0; i < 17; ++i) if (!period()) return 1;
+    dut.ppc_rst = 0;
+    for (unsigned i = 0; i < 2101; ++i) if (!period()) return 1;
+    dut.rst = 1;
+    for (unsigned i = 0; i < 8; ++i) if (!period()) return 1;
+    dut.ppc_rst = 1;
+    if (!period()) return 1;
+    dut.rst = dut.ppc_rst = 0;
+    for (unsigned frame = 1; frame <= 4; ++frame) {
+        for (unsigned i = 0; i < lines * clocks / 2; ++i) {
+            if (!period()) {
+                std::fprintf(stderr, "timing mismatch at machine %u, CPU %u, ticks %u\n",
+                             machine, cpu, ticks);
+                return 1;
+            }
+        }
+        if (rows != frame * lines || ticks != frame * 286836) return 1;
+    }
+    std::printf("PASS: DE25 raster (%u lines, %u machine clocks, %u timebase ticks)\n",
+                rows, machine, ticks);
     return 0;
 }
