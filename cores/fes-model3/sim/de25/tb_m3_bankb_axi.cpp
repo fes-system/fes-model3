@@ -143,6 +143,121 @@ int main(int argc, char** argv) {
 
     std::printf("m3_bankb_axi focused regression checks\n");
 
+    // Drain 2048 log entries into live polygon RAM as the host does.
+    // Also cover a partial last store and a full overwrite after a
+    // partial store. Track AXI addresses and data independently.
+    top->guest_rst = 0;
+    tick();
+    // Finish a short group with a read, with or without guest reset.
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        const unsigned count = mode < 3 ? 2048 : 5;
+        constexpr unsigned base = 0x02800000, log = 0x02e20000;
+        struct Payload { uint32_t mask, word[8]; };
+        std::vector<uint32_t> address, expected(2048), observed(2048);
+        std::vector<Payload> payload;
+        unsigned pos = 0, cycles = 0, row = 16, reading = 0, first = 0;
+        size_t committed = 0;
+        bool ok = true, dest = false, reading_poly = false;
+        bool check_read = mode >= 3, reset = mode == 4;
+        b_delay = 13;
+        auto update_word = [](uint32_t& word, unsigned be, uint32_t data) {
+            for (int j = 0; j < 4; ++j) {
+                if (!(be & (1u << j))) continue;
+                uint32_t mask = 255u << (j*8);
+                word = (word & ~mask) | (data & mask);
+            }
+        };
+        auto data = [](unsigned n) { return 0x34128765u + 0x09070503u*n; };
+        for (; cycles < 30000; ++cycles) {
+            const unsigned lane = mode == 2 ? pos/2 : mode == 1 ? pos/4 + (pos%4 == 2) : pos;
+            const unsigned be = (mode == 2 ? pos%2 : (mode == 1 && pos%4 == 1)) ? 5 : 15;
+            bool readback = pos == count && check_read;
+            top->guest_rst = readback && reset;
+            top->r3d_mem_req = !top->guest_rst && (pos < count || readback);
+            if (top->guest_rst) reset = false;
+            top->r3d_mem_we = dest;
+            top->r3d_mem_region = (dest || readback) ? 2 : 5;
+            top->r3d_mem_addr = readback ? count-1 : dest ? lane : (log - 0x02e00000)/4 + 2*pos;
+            top->r3d_mem_be = be;
+            top->r3d_mem_wdata = data(pos);
+            top->axi_awready = cycles % 4 == 1;
+            top->axi_wready = cycles % 4 == 3;
+            top->axi_rvalid = row < 16;
+            top->axi_rlast = row == 15;
+            for (unsigned i = 0; i < 8; ++i)
+                top->axi_rdata[i] = reading_poly ? observed[row*8+i] : data(first + row*8 + i);
+            top->eval();
+            if (top->axi_awvalid && top->axi_awready) {
+                ok &= top->axi_awlen == 0;
+                address.push_back(top->axi_awaddr);
+            }
+            if (top->axi_wvalid && top->axi_wready) {
+                ok &= top->axi_wlast;
+                Payload q{};
+                q.mask = top->axi_wstrb;
+                for (int i = 0; i < 8; ++i) q.word[i] = top->axi_wdata[i];
+                payload.push_back(q);
+            }
+            while (committed < address.size() && committed < payload.size()) {
+                const auto addr = address[committed];
+                const auto& q = payload[committed++];
+                if (addr < base || addr >= base + 4*expected.size() || (addr & 31)) {
+                    ok = false;
+                    continue;
+                }
+                for (int j = 0; j < 8; ++j)
+                    update_word(observed[(addr-base)/4+j], q.mask >> (4*j), q.word[j]);
+            }
+            if (top->axi_rvalid && top->axi_rready) ++row;
+            if (top->axi_arvalid && top->axi_arready) {
+                ok &= row == 16 && top->axi_arlen == 15;
+                reading_poly = top->axi_araddr == base;
+                if (reading_poly) {
+                    ok &= readback && b_q.empty() && aw_q.empty() && w_q.empty() &&
+                          committed != 0 && observed == expected;
+                } else {
+                    ok &= top->axi_araddr >= log;
+                    first = (top->axi_araddr - log)/4;
+                    ++reading;
+                }
+                row = 0;
+            }
+            if (top->r3d_mem_req && top->r3d_mem_ack) {
+                if (readback) {
+                    ok &= reading_poly && uint32_t(top->r3d_mem_rdata) == expected[count-1];
+                    check_read = false;
+                } else if (dest) {
+                    update_word(expected[lane], be, data(pos));
+                    ++pos;
+                } else {
+                    ok &= uint32_t(top->r3d_mem_rdata) == data(2*pos) &&
+                          uint32_t(top->r3d_mem_rdata >> 32) == data(2*pos+1);
+                }
+                if (!readback) dest = !dest;
+            }
+            tick();
+            if (pos == count && !check_read && row == 16 && top->axi_idle) break;
+        }
+        ok &= pos == count && !check_read && top->axi_idle && !top->axi_fault && reading >= count/64 &&
+              address.size() == payload.size() && b_q.empty() && aw_q.empty() && w_q.empty();
+        chk("log_destination_bytes", ok && expected == observed, mode);
+        if (!mode) {
+            chk("log_destination_writes", address.size() <= count/4, address.size());
+            chk("log_destination_cycles", cycles < 3*count, cycles);
+        }
+        top->axi_awready = top->axi_wready = 1;
+        top->axi_rvalid = top->axi_rlast = 0;
+        top->r3d_mem_req = top->r3d_mem_we = 0;
+        b_delay = 2;
+        tick();
+    }
+
+    top->r3d_mem_region = top->r3d_mem_addr = top->r3d_mem_be = top->r3d_mem_wdata = 0;
+    top->guest_rst = top->rst = 1;
+    for (int i = 0; i < 4; i++) tick();
+    top->rst = 0;
+    for (int i = 0; i < 2; i++) tick();
+
     // Test 1: Single-word loader write to palette window (0x0150_0000 + 4*0x123)
     b_fast = true;
     snoops.clear();
