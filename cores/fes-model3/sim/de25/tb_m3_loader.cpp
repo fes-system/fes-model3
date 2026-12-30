@@ -266,13 +266,28 @@ int main(int argc, char** argv) {
     tb.top.fb_frame_start = tb.top.fb_flush = tb.top.dbg_draw = tb.top.dbg_submit = 1;
     tb.tick();
     tb.top.fb_frame_start = tb.top.fb_flush = tb.top.dbg_draw = tb.top.dbg_submit = 0;
-    const auto first = sample(0xac), ids = sample(0xf4);
+    const auto first = sample(0xac), prior = sample(0xf4);
     tb.check("start_selected", first == 0x10002, first, 0x10002);
-    tb.check("command_pair", ids == 0x20005, ids, 0x20005);
+    const auto lost = sample(0xf8);
+    tb.check("one_replaced", lost == 0x10003, lost, 0x10003);
     const auto cmd = sample(0xb0), draw = sample(0xb4), submit = sample(0xb8), start = sample(0xbc);
     tb.check("stamp_cmd", start - cmd == 4, start - cmd, 4);
     tb.check("stamp_draw", start - draw == 2, start - draw, 2);
     tb.check("stamp_submit", start - submit == 2, start - submit, 2);
+    tb.check("replaced_timestamp", start - prior == 6, start - prior, 6);
+    // The start above consumes pair two while pair three is submitted.
+    // Taking pair three without a new submission must leave the count intact.
+    tb.top.fb_frame_start = 1;
+    tb.tick();
+    tb.top.fb_frame_start = 0;
+    const auto second = sample(0xac);
+    tb.check("consecutive_start", second == 0x20003, second, 0x20003);
+    tb.check("same_drop", sample(0xf4) == prior, sample(0xf4), prior);
+    tb.top.dbg_submit = tb.top.fb_flush = tb.top.dbg_draw = 1;
+    tb.tick();
+    tb.top.dbg_submit = tb.top.fb_flush = tb.top.dbg_draw = 0;
+    const auto waiting = sample(0xf8);
+    tb.check("after_idle", waiting == 0x10004, waiting, 0x10004);
     tb.top.fb_scan_ready = 1;
     tb.top.dbg_buffered = 2;
     tb.tick();
@@ -293,7 +308,7 @@ int main(int argc, char** argv) {
     tb.check("immediate", now == 0x40004, now, 0x40004);
     tb.check("completion", instant == complete, instant, complete);
     const auto id = sample(0xdc);
-    tb.check("signature", id == 0x44564E41u, id, 0x44564E41u);
+    tb.check("signature", id == 0x44564E4Au, id, 0x44564E4Au);
     for (unsigned i = 0; i < 7; ++i) {
         uint32_t n = tb.read_reg(kRegBase + 0x80 + 4*i);
         tb.check("performance_event", n == i + 1, n, i + 1);
