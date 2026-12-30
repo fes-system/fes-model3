@@ -393,6 +393,54 @@ bool check_vertex_strip(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// The visible corner of an 8192-square viewport. Its horizontal
+// edges extend off the right side, and its bottom is at y=-7840.
+// The two triangles share a diagonal through 352 sample centres.
+void build_viewport_edges(RefRenderer& r) {
+    PolyCfg p;
+    p.last = false;
+    p.g = p.b = 0;
+    p.v[0] = {-8, 8, -8};
+    p.v[1] = {-8, -8, -8};
+    p.v[2] = {8, -8, -8};
+    uint32_t next = write_poly(r, 0x100, p);
+    p.r = 0;
+    p.g = 255;
+    p.last = true;
+    p.v[1] = p.v[2];
+    p.v[2] = {8, 8, -8};
+    write_poly(r, next, p);
+    write_cull_node(r, 0x100, 0x01000100u);
+    VpCfg v;
+    v.w = v.h = 8192;
+    v.x = 48;
+    v.y = 32;
+    v.b = -1;
+    v.t = 1;
+    setup_basic_vp(r, v, 0x100);
+}
+
+bool check_viewport_edges(const RefRenderer& r, std::string& msg) {
+    for (int y = 0; y < SCREEN_H; ++y) {
+        for (int x = 0; x < SCREEN_W; ++x) {
+            uint32_t c = r.get_resolved_pixel(x, SCREEN_H - 1 - y);
+            bool inside = x >= 48 && y < 352;
+            bool red = inside && x + y + 1 < 400;
+            if ((pr(c) > 127) != red || (pg(c) > 127) != (inside && !red)) {
+                msg = "unexpected colour on the clipped diagonal at " +
+                      std::to_string(x) + "," + std::to_string(y);
+                return false;
+            }
+        }
+    }
+    if (r.stats.pixels_tested != 448u * 352u) {
+        msg = "overlap or hole in clipped diagonal";
+        return false;
+    }
+    return true;
+}
+
+
 // Subpixel strips. A pair meets exactly on a sample column
 // and another pair on a sample row. The strips crossing x=112 and
 // y=112 fall strictly between centres, even across a pixel boundary.
@@ -1501,6 +1549,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "vertex_strip",  false, false, build_vertex_strip,  check_vertex_strip },
         { "frustum_clip",  false, false, build_frustum_clip,  check_frustum_clip },
         { "viewport_queue", false, false, build_viewport_queue, check_viewport_queue },
+        { "viewport_edges", false, false, build_viewport_edges, check_viewport_edges },
         { "sample_grid", false, false, build_sample_grid, check_sample_grid },
         { "depth_pairs", false, false, build_depth_pairs, check_depth_pairs },
         { "edge_units", false, false, build_edge_units, check_edge_units },

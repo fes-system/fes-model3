@@ -495,16 +495,17 @@ int main(int argc, char** argv) {
             if (max_diff != 0 || uint64_t(pairs) != ref.stats.pixels_shaded ||
                 std::count(visits.begin(), visits.end(), 1) != 0) ok = false;
         }
-        if ((sc.name == "sample_grid" || sc.name == "specular_fpu_race" ||
+        if ((sc.name == "viewport_edges" || sc.name == "sample_grid" || sc.name == "specular_fpu_race" ||
              sc.name == "viewport_order" || sc.name == "viewport_state") && bad_px != 0) ok = false;
         if ((sc.name == "spot_grid" || sc.name == "span_grid" || sc.name == "edge_units") &&
             max_diff != 0) ok = false;
-        if (sc.name == "alpha_boundary") {
+        if (sc.name == "alpha_boundary" || sc.name == "perf_bench" ||
+            sc.name == "viewport_edges") {
             if (max_diff > 2 || fb.mark != ref.raw_mark) ok = false;
             for (int i = 0; i < W * H; ++i) {
                 if (bool(fb.depth[i]) != bool(ref.depth_buf[i])) {
-                    std::fprintf(stderr, "alpha_boundary changed depth coverage at %d,%d\n",
-                                 i % W, i / W);
+                    std::fprintf(stderr, "%s changed depth coverage at %d,%d\n",
+                                 sc.name.c_str(), i % W, i / W);
                     ok = false;
                     break;
                 }
@@ -535,6 +536,7 @@ int main(int argc, char** argv) {
             if (max_diff > 1 || fog_fills != (bulk ? fills : 0)) ok = false;
             if (bulk && sc.name != "fog_overlap" && cycles >= 1000) ok = false;
         }
+        if (sc.name == "perf_bench" && ref.stats.pixels_tested != 146079u) ok = false;
         if (!stall_depth && sc.name == "perf_bench" && cycles > 1738400) {
             std::fprintf(stderr, "synthetic scene exceeded one 4100 x 424 clock frame\n");
             ok = false;
