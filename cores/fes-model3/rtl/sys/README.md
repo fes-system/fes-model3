@@ -83,8 +83,11 @@ invalidates cached geometry.
 The host keeps the update log in a 2 MiB ring. A command flush and a
 Tilegen draw together mark the end of a scene. After a ping-pong flip
 this takes effect at VBlank. If another frame is still rendering, the
-host keeps logging new writes. When the renderer is free, the host
-replays only through the most recent complete submission. The next
+host keeps logging new writes. Once the final priority and overlay
+have finished traversal, the remaining triangles no longer read the
+scene. The host can replay a closed submission while the rasterizer
+drains. Texture uploads and a new draw wait for frame completion.
+Replay stops after the most recent complete submission. The next
 upload can already contain a new list pointer without its objects.
 Those writes stay in the ring until the submitted scene is safe from
 changes. A read waits for all earlier writes to reach live memory.

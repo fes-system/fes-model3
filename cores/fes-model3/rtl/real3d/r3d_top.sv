@@ -31,6 +31,7 @@ module r3d_top
     input  logic         block_culling,
     input  logic         sun_clamp,
     output logic         frame_busy,
+    output logic         geometry_done,
     output logic         frame_done,
     output logic [31:0]  los_val [0:3],
 
@@ -606,6 +607,12 @@ module r3d_top
             default: has_next_pri = 1'b0;
         endcase
     endfunction
+    // A LOS probe uses the depth surface only. An overlay or a later
+    // priority would need the same geometry again. Keep the scene
+    // immutable through those traversals.
+    assign geometry_done = state == ST_WAIT_RAST && (seq_ov || !g_found_ov) &&
+                           !has_next_pri(pri_seen, seq_pri);
+
     function automatic logic [1:0] pick_next_pri(input logic [3:0] seen, input logic [1:0] cur_p);
         case (cur_p)
             2'd0:    pick_next_pri = seen[1] ? 2'd1 : (seen[2] ? 2'd2 : 2'd3);

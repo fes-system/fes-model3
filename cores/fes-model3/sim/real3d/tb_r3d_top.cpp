@@ -359,11 +359,20 @@ int main(int argc, char** argv) {
         unsigned held_mark = 0, held_stencil = 0;
         unsigned sent = 0, received = 0, burst = 0;
         uint64_t cycles = 0;
-        bool done = false;
+        bool done = false, released = false;
+        uint64_t release_cycle = 0;
         const uint64_t max_cyc = (sc.name == "perf_bench" || sc.name == "frustum_clip") ? 100000000ull : 40000000ull;
         while (cycles < max_cyc) {
             if (sc.block_culling && (top->geom_mem_req || top->tc_mem_req)) {
                 std::fprintf(stderr, "Blocked draw read geometry or texture memory\n");
+                return 1;
+            }
+            if (top->geometry_done && !released) {
+                release_cycle = cycles;
+                released = true;
+            }
+            if (released && top->geom_mem_req) {
+                std::fprintf(stderr, "%s reads geometry after releasing it\n", sc.name.c_str());
                 return 1;
             }
             // Serve geometry read port
@@ -474,6 +483,13 @@ int main(int argc, char** argv) {
             top->clk = 1; top->eval();
             cycles++;
             if (top->frame_done) { done = true; break; }
+        }
+        if (released)
+            std::printf("  Geometry released %llu clocks before completion in %s\n",
+                        (unsigned long long)(cycles-release_cycle), sc.name.c_str());
+        if (sc.name == "perf_bench" && (!released || cycles <= release_cycle+2)) {
+            std::fprintf(stderr, "Geometry never released during final raster drain\n");
+            return 1;
         }
         top->tri_wr_grant = top->tri_rd_valid = top->tri_rd_last = 0;
         if (sent != received || burst || (sc.name == "viewport_spill" && sent < 2048)) {

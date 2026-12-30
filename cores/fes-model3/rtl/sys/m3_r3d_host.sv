@@ -78,6 +78,7 @@ module m3_r3d_host (
     output logic [3:0]  fb_frame_order,
     output logic        fb_pending,
     input  logic        r3d_frame_busy,
+    input  logic        r3d_geometry_done,
     input  logic [31:0] los_val [0:3],
 
     // Update-buffer configuration and debug
@@ -182,6 +183,11 @@ module m3_r3d_host (
     wire [18:0] upd_limit = (render_pend && !upd_waiting) ? upd_end : upd_wr_ptr;
     wire upd_replayed = upd_rd_ptr == upd_limit;
     wire upd_request = upd_bus_req && !upd_bus_ack;
+    // During the final raster drain there are no more culling or
+    // polygon reads. Only release a complete, closed submission.
+    // Uploads and frame starts still require the whole renderer idle.
+    wire replay_safe = !r3d_frame_busy ||
+                       (r3d_geometry_done && render_pend && !upd_waiting);
 
     // After a flip the same pair of events takes effect at VBlank.
     wire cmd_now = cmd_flush_seen || cmd_flush_pulse;
@@ -344,8 +350,8 @@ module m3_r3d_host (
                             // FIFO full: acknowledge and drop to avoid bus hang
                             tex_fifo_ack <= 1'b1;
                         end
-                    // 2. Replay up to the submitted boundary when idle
-                    end else if (!r3d_frame_busy && !r3d_frame_start && !txup_busy &&
+                    // 2. Replay up to the submitted boundary after traversal
+                    end else if (replay_safe && !r3d_frame_start && !txup_busy &&
                                  !upd_replayed &&
                                  (upd_drain_force || !pp_flipped ||
                                   (upd_request && (!upd_bus_we || upd_full)))) begin

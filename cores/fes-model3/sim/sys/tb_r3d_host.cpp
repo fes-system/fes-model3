@@ -121,6 +121,7 @@ int main(int argc, char** argv) {
     t->txup_busy = 0;
     t->txup_done = 0;
     t->r3d_frame_busy = 0;
+    t->r3d_geometry_done = 0;
     for (int i = 0; i < 4; i++) t->los_val[i] = 0;
     for (int i = 0; i < 4; i++) tick(t);
     t->rst = 0;
@@ -541,6 +542,84 @@ int main(int argc, char** argv) {
     bool cl_b_start = start(64);
     chk("cull_lo_frame_b_applied", cl_b_start && mem.cull_lo[0x30014u] == 0x99990000u,
         mem.cull_lo[0x30014u], 0x99990000u);
+
+    // The final geometry pass has finished, but its triangles still
+    // need the texture and framebuffer ports. Only the complete scene
+    // may replay. Do not start a new frame or change texture contents.
+    for (unsigned stall : {1u, 3u, 9u}) {
+        t->rst = 1; tick(t); t->rst = 0;
+        t->r3d_frame_busy = 1;
+        t->fifo_mem_ack = 0;
+        mem.cull_hi[0] = 3;
+        mem.cull_hi[1] = 0;
+        mem.poly[5] = 0x24681357;
+        bool early = bus_write(t, mem, 1, 0, 15, 1);
+        early &= bus_write(t, mem, 1, 1, 15, 0x1111);
+        early &= bus_write(t, mem, 2, 5, 5, 0x98765432);
+        submit();
+        early &= bus_write(t, mem, 1, 0, 15, 7);
+        for (int i = 0; i < 10; ++i) {
+            tick(t, &mem);
+            early &= !t->r3d_frame_start && !t->txup_start;
+        }
+        early &= mem.cull_hi[0] == 3 && mem.cull_hi[1] == 0 && mem.poly[5] == 0x24681357;
+        t->r3d_geometry_done = 1;
+        unsigned reads = 0, writes = 0;
+        for (unsigned i = 0; i < 12*stall; ++i) {
+            // A one-cycle release is sufficient to let replay start.
+            if (i%stall == stall-1) {
+                reads += t->fifo_mem_req && !t->fifo_mem_we;
+                writes += t->fifo_mem_req && t->fifo_mem_we;
+                tick(t, &mem);
+            } else {
+                t->fifo_mem_ack = 0;
+                tick(t);
+            }
+            t->r3d_geometry_done = 0;
+            early &= !t->r3d_frame_start && !t->txup_start;
+        }
+        early &= reads == 3 && writes == 3 && mem.cull_hi[0] == 1 &&
+                 mem.cull_hi[1] == 0x1111 && mem.poly[5] == 0x24761332;
+        chk("geometry_releases_submitted_only", early, writes, 3);
+        early = start(64) && mem.cull_hi[0] == 1;
+        submit();
+        early &= start(64) && mem.cull_hi[0] == 7;
+        chk("following_partial_list_waits", early, mem.cull_hi[0], 7);
+    }
+
+    // A long final raster drain is not permission to replay an open
+    // upload. When the producer replaces a submitted scene during the
+    // first log read, the newer boundary must include the next pair.
+    t->rst = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = t->r3d_geometry_done = 1;
+    t->fifo_mem_ack = 0;
+    mem.cull_lo[4] = 0;
+    bool closed = bus_write(t, mem, 0, 4, 15, 0x13572468);
+    for (int i = 0; i < 16; ++i) {
+        tick(t, &mem);
+        closed &= !t->r3d_frame_start && !mem.cull_lo[4];
+    }
+    chk("no_replay_without_submission", closed, mem.cull_lo[4], 0);
+    t->r3d_geometry_done = 0;
+    submit();
+    closed &= bus_write(t, mem, 0, 4, 10, 0xaabbccdd);
+    tick(t, &mem);
+    t->fifo_mem_ack = 0;
+    t->r3d_geometry_done = 1;
+    tick(t);
+    closed &= t->fifo_mem_req && !t->fifo_mem_we && t->fifo_mem_region == 5;
+    t->cmd_flush_pulse = t->tg_draw_frame_pulse = 1;
+    tick(t);
+    t->cmd_flush_pulse = t->tg_draw_frame_pulse = 0;
+    bool first_pair = false;
+    for (int i = 0; i < 32; ++i) {
+        tick(t, &mem);
+        first_pair |= mem.cull_lo[4] == 0x13572468;
+        closed &= !t->r3d_frame_start && !t->txup_start;
+    }
+    t->r3d_geometry_done = 0;
+    chk("supersede_during_early_replay", closed && first_pair &&
+        mem.cull_lo[4] == 0xaa57cc68 && start(64), mem.cull_lo[4], 0xaa57cc68);
 
     delete t;
     std::printf("%s: tb_r3d_host (%d failures)\n", fails ? "FAIL" : "PASS", fails);

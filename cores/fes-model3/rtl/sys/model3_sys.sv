@@ -380,7 +380,7 @@ module model3_sys #(
     logic        txup_start, txup_busy, txup_done, txup_src_fifo, txup_direct_en;
     logic [31:0] txup_direct_hdr;
     logic [23:0] txup_vrom_addr;
-    logic        r3d_frame_start, r3d_frame_busy, r3d_frame_done;
+    logic        r3d_frame_start, r3d_frame_busy, r3d_frame_done, r3d_geometry_done;
     logic        r3d_block_culling;
     logic [31:0] los_val [0:3];
 
@@ -563,6 +563,7 @@ module model3_sys #(
         .block_culling     (r3d_block_culling),
         .sun_clamp         (sun_clamp_en),
         .frame_busy        (r3d_frame_busy),
+        .geometry_done     (r3d_geometry_done),
         .frame_done        (r3d_frame_done),
         .los_val           (los_val),
         .geom_mem_req      (geom_mem_req),
@@ -806,6 +807,7 @@ module model3_sys #(
         .r3d_block_culling   (r3d_block_culling),
         .tg_live_order, .fb_frame_order, .fb_pending,
         .r3d_frame_busy      (r3d_frame_busy),
+        .r3d_geometry_done,
         .los_val             (los_val),
         .cfg_pp_size         (cfg_pp_size),
         .cfg_flags           (cfg_flags),
