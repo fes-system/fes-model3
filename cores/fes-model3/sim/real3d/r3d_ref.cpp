@@ -1439,9 +1439,13 @@ void RefRenderer::rasterize_tri(const TriState& tri, const ViewportState& vp) {
                     ct.v[i].shade = vp.sun_dir.x * n.x + vp.sun_dir.y * n.y + vp.sun_dir.z * n.z;
                 }
             }
-            ct.r = uint8_t(std::lround(clamp01(tri.color_r) * 255.0f));
-            ct.g = uint8_t(std::lround(clamp01(tri.color_g) * 255.0f));
-            ct.b = uint8_t(std::lround(clamp01(tri.color_b) * 255.0f));
+            // The geometry port carries the original bytes and the
+            // translator flag separately. The rasteriser applies 16x.
+            ct.translator_map = tri.translator_map;
+            const float scale = tri.translator_map ? 1.0f / 16.0f : 1.0f;
+            ct.r = uint8_t(std::lround(clamp01(tri.color_r * scale) * 255.0f));
+            ct.g = uint8_t(std::lround(clamp01(tri.color_g * scale) * 255.0f));
+            ct.b = uint8_t(std::lround(clamp01(tri.color_b * scale) * 255.0f));
             ct.col_a = tri.color_a;
             ct.high_pri = tri.high_priority;
             ct.layered = tri.layered;

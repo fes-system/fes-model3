@@ -393,6 +393,54 @@ bool check_vertex_strip(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// The visible corner of an 8192-square viewport. Its horizontal
+// edges extend off the right side, and its bottom is at y=-7840.
+// The two triangles share a diagonal through 352 sample centres.
+void build_viewport_edges(RefRenderer& r) {
+    PolyCfg p;
+    p.last = false;
+    p.g = p.b = 0;
+    p.v[0] = {-8, 8, -8};
+    p.v[1] = {-8, -8, -8};
+    p.v[2] = {8, -8, -8};
+    uint32_t next = write_poly(r, 0x100, p);
+    p.r = 0;
+    p.g = 255;
+    p.last = true;
+    p.v[1] = p.v[2];
+    p.v[2] = {8, 8, -8};
+    write_poly(r, next, p);
+    write_cull_node(r, 0x100, 0x01000100u);
+    VpCfg v;
+    v.w = v.h = 8192;
+    v.x = 48;
+    v.y = 32;
+    v.b = -1;
+    v.t = 1;
+    setup_basic_vp(r, v, 0x100);
+}
+
+bool check_viewport_edges(const RefRenderer& r, std::string& msg) {
+    for (int y = 0; y < SCREEN_H; ++y) {
+        for (int x = 0; x < SCREEN_W; ++x) {
+            uint32_t c = r.get_resolved_pixel(x, SCREEN_H - 1 - y);
+            bool inside = x >= 48 && y < 352;
+            bool red = inside && x + y + 1 < 400;
+            if ((pr(c) > 127) != red || (pg(c) > 127) != (inside && !red)) {
+                msg = "unexpected colour on the clipped diagonal at " +
+                      std::to_string(x) + "," + std::to_string(y);
+                return false;
+            }
+        }
+    }
+    if (r.stats.pixels_tested != 448u * 352u) {
+        msg = "overlap or hole in clipped diagonal";
+        return false;
+    }
+    return true;
+}
+
+
 // Subpixel strips. A pair meets exactly on a sample column
 // and another pair on a sample row. The strips crossing x=112 and
 // y=112 fall strictly between centres, even across a pixel boundary.
@@ -779,6 +827,51 @@ void expand_node(RefRenderer& r, unsigned a, uint32_t scale, uint32_t texture) {
     r.cull_lo[a + 2] = texture;
 }
 
+// A shade byte of 0x80 gives -1. Mix with cyan fog after lighting.
+// Test ordinary and 16x vertex colour plus fog intensity above one.
+void build_signed_fog(RefRenderer& r) {
+    uint32_t addr = 0x100;
+    for (int j = -1; j <= 1; ++j) {
+        PolyCfg p;
+        p.light_en = p.fixed_shade = true;
+        p.g = j == 0 ? 8 : 127;
+        p.b = j == 0 ? 4 : 63;
+        p.fog_mod = j == 1 ? 31 : 8;
+        p.last = j == 1;
+        float x = 2.5f * j;
+        p.v[0] = {x - .75f, -1, -4};
+        p.v[1] = {x + .75f, -1, -4};
+        p.v[2] = {x,          1, -4};
+        for (auto& v : p.v) v.fx_u8 = 0x80;
+        uint32_t next = write_poly(r, addr, p);
+        if (j == 0) r.poly_ram[addr + 4] |= 0x80; // translator map
+        if (r.step15) expand_positions(r, addr, 3);
+        addr = next;
+    }
+    write_cull_node(r, 0x100, 0x01000100u);
+    if (r.step15) expand_node(r, 0x100, 0, 0);
+    VpCfg vp;
+    vp.amb_int = 0;
+    vp.fog_start = vp.fog_g = vp.fog_b = 1;
+    setup_basic_vp(r, vp, 0x100);
+}
+
+template<bool Clamp>
+bool check_signed_fog(const RefRenderer& r, std::string& msg) {
+    for (int j = -1; j <= 1; ++j) {
+        uint32_t c = r.get_resolved_pixel(248 + 155 * j, 192);
+        int red = j == 1 && !Clamp ? 239 : 0;
+        int green = j == 1 ? 255 : (Clamp ? 128 : 64);
+        int blue = j == 1 ? 255 : (Clamp ? 128 : 96);
+        if (std::abs(int(pr(c)) - red) > 1 || std::abs(int(pg(c)) - green) > 1 ||
+            std::abs(int(pb(c)) - blue) > 1) {
+            msg = "signed fog colour mismatch at " + std::to_string(j);
+            return false;
+        }
+    }
+    return true;
+}
+
 // Visit the deepest child first. Each deferred sibling then draws from
 // the restored parent, making every depth visible in the triangle stream.
 // Exercise unchanged transforms, indexed matrices and translations both
@@ -1072,6 +1165,117 @@ bool check_mip_micro(const RefRenderer& r, std::string& msg) {
         if (r.get_resolved_pixel(x, 180) != p0) { diff = true; break; }
     }
     if (!diff) { msg = "microtexture modulation not visible"; return false; }
+    return true;
+}
+
+// A 32x32 alpha mask covers an array of overlapping quads. Vary the
+// projection and polygon alpha independently so the product lands on
+// both sides of 1/32, including at a clipped edge.
+void build_alpha_boundary(RefRenderer& r) {
+    std::vector<uint16_t> tex(32 * 32), packet;
+    for (unsigned j = 0; j < tex.size(); ++j) {
+        const unsigned k = ((j / 32) ^ j) & 31;
+        tex[j] = k < 8 ? 0x7fff : (k < 21 ? 0x001f : 0xfc00);
+    }
+    swizzle_16bit_level(packet, tex.data(), 32, 32);
+    upload_via_vrom(r, 0x1000, encode_tex_hdr(0, 0, 0, 0, 0, 1, true, false, false), packet);
+
+    uint32_t tail = 0x100;
+    for (int j = 0; j < 128; ++j) {
+        PolyCfg p;
+        const int word = (19 * (j + 1)) & 127;
+        p.last = j == 127;
+        p.is_quad = p.textured = p.trans_layer = true;
+        p.tex_alpha = word & 64;
+        p.tex_np_raw = 0x8000;
+        p.poly_alpha_en = j % 9 != 0;
+        p.alpha_32 = (word + 6) & 31;
+        p.light_en = j & 2;
+        p.smooth = j & 4;
+        p.spec_en = word & 8;
+        p.spec_val = word & 63;
+        p.shininess = (j / 9) & 3;
+        p.r = (3 * j + 107) & 255;
+        p.g = (13 * j + 201) & 255;
+        p.b = (7 * j + 131) & 255;
+        const float x = float((j % 16) * 15 - 122) / 16;
+        const float y = float((j / 16) * 30 - 122) / 16;
+        const float z = -8.0f + (j % 7) * 0.0625f;
+        const float right = x + 1.53125f;
+        const float top = y + 1.5625f;
+        p.v[0] = {x,     y,   z, 0, 0, 127, 0,  0,  0};
+        p.v[1] = {right, y,   z, 0, 0, 127, 0, 32,  0};
+        p.v[2] = {right, top, z, 0, 0, 127, 0, 32, 32};
+        p.v[3] = {x,     top, z, 0, 0, 127, 0,  0, 32};
+        tail = write_poly(r, tail, p);
+    }
+    write_cull_node(r, 0x100, 0x01000100u);
+    VpCfg vp;
+    vp.w = vp.h = 256;
+    vp.y = SCREEN_H - vp.h;
+    vp.b = -1;
+    vp.t = vp.sun_z = 1;
+    vp.sun_int = 0.75f;
+    vp.amb_int = 0.25f;
+    setup_basic_vp(r, vp, 0x100);
+}
+
+bool check_alpha_boundary(const RefRenderer& r, std::string& msg) {
+    // At these two samples the reference alphas are 0.031221 and
+    // 0.031629 respectively. Only the latter should write depth.
+    const int below = 80 * SCREEN_W + 3;
+    const int above = 172 * SCREEN_W + 161;
+    if (r.raw_mark[below] || r.depth_buf[below] != 0 || !r.raw_mark[above] ||
+        (r.raw_rgba[above] & 255) != 8 || r.depth_buf[above] <= 0) {
+        msg = "alpha cut did not separate the two boundary samples";
+        return false;
+    }
+    return true;
+}
+
+
+// Exercise all 64 gain codes, both shading modes and all four powers.
+// With a quarter-strength sun even the highest highlight stays below
+// saturation. Change the gain between adjacent quads.
+void build_specular_gain(RefRenderer& r) {
+    uint32_t tail = 0x100;
+    for (unsigned i = 0; i < 512; ++i) {
+        PolyCfg p;
+        p.last = i == 511;
+        p.is_quad = p.spec_en = p.light_en = true;
+        p.smooth = i & 1;
+        p.shininess = (i >> 1) & 3;
+        p.spec_val = (37 * i + (i >> 3)) & 63;
+        p.r = p.g = p.b = 0;
+        const float x = 0.1875f * (int(i & 31) - 16);
+        const float y = 0.25f * (int(i >> 5) - 8);
+        p.v[0] = {x, y};
+        p.v[1] = {x + 0.125f, y};
+        p.v[2] = {x + 0.125f, y + 0.125f};
+        p.v[3] = {x, y + 0.125f};
+        tail = write_poly(r, tail, p);
+    }
+    write_cull_node(r, 0x100, 0x01000100u);
+    VpCfg v;
+    v.sun_z = 1.0f;
+    v.sun_int = 0.25f;
+    v.amb_int = 0.0f;
+    setup_basic_vp(r, v, 0x100);
+}
+
+bool check_specular_gain(const RefRenderer& r, std::string& msg) {
+    for (unsigned i = 0; i < 512; ++i) {
+        const float mult[4] = {1.6f, 1.6f, 2.4f, 3.2f};
+        const int x = 248 + int(62 * (0.1875f * (int(i & 31) - 16) + 0.0625f));
+        const int y = 192 - int(62 * (0.25f * (int(i >> 5) - 8) + 0.0625f));
+        const float strength = (i & 1) ? mult[(i >> 1) & 3] : 1.0f;
+        const int gain = (37 * i + (i >> 3)) & 63;
+        const int expected = int(std::lround(255 * 0.25f * strength * gain / 63));
+        if (std::abs(int(pr(r.get_resolved_pixel(x, y))) - expected) > 1) {
+            msg = "specular gain mismatch at quad " + std::to_string(i);
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1507,6 +1711,8 @@ std::vector<SceneDesc> get_all_scenes() {
         { "cull_tree",     false, false, build_cull_tree,     check_cull_tree },
         { "tex_formats",   false, false, build_tex_formats,   check_tex_formats },
         { "mip_micro",     false, false, build_mip_micro,     check_mip_micro },
+        { "alpha_boundary", false, false, build_alpha_boundary, check_alpha_boundary },
+        { "specular_gain", false, false, build_specular_gain, check_specular_gain },
         { "lighting_spec", false, false, build_lighting_spec, check_lighting_spec },
         { "spot_grid", false, false, build_spot_grid, check_spot_grid },
         { "fog_layers",    false, false, build_fog_layers,    check_fog_layers },
@@ -1518,7 +1724,11 @@ std::vector<SceneDesc> get_all_scenes() {
         { "frustum_clip",  false, false, build_frustum_clip,  check_frustum_clip },
         { "viewport_spill", false, false, build_viewport_spill, check_viewport_queue },
         { "viewport_queue", false, false, build_viewport_queue, check_viewport_queue },
+        { "viewport_edges", false, false, build_viewport_edges, check_viewport_edges },
         { "sample_grid", false, false, build_sample_grid, check_sample_grid },
+        { "signed_fog", false, false, build_signed_fog, check_signed_fog<false> },
+        { "signed_fog15", false, false, build_signed_fog, check_signed_fog<false>, true },
+        { "clamped_fog", true, false, build_signed_fog, check_signed_fog<true> },
         { "depth_pairs", false, false, build_depth_pairs, check_depth_pairs },
         { "depth_tie", false, false, build_depth_tie, check_depth_tie },
         { "edge_units", false, false, build_edge_units, check_edge_units },
