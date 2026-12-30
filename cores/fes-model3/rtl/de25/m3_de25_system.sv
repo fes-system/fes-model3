@@ -152,7 +152,8 @@ module m3_de25_system #(
     wire [8:0]  fb_clr_bottom;
     wire [31:0] fb_clr_rgba;
     wire [3:0]  tg_live_order, tg_scan_order, fb_frame_order;
-    wire        fb_pending;
+    wire        fb_pending, dbg_submit;
+    wire [1:0]  dbg_buffered;
     wire        fb_flush;
     wire        fb_frame_start, fb_frame_done, fb_scan_sof, fb_scan_fresh;
     wire        fb_scan_ready;
@@ -334,7 +335,7 @@ module m3_de25_system #(
         .fb_clr_rgba       (fb_clr_rgba),
         .fb_clr_ack        (fb_clr_ack),
         .tg_live_order, .tg_scan_order, .fb_frame_order, .fb_pending,
-        .fb_flush,
+        .fb_flush, .dbg_submit,
         .fb_frame_start    (fb_frame_start),
         .fb_frame_done     (fb_frame_done),
         .fb_scan_sof       (fb_scan_sof),
@@ -513,7 +514,7 @@ module m3_de25_system #(
         .tg_live_order, .tg_scan_order, .fb_frame_order, .fb_pending,
         .fb_flush,
         .fb_vblank         (dbg_vblank),
-        .fb_scan_ready,
+        .fb_scan_ready, .dbg_buffered,
         .fb_scan_fresh,
         .fb_scan_req    (fb_scan_req),
         .fb_scan_addr   (fb_scan_addr),
@@ -631,6 +632,7 @@ module m3_de25_system #(
         .CLEAR_GFX_BEATS  (CLEAR_GFX_BEATS),
         .CLEAR_SND_BEATS  (CLEAR_SND_BEATS)
     ) u_loader (
+        .dbg_submit, .fb_flush, .fb_frame_start, .fb_scan_ready, .dbg_buffered,
         .clk               (clk),
         .rst               (rst),
         .memory_reset      (memory_reset),
