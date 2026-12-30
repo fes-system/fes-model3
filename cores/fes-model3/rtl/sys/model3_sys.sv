@@ -1112,7 +1112,15 @@ module model3_sys #(
     assign vid_frame_done = comp_re_d2 && (comp_x_d2 == 9'd495) && (scan_y_d2 == 9'd383);
     // Sample a single guest raster. A request close to blank waits
     // through the register and name table writes in vertical blank.
-    wire capture_window = !EXTERNAL_SCANOUT || (tg_in_active && tg_active_y < 9'd376);
+    wire wait_for_draw;
+    m3_tile_update u_tile_update (
+        .clk, .rst, .active(tg_in_active), .blank_start(tg_vbl_pulse),
+        .draw(tg_draw_frame_pulse),
+        .write_done(tg_vram_bus_req && tg_vram_bus_we && tg_vram_bus_ack),
+        .addr(tg_vram_bus_addr), .wait_for_draw
+    );
+    wire capture_window = !EXTERNAL_SCANOUT ||
+                          (tg_in_active && tg_active_y < 9'd376 && !wait_for_draw);
     assign fb_scan_sof = vid_state == VID_IDLE && (vid_frame_pend || frame_trig) &&
                          !tg_line_busy && capture_window;
     always_ff @(posedge clk) begin
@@ -1230,6 +1238,34 @@ module model3_sys #(
         end
     end
 
+endmodule
+
+// A tile map can refer to an image still being uploaded. The patterns
+// are live during scanout. If they changed during active video after a
+// draw, give the next draw a chance to publish the complete image. A
+// missing draw can defer the start of just one field. Ordinary map and
+// palette traffic, and software drawing only tiles, need no such wait.
+module m3_tile_update (
+    input  logic clk, rst,
+    input  logic active, blank_start, draw,
+    input  logic write_done,
+    input  logic [17:0] addr,
+    output logic wait_for_draw
+);
+    logic drew, changed;
+    always_ff @(posedge clk) begin
+        if (rst || draw) begin
+            drew <= !rst;
+            changed <= 1'b0;
+            wait_for_draw <= 1'b0;
+        end else if (blank_start) begin
+            drew <= 1'b0;
+            changed <= 1'b0;
+            wait_for_draw <= changed;
+        end else if (active && drew && write_done && addr < 18'h3D800) begin
+            changed <= 1'b1;
+        end
+    end
 endmodule
 
 // Tilegen and the PowerPC timers both measure elapsed time. The beam
