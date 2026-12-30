@@ -3,7 +3,7 @@
 A from-scratch Sega Model 3 core for [FES](https://github.com/fes-system/fes).
 It is not a fork or a port.
 
-Step 1.0 and Step 1.5 run on DE25-Nano (`A5EB013BB23BE4SCS`) as a native core
+Step 1.0, Step 1.5, Step 2.0, and Step 2.1 run on DE25-Nano (`A5EB013BB23BE4SCS`) as a native core
 family repository with a sealed package (`fes.model3`). A single 3-output
 DE25 IOPLL (`boards/de25nano/model3/model_clocks.py`, `1500 MHz` VCO from
 `CLOCK1_50`) drives `100.0 MHz` `machine_clk`, `12.295082 MHz`
@@ -20,11 +20,19 @@ Supported titles on DE25-Nano:
   `scudplusa`), *Le Mans 24* (`lemans24`), and *The Lost World: Jurassic Park*
   (`lostwsga`, `lostwsgp`) via dynamic `M3L1` `CFG` `0xA8` `step15` selection
   (`PVR=0x00060103`, `HID1=0xC000_0000` default and Step 1.5 Real3D switches).
-- Step 2.0: *Virtua Striker 2* (`vs2`) via dynamic `M3L1` `CFG` `0xA8` bit 1
+- Step 2.0: *Virtua Striker 2* (`vs2`) and encrypted *Virtua Striker 2 '98*
+  (`vs298`, `315-5881` key `0x29234e96`) via dynamic `M3L1` `CFG` `0xA8` bit 1
   (`step20`) selection (MPC106 PCI bridge at `0xFEC0_0CF8`/`0xFEE0_0CFC`,
   17-device JTAG chain, `0xC200_0000` Real3D DMA + command interface,
   `PVR=0x0007_1202`, `HID1=0x6000_0000`, `0xC0` SCSI unmapped, and Step 2.0
   unlit polygon shading).
+- Step 2.1: Encrypted *Virtua Striker 2 '99.1* / *'99* (`vs2v991`, `vs299`,
+  `vs299a`, `vs299j`, `315-5881` key `0x29222ac8`) via dynamic `M3L1` `CFG`
+  `0xA8` bit 2 (`step21`) and `SEC_KEY` `0xAC` selection (Step 2.1 Jupiter
+  `0x516C_7057` / Earth `0x516C_5057` JTAG IDCODEs, `315-5881` counter-mode
+  stream cipher + VLC line decompressor at `0xF01A_0000` / `0xFE1A_0000`, and
+  128 KiB Security RAM at `0xF018_0000..0xF019_FFFF` mapped to Bank B
+  `0x0102_0000..0x0103_FFFF`).
 
 Both steps use the same 150 MHz CPU clock and 100 MHz machine clock.
 Tilegen advances every 4,100 machine clocks, even during CPU stalls or
@@ -43,7 +51,7 @@ draft
 | `cores/fes-model3/docs` | Initial feasibility design study (historical context) |
 | `cores/fes-model3/rtl/ppc603e` | Standalone PowerPC 603e core (integer, IEEE FP64 FPU, MMU, 16 KiB I/D caches) |
 | `cores/fes-model3/rtl/real3d` | Real3D Pro-1000 geometry, texture cache/upload, and rasterizer pipeline |
-| `cores/fes-model3/rtl/periph` | Tilegen, NCR 53C810A SCSI DMA, MPC105 PCI bridge, JTAG, 315-5649 I/O + 93C46, RTC, USART, system regs |
+| `cores/fes-model3/rtl/periph` | Tilegen, NCR 53C810A SCSI DMA, Real3D DMA, MPC105/106 PCI bridge, JTAG, `315-5881` security board, `315-5649` I/O + 93C46, RTC, USART, system regs |
 | `cores/fes-model3/rtl/sound` | Dual-SCSP sound board (with shared `m68000` pinned via `fes_ref`) and 44.1→48 kHz resampler |
 | `cores/fes-model3/rtl/sys` | Integrated `model3_sys` top level, bus fabric, and Real3D host interface |
 | `cores/fes-model3/rtl/de25` | DE25-Nano LPDDR4 Bank B AXI bridge, FVC1 video capture, and `M3L1` HPS loader |

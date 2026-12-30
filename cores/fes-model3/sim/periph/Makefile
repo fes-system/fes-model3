@@ -13,6 +13,7 @@ SV_FILES := \
 	$(RTL_DIR)/m3_r3d_dma.sv \
 	$(RTL_DIR)/m3_mpc105.sv \
 	$(RTL_DIR)/m3_jtag.sv \
+	$(RTL_DIR)/m3_sec_5881.sv \
 	$(RTL_DIR)/m3_io_5649.sv \
 	$(RTL_DIR)/m3_rtc_72421.sv \
 	$(RTL_DIR)/m3_usart_8251.sv \
@@ -20,7 +21,7 @@ SV_FILES := \
 	$(RTL_DIR)/m3_periph_top.sv
 
 VFLAGS := -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -I$(RTL_DIR)
-LINT_TOPS := m3_sdpram m3_tilegen m3_53c810 m3_r3d_dma m3_mpc105 m3_jtag m3_io_5649 m3_rtc_72421 m3_usart_8251 m3_sys_regs m3_periph_top
+LINT_TOPS := m3_sdpram m3_tilegen m3_53c810 m3_r3d_dma m3_mpc105 m3_jtag m3_sec_5881 m3_io_5649 m3_rtc_72421 m3_usart_8251 m3_sys_regs m3_periph_top
 
 .PHONY: all lint test test-tilegen test-53c810 test-periph clean
 
