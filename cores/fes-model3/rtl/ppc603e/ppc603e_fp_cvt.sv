@@ -136,12 +136,12 @@ package ppc603e_fp_pkg;
     endfunction
 
     // Architected lfs single->double load conversion (MPCFPE32B Appendix D.6).
+    // Parallel nibble CLZ + 2-stage shift keeps late D-cache load data shallow at 150 MHz.
     function automatic logic [63:0] fp_single_to_double_load(input logic [31:0] w);
-        logic        s;
+        logic        s, z0, z1, z2, z3, z4, z01, z0123, sh4, f_zero;
         logic [7:0]  e;
-        logic [22:0] f, s1, s2, fn, f_out;
-        logic        hi8_z, hi16_z, z4_b2, z4_b1, z4_b0, z4, f_zero;
-        logic [1:0]  c_hi, lz_low;
+        logic [22:0] f, f_pre, s_hi, fn, f_out;
+        logic [1:0]  n0, n1, n2, n3, n4, n5, c_hi, lz_low;
         logic [4:0]  lz;
         logic [10:0] ed;
 
@@ -149,36 +149,37 @@ package ppc603e_fp_pkg;
         e = w[30:23];
         f = w[22:0];
 
-        hi8_z  = (f[22:15] == 8'd0);
-        hi16_z = hi8_z && (f[14:7] == 8'd0);
-        z4_b2  = (f[22:19] == 4'd0);
-        z4_b1  = (f[14:11] == 4'd0);
-        z4_b0  = (f[6:3]   == 4'd0);
-        f_zero = hi16_z && z4_b0 && (f[2:0] == 3'd0);
+        z0 = (f[22:19] == 4'd0);
+        z1 = (f[18:15] == 4'd0);
+        z2 = (f[14:11] == 4'd0);
+        z3 = (f[10:7]  == 4'd0);
+        z4 = (f[6:3]   == 4'd0);
 
-        if (hi16_z) begin
-            s1   = {f[6:0], 16'd0};
-            c_hi = 2'd2;
-            z4   = z4_b0;
-        end else if (hi8_z) begin
-            s1   = {f[14:0], 8'd0};
-            c_hi = 2'd1;
-            z4   = z4_b1;
-        end else begin
-            s1   = f;
-            c_hi = 2'd0;
-            z4   = z4_b2;
-        end
+        n0 = f[22] ? 2'd0 : f[21] ? 2'd1 : f[20] ? 2'd2 : 2'd3;
+        n1 = f[18] ? 2'd0 : f[17] ? 2'd1 : f[16] ? 2'd2 : 2'd3;
+        n2 = f[14] ? 2'd0 : f[13] ? 2'd1 : f[12] ? 2'd2 : 2'd3;
+        n3 = f[10] ? 2'd0 : f[9]  ? 2'd1 : f[8]  ? 2'd2 : 2'd3;
+        n4 = f[6]  ? 2'd0 : f[5]  ? 2'd1 : f[4]  ? 2'd2 : 2'd3;
+        n5 = f[2]  ? 2'd0 : f[1]  ? 2'd1 : 2'd2;
 
-        s2 = z4 ? {s1[18:0], 4'd0} : s1;
-        casez (s2[22:19])
-            4'b1???: begin lz_low = 2'd0; fn = {s2[21:0], 1'd0}; end
-            4'b01??: begin lz_low = 2'd1; fn = {s2[20:0], 2'd0}; end
-            4'b001?: begin lz_low = 2'd2; fn = {s2[19:0], 3'd0}; end
-            default: begin lz_low = 2'd3; fn = {s2[18:0], 4'd0}; end
-        endcase
+        z01    = z0 && z1;
+        z0123  = z01 && z2 && z3;
+        f_zero = z0123 && z4 && (f[2:0] == 3'd0);
+        c_hi   = z0123 ? 2'd2 : (z01 ? 2'd1 : 2'd0);
+        sh4    = z0123 ? z4   : (z01 ? z2   : z0);
 
-        lz = {c_hi, z4, lz_low};
+        if (!z0)      lz_low = n0;
+        else if (!z1) lz_low = n1;
+        else if (!z2) lz_low = n2;
+        else if (!z3) lz_low = n3;
+        else if (!z4) lz_low = n4;
+        else          lz_low = n5;
+
+        lz    = {c_hi, sh4, lz_low};
+        f_pre = {f[21:0], 1'b0};
+        s_hi  = z0123 ? {f_pre[6:0], 16'd0} : (z01 ? {f_pre[14:0], 8'd0} : f_pre);
+        fn    = s_hi << {sh4, lz_low};
+
         if (e == 8'hFF) begin
             ed = 11'h7FF;
         end else if (e == 8'd0) begin

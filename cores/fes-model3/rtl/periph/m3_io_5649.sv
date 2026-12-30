@@ -70,6 +70,8 @@ module m3_io_5649 (
 
     eep_state_t  eep_state;
     logic        eep_locked, eep_do, prev_clk;
+    logic        eep_prog_done;
+    logic [2:0]  eep_busy_reads;
     logic [8:0]  eep_cmd_sr;
     logic [4:0]  eep_cnt;
     logic [5:0]  eep_addr;
@@ -143,10 +145,12 @@ module m3_io_5649 (
             adc_ch        <= 3'd0;
             eep_written   <= 64'd0;
             eep_state     <= ES_CMD;
-            eep_locked    <= 1'b1;
-            eep_do        <= 1'b1;
-            prev_clk      <= 1'b0;
-            eep_cmd_sr    <= 9'd0;
+            eep_locked     <= 1'b1;
+            eep_do         <= 1'b1;
+            prev_clk       <= 1'b0;
+            eep_prog_done  <= 1'b0;
+            eep_busy_reads <= 3'd0;
+            eep_cmd_sr     <= 9'd0;
             eep_cnt       <= 5'd0;
             eep_addr      <= 6'd0;
             eep_data_sr   <= 16'd0;
@@ -176,13 +180,17 @@ module m3_io_5649 (
 
             // 93C46 FSM
             if (eep_state == ES_WR_EXEC) begin
-                if (!eep_locked) eep_written[eep_addr] <= 1'b1;
+                if (!eep_locked) begin
+                    eep_written[eep_addr] <= 1'b1;
+                    eep_prog_done         <= 1'b1;
+                end
                 eep_do    <= 1'b1;
                 eep_state <= ES_CMD;
                 eep_cnt   <= 5'd0;
             end else if (eep_state == ES_WRALL) begin
                 if (!eep_locked) eep_written[eep_wrall_idx] <= 1'b1;
                 if (eep_wrall_idx == 6'd63) begin
+                    if (!eep_locked) eep_prog_done <= 1'b1;
                     eep_do    <= 1'b1;
                     eep_state <= ES_CMD;
                     eep_cnt   <= 5'd0;
@@ -193,7 +201,13 @@ module m3_io_5649 (
                 eep_state  <= ES_CMD;
                 eep_cnt    <= 5'd0;
                 eep_cmd_sr <= 9'd0;
-                eep_do     <= 1'b1;
+                if (eep_prog_done) begin
+                    eep_prog_done  <= 1'b0;
+                    eep_busy_reads <= 3'd4;
+                    eep_do         <= 1'b0;
+                end else if (eep_busy_reads == 3'd0) begin
+                    eep_do <= 1'b1;
+                end
             end else if (eep_state == ES_READ_WAIT) begin
                 // Wait 1 clock for registered M20K read; hold dummy 0 on DO
                 eep_state   <= ES_READ_OUT;
@@ -206,6 +220,10 @@ module m3_io_5649 (
                             // Ignore leading zeros before start bit '1'
                         end else begin
                             logic [8:0] nxt_cmd;
+                            if (eep_cnt == 5'd0) begin
+                                eep_busy_reads <= 3'd0;
+                                eep_do         <= 1'b1;
+                            end
                             nxt_cmd = {eep_cmd_sr[7:0], eep_di};
                             eep_cmd_sr <= nxt_cmd;
                             if (eep_cnt == 5'd8) begin
@@ -288,6 +306,15 @@ module m3_io_5649 (
 
                     default: eep_state <= ES_CMD;
                 endcase
+            end else if (eep_state == ES_CMD && eep_cnt == 5'd0 &&
+                         reg_req && !reg_we && reg_addr == 4'h1 && port_a[0] &&
+                         eep_busy_reads != 3'd0) begin
+                // Model 93C46 RY/BY#: stay low briefly after WRITE/WRAL so
+                // Step 1.5 firmware polling DO==0 then DO==1 exits both loops.
+                eep_busy_reads <= eep_busy_reads - 3'd1;
+                if (eep_busy_reads == 3'd1) begin
+                    eep_do <= 1'b1;
+                end
             end
         end
     end

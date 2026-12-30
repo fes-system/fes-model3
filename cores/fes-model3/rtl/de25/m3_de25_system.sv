@@ -227,8 +227,14 @@ module m3_de25_system #(
     wire [31:0] dbg_tc_hits, dbg_tc_misses;
     wire [7:0]  dbg_led;
     wire [31:0] dbg_srr0, dbg_srr1, dbg_dar, dbg_dsisr, dbg_lr;
-    wire        midi_tx_valid, midi_tx_ready, midi_rx_valid;
-    wire [7:0]  midi_tx_data, midi_rx_data;
+    wire        midi_tx_valid, midi_tx_ready;
+    wire [7:0]  midi_tx_data;
+    // Model 3's mainboard 8251 TxD -> Sound Board SCSP MIDIN opto-link is one-way;
+    // do not loop SCSP MOBUF back into mainboard 8251 RxD (holds IRQ 0x40 high when RxE=1).
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire        snd_midi_out_valid;
+    wire [7:0]  snd_midi_out_data;
+    /* verilator lint_on UNUSEDSIGNAL */
 
     // Sound board memory & telemetry wires
     wire        snd_mem_req, snd_mem_we, snd_mem_ack;
@@ -281,8 +287,8 @@ module m3_de25_system #(
         .midi_tx_valid     (midi_tx_valid),
         .midi_tx_data      (midi_tx_data),
         .midi_tx_ready     (midi_tx_ready),
-        .midi_rx_valid     (midi_rx_valid),
-        .midi_rx_data      (midi_rx_data),
+        .midi_rx_valid     (1'b0),
+        .midi_rx_data      (8'h00),
         .sys_mem_req       (sys_mem_req),
         .sys_mem_we        (sys_mem_we),
         .sys_mem_region    (sys_mem_region),
@@ -405,8 +411,8 @@ module m3_de25_system #(
         .midi_in_valid    (midi_tx_valid),
         .midi_in_data     (midi_tx_data),
         .midi_in_ready    (midi_tx_ready),
-        .midi_out_valid   (midi_rx_valid),
-        .midi_out_data    (midi_rx_data),
+        .midi_out_valid   (snd_midi_out_valid),
+        .midi_out_data    (snd_midi_out_data),
         .snd_mem_req      (snd_mem_req),
         .snd_mem_we       (snd_mem_we),
         .snd_mem_region   (snd_mem_region),
