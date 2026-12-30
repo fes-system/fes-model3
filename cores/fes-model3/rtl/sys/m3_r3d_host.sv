@@ -187,6 +187,7 @@ module m3_r3d_host (
     wire cmd_now = cmd_flush_seen || cmd_flush_pulse;
     wire draw_now = tg_draw_frame_seen || tg_draw_frame_pulse;
     wire submit = !tg_ping_pong_flip && (tg_vbl || !pp_flipped) && cmd_now && draw_now;
+    wire rearm_flush = !pp_flipped && cmd_flush_pulse;
 
     assign fb_pending = render_pend || submit;
 
@@ -399,13 +400,15 @@ module m3_r3d_host (
                         if (q_cnt != 7'd0) begin
                             q_re  <= 1'b1;
                             state <= ST_Q_WAIT_RAM;
-                        end else if (fifo_wr_ptr > 19'd2) begin
-                            fifo_rd_ptr <= 19'd0;
-                            state       <= ST_FIFO_RD;
-                        end else begin
+                        end else if (fifo_rd_ptr == fifo_wr_ptr) begin
                             fifo_wr_ptr <= 19'd0;
                             fifo_rd_ptr <= 19'd0;
-                            flush_pend  <= 1'b0;
+                            flush_pend  <= rearm_flush;
+                        end else if (fifo_rd_ptr + 19'd2 < fifo_wr_ptr) begin
+                            state <= ST_FIFO_RD;
+                        end else begin
+                            // 1..2 unread header words waiting for payload: preserve pointers.
+                            flush_pend <= rearm_flush;
                         end
                     // 5. A new submission on this clock moves the boundary
                     end else if (!flush_pend && render_pend && !txup_busy && !r3d_frame_busy &&
@@ -496,17 +499,21 @@ module m3_r3d_host (
 
                 ST_FIFO_RD: begin
                     if (!fifo_mem_req) begin
-                        if (fifo_rd_ptr + 19'd2 < fifo_wr_ptr) begin
+                        if (fifo_rd_ptr == fifo_wr_ptr) begin
+                            fifo_wr_ptr <= 19'd0;
+                            fifo_rd_ptr <= 19'd0;
+                            flush_pend  <= rearm_flush;
+                            state       <= ST_IDLE;
+                        end else if (fifo_rd_ptr + 19'd2 < fifo_wr_ptr) begin
                             fifo_mem_req    <= 1'b1;
                             fifo_mem_we     <= 1'b0;
                             fifo_mem_region <= 3'd4;
                             fifo_mem_addr   <= {5'd0, fifo_rd_ptr[17:0]};
                             fifo_mem_be     <= 4'hF;
                         end else begin
-                            fifo_wr_ptr <= 19'd0;
-                            fifo_rd_ptr <= 19'd0;
-                            flush_pend  <= 1'b0;
-                            state       <= ST_IDLE;
+                            // 1..2 trailing header words of an in-flight packet: preserve pointers.
+                            flush_pend <= rearm_flush;
+                            state      <= ST_IDLE;
                         end
                     end else if (fifo_mem_ack) begin
                         fifo_mem_req <= 1'b0;
@@ -520,12 +527,16 @@ module m3_r3d_host (
                     logic [23:0] pkt_words;
                     sum_h     = 25'd2 + {1'b0, fifo_hdr0[24:1]};
                     pkt_words = {2'd0, sum_h[23:2]};
-                    if ((fifo_hdr0[31:25] != 7'd0) || (pkt_words == 24'd0) ||
-                        ({5'd0, fifo_rd_ptr} + pkt_words > {5'd0, fifo_wr_ptr})) begin
+                    if ((fifo_hdr0[31:25] != 7'd0) || (pkt_words < 24'd2) ||
+                        ({5'd0, fifo_rd_ptr} + pkt_words > 24'd262144)) begin
                         fifo_wr_ptr <= 19'd0;
                         fifo_rd_ptr <= 19'd0;
-                        flush_pend  <= 1'b0;
+                        flush_pend  <= rearm_flush;
                         state       <= ST_IDLE;
+                    end else if ({5'd0, fifo_rd_ptr} + pkt_words > {5'd0, fifo_wr_ptr}) begin
+                        // Valid header whose payload is still arriving via CPU/DMA: preserve pointers.
+                        flush_pend <= rearm_flush;
+                        state      <= ST_IDLE;
                     end else begin
                         cur_pkt_words   <= pkt_words;
                         txup_direct_en  <= 1'b0;
