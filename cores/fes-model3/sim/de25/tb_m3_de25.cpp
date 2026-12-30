@@ -1135,6 +1135,29 @@ int main(int argc, char** argv) {
     auto fvc_px = [&](int x, int y) {
         return sim.cap.rd32(s_base + uint32_t(y) * CAP_STRIDE_B + uint32_t(x) * 4u);
     };
+    // Independent check against the actual committed capture, including
+    // stall cycles, row starts and the sequence tag on the stats pair.
+    uint32_t blacks = 0, jumps = 0;
+    for (int y = 248; y < 284; ++y) {
+        uint32_t prev = 0;
+        for (int x = 0; x < SCREEN_W; ++x) {
+            uint32_t px = fvc_px(x, y);
+            bool dark = true, jump = false;
+            for (int c = 0; c < 24; c += 8) {
+                int v = int(px >> c) & 255;
+                int diff = v - (int(prev >> c) & 255);
+                dark &= v < 8;
+                jump |= diff < -80 || diff > 80;
+            }
+            blacks += dark;
+            jumps += x && jump;
+            prev = px;
+        }
+    }
+    uint32_t sta = sim.host_read(REG_BASE + 0xf4);
+    uint32_t stb = sim.host_read(REG_BASE + 0xf8);
+    chk("stats_last_committed", sta == ((t_seq << 16) | (36*SCREEN_W)), sta);
+    chk("stats_strip_sharp_dark", stb == ((jumps << 15) | blacks), stb);
     uint32_t p_fg = fvc_px(176, 176);
     uint32_t p_3d = fvc_px(248, 192);
     uint32_t p_bg = fvc_px(10, 10);
@@ -1207,6 +1230,16 @@ int main(int argc, char** argv) {
     chk("capture_after_block", last == sim.scan_ticks && !sim.cap.page_violations &&
         !sim.cap.range_violations, last);
     chk("five_completed_scenes", totals == 0x00050005, totals);
+
+    // Check transactions against the independent stores in the synthetic guest.
+    for (unsigned i = 0; i < 12; i++) {
+        unsigned addr = 0xac + 4*i;
+        uint32_t n = sim.host_read(REG_BASE + addr);
+        static constexpr uint32_t writes[] = {16, 0, 0, 0, 384, 32*48+8, 3, 1944, 0};
+        std::printf("Tile counter %02u = %u\n", i, n);
+        if (i < 9) chk("tile_write_count", n == writes[i], n);
+        else chk("active_tile_scan", n > 0u, n);
+    }
 
     // 8b. Verify guest_hold halts running guest while keeping loader accessible
     top->guest_hold = 1;
