@@ -727,7 +727,8 @@ module r3d_raster
                              prep_ca_q < 20'sd4092 && !can_raise_alpha ?
                              {tri_in.trans_layer, !tri_in.trans_layer} : 2'b11;
     wire visible = face_ok && walk_layers[cur_x[0] ^ cur_y[0]];
-    wire issue = visiting && &covered && visible && has_room;
+    logic hidden_run;
+    wire issue = visiting && &covered && visible && has_room && !hidden_run;
     // A nonzero pixel can be populated from zero only once between
     // depth clears. The reverse-Z test never allows a smaller value.
     // Count only stores that survived all texture and parity checks.
@@ -762,7 +763,7 @@ module r3d_raster
     logic floor_ok;
     wire count_read = first_store && !forward_count;
     wire safe_floor = !erasing && !count_read && !(updating && update_index == walk_box);
-    wire read_entry = count_read || (issue && safe_floor);
+    wire read_entry = count_read || ((walking || issue) && safe_floor);
     r3d_sdpram #(.WIDTH(TRACK_W), .DEPTH(BOXES), .RAM_STYLE("M20K, no_rw_check")) u_tally (
         .clk, .we(erasing || updating), .waddr(table_addr), .wdata(erasing ? '0 : increment),
         .re(read_entry), .raddr(count_read ? write_box : walk_box), .rdata(raw_counts));
@@ -844,7 +845,7 @@ module r3d_raster
             preview_valid <= preview;
         end
     end
-    wire advance = visiting && (issue || !(&covered) || !visible);
+    wire advance = visiting && (issue || hidden_run || !(&covered) || !visible);
     always_ff @(posedge clk) begin
         if (start_preview) boundary <= reserved;
     end
@@ -1109,8 +1110,48 @@ module r3d_raster
         assign before_short[i] = rising && distance >= {6'd0, dist3};
         assign before_long[i] = rising && distance >= {6'd0, dist15};
     end
+    // The RAM lookup is two clocks old. Reuse its bound only in
+    // the same 16x16 block. No wait on an unfilled or busy entry.
+    logic [1:0] can_lookup;
+    wire same_square = position[1][18:14] == cur_x[8:4] && position[1][8:4] == cur_y[8:4];
+    wire [10:0] last_x = {1'b0, cur_x} + 11'd3;
+    always_ff @(posedge clk)
+        can_lookup <= rst ? 2'b00 : {can_lookup[0], walking};
+    // All four pixels must be covered. Limit the slope to |dx| <=
+    // 2^29 in raw units. On a falling edge require E >= 4 * |dx|.
+    // E < 2^38 leaves room to add three steps on a rising edge.
+    wire [2:0] span_ok;
+    for (genvar n = 0; n < 3; ++n) begin : gen_guard_span
+        wire small_plus = !(|e_dx[n][39:29]);
+        wire small_minus = &e_dx[n][39:29];
+        assign span_ok[n] = !(|e_cur[n][39:38]) &&
+            (small_plus || (small_minus && (|e_cur[n][37:31] || e_cur[n][30:10] > ~e_dx[n][28:8])));
+    end
+
+    // The first inverse W is below (level + 1) * 2^32 raw units.
+    // Three steps can add at most 3/8 of a unit at this scale. The
+    // level guard and lower limit prevent overflow and sign changes.
+    // For the two depth scales including roundoff, 33/2^15 is an
+    // upper bound. Choose m with (level + 11/8)*33/32 < 2^(14-m).
+    // See the derivation in the Real3D README.
+    wire gentle = !(|blk_dx[0][39:29]) || &blk_dx[0][39:29];
+    wire [6:0] level = blk_cur[0][38:32];
+    wire [3:0] margin = level <= 2 ? 4'd12 :
+                        level <= 6 ? 4'd11 :
+                        level <= 14 ? 4'd10 :
+                        level <= 29 ? 4'd9 :
+                        level <= 60 ? 4'd8 :
+                        level <= 121 ? 4'd7 : 4'd6;
+    wire below = |floors[1][11:4] && blk_exp[0] <= 10'd245 &&
+                 blk_exp[0] <= {2'b0,floors[1][11:4]} + {6'b0, margin};
+    wire safe_delta = gentle && !(&level) && |blk_cur[0][38:31];
+    assign hidden_run = walking && can_lookup[1] && same_square &&
+                        cur_x[3:0] <= 12 && last_x <= {1'b0, max_x} &&
+                        &covered && visible && &span_ok && &walk_layers &&
+                        (!tri_need_fd || blk_dx[6] == 0) && safe_delta && below;
+
     wire skip_sixteen = |before_long;
-    wire skip_four = |before_short;
+    wire skip_four = |before_short || hidden_run;
     wire save_start = skip_sixteen ? |(before_long & lower_rows) :
         skip_four ? |(before_short & lower_rows) : |(rising_edge & lower_rows);
     wire [10:0] x1 = {1'b0, cur_x} + 11'd1;
@@ -1249,7 +1290,8 @@ module r3d_raster
         end else begin
             cmd_done <= 1'b0;
             if (drawing) begin
-                if (visiting && &covered && (!visible || issue))
+                if (hidden_run) dbg_px_tested <= dbg_px_tested + 32'd4;
+                else if (visiting && &covered && (!visible || issue))
                     dbg_px_tested <= dbg_px_tested + 32'd1;
                 if (dispatch) dbg_px_passed_z <= dbg_px_passed_z + 32'd1;
                 if (z_ack) read_pending <= 1'b0;
