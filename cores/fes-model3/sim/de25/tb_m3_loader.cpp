@@ -53,6 +53,7 @@ struct LoaderTB {
         top.dbg_if_wait = top.dbg_if_lsu = top.dbg_if_kill = 0;
         top.dbg_ibus = top.dbg_dbus = top.dbg_render_busy = 0;
         top.tile_events = 0;
+        top.scan_stats = 0;
         top.dbg_draw = top.dbg_vblank = 0;
         top.dbg_retire = 0;
         top.fb_frame_done = 0;
@@ -196,15 +197,20 @@ int main(int argc, char** argv) {
     tb.check("fresh_vs_rendered", counts == 0x20003, counts, 0x20003);
 
     auto sig = tb.read_reg(kRegBase + 0xdc);
-    tb.check("probe_id", sig == 0x44564E38, sig, 0x44564E38);
+    tb.check("probe_id", sig == 0x44564E43, sig, 0x44564E43);
     for (unsigned i = 0; i < 128; i++) {
-        tb.top.tile_events = i < 64 ? 0x2003 : 2;
+        tb.top.tile_events = i < 64 ? 0x803 : 2;
         tb.tick();
     }
     tb.top.tile_events = 0;
     auto first = tb.read_reg(kRegBase + 0xac);
     auto second = tb.read_reg(kRegBase + 0xb0);
-    auto last = tb.read_reg(kRegBase + 0xf8);
+    auto last = tb.read_reg(kRegBase + 0xd8);
+    tb.top.scan_stats = 0x1567444428418881ull;
+    auto lo = tb.read_reg(kRegBase + 0xf4);
+    auto hi = tb.read_reg(kRegBase + 0xf8);
+    tb.check("stats_lo", lo == 0x28418881, lo, 0x28418881);
+    tb.check("stats_hi", hi == 0x15674444, hi, 0x15674444);
     tb.check("probe_first", first == 64, first, 64);
     tb.check("probe_second", second == 128, second, 128);
     tb.check("probe_last", last == 64, last, 64);
