@@ -236,6 +236,31 @@ module m3_de25_system #(
     wire [3:0]  dbg_retire;
     wire        dbg_ppc_int_n, dbg_r3d_busy, dbg_scsi_busy;
     wire [31:0] dbg_pc, dbg_inst, dbg_nodes_visited, dbg_nodes_culled;
+    // Diagnostic-only events on completed transactions. Never feed these
+    // counters into arbitration, the raster or CPU execution.
+    logic [11:0] tile_events;
+    wire [63:0] scan_stats;
+    m3_scan_stats u_scan_stats (
+        .clk, .rst(rst || cap_rst), .vid_de, .vid_x, .vid_y, .vid_rgb,
+        .vid_frame_done, .cap_last_seq, .scan_stats
+    );
+    wire wr_vram = tg_vram_req && tg_vram_we && tg_vram_ack;
+    wire wr_pat = wr_vram && tg_vram_addr < 18'h3d800;
+    always_ff @(posedge clk) begin
+        tile_events[ 0] <= wr_pat && tg_vram_addr[17:16]==0;
+        tile_events[ 1] <= wr_pat && tg_vram_addr[17:16]==1;
+        tile_events[ 2] <= wr_pat && tg_vram_addr[17:16]==2;
+        tile_events[ 3] <= wr_pat && tg_vram_addr[17:16]==3;
+        tile_events[ 4] <= wr_vram && !wr_pat && tg_vram_addr < 18'h3e000;
+        tile_events[ 5] <= wr_vram && tg_vram_addr >= 18'h3e000;
+        tile_events[ 6] <= tg_pal_req && tg_pal_we && tg_pal_ack;
+        tile_events[ 7] <= wr_vram;
+        tile_events[ 8] <= wr_vram && tg_vram_wdata==0;
+        tile_events[ 9] <= dbg_vblank;
+        tile_events[10] <= fb_scan_sof;
+        tile_events[11] <= tg_snapshot_req && tg_snapshot_ack;
+    end
+
     wire [31:0] dbg_tris_out, dbg_px_tested, dbg_px_passed_z, dbg_px_shaded;
     wire [31:0] dbg_tc_hits, dbg_tc_misses;
     wire [7:0]  dbg_led;
@@ -647,6 +672,7 @@ module m3_de25_system #(
         .CLEAR_GFX_BEATS  (CLEAR_GFX_BEATS),
         .CLEAR_SND_BEATS  (CLEAR_SND_BEATS)
     ) u_loader (
+        .tile_events, .scan_stats,
         .clk               (clk),
         .rst               (rst),
         .memory_reset      (memory_reset),
@@ -728,4 +754,45 @@ module m3_de25_system #(
         .ldr_rdata         (ldr_rdata)
     );
 
+endmodule
+
+// Observe the raw 496x384 video once per scan. This diagnostic has
+// no path back to the renderer, frame slots, capture or scheduler.
+// Never infer the validity of a scan solely from the counters.
+// Check the frame sequence, total, capture drops and raw samples too.
+module m3_scan_stats (
+    input  logic        clk, rst,
+    input  logic        vid_de,
+    input  logic [8:0]  vid_x, vid_y,
+    input  logic [23:0] vid_rgb,
+    input  logic        vid_frame_done,
+    input  logic [31:0] cap_last_seq,
+    output logic [63:0] scan_stats
+);
+    logic [23:0] prev_px;
+    logic [14:0] black, sharp, pixels;
+    logic [2:0] edge_ch;
+    logic black_q, valid_q;
+    wire sample_px = vid_de && vid_x < 9'd496 && vid_y >= 9'd248 && vid_y < 9'd284;
+    for (genvar i = 0; i < 3; i++) begin : g_diff
+        wire signed [8:0] diff = $signed({1'b0, vid_rgb[i*8+:8]}) -
+                                 $signed({1'b0, prev_px[i*8+:8]});
+        always_ff @(posedge clk)
+            edge_ch[i] <= vid_x != 0 && (diff > 9'sd80 || diff < -9'sd80);
+    end
+    always_ff @(posedge clk) begin
+        if (sample_px) prev_px <= vid_rgb;
+        valid_q <= !rst && sample_px;
+        black_q <= !(|{vid_rgb[23:19],vid_rgb[15:11],vid_rgb[7:3]});
+        if (rst || vid_frame_done) begin
+            pixels <= 0;
+            sharp <= 0;
+            black <= 0;
+            scan_stats <= rst ? 64'd0 : {2'd0, sharp, black, cap_last_seq[15:0] + 16'd1, 1'b0, pixels};
+        end else if (valid_q) begin
+            pixels <= pixels + 1'd1;
+            if (black_q) black <= black + 1'd1;
+            if (|edge_ch) sharp <= sharp + 1'd1;
+        end
+    end
 endmodule
