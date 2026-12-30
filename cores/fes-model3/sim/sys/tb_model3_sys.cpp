@@ -335,10 +335,10 @@ static uint32_t build_synthetic_boot(SysMem& m, uint32_t& trap_pc, uint32_t& sto
 
     // 6. Main boot program at 0xFFF0_1000 (fixed_crom offset 0x701000)
     Asm p(0xFFF01000u);
-    // Clear status area in Backup RAM 0xF00C_0000..0xF00C_003F
+    // Clear status area in Backup RAM 0xF00C_0000..0xF00C_004F
     p.li32(31, 0xF00C0000u);
     p.li(3, 0);
-    for (int off = 0; off < 0x40; off += 4) p.stw(3, int16_t(off), 31);
+    for (int off = 0; off < 0x50; off += 4) p.stw(3, int16_t(off), 31);
 
     // Step A: MPC105 PCI probe (Dev 0, 13, 14) + BAR1 write + direct 0xF8FFF080 write
     p.li32(10, 0xF0800CF8u);
@@ -472,8 +472,8 @@ static uint32_t build_synthetic_boot(SysMem& m, uint32_t& trap_pc, uint32_t& sto
     p.li32(3, 0x00000080u);
     p.stw(3, 0x60, 20);
     p.stw(3, 0x68, 20);
-    // Ping-pong flip line reg 0x08 = 260 (0x104 -> bswap32 = 0x04010000)
-    p.li32(3, 0x04010000u); p.stw(3, 0x08, 20);
+    // Ping-pong flip line reg 0x08 = 383 (0x17F -> bswap32 = 0x7F010000, matching Lost World)
+    p.li32(3, 0x7F010000u); p.stw(3, 0x08, 20);
 
     // A denied data access should take DSI even while a divide is
     // pending. Preserve DAR and SRR0, then resume after the bad load.
@@ -688,8 +688,19 @@ static uint32_t build_synthetic_boot(SysMem& m, uint32_t& trap_pc, uint32_t& sto
     p.label("fifo_loop");
     p.stw(3, 0, 24); p.bdnz("fifo_loop");
 
-    // Step K: Enable VBL IRQ (0xF010_0014 = 0x02), trigger Tilegen DrawFrame + Real3D Flush
+    // Step K: Enable VBL IRQ (0xF010_0014 = 0x02), verify pp_line == 383 flips
+    // ping_pong (0 -> 1) at line 383 without colliding with VBlank entry, then trigger DrawFrame + Flush.
+    p.li32(26, 0x84000000u);
+    p.lwz(4, 0, 26);
+    p.stw(4, 0x44, 31);
     p.li(3, 0x02); p.stb(3, 0x14, 13);
+    p.label("wait_pp383_vbl");
+    p.lwz(4, 0x18, 31);
+    p.cmpwi(0, 4, 0);
+    p.beq("wait_pp383_vbl");
+    p.lwz(4, 0, 26);
+    p.stw(4, 0x48, 31);
+
     p.li32(3, 0x01000000u); p.stw(3, 0x0C, 20); // Tilegen DrawFrame (0xF118_000C)
     p.li32(25, 0x88000000u);
     p.stw(3, 0, 25); // Real3D Flush (0x8800_0000)
@@ -698,7 +709,6 @@ static uint32_t build_synthetic_boot(SysMem& m, uint32_t& trap_pc, uint32_t& sto
     // then overwrite cull_lo[0x100] (0x8C00_0414) and cull_lo[0x1000] (0x8C00_4014) mid-render.
     // Doing this before wait_vbl catches the active frame even if it starts before VBlank.
     // The host update log must keep the in-flight frame intact and expose the write on readback.
-    p.li32(26, 0x84000000u);
     p.label("wait_r3d_busy");
     p.lwz(4, 0, 26);
     p.andi_(5, 4, 0x8000u);
@@ -710,10 +720,10 @@ static uint32_t build_synthetic_boot(SysMem& m, uint32_t& trap_pc, uint32_t& sto
     p.li(3, 0);
     p.stw(3, 0x14, 27); // zero matrix entry if applied live
 
-    // Wait for VBL IRQ (vbl_irq_cnt @ 0xF00C_0018 >= 1)
+    // Wait for next VBL IRQ (vbl_irq_cnt @ 0xF00C_0018 >= 2)
     p.label("wait_vbl");
     p.lwz(4, 0x18, 31);
-    p.cmpwi(0, 4, 0);
+    p.cmpwi(0, 4, 1);
     p.beq("wait_vbl");
 
     // Wait for Real3D done (bit 23 of LE status = bit 15 of BE word at 0x8400_0000)
@@ -1302,6 +1312,11 @@ int main(int argc, char** argv) {
     chk("cull_lo_buffered_no_live_wr", !cull_lo_written_while_busy && cull_lo_log_seen_while_busy,
         (cull_lo_written_while_busy ? 1u : 0u) | (cull_lo_log_seen_while_busy ? 2u : 0u));
     chk("cull_lo_readback_after_render", cull_lo_rb == 0x00000001u, cull_lo_rb);
+    uint32_t pp383_pre  = SysMem::get_be32(m.backup_ram, 0x44);
+    uint32_t pp383_post = SysMem::get_be32(m.backup_ram, 0x48);
+    chk("pp_line_383_flipped",
+        (pp383_pre & 0x00000002u) == 0u && (pp383_post & 0x00000002u) != 0u,
+        (pp383_pre << 16) ^ pp383_post);
     uint32_t los0_le = ((los0 & 0xFFu) << 24) | ((los0 & 0xFF00u) << 8) | ((los0 >> 8) & 0xFF00u) | (los0 >> 24);
     float los0_f = 0.0f;
     std::memcpy(&los0_f, &los0_le, 4);

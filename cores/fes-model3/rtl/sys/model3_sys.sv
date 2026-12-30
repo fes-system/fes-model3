@@ -731,13 +731,14 @@ module model3_sys #(
         .dbg_led             (dbg_led)
     );
 
-    // Track VBL rising edge inside Tilegen (active line 383 = tg_in_active && tg_active_y == 383)
+    // Track VBlank entry rising edge inside Tilegen (start of raster_line 409, one scanline
+    // after active line 383, so pp_line == 383 flips ping_pong at line 383 before VBlank).
     logic tg_vbl_prev, tg_vbl_pulse;
-    wire  tg_vbl_now = tg_in_active && (tg_active_y == 9'd383);
+    wire  tg_vbl_now = tg_vblank;
     assign tg_vbl_pulse = tg_vbl_now && !tg_vbl_prev;
 
     always_ff @(posedge clk) begin
-        if (rst) tg_vbl_prev <= 1'b0;
+        if (rst) tg_vbl_prev <= 1'b1;
         else     tg_vbl_prev <= tg_vbl_now;
     end
 

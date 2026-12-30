@@ -15,9 +15,11 @@ Supported titles on DE25-Nano:
   (`vf3tb`), and *Sega Bass Fishing Deluxe* (`bassdx`) target 57.52 Hz with 60 Hz
   presentation, live dual-SCSP + shared `m68000` audio (44.1→48 kHz),
   93C46 EEPROM and Backup RAM persistence, and 8-channel ADC controls.
-- Step 1.5: *Virtua Striker 2* (`vs215`) via dynamic `M3L1` `CFG` `0xA8`
-  `step15` selection (`PVR=0x00060103`, `HID1=0xC000_0000` default and
-  Step 1.5 Real3D switches).
+- Step 1.5: *Virtua Striker 2* (`vs215`, `vs215o`, `vs29815`, `vs29915`),
+  *Scud Race* (`scud`, `scudau`, `scuddx`), *Scud Race Plus* (`scudplus`,
+  `scudplusa`), *Le Mans 24* (`lemans24`), and *The Lost World: Jurassic Park*
+  (`lostwsga`, `lostwsgp`) via dynamic `M3L1` `CFG` `0xA8` `step15` selection
+  (`PVR=0x00060103`, `HID1=0xC000_0000` default and Step 1.5 Real3D switches).
 - Step 2.0: *Virtua Striker 2* (`vs2`) via dynamic `M3L1` `CFG` `0xA8` bit 1
   (`step20`) selection (MPC106 PCI bridge at `0xFEC0_0CF8`/`0xFEE0_0CFC`,
   17-device JTAG chain, `0xC200_0000` Real3D DMA + command interface,

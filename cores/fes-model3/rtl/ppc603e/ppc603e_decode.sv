@@ -129,31 +129,27 @@ module ppc603e_decode
                 dec.wr_ca   = 1'b1;
             end
 
-            // cmpli crfD, L, rA, UIMM (L=0 for 32-bit; L=1 illegal on 32-bit PPC)
+            // cmpli crfD, L, rA, UIMM (32-bit MPC603e ignores L=inst[21])
             6'd10: begin
-                if (inst[21] == 1'b0) begin
-                    dec.unit      = UNIT_ALU;
-                    dec.dec_exc   = EXC_NONE;
-                    dec.alu_op    = ALU_CMPL;
-                    dec.imm       = {16'd0, inst[15:0]};
-                    dec.use_ra    = 1'b1;
-                    dec.use_imm   = 1'b1;
-                    dec.wr_cr_fld = 1'b1;
-                    dec.rd_xer    = 1'b1;
-                end
+                dec.unit      = UNIT_ALU;
+                dec.dec_exc   = EXC_NONE;
+                dec.alu_op    = ALU_CMPL;
+                dec.imm       = {16'd0, inst[15:0]};
+                dec.use_ra    = 1'b1;
+                dec.use_imm   = 1'b1;
+                dec.wr_cr_fld = 1'b1;
+                dec.rd_xer    = 1'b1;
             end
 
-            // cmpi crfD, L, rA, SIMM
+            // cmpi crfD, L, rA, SIMM (32-bit MPC603e ignores L=inst[21])
             6'd11: begin
-                if (inst[21] == 1'b0) begin
-                    dec.unit      = UNIT_ALU;
-                    dec.dec_exc   = EXC_NONE;
-                    dec.alu_op    = ALU_CMP;
-                    dec.use_ra    = 1'b1;
-                    dec.use_imm   = 1'b1;
-                    dec.wr_cr_fld = 1'b1;
-                    dec.rd_xer    = 1'b1;
-                end
+                dec.unit      = UNIT_ALU;
+                dec.dec_exc   = EXC_NONE;
+                dec.alu_op    = ALU_CMP;
+                dec.use_ra    = 1'b1;
+                dec.use_imm   = 1'b1;
+                dec.wr_cr_fld = 1'b1;
+                dec.rd_xer    = 1'b1;
             end
 
             // addic / addic. rD, rA, SIMM
@@ -348,27 +344,23 @@ module ppc603e_decode
             // Primary 31: extended integer, LSU indexed, SPR, CR, cache, sync
             6'd31: begin
                 unique case (xo10)
-                    10'd0: begin // cmp
-                        if (inst[21] == 1'b0) begin
-                            dec.unit      = UNIT_ALU;
-                            dec.dec_exc   = EXC_NONE;
-                            dec.alu_op    = ALU_CMP;
-                            dec.use_ra    = 1'b1;
-                            dec.use_rb    = 1'b1;
-                            dec.wr_cr_fld = 1'b1;
-                            dec.rd_xer    = 1'b1;
-                        end
+                    10'd0: begin // cmp (32-bit MPC603e ignores L=inst[21])
+                        dec.unit      = UNIT_ALU;
+                        dec.dec_exc   = EXC_NONE;
+                        dec.alu_op    = ALU_CMP;
+                        dec.use_ra    = 1'b1;
+                        dec.use_rb    = 1'b1;
+                        dec.wr_cr_fld = 1'b1;
+                        dec.rd_xer    = 1'b1;
                     end
-                    10'd32: begin // cmpl
-                        if (inst[21] == 1'b0) begin
-                            dec.unit      = UNIT_ALU;
-                            dec.dec_exc   = EXC_NONE;
-                            dec.alu_op    = ALU_CMPL;
-                            dec.use_ra    = 1'b1;
-                            dec.use_rb    = 1'b1;
-                            dec.wr_cr_fld = 1'b1;
-                            dec.rd_xer    = 1'b1;
-                        end
+                    10'd32: begin // cmpl (32-bit MPC603e ignores L=inst[21])
+                        dec.unit      = UNIT_ALU;
+                        dec.dec_exc   = EXC_NONE;
+                        dec.alu_op    = ALU_CMPL;
+                        dec.use_ra    = 1'b1;
+                        dec.use_rb    = 1'b1;
+                        dec.wr_cr_fld = 1'b1;
+                        dec.rd_xer    = 1'b1;
                     end
                     10'd4: begin // tw
                         dec.unit    = UNIT_ALU;
