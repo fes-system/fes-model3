@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Runner for the synthetic Real3D Step 1.0 golden reference scenes.
+// Runner for the synthetic Real3D golden reference scenes.
 #include "scenes.hpp"
 
 #include <cstdio>
@@ -19,11 +19,12 @@ int main(int argc, char** argv) {
     auto scenes = r3d_ref::get_all_scenes();
     int failed = 0;
 
-    std::printf("Real3D Step 1.0 golden reference (%zu scenes, %dx%d @ 57.52 Hz)\n",
+    std::printf("Real3D golden reference (%zu scenes, %dx%d @ 57.52 Hz)\n",
                 scenes.size(), r3d_ref::SCREEN_W, r3d_ref::SCREEN_H);
 
     for (const auto& sc : scenes) {
         renderer.reset_memory();
+        renderer.step15 = sc.step15;
         sc.build(renderer);
         renderer.capture_clipped_tris = sc.name == "flat_tri";
         renderer.render_frame(sc.sun_clamp, sc.block_culling);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Original synthetic Step 1.0 Real3D test scenes covering geometry,
+// Original synthetic Real3D test scenes covering geometry,
 // culling/LOD, texture unpack/formats, mipmaps/microtextures, lighting/specular,
 // fog layers, checkerboard translucency, priority/overlay/LOS, and perf bench.
 #include "scenes.hpp"
@@ -710,6 +710,206 @@ bool check_cull_tree(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// These scenes use one unshared polygon per model. The extra four
+// fractional bits on Step 1.5 leave the packed normals and UVs intact.
+void expand_positions(RefRenderer& r, unsigned model, unsigned count) {
+    for (unsigned v = 0; v < count; ++v) {
+        for (unsigned j = 0; j < 3; ++j) {
+            uint32_t& word = r.poly_ram[model + 7 + v * 4 + j];
+            word = ((word & ~255u) << 4) | (word & 255u);
+        }
+    }
+}
+
+void expand_node(RefRenderer& r, unsigned a, uint32_t scale, uint32_t texture) {
+    for (int j = 7; j >= 1; --j) r.cull_lo[a + j + 2] = r.cull_lo[a + j];
+    r.cull_lo[a + 1] = scale;
+    r.cull_lo[a + 2] = texture;
+}
+
+// Visit the deepest child first. Each deferred sibling then draws from
+// the restored parent, making every depth visible in the triangle stream.
+// Exercise unchanged transforms, indexed matrices and translations both
+// with and without a subsequent reset of the rotation.
+void build_matrix_paths(RefRenderer& r) {
+    PolyCfg p;
+    p.r = 255; p.g = 128; p.b = 32;
+    p.v[0] = {-0.0625f, -0.0625f, -4.125f};
+    p.v[1] = { 0.0625f, -0.0625f, -4.125f};
+    p.v[2] = {    0.0f,  0.0625f, -4.125f};
+    write_poly(r, 0x100, p);
+
+    constexpr uint32_t first = 0x100, model = 0x01000100;
+    VpCfg vp;
+    setup_basic_vp(r, vp, first);
+    write_base_matrix(r, vp.mat_base, 1, 0.0f, 0.09375f, 0.0f);
+    // A quarter turn ensures a reset consumes the intermediate basis.
+    r.cull_lo[vp.mat_base + 12 + 3] = 0;
+    r.cull_lo[vp.mat_base + 12 + 4] = f32_to_bits(-1.0f);
+    r.cull_lo[vp.mat_base + 12 + 6] = f32_to_bits(1.0f);
+    r.cull_lo[vp.mat_base + 12 + 7] = 0;
+    if (r.step15) expand_positions(r, 0x100, 3);
+    for (unsigned i = 0; i < 63; ++i) {
+        const uint32_t node = first + i * 32;
+        // The traversal visits node + 16 before the body of node.
+        write_cull_node(r, node, model, node + 16);
+        const uint32_t child = i == 62 ? model : node + 32;
+        const bool translate = i % 3 == 2;
+        const unsigned matrix = i % 3 == 1 ? 1 : 0;
+        write_cull_node(r, node + 16, child, 0x01000000u,
+                        translate, 0.125f, 0, 0, matrix);
+        if (i == 9 || i == 31 || i == 62) r.cull_lo[node + 16] |= 0x80;
+        if (r.step15) {
+            // Expand both nodes, overriding texture and scale only on
+            // the descent. Each sibling must recover its parent's values.
+            expand_node(r, node, 0, 0);
+            expand_node(r, node + 16, f32_to_bits(i % 2 ? 2.0f : 1.0f) | 1,
+                        0x8000 | ((i & 1) << 14) | (i << 7) | (i & 31));
+        }
+    }
+}
+bool check_matrix_paths(const RefRenderer& r, std::string& msg) {
+    if (r.stats.tris_submitted == 64) return true;
+    msg = "missing model after returning from child";
+    return false;
+}
+
+// A nonzero environment slot supplies an inverse transform. Its basis
+// cancels the coordinate fix-up, leaving the negated translation. Follow
+// it with alternating matrix loads, translations and basis resets.
+void build_matrix_env(RefRenderer& r) {
+    build_matrix_paths(r);
+    r.cull_hi[0x15] = 2;
+    const float env[12] = {0.0625f, -0.03125f, -0.25f, 0,1,0, 0,0,-1, -1,0,0};
+    for (unsigned i = 0; i < 12; ++i)
+        r.cull_lo[0x1000 + 24 + i] = f32_to_bits(env[i]);
+}
+
+// Direct and indexed detail selection share one threshold table. The
+// scaled radius on Step 1.5 selects the second model instead of the third.
+// Also exercise zero distance, an unseen node and a distant small object.
+void build_lod_ranges(RefRenderer& r) {
+    VpCfg v;
+    setup_basic_vp(r, v, 0x100);
+    const float limits[4] = {1.5f, 0.75f, 0.375f, 0.125f};
+    for (unsigned i = 0; i < 5; ++i) {
+        const unsigned model = (i + 1) * 0x100;
+        PolyCfg p;
+        p.is_quad = true;
+        p.r = i == 0 || i == 1 ? 255 : 0;
+        p.g = i == 1 || i == 4 ? 255 : 0;
+        p.b = i == 2 ? 255 : 0;
+        const float z = i == 4 ? -4 : 0;
+        p.v[0] = {-0.75f,-0.75f,z};
+        p.v[1] = { 0.75f,-0.75f,z};
+        p.v[2] = { 0.75f, 0.75f,z};
+        p.v[3] = {-0.75f, 0.75f,z};
+        write_poly(r, model, p);
+        if (r.step15) expand_positions(r, model, 4);
+        if (i < 4) {
+            r.cull_lo[v.lod_base + 8 + 2*i] = f32_to_bits(limits[i]);
+            r.cull_lo[v.lod_base + 9 + 2*i] = f32_to_bits(16.0f);
+            r.cull_lo[0x300 + i] = 0x01000000u | model;
+        }
+    }
+    write_cull_node(r, 0x100, 0x01000100, 0x120, true, -2, 0, -4, 0, 1, 1, 2);
+    write_cull_node(r, 0x120, 0x01000300, 0x140, true,  2, 0, -4, 0, 1, 1, 2, 0x08);
+    write_cull_node(r, 0x140, 0x01000100, 0x160, true, 10, 0, -4, 0, 1, 1, 2);
+    write_cull_node(r, 0x160, 0x01000100, 0x180, true,  0, 0, -24, 0, 1, 1, 1);
+    write_cull_node(r, 0x180, 0x01000500, 0x01000000, false, 0, 0, 0, 0, 1);
+    if (r.step15) {
+        for (unsigned a = 0x100; a <= 0x180; a += 32)
+            expand_node(r, a, f32_to_bits(2.0f) | 1, 0);
+    }
+}
+bool check_lod_ranges(const RefRenderer& r, std::string& msg) {
+    auto c = r.get_resolved_pixel(372, 192);
+    if (r.stats.nodes_culled == 2 && pr(r.get_resolved_pixel(124, 192)) == 255 &&
+        pg(r.get_resolved_pixel(248, 192)) == 255 &&
+        (r.step15 ? pg(c) == 255 && pr(c) == 255 : pb(c) == 255)) return true;
+    msg = "wrong LOD or scaled cull range";
+    return false;
+}
+
+// The decal in viewport zero and the ordinary quad in viewport one
+// have the same adjusted depth. The last writer must be viewport one.
+void build_viewport_order(RefRenderer& r) {
+    write_base_matrix(r, 0x1000);
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t model = 0x100 + i * 0x100;
+        write_cull_node(r, 0x100 + i * 32, 0x01000000u | model);
+        PolyCfg p;
+        p.is_quad = true;
+        p.layered = i == 0;
+        p.r = 0; p.g = i ? 0 : 255; p.b = i ? 255 : 0;
+        const float z = 2044.0f * (p.layered ? LAYER_DEPTH_BIAS : 1.0f);
+        p.v[0] = {-z,-z,-z};
+        p.v[1] = { z,-z,-z};
+        p.v[2] = { z, z,-z};
+        p.v[3] = {-z, z,-z};
+        write_poly(r, model, p);
+        VpCfg v;
+        v.w = v.h = 64;
+        v.b = -1; v.t = 1;
+        v.child = 0x100 + i * 32;
+        v.next = i ? 0x01000000 : 0x800040;
+        write_viewport(r, i * 64, v);
+    }
+}
+bool check_viewport_order(const RefRenderer& r, std::string& msg) {
+    if (pb(r.get_resolved_pixel(32,32)) == 255) return true;
+    msg = "later viewport did not cover the decal";
+    return false;
+}
+
+// A decal inherits both the previous viewport's last polygon and its
+// colour table. The other node overwrites both before the decal replay.
+// Exercise the same ordering in the high-priority overlay.
+void build_viewport_state(RefRenderer& r) {
+    write_base_matrix(r, 0x1000);
+    r.poly_ram[0x500] = 0x0000ff00;
+    r.poly_ram[0x600] = 0x00ff0000;
+    for (unsigned i = 0; i < 2; ++i) {
+        PolyCfg p;
+        p.is_quad = true;
+        p.high_pri = true;
+        p.rgb_color = false;
+        float x = i ? 0.0f : -4.0f;
+        p.v[0] = {x,     -4,-4};
+        p.v[1] = {x + 4, -4,-4};
+        p.v[2] = {x + 4,  4,-4};
+        p.v[3] = {x,      4,-4};
+        write_poly(r, 0x100 + i * 0x100, p);
+
+        VpCfg v;
+        v.x = i * 64;
+        v.w = v.h = 64;
+        v.b = -1; v.t = 1;
+        v.child = 0x100 + i * 32;
+        v.next = i ? 0x01000000 : 0x800040;
+        write_viewport(r, i * 64, v);
+        // Siblings run before the node body. Bit 28 permits the sibling
+        // pointer on the node that sets the colour table.
+        write_cull_node(r, v.child, 0x01000100 + i * 0x100, i ? 0x140 : 0x01000000,
+                        false, 0, 0, 0, 0, 0x7f, 100, 100, 0x10000000,
+                        0x500 + i * 0x100, true);
+    }
+    PolyCfg decal;
+    decal.is_quad = true;
+    decal.high_pri = true;
+    decal.rgb_color = false;
+    decal.shared = 0xf;
+    decal.layered = true;
+    write_poly(r, 0x300, decal);
+    write_cull_node(r, 0x140, 0x01000300);
+}
+bool check_viewport_state(const RefRenderer& r, std::string& msg) {
+    if (pg(r.get_resolved_pixel(80, 32)) == 255 &&
+        pr(r.get_resolved_pixel(112, 32)) == 255) return true;
+    msg = "shared decal or colour table was lost";
+    return false;
+}
+
 // --- Scene 4: tex_formats ---
 void build_tex_formats(RefRenderer& r) {
     // 16-bit T1RGB5 32x32 checker at (0,0) page 0
@@ -1169,6 +1369,13 @@ std::vector<SceneDesc> get_all_scenes() {
     return {
         { "flat_tri",      false, false, build_flat_tri,      check_flat_tri },
         { "gouraud_quad",  false, false, build_gouraud_quad,  check_gouraud_quad },
+        { "matrix_paths",  false, false, build_matrix_paths,  check_matrix_paths },
+        { "matrix_paths15", false, false, build_matrix_paths,  check_matrix_paths, true },
+        { "matrix_env", false, false, build_matrix_env, check_matrix_paths },
+        { "lod_ranges", false, false, build_lod_ranges, check_lod_ranges },
+        { "lod_ranges15", false, false, build_lod_ranges, check_lod_ranges, true },
+        { "viewport_order", false, false, build_viewport_order, check_viewport_order },
+        { "viewport_state", false, false, build_viewport_state, check_viewport_state },
         { "cull_tree",     false, false, build_cull_tree,     check_cull_tree },
         { "tex_formats",   false, false, build_tex_formats,   check_tex_formats },
         { "mip_micro",     false, false, build_mip_micro,     check_mip_micro },

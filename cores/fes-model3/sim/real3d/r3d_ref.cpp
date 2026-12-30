@@ -1447,6 +1447,9 @@ void RefRenderer::rasterize_tri(const TriState& tri, const ViewportState& vp) {
             ct.layered = tri.layered;
             ct.textured = tri.textured;
             ct.tex_fmt = tri.tex_fmt;
+            ct.tex_x = tri.tex_x;
+            ct.tex_y = tri.tex_y;
+            ct.tex_page = tri.tex_page;
             captured_tris.push_back(ct);
         }
 
