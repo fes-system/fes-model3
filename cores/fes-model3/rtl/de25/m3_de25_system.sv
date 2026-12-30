@@ -236,6 +236,7 @@ module m3_de25_system #(
     wire [3:0]  dbg_retire;
     wire        dbg_ppc_int_n, dbg_r3d_busy, dbg_scsi_busy;
     wire [31:0] dbg_pc, dbg_inst, dbg_nodes_visited, dbg_nodes_culled;
+    wire [26:0] depth_events;
     wire [31:0] dbg_tris_out, dbg_px_tested, dbg_px_passed_z, dbg_px_shaded;
     wire [31:0] dbg_tc_hits, dbg_tc_misses;
     wire [7:0]  dbg_led;
@@ -496,6 +497,7 @@ module m3_de25_system #(
         .tc_mem_req     (tc_mem_req),
         .tc_mem_addr    (tc_mem_addr),
         .tc_mem_next    (tc_mem_next),
+        .depth_events,
         .tc_mem_ack     (tc_mem_ack),
         .tc_mem_row     (tc_mem_row),
         .tc_mem_rdata   (tc_mem_rdata),
@@ -647,6 +649,7 @@ module m3_de25_system #(
         .CLEAR_GFX_BEATS  (CLEAR_GFX_BEATS),
         .CLEAR_SND_BEATS  (CLEAR_SND_BEATS)
     ) u_loader (
+        .phase_events({dbg_r3d_busy, depth_events}),
         .clk               (clk),
         .rst               (rst),
         .memory_reset      (memory_reset),

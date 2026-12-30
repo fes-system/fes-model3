@@ -87,6 +87,8 @@ int main(int argc, char** argv) {
 
     bool scan_fresh = false, sys_write = false;
     uint32_t draw_base = 0, scan_base = 0;
+    unsigned depth_r = 0, depth_w = 0, ack_r = 0, ack_w = 0, hazard = 0;
+    bool depth_ok = true;
     auto tick = [&]() {
         // A writable system word completes on FIFO admission.
         top->eval();
@@ -99,8 +101,21 @@ int main(int argc, char** argv) {
         bool w_last = top->axi_wlast != 0;
         bool b_hs  = top->axi_bvalid && top->axi_bready;
 
+        bool enabled = !top->rst && !top->guest_rst && top->memory_ready;
+        bool rd = enabled && top->fb_rd_req;
+        bool wr = enabled && top->fb_wr_req;
+        bool read_data = rd && top->fb_rd_ack;
+        bool write_data = wr && top->fb_wr_ack;
         top->clk = 1;
         top->eval();
+        unsigned events=top->depth_events;
+        depth_ok &= (events&1)==unsigned(rd);
+        depth_ok &= (events>>16&1)==unsigned(wr);
+        depth_ok &= (events>>17&1)==unsigned(write_data);
+        depth_ok &= __builtin_popcount(events & 14)==int(read_data);
+        depth_ok &= __builtin_popcount(events & 0x3fe)==int(rd);
+        depth_ok &= __builtin_popcount(events & 0x3e0000)==int(wr);
+        depth_r+=rd;depth_w+=wr;ack_r+=read_data;ack_w+=write_data;hazard+=!!(events&32);
 
         if (b_hs && !b_q.empty()) b_q.pop_front();
         if (aw_hs) {
@@ -3017,6 +3032,8 @@ int main(int argc, char** argv) {
     top->tg_vram_scan = 0;
     chk("map_snapshot_reject_error", map_ok && tile_ok && top->axi_fault, top->tg_vram_rdata);
 
+    std::printf("depth read=%u ack=%u write=%u ack=%u hazard=%u\n",depth_r,ack_r,depth_w,ack_w,hazard);
+    chk("depth_clock_accounting",depth_ok && depth_r>ack_r && depth_w>ack_w && ack_r>40 && ack_w>8, depth_r);
     std::printf("%s: m3_bankb_axi (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     delete top;
     return fails ? 1 : 0;

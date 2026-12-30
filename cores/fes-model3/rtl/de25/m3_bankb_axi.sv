@@ -84,6 +84,7 @@ module m3_bankb_axi (
     input  logic         tc_mem_req,
     input  logic [13:0]  tc_mem_addr,
     input  logic [14:0]  tc_mem_next,
+    output logic [26:0]  depth_events,
     output logic         tc_mem_ack,
     output logic [3:0]   tc_mem_row,
     output logic [255:0] tc_mem_rdata,
@@ -2867,4 +2868,45 @@ module m3_bankb_axi (
         end
     end
 
+    // Counter banks share one edge. The first nine categories partition
+    // read clocks, and the five after the write total partition writes.
+    logic probe_start;
+    always_ff @(posedge clk) probe_start <= fbds_rd_en && !check_clear && !guest_rst && !rst && memory_ready;
+    wire probe_miss = req_fb_rd && fbds_checked;
+    wire probe_first = probe_miss && !filling_depth;
+    wire probe_post = fb_wr_req && !fb_wr_ack;
+    wire probe_room = wf_cnt < 15 || (wf_cnt == 15 && !(fb_wr_rgba_we && fb_wr_ds_we));
+    always_ff @(posedge clk) begin
+        if (rst || guest_rst || !memory_ready)
+            depth_events <= '0;
+        else begin
+            depth_events[ 0] <= fb_rd_req;
+            depth_events[ 1] <= fb_rd_req && fb_rd_ack && fast_depth && same_word;
+            depth_events[ 2] <= fb_rd_req && fb_rd_ack && fast_depth && !same_word;
+            depth_events[ 3] <= fb_rd_req && fb_rd_ack && !fast_depth;
+            depth_events[ 4] <= req_fb_rd && !fbds_checked && fbds_rd_en;
+            depth_events[ 5] <= req_fb_rd && !fbds_checked && !fbds_rd_en && ds_collision;
+            depth_events[ 6] <= req_fb_rd && !fbds_checked && !fbds_rd_en && !ds_collision;
+            depth_events[ 7] <= probe_miss && filling_depth;
+            depth_events[ 8] <= probe_first && rd_state == RD_FBDS_TAG;
+            depth_events[ 9] <= probe_first && rd_state != RD_FBDS_TAG;
+            depth_events[10] <= req_fb_rd && !fbds_checked && !fbds_rd_en && ds_collision && ds_upd_active && ds_upd_set[9:4] == depth_index(ds_read) && ds_upd_set[3:0] != ds_read[6:3];
+            depth_events[11] <= probe_first && rd_state != RD_FBDS_TAG && ds_map_valid && !ds_written_q && !ds_map_collision;
+            depth_events[12] <= probe_first && rd_state != RD_FBDS_TAG && ds_wr_cnt[ds_read[8:7]] != 0;
+            depth_events[13] <= ds_allocate_zero;
+            depth_events[14] <= rd_state == RD_FBDS_FILL && axi_rready && axi_rvalid;
+            depth_events[15] <= fb_rd_req && fb_rd_need_rgba;
+            depth_events[16] <= fb_wr_req;
+            depth_events[17] <= fb_wr_req && fb_wr_ack;
+            depth_events[18] <= probe_post && !req_fb_wr && (fb_ds_pend || (ds_upd_active && !fb_wr_rgba_we));
+            depth_events[19] <= probe_post && !req_fb_wr && !fb_ds_pend && (!ds_upd_active || fb_wr_rgba_we);
+            depth_events[20] <= req_fb_wr && probe_room;
+            depth_events[21] <= req_fb_wr && !probe_room;
+            depth_events[22] <= fb_wr_req && fb_wr_ack && fb_wr_ds_we && fb_wr_rgba_we;
+            depth_events[23] <= req_fb_rd && probe_post;
+            depth_events[24] <= probe_start && ds_map_valid && !ds_written_q && !ds_map_collision && !check_clear;
+            depth_events[25] <= wf_push_c && !wf_push;
+            depth_events[26] <= open_head;
+        end
+    end
 endmodule
