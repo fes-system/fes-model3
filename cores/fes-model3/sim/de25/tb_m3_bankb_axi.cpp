@@ -46,6 +46,9 @@ int main(int argc, char** argv) {
     top->rst = 1;
     top->guest_rst = 1;
     top->memory_ready = 1;
+    top->tri_wr_req = top->tri_rd_req = 0;
+    top->tri_wr_addr = top->tri_rd_addr = top->tri_rd_four = 0;
+    for (int i = 0; i < 8; ++i) top->tri_wr_data[i] = 0;
     top->sys_mem_req = 0; top->sys_mem_we = 0; top->sys_mem_region = 0; top->sys_mem_addr = 0;
     top->sys_mem_be = 0; top->sys_mem_wdata = 0;
     top->r3d_mem_req = 0; top->r3d_mem_we = 0; top->r3d_mem_region = 0; top->r3d_mem_addr = 0;
@@ -215,6 +218,131 @@ int main(int argc, char** argv) {
     // Test 4: Back-to-back bulk clear with r3d_raster-style 1-cycle req deassertion after ack
     top->guest_rst = 0;
     b_fast = false;
+    // The spill client uses all eight words in the beat, unlike the
+    // narrower posted clients. Hold B late and stall AW and W independently.
+    {
+        bool ok = true;
+        constexpr unsigned beats = 96;
+        auto beat = [](unsigned n) { return (0x7fe0 + n) & 0x7fffu; };
+        auto pattern = [](unsigned n, unsigned lane) {
+            return 0xabc00000u ^ (n * 0x08080808u) ^ (lane * 0x11111111u);
+        };
+        unsigned posted = 0, address = 0, data = 0, replies = 0, peak = 0;
+        b_delay = 48;
+        for (unsigned t = 0; t < 3000 && replies < beats; ++t) {
+            top->tri_wr_req = posted < beats;
+            top->tri_wr_addr = beat(posted);
+            for (unsigned j = 0; j < 8; ++j) top->tri_wr_data[j] = pattern(posted, j);
+            top->axi_awready = t % 5 > 1;
+            top->axi_wready = t % 7 > 2;
+            top->eval();
+            if (top->tri_wr_grant) ++posted;
+            if (top->axi_awvalid && top->axi_awready) {
+                ok &= top->axi_awlen == 0 && top->axi_awaddr == 0x03800000 + beat(address) * 32;
+                ++address;
+            }
+            if (top->axi_wvalid && top->axi_wready) {
+                ok &= top->axi_wlast && top->axi_wstrb == 0xffffffffu;
+                for (unsigned j = 0; j < 8; ++j) ok &= top->axi_wdata[j] == pattern(data, j);
+                ++data;
+            }
+            if (top->axi_bvalid && top->axi_bready) ++replies;
+            tick();
+            ok &= posted - replies == top->tri_wr_pending;
+            if (peak < posted - replies) peak = posted - replies;
+        }
+        top->tri_wr_req = 0;
+        top->axi_awready = top->axi_wready = 1;
+        b_delay = 2;
+        tick();
+        chk("triangle_write_order_and_credits", ok && posted == beats && address == beats &&
+            data == beats && replies == beats && peak > 16 && !top->axi_fault, peak);
+
+        // Cancel a burst during guest reset. AXI still owes every beat.
+        // Verify that a subsequent guest receives only its own records.
+        for (unsigned pass = 0; pass < 4; ++pass) {
+            const bool cancel = pass == 2;
+            const unsigned size = (pass & 1) ? 4 : 16;
+            unsigned first = pass == 0 ? 0x1ffcu : pass == 1 ? 0x1fffu : pass + 2;
+            top->axi_arready = 0;
+            top->tri_rd_req = 1;
+            top->tri_rd_four = size == 16;
+            top->tri_rd_addr = first;
+            for (int i = 0; i < 200 && !top->axi_arvalid; ++i) tick();
+            for (int i = 0; i < 8; ++i) {
+                tick();
+                ok &= top->axi_arvalid && top->axi_araddr == 0x03800000 + first * 128 &&
+                      top->axi_arlen == size - 1 && !top->tri_rd_valid;
+            }
+            top->axi_arready = 1;
+            tick();
+            for (unsigned i = 0; i < size; ++i) {
+                top->guest_rst = cancel && i == 6;
+                if (top->guest_rst) top->tri_rd_req = 0;
+                top->axi_rvalid = top->axi_rlast = 0;
+                if (i % 3 == 1) tick();
+                top->eval();
+                ok &= !top->tri_rd_valid;
+                top->axi_rvalid = 1;
+                top->axi_rlast = i + 1 == size;
+                for (unsigned j = 0; j < 8; ++j) top->axi_rdata[j] = pattern(i + pass * 32, j);
+                top->eval();
+                ok &= top->axi_rready && bool(top->tri_rd_valid) == (!cancel || i < 6);
+                if (top->tri_rd_valid) {
+                    ok &= top->tri_rd_last == top->axi_rlast;
+                    for (unsigned j = 0; j < 8; ++j)
+                        ok &= top->tri_rd_data[j] == pattern(i + pass * 32, j);
+                }
+                tick();
+            }
+            top->tri_rd_req = top->axi_rvalid = top->axi_rlast = 0;
+            tick();
+            ok &= !top->axi_arvalid && !top->tri_rd_valid && !top->axi_fault;
+        }
+        chk("triangle_read_reset_and_alignment", ok && top->axi_idle, top->axi_idle);
+
+        // A sample miss can reserve the next AR while the triangle
+        // burst is still returning. Stall AR and keep the two replies
+        // separate, including the halfword selection on the sample.
+        top->tri_rd_addr = 4;
+        top->tri_rd_four = top->tri_rd_req = 1;
+        for (int n = 0; n < 20 && !top->axi_arvalid; ++n) tick();
+        bool overlap = top->axi_arvalid && top->axi_araddr == 0x03800200 && top->axi_arlen == 15;
+        tick();
+        top->snd_mem_req = 1;
+        top->snd_mem_we = 0;
+        top->snd_mem_region = 3;
+        top->snd_mem_addr = 0x255;
+        for (int n = 0; n < 16; ++n) {
+            top->axi_arready = n >= 8;
+            top->axi_rvalid = 1;
+            top->axi_rlast = n == 15;
+            for (int j = 0; j < 8; ++j) top->axi_rdata[j] = pattern(n, j);
+            top->eval();
+            if (n >= 6 && n <= 8)
+                overlap &= top->axi_arvalid && top->axi_araddr == 0x070004a0 && !top->axi_arlen;
+            if (n > 8) overlap &= !top->axi_arvalid;
+            overlap &= top->axi_rready && top->tri_rd_valid && !top->snd_mem_ack &&
+                       top->tri_rd_data[2] == pattern(n, 2);
+            tick();
+        }
+        top->tri_rd_req = 0;
+        top->axi_rvalid = 0;
+        for (int n = 0; n < 8 && !top->axi_rready; ++n) tick();
+        top->axi_rvalid = 1;
+        top->axi_rdata[2] = 0x76543210u;
+        top->eval();
+        overlap &= top->axi_rready && !top->tri_rd_valid;
+        tick();
+        overlap &= top->snd_mem_ack && top->snd_mem_rdata == 0x7654;
+        top->snd_mem_req = top->axi_rvalid = top->axi_rlast = 0;
+        for (int n = 0; n < 8; ++n) {
+            tick();
+            overlap &= !top->snd_mem_ack && !top->axi_arvalid && !top->tri_rd_valid;
+        }
+        chk("triangle_sound_handover", overlap && top->axi_idle && !top->axi_fault, top->snd_mem_rdata);
+    }
+
     fb_clr_bursts = 0;
     ds_clr_bursts = 0;
     top->fb_clr_req = 1;
@@ -618,6 +746,10 @@ int main(int argc, char** argv) {
             tick();
             for (unsigned i = 4; i < 8; ++i)
                 prefix_ok &= read_lane(240 + i, 0x10000 + i, los(i), true);
+            // A stride of two stays on the registered prefix even
+            // when the rest of the AXI fill has not yet arrived.
+            for (unsigned i : {1u, 3u, 5u, 7u})
+                prefix_ok &= read_lane(240 + i, 0x10000 + i, los(i), true);
             top->fb_rd_addr = 254;
             tick();
             prefix_ok &= !top->fb_rd_ack;
@@ -653,28 +785,41 @@ int main(int argc, char** argv) {
                     top->fb_rd_stencil == los(lane);
         tick();
     }
+    // Keep serving all lanes in both directions. Repeating an
+    // address is a new back-to-back request. Crossing the word
+    // boundary below still needs a synchronous read.
+    extra_waits = 0;
+    for (unsigned i : {6u, 4u, 2u, 0u, 0u, 2u, 4u, 6u, 3u, 7u})
+        lanes_ok &= read_lane(240 + i, 0x10000 + i, los(i), true);
+    chk("checkerboard_depth_lanes", lanes_ok && extra_waits == 0, extra_waits);
     top->fb_rd_addr = 248;
     top->eval();
     lanes_ok &= !top->fb_rd_ack;
     tick();
     lanes_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10008;
     tick();
-    // A write to the following lane must prevent stale forwarding.
-    top->fb_wr_addr = top->fb_rd_addr = 249;
-    top->fb_wr_req = top->fb_wr_ds_we = 1;
-    top->fb_wr_rgba_we = 0;
-    top->fb_wr_depth = 0x3F80BEEFu;
-    top->fb_wr_stencil = 0x80;
-    top->eval();
-    lanes_ok &= !top->fb_rd_ack;
-    for (int n = 0; n < 20 && !top->fb_wr_ack; ++n) tick();
-    lanes_ok &= top->fb_wr_ack && !top->fb_rd_ack;
-    tick();
-    top->fb_wr_req = 0;
-    for (int n = 0; n < 20 && !top->fb_rd_ack; ++n) tick();
-    lanes_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x3F80BEEFu &&
-                top->fb_rd_stencil == 0x80 && !top->axi_arvalid;
-    tick();
+    // A store to either the next or an earlier lane must prevent
+    // stale forwarding, including when both accesses target lane 1.
+    for (uint32_t depth : {0x3F80BEEFu, 0x3F80CAFEu}) {
+        if (depth == 0x3F80CAFEu)
+            lanes_ok &= read_lane(255, 0x1000F, los(15), true);
+        top->fb_wr_addr = top->fb_rd_addr = 249;
+        top->fb_wr_req = top->fb_wr_ds_we = 1;
+        top->fb_wr_rgba_we = 0;
+        top->fb_wr_depth = depth;
+        top->fb_wr_stencil = 0x80;
+        top->eval();
+        lanes_ok &= !top->fb_rd_ack;
+        for (int n = 0; n < 20 && !top->fb_wr_ack; ++n) tick();
+        lanes_ok &= top->fb_wr_ack && !top->fb_rd_ack;
+        tick();
+        top->fb_wr_req = 0;
+        for (int n = 0; n < 20 && !top->fb_rd_ack; ++n) tick();
+        lanes_ok &= top->fb_rd_ack && top->fb_rd_depth == depth &&
+                    top->fb_rd_stencil == 0x80 && !top->axi_arvalid;
+        tick();
+    }
+    lanes_ok &= extra_waits == 0;
     top->fb_rd_req = 0;
     tick();
     chk("consecutive_depth_lanes", lanes_ok && !top->axi_fault, top->fb_rd_depth);

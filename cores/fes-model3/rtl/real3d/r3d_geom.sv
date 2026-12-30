@@ -2225,10 +2225,9 @@ module r3d_geom
                     tri_out.micro_id       <= poly_hdr[2][7:5];
                     tri_out.micro_min_lod  <= poly_hdr[2][3:2];
                     tri_out.tex_fmt        <= orig_f;
-                    tri_out.tex_x          <= step15 ? {({poly_hdr[4][4:0], poly_hdr[5][7]} + cur_tex_off_x), 5'b00000}
-                                                     : {poly_hdr[4][4:0], poly_hdr[5][7], 5'b00000};
-                    tri_out.tex_y          <= step15 ? {(poly_hdr[5][4:0] + cur_tex_off_y), 5'b00000}
-                                                     : {poly_hdr[5][4:0], 5'b00000};
+                    tri_out.tex_x          <= {poly_hdr[4][4:0], poly_hdr[5][7]} +
+                                              (step15 ? cur_tex_off_x : 6'd0);
+                    tri_out.tex_y          <= poly_hdr[5][4:0] + (step15 ? cur_tex_off_y : 5'd0);
                     tri_out.tex_w_code     <= twc;
                     tri_out.tex_h_code     <= thc;
                     tri_out.tex_page       <= step15 ? (poly_hdr[4][6] ^ cur_tex_page) : poly_hdr[4][6];
@@ -2500,7 +2499,6 @@ module r3d_geom
                         tri_out.col_a          <= poly_alpha_f;
                         tri_out.orig_col_a     <= poly_orig_a;
                         tri_out.flat_spec_rz   <= flat_spec_rz;
-                        tri_out.proj_3_2       <= R3D_NEAR_PLANE;
                         tri_valid              <= 1'b1;
                         dbg_tris_out           <= dbg_tris_out + 32'd1;
                     end else if (tri_ready) begin
