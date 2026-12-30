@@ -133,6 +133,18 @@ module m3_de25_system #(
     wire [15:0] tex_wdata;
     wire [1:0]  tex_be;
 
+    wire                 tri_wr_req;
+    wire         [14:0]  tri_wr_addr;
+    wire         [255:0] tri_wr_data;
+    wire                 tri_wr_grant;
+    wire         [5:0]   tri_wr_pending;
+    wire                 tri_rd_req;
+    wire         [12:0]  tri_rd_addr;
+    wire                 tri_rd_four;
+    wire                 tri_rd_valid;
+    wire         [255:0] tri_rd_data;
+    wire                 tri_rd_last;
+
     wire        tc_mem_req, tc_mem_ack;
     wire [13:0] tc_mem_addr;
     wire [14:0] tc_mem_next;
@@ -304,6 +316,8 @@ module m3_de25_system #(
         .tex_wdata         (tex_wdata),
         .tex_be            (tex_be),
         .tex_ack           (tex_ack),
+        .tri_wr_req, .tri_wr_addr, .tri_wr_data, .tri_wr_grant, .tri_wr_pending,
+        .tri_rd_req, .tri_rd_addr, .tri_rd_four, .tri_rd_valid, .tri_rd_data, .tri_rd_last,
         .tc_mem_req        (tc_mem_req),
         .tc_mem_addr       (tc_mem_addr),
         .tc_mem_next       (tc_mem_next),
@@ -469,6 +483,8 @@ module m3_de25_system #(
         .tex_wdata      (tex_wdata),
         .tex_be         (tex_be),
         .tex_ack        (tex_ack),
+        .tri_wr_req, .tri_wr_addr, .tri_wr_data, .tri_wr_grant, .tri_wr_pending,
+        .tri_rd_req, .tri_rd_addr, .tri_rd_four, .tri_rd_valid, .tri_rd_data, .tri_rd_last,
         .tc_mem_req     (tc_mem_req),
         .tc_mem_addr    (tc_mem_addr),
         .tc_mem_next    (tc_mem_next),

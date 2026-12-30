@@ -6,6 +6,7 @@
 #include "scenes.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -116,6 +117,9 @@ static void fog_pair(r3d_ref::RefRenderer& r, unsigned x, unsigned y) {
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     auto* top = new Vr3d_top;
+    top->tri_wr_grant = top->tri_rd_valid = top->tri_rd_last = 0;
+    top->tri_wr_pending = 0;
+    std::vector<std::array<uint32_t, 8>> spill(32768);
     top->rst = 1;
     top->step15 = 0;
     top->txup_direct_en = 0;
@@ -348,9 +352,12 @@ int main(int argc, char** argv) {
         if (sc.name == "depth_pairs") visits.resize(W * H);
         fog_fills = 0;
         unsigned depth_wait = 0, write_wait = 0;
+        const uint32_t shaded_start = top->dbg_px_shaded;
+        unsigned depth_reads = 0;
         uint32_t held_read = 0;
         uint32_t held_addr = 0, held_colour = 0, held_depth = 0;
         unsigned held_mark = 0, held_stencil = 0;
+        unsigned sent = 0, received = 0, burst = 0;
         uint64_t cycles = 0;
         bool done = false;
         const uint64_t max_cyc = (sc.name == "perf_bench" || sc.name == "frustum_clip") ? 100000000ull : 40000000ull;
@@ -395,6 +402,7 @@ int main(int argc, char** argv) {
                     top->fb_rd_rgba = fb.rgba[a];
                     top->fb_rd_depth = fb.depth[a];
                     top->fb_rd_stencil = fb.stencil[a];
+                    if (!top->fb_rd_need_rgba) ++depth_reads;
                     if (!visits.empty() && !top->fb_rd_need_rgba) {
                         // Only the first layer should see clear depth.
                         if (visits[a] >= 2 || (visits[a] == 0) != (fb.depth[a] == 0)) {
@@ -439,10 +447,39 @@ int main(int argc, char** argv) {
                 top->fb_wr_ack = 1;
             }
 
+            // The queue unit test covers delayed B responses. Here
+            // every granted write is immediately visible. Stall on
+            // both sides and insert twelve clocks before each burst.
+            top->tri_wr_grant = cycles % 3 != 0;
+            top->tri_rd_valid = top->tri_rd_last = 0;
+            if (top->tri_rd_req && cycles % 7 != 0) {
+                if (burst++ >= 12) {
+                    const unsigned beat = burst - 13;
+                    const auto &data = spill.at(top->tri_rd_addr * 4 + beat);
+                    for (int j = 0; j < 8; ++j) top->tri_rd_data[j] = data[j];
+                    top->tri_rd_valid = 1;
+                    ++received;
+                    if (beat == (top->tri_rd_four ? 15u : 3u)) {
+                        top->tri_rd_last = 1;
+                        burst = 0;
+                    }
+                }
+            }
             top->clk = 0; top->eval();
+            if (top->tri_wr_req && top->tri_wr_grant) {
+                auto &data = spill.at(top->tri_wr_addr);
+                for (int j = 0; j < 8; ++j) data[j] = top->tri_wr_data[j];
+                ++sent;
+            }
             top->clk = 1; top->eval();
             cycles++;
             if (top->frame_done) { done = true; break; }
+        }
+        top->tri_wr_grant = top->tri_rd_valid = top->tri_rd_last = 0;
+        if (sent != received || burst || (sc.name == "viewport_spill" && sent < 2048)) {
+            std::fprintf(stderr, "%s overflow sent %u beats, returned %u\n",
+                         sc.name.c_str(), sent, received);
+            return 1;
         }
         if (done && !scan_frame(top, fb)) { std::fprintf(stderr, "incorrect scan length\n"); return 1; }
         if (!done) {
@@ -501,6 +538,17 @@ int main(int argc, char** argv) {
              sc.name == "viewport_order" || sc.name == "viewport_state") && bad_px != 0) ok = false;
         if ((sc.name == "spot_grid" || sc.name == "span_grid" || sc.name == "edge_units") &&
             max_diff != 0) ok = false;
+        if (sc.name == "alpha_layers") {
+            // Half of the first two strips and all of the last two.
+            constexpr unsigned expected = 3 * 40 * 128;
+            const uint32_t written = top->dbg_px_shaded - shaded_start;
+            if (max_diff > 1 || written != expected || depth_reads != expected ||
+                fb.mark != ref.raw_mark) {
+                std::fprintf(stderr, "alpha_layers expected %u reads and writes, saw %u and %u\n",
+                             expected, depth_reads, written);
+                ok = false;
+            }
+        }
         if (sc.name == "gloss_fog") {
             if (max_diff > 1) ok = false;
             // Allow 100k clocks including triangle setup and drain.

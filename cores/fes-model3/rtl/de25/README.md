@@ -27,14 +27,17 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 | `0x0280_0000` | 4 MiB | Real3D `poly_ram` (`r3d_mem` reg 2) | R/W |
 | `0x02C0_0000` | 1 MiB | Real3D `tex_fifo` (`r3d_mem` reg 4) | R/W |
 | `0x0300_0000` | 8 MiB | Real3D texture RAM, 16×16 tiles, 2 bytes per texel | R/W |
+| `0x0380_0000` | 1 MiB | Real3D triangle overflow, 8,192 records | None |
 | `0x0400_0000` | 32 MiB | Real3D VROM (`r3d_mem` reg 3) | R/O |
 | `0x0800_0000` | 128 MiB | Banked CROM (`sys_mem` reg 2) | R/O |
+
+The triangle ring uses four full-width 256-bit beats per record and its own posted write count. An external read is eligible only after every selected record has received its write responses. Single-record reads handle unaligned starts and short tails. Four-record reads always start on a 512-byte boundary. A guest reset still drains accepted AXI reads and discards any remaining triangle data. Sound keeps strict read priority.
 
 Depth/stencil and texture tiles both fit in one aligned 512-byte AXI burst. Tiles are stored left to right, then top to bottom, as are the pixels within each tile. There are 31 depth tiles per row and 128 texture tiles per row. The guest and renderer continue to issue linear writes. A raw Bank B dump sees the tiled order. All four colour slots have separate on-chip checkerboard marks, so a depth clear preserves already rendered translucent layers.
 
 A depth word in a raw dump stores the line-of-sight bit (stencil bit 7) in bit 31 and the FP32 depth magnitude in bits 30 to 0. Depth testing rejects negative values other than minus zero. The multiplier flushes subnormals, so magnitude code 1 represents minus zero. The bridge restores the original depth and stencil on reads. The surface occupies the first 761,856 bytes of the reserved window. A full clear takes 1,488 bursts.
 
-A depth-only hit uses one synchronous RAM read even when the AXI read channel is busy. Consecutive pixels can use the remaining lanes of that word during a refill. A hit must be behind the fill position or outside the sets the burst can still change. A conflicting store blocks this reuse. Separate tag lookup ports allow a previous pixel to update the cached depth while the next pixel is tested. The bridge serialises accesses to the updated word and read/write collisions on the same RAM beat. It waits for posted writes before refilling a tile.
+A depth-only hit uses one synchronous RAM read even when the AXI read channel is busy. Consecutive depth requests can use any lane of the same word, including checkerboard pixels two lanes apart during a refill. A hit must be behind the fill position or outside the sets the burst can still change. A conflicting store blocks this reuse. Separate tag lookup ports allow a previous pixel to update the cached depth while the next pixel is tested. The bridge serialises accesses to the updated word and read/write collisions on the same RAM beat. It waits for posted writes before refilling a tile.
 
 The posted write FIFO can issue one address/data pair per clock when both channels are ready. The registered head only advances when both halves of the previous write have transferred. An outstanding-response slot is reserved before each issue. Each grant uses a mask starting after the previous writer, wrapping to client zero if needed. The system bus and Real3D host can release a writable store at FIFO admission. PowerPC refill hits use the 32-byte system buffer even during an unrelated AXI read burst.
 

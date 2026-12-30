@@ -32,27 +32,22 @@ struct UnpackedTri {
 static UnpackedTri unpack_tri(const uint32_t* w) {
     // Packed LSB-first from end of r3d_tri_t
     UnpackedTri t{};
-    // proj_3_2 [31:0], flat_spec_rz [63:32], orig_col_a [71:64], col_a [103:72], b[111:104], g[119:112], r[127:120]
-    t.orig_a = uint8_t(get_bits(w, 64, 8));
-    t.col_a  = get_f32(w, 72);
-    t.b      = uint8_t(get_bits(w, 104, 8));
-    t.g      = uint8_t(get_bits(w, 112, 8));
-    t.r      = uint8_t(get_bits(w, 120, 8));
-    // fog_mod[132:128], spec_val[138:133], shininess[140:139], wrap_v[142:141], wrap_u[144:143],
-    // tex_page[145], tex_h[148:146], tex_w[151:149], tex_y[161:152], tex_x[172:162], tex_fmt[176:173],
-    // micro_min[178:177], micro_id[181:179], micro[182], inv[183], spec[184], no_los[185], trans_map[186],
-    // trans_layer[187], layered[188], high_pri[189], smooth[190], fixed[191], light[192], poly_a[193], tex_a[194],
-    // trans_edge[195], alpha_test[196], textured[197]
-    t.tex_fmt  = get_bits(w, 173, 4);
-    t.tex_x    = get_bits(w, 162, 11);
-    t.tex_y    = get_bits(w, 152, 10);
-    t.tex_page = get_bits(w, 145, 1);
-    t.layered  = get_bits(w, 188, 1) != 0;
-    t.high_pri = get_bits(w, 189, 1) != 0;
-    t.textured = get_bits(w, 197, 1) != 0;
-    // v2 at 198, v1 at 486, v0 at 774
+    // 1,020 bits. The near plane is constant and each texture
+    // origin is in 32-texel units. Restore texels before comparison.
+    t.orig_a = uint8_t(get_bits(w, 32, 8));
+    t.col_a  = get_f32(w, 40);
+    t.b      = uint8_t(get_bits(w, 72, 8));
+    t.g      = uint8_t(get_bits(w, 80, 8));
+    t.r      = uint8_t(get_bits(w, 88, 8));
+    t.tex_fmt  = get_bits(w, 131, 4);
+    t.tex_x    = get_bits(w, 125, 6) << 5;
+    t.tex_y    = get_bits(w, 120, 5) << 5;
+    t.tex_page = get_bits(w, 113, 1);
+    t.layered  = get_bits(w, 146, 1) != 0;
+    t.high_pri = get_bits(w, 147, 1) != 0;
+    t.textured = get_bits(w, 155, 1) != 0;
     for (int i = 0; i < 3; i++) {
-        int base = 198 + (2 - i) * 288;
+        int base = 156 + (2 - i) * 288;
         t.v[i].lod_base = get_f32(w, base + 0);
         t.v[i].face_dot = get_f32(w, base + 32);
         t.v[i].view_z   = get_f32(w, base + 64);
