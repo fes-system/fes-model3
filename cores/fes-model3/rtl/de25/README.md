@@ -42,6 +42,8 @@ A depth-only hit uses one synchronous RAM read even when the AXI read channel is
 
 The posted write FIFO can issue one address/data pair per clock when both channels are ready. The registered head only advances when both halves of the previous write have transferred. An outstanding-response slot is reserved before each issue. Each grant uses a mask starting after the previous writer, wrapping to client zero if needed. The system bus and Real3D host can release a writable store at FIFO admission. PowerPC refill hits use the 32-byte system buffer even during an unrelated AXI read burst.
 
+Texture uploads and colour stores share a combine slot. These addresses are disjoint, so switching between clients starts a new beat. Full texels in one 32-byte beat can merge for up to 16 clocks. The payload RAM has independent enables for each 16-bit lane. An 8-bit store closes the group and keeps its byte enable. Texture refills wait for outstanding texture writes, including the open beat.
+
 Scene updates alternate a 64-bit log read with a destination store. Adjacent full-word stores to one 32-byte beat share one posted slot and one B response. The last full write to a lane wins. An intervening partial store closes the group and keeps its own byte mask. A gap in requests, a read outside the log, a fence, a full beat or a 16-clock age limit also closes the group. Geometry cache invalidation still runs on each store. A miss in destination RAM waits for all the posted destination writes to complete.
 
 A stream of single-beat stores can keep external memory serving writes
