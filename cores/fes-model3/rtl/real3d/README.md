@@ -124,6 +124,10 @@ Frame completion publishes raw colour plus one checkerboard mark per pixel. The 
 
 `r3d_resolve` takes marked RGBA in display order, left to right and top to bottom. Start with row zero and feed a dummy sample at the end of each row (x = 496), then a dummy row (y = 384) including its dummy sample. Stalls are allowed between any samples. Row zero primes two M20K line buffers. From row one onward each row produces the resolved row above it. The dummy samples supply no colour. The controller waits for the last output pixel before releasing the corresponding Tilegen row.
 
+All four neighbour channels use one scale selected by the sample count. Three neighbours use the rounded 171/512 factor. One, two and four retain the original shifts with truncation. Copy, mix and over share the same two weighted products and reciprocal stage. The weights sum to 255 for copy and mix, and to the output alpha for over. Copy preserves the centre alpha even when it is zero.
+
+A weighted channel is at most 65,025. On this interval, `(257 * n + 32896) >> 16` is exactly the nearest integer to `n / 255`. Over keeps its rounded Q16 reciprocal and half-unit output bias. At an alpha of zero the reciprocal and weighted sum are both zero. Otherwise the worst possible product including rounding is bounded by `255 * 65536 + 255 * 255 / 2 + 32768`, which fits in 24 bits.
+
 ## Step 1.5 hardware switches (`step15`)
 
 Asserting the runtime `step15` input enables Step 1.5 behaviour across the
@@ -164,6 +168,7 @@ Targets:
 - `test-tex-upload`: 9 bit-exact upload cases across the full 8 MiB `tex_ram`.
 - `test-geom`: synthetic scenes vs golden reference (`ClippedTriRef`), including a strip with shared vertices and changing shading modes and overlapping viewports at the same priority. The traversal tests exercise 63 levels of matrix state, an inverse environment matrix and both orders of completion for detail-table reads and distance calculations. The VROM scenes check a mirrored model, a header and vertex crossing the 32 MiB boundary, and a truncated polygon at the end of the 24-bit address range.
 - `test-tex-sample`: 4,096 log intervals, 254 powers of two, 132 individual cases and two ordered streams of 1,056 and 960 samples covering all 12 formats, wrapping, mip/micro, 1,024-texel coordinates at all four micro scales, invert, contour, and dilation.
+- `test-resolve` checks six 496 × 384 images against a pixel reference, including transparent copies, alternating layers, edges, random stalls and reset with samples in flight. It checks every valid and idle cycle.
 - `test-specular-lobe` checks all 65,536 combinations of signed input and shininess against sequential rounded squares and changes the input during a hold after each sample.
 - The `specular_gain` scene checks all 512 combinations of gain, smooth or flat shading, and shininess under a quarter-strength sun. It checks the reference at every quad centre and allows at most one channel level of error across the rendered surface.
 - `perf_bench` checks depth coverage and colour on 1,000 textured triangles. `viewport_edges` checks the visible corner of an 8,192 by 8,192 viewport and a shared diagonal through 352 sample centres. Both run with and without forced depth stalls.

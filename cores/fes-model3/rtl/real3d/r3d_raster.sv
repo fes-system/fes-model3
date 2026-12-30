@@ -2015,19 +2015,6 @@ module r3d_resolve (
         div255_16 = (t[17:8] > 10'd255) ? 8'd255 : t[15:8];
     endfunction
 
-    function automatic logic [7:0] div_n4(input logic [10:0] x, input logic [2:0] n);
-        logic [19:0] xv, p3;
-        xv = {9'd0, x};
-        p3 = (xv << 7) + (xv << 5) + (xv << 3) + (xv << 1) + xv + 20'd256;
-        case (n)
-            3'd1:    div_n4 = x[7:0];
-            3'd2:    div_n4 = x[8:1];
-            3'd3:    div_n4 = p3[16:9];
-            3'd4:    div_n4 = x[9:2];
-            default: div_n4 = 8'd0;
-        endcase
-    endfunction
-
     function automatic logic [16:0] rcp_u8_q16(input logic [7:0] a);
         case (a)
             8'd  0: rcp_u8_q16=17'd    0; 8'd  1: rcp_u8_q16=17'd65536; 8'd  2: rcp_u8_q16=17'd32768; 8'd  3: rcp_u8_q16=17'd21845; 8'd  4: rcp_u8_q16=17'd16384; 8'd  5: rcp_u8_q16=17'd13107; 8'd  6: rcp_u8_q16=17'd10923; 8'd  7: rcp_u8_q16=17'd 9362;
@@ -2111,20 +2098,21 @@ module r3d_resolve (
         use_nb = center[32] && nmarked == 3'd0 ? inside_nb : marked;
     end
 
-    logic [10:0] sum [0:3];
+    logic [9:0] sum [0:3];
     logic [2:0] count;
     logic [31:0] cp, avg;
     logic center_first;
-    mode_t mode, combine, weighted, finish;
+    mode_t mode, combine;
+    logic divide255, divide255_q;
     logic [3:0] pipe_v;
     always_ff @(posedge clk) begin
         pipe_v <= rst ? 4'd0 : {pipe_v[2:0], v && x_q != 9'd0 && y_q != 9'd0};
         out_valid <= !rst && pipe_v[3];
         for (int c = 0; c < 4; ++c) begin
-            logic [10:0] accum;
-            accum = 11'd0;
+            logic [9:0] accum;
+            accum = 10'd0;
             for (int i = 0; i < 4; ++i)
-                if (use_nb[i]) accum = accum + {3'd0, nb[i][c*8+:8]};
+                if (use_nb[i]) accum = accum + {2'd0, nb[i][c*8+:8]};
             sum[c] <= accum;
         end
         count <= count4(use_nb);
@@ -2136,25 +2124,44 @@ module r3d_resolve (
         // (x-1,384-y), so layer zero has opposite input parities.
         center_first <= center[32] && (nmarked == 3'd0 || (x_q[0] ^ y_q[0]));
     end
+    // Express the old one-, two- and four-way shifts and the
+    // rounded 171/512 three-way average with a shared scale.
+    logic [9:0] scale;
+    always_comb begin
+        case (count)
+            3'd1: scale = 10'd512;
+            3'd2: scale = 10'd256;
+            3'd3: scale = 10'd171;
+            3'd4: scale = 10'd128;
+            default: scale = 10'd0;
+        endcase
+    end
     for (genvar c = 0; c < 4; ++c) begin : gen_avg
-        assign avg[c*8+:8] = div_n4(sum[c], count);
+        wire [18:0] product = sum[c] * scale;
+        wire [18:0] rounded = product + (count == 3'd3 ? 19'd256 : 19'd0);
+        assign avg[c*8+:8] = rounded[16:9];
     end
 
-    logic [31:0] front, back, copy1, copy2, copy3;
+    logic [31:0] front, back;
     logic [23:0] rgb0, rgb1;
     logic [7:0] wt0, wt1, alpha, alpha_q;
-    logic [16:0] num [0:2], inv;
+    logic [15:0] num [0:2];
+    logic [16:0] inv;
     always_ff @(posedge clk) begin
-        front   <= center_first ? cp : avg;
+        front   <= (mode == COPY || center_first) ? cp : avg;
         back    <= center_first ? avg : cp;
         combine <= mode;
-        copy1   <= cp;
 
         rgb0     <= front[31:8];
         rgb1     <= back[31:8];
-        weighted <= combine;
-        copy2    <= copy1;
-        if (combine == MIX) begin
+        // Copy is the same weighted sum as mix, with all weight
+        // on the centre. Preserve its original alpha, including zero.
+        divide255 <= combine != OVER;
+        if (combine == COPY) begin
+            wt0   <= 8'd255;
+            wt1   <= 8'd0;
+            alpha <= front[7:0];
+        end else if (combine == MIX) begin
             logic [8:0] w;
             w = {1'b0, back[7:0]} + (9'd255 - {1'b0, front[7:0]});
             wt0   <= 8'd255 - w[8:1];
@@ -2169,20 +2176,22 @@ module r3d_resolve (
         end
 
         for (int c = 0; c < 3; ++c)
-            num[c] <= 17'(rgb0[c*8+:8]) * 17'(wt0) + 17'(rgb1[c*8+:8]) * 17'(wt1);
-        inv     <= rcp_u8_q16(alpha);
-        alpha_q <= alpha;
-        finish  <= weighted;
-        copy3   <= copy2;
+            num[c] <= 16'(rgb0[c*8+:8]) * 16'(wt0) + 16'(rgb1[c*8+:8]) * 16'(wt1);
+        inv         <= rcp_u8_q16(divide255 ? 8'd255 : alpha);
+        alpha_q     <= alpha;
+        divide255_q <= divide255;
 
-        rgba[7:0] <= (finish == COPY) ? copy3[7:0] : alpha_q;
+        // MIX and COPY have weights summing to 255. Over their
+        // full range 0..65025, (257*n + 32896) >> 16 rounds n/255
+        // exactly. OVER retains the rounded Q16 reciprocal of alpha.
+        // Its numerator is at most 255*alpha. With zero alpha the
+        // reciprocal is zero. Even rounding the reciprocal upwards
+        // by half a unit cannot make the final channel reach 256.
+        rgba[7:0] <= alpha_q;
         for (int c = 0; c < 3; ++c) begin
-            logic [33:0] prod;
-            prod = 34'(num[c]) * 34'(inv) + 34'd32768;
-            if (finish == COPY) rgba[8+c*8+:8] <= copy3[8+c*8+:8];
-            else if (finish == MIX) rgba[8+c*8+:8] <= div255_16(num[c]);
-            else if (alpha_q == 8'd0) rgba[8+c*8+:8] <= 8'd0;
-            else rgba[8+c*8+:8] <= (|prod[33:24]) ? 8'd255 : prod[23:16];
+            logic [23:0] prod;
+            prod = 24'(num[c]) * 24'(inv) + (divide255_q ? 24'd32896 : 24'd32768);
+            rgba[8+c*8+:8] <= prod[23:16];
         end
     end
 endmodule
