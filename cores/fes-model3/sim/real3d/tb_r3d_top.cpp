@@ -220,11 +220,9 @@ int main(int argc, char** argv) {
             z = (uint32_t(-5 * 128) << 8) | (z & 255u);
         }
     }, nullptr});
-    // Regression: queue alternating specular visible (z=-4.00) and occluded
-    // (z=-6.00) triangles ahead of 400 finite-LOD culling nodes (< 512 trav_sp)
-    // so u_geom hammers the shared u_fpu with FP32_RSQRT while u_rast is still in
-    // ST_TRI_SETUP. Without holding prep_step==10 through ST_TRI_SETUP, the
-    // successor overwrites blk_* planes mid-setup and drops/corrupts pixels.
+    // Alternate visible and occluded specular triangles ahead of 400
+    // finite-LOD nodes. Preparing the next gain must neither disturb
+    // geometry's shared FPU operations nor overwrite active planes.
     scenes.push_back({"specular_fpu_race", false, false, [](r3d_ref::RefRenderer& r) {
         auto f2b = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; };
         auto pv = [](float v) { return uint32_t(int32_t(std::lround(v * 128.0f))) << 8; };
@@ -297,7 +295,7 @@ int main(int argc, char** argv) {
             float cy = -1.10f + float(k / 4) * 0.48f;
             p = write_tri(p, cx, cy, cx + 0.32f, cy, cx + 0.32f, cy + 0.28f, -4.00f, 220, 20, 20, true, false);
         }
-        // Trailing z=-6.00 successor so Red_15 also contends in ST_TRI_SETUP
+        // A final occluded triangle prepares while the last visible one draws.
         write_tri(p, -1.60f, 0.95f, -1.52f, 0.95f, -1.52f, 1.03f, -6.00f, 20, 40, 220, true, true);
         // Dark-green backdrop at z=-4.60 (depth 0.2174 < pre-occluder 0.2222 < Red 0.2500)
         uint32_t bp = 0x1800u;
@@ -534,10 +532,13 @@ int main(int argc, char** argv) {
             if (max_diff != 0 || uint64_t(pairs) != ref.stats.pixels_shaded ||
                 std::count(visits.begin(), visits.end(), 1) != 0) ok = false;
         }
-        if ((sc.name == "depth_tie" || sc.name == "sample_grid" || sc.name == "specular_fpu_race" ||
+        if ((sc.name == "viewport_edges" || sc.name == "depth_tie" ||
+             sc.name == "sample_grid" || sc.name == "specular_fpu_race" ||
              sc.name == "viewport_order" || sc.name == "viewport_state") && bad_px != 0) ok = false;
         if ((sc.name == "spot_grid" || sc.name == "span_grid" || sc.name == "edge_units") &&
             max_diff != 0) ok = false;
+        if ((sc.name == "signed_fog" || sc.name == "signed_fog15" ||
+             sc.name == "clamped_fog") && max_diff > 1) ok = false;
         if (sc.name == "alpha_layers") {
             // Half of the first two strips and all of the last two.
             constexpr unsigned expected = 3 * 40 * 128;
@@ -546,6 +547,25 @@ int main(int argc, char** argv) {
                 fb.mark != ref.raw_mark) {
                 std::fprintf(stderr, "alpha_layers expected %u reads and writes, saw %u and %u\n",
                              expected, depth_reads, written);
+                ok = false;
+            }
+        }
+        if (sc.name == "alpha_boundary" || sc.name == "perf_bench" ||
+            sc.name == "viewport_edges") {
+            if (max_diff > 2 || fb.mark != ref.raw_mark) ok = false;
+            for (int i = 0; i < W * H; ++i) {
+                if (bool(fb.depth[i]) != bool(ref.depth_buf[i])) {
+                    std::fprintf(stderr, "%s changed depth coverage at %d,%d\n",
+                                 sc.name.c_str(), i % W, i / W);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (sc.name == "specular_gain") {
+            if (max_diff > 1 || ref.stats.pixels_shaded != 31744u) ok = false;
+            if (bulk && !stall_depth && cycles > 80000u) {
+                std::fprintf(stderr, "specular_gain exceeded its cycle budget\n");
                 ok = false;
             }
         }
@@ -567,6 +587,7 @@ int main(int argc, char** argv) {
             if (max_diff > 1 || fog_fills != (bulk ? fills : 0)) ok = false;
             if (bulk && sc.name != "fog_overlap" && cycles >= 1000) ok = false;
         }
+        if (sc.name == "perf_bench" && ref.stats.pixels_tested != 146079u) ok = false;
         if (!stall_depth && sc.name == "perf_bench" && cycles > 1738400) {
             std::fprintf(stderr, "synthetic scene exceeded one 4100 x 424 clock frame\n");
             ok = false;

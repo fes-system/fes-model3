@@ -96,7 +96,7 @@ public:
         struct V { float sx, sy, inv_w, u, v, shade, view_z, face_dot, lod_base; } v[3];
         uint8_t r, g, b;
         float col_a;
-        bool high_pri, layered, textured;
+        bool high_pri, layered, textured, translator_map;
         int tex_fmt, tex_x, tex_y, tex_page;
     };
     bool capture_clipped_tris = false;

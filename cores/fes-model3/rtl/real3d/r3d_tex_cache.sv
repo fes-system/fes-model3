@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // 64 KiB texture cache. Each of the 128 entries holds a 16x16 tile.
 // Look up upcoming tags during a fill. A FIFO keeps the data reads
-// in order and blocks at the missing entry until the final beat.
+// in order. A tap can read a partial fill once both rows are present.
 module r3d_tex_cache (
     input  logic         clk,
     input  logic         rst,
@@ -60,24 +60,34 @@ module r3d_tex_cache (
     wire refill = mem_req && mem_ack && !rst && !flush;
     wire last = refill && (&mem_row);
 
-    // Every queued tap occupies a read of one way. The barrier is
-    // the first tap of the outstanding miss. Older hits can drain
-    // while the memory is fetching it. Conservatively hold a victim
-    // if this group of ways might still have an older reader.
+    // A replacement may not overwrite a way with older queued reads.
+    // The mask may conservatively retain a group until the FIFO drains.
     (* ramstyle = "MLAB, no_rw_check" *) logic [14:0] taps [0:31];
-    logic [4:0] put, get, barrier;
+    logic [4:0] put, get;
+    logic [15:0] rows;
     logic [15:0] readers;
     wire empty = put == get;
     wire full = put + 1'b1 == get;
     wire [3:0] group_idx = {way, set_q[2:0]};
     wire conflict = !empty && readers[group_idx];
-    wire submit = lookup && !full && (hit || (!mem_req && !conflict));
-    wire issue = !empty && (!mem_req || get != barrier);
+    // Row 15 writes the old address, tags and data at this edge. A
+    // waiting miss may reserve the next way at the same edge if it
+    // has no pending readers. The new row mask starts empty.
+    wire submit = lookup && !full && (hit || ((!mem_req || last) && !conflict));
     wire accept = req_valid && !busy;
     assign busy = rst || flush || scrubbing || (lookup && !submit) ||
                   (last && set_in == fill_index[5:0]);
     wire [6:0] rd_index = taps[get][14:8];
     wire [3:0] rd_row = taps[get][7:4];
+
+    // Only read rows written on earlier clocks, never the active
+    // write port of a no_rw_check RAM. Even a one-texel tap reads
+    // both banks. Keep the final request queued until the tag commits
+    // so the sampler cannot finish a triangle with a fill in flight.
+    wire ready_pair = rows[rd_row] && rows[rd_row + 4'd1];
+    wire another = get + 1'b1 != put;
+    wire issue = !empty && (!mem_req ||
+                 (another && (rd_index != fill_index || ready_pair)));
 
     // Interleave even and odd rows to read both without duplicating
     // storage. An odd starting row needs the next even row.
@@ -129,6 +139,7 @@ module r3d_tex_cache (
                 offset_q <= {req_y[3:0], req_x[3:0]};
             end
             if (empty) readers <= '0;
+            if (refill) rows[mem_row] <= 1'b1;
             if (last) mem_req <= 1'b0;
             if (submit) begin
                 taps[put] <= {index_q, offset_q};
@@ -139,7 +150,7 @@ module r3d_tex_cache (
                 else begin
                     mem_req <= 1'b1;
                     mem_addr <= tile_q;
-                    barrier <= put;
+                    rows <= '0;
                     reserved <= 1'b1;
                     fill_index <= index_q;
                     fill_tags <= updated;
