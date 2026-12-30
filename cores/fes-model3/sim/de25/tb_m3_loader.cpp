@@ -383,10 +383,19 @@ int main(int argc, char** argv) {
     tb.write_reg(kRegBase + 0xA8u, 0x00000002u);
     uint32_t cfg20 = tb.read_reg(kRegBase + 0xA8u);
     tb.check("cfg_step20_write", cfg20 == 2u && tb.top.cfg_step15 == 0 && tb.top.cfg_step20 == 1, cfg20, 2u);
-    // Step 2.1 write (bit 2 = 0x04) and SEC_KEY (0xAC) byte enables & running guard
+    // Step 2.1 + vrom64 + ski write (bits 2,3,4 = 0x1C) and SEC_KEY (0xAC) byte enables & running guard
+    tb.write_reg(kRegBase + 0xA8u, 0x0000001Cu);
+    uint32_t cfg21v = tb.read_reg(kRegBase + 0xA8u);
+    tb.check("cfg_vrom64_ski_write",
+             cfg21v == 0x1Cu && tb.top.cfg_step15 == 0 && tb.top.cfg_step20 == 0 &&
+             tb.top.cfg_step21 == 1 && tb.top.cfg_vrom64 == 1 && tb.top.cfg_ski == 1,
+             cfg21v, 0x1Cu);
     tb.write_reg(kRegBase + 0xA8u, 0x00000004u);
     uint32_t cfg21 = tb.read_reg(kRegBase + 0xA8u);
-    tb.check("cfg_step21_write", cfg21 == 4u && tb.top.cfg_step15 == 0 && tb.top.cfg_step20 == 0 && tb.top.cfg_step21 == 1, cfg21, 4u);
+    tb.check("cfg_step21_write",
+             cfg21 == 4u && tb.top.cfg_step15 == 0 && tb.top.cfg_step20 == 0 &&
+             tb.top.cfg_step21 == 1 && tb.top.cfg_vrom64 == 0 && tb.top.cfg_ski == 0,
+             cfg21, 4u);
     uint32_t sk0 = tb.read_reg(kRegBase + 0xACu);
     tb.check("sec_key_reset", sk0 == 0u && tb.top.cfg_sec_key == 0u, sk0, 0u);
     tb.write_reg(kRegBase + 0xACu, 0x29234E96u);

@@ -1526,6 +1526,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "vrom_alias",    false, false, build_vrom_tri<0x800100>, check_flat_tri },
         { "vrom_header",   false, false, build_vrom_tri<0x7FFFFD>, check_flat_tri },
         { "vrom_vertex",   false, false, build_vrom_tri<0x7FFFF8>, check_flat_tri },
+        { "vrom_hi",       false, false, build_vrom_tri<0x800100>, check_flat_tri },
         { "vrom_end",      false, false, build_vrom_tri<0xFFFFF8>, check_vrom_end },
     };
 }

@@ -5,9 +5,12 @@
 // Digital inputs are active-low (1 = released, 0 = pressed).
 // 93C46 EEPROM DO is active-high on Port B bit 5 when Port A bit 0 == 1.
 
-module m3_io_5649 (
+module m3_io_5649 #(
+    parameter int SKI_FRAME_CLKS = 1_666_667
+) (
     input  logic        clk,
     input  logic        rst,
+    input  logic        cfg_ski = 1'b0,
 
     // Register interface (reg_addr = addr[5:2], byte lane 0)
     input  logic        reg_req,
@@ -38,6 +41,16 @@ module m3_io_5649 (
 
     logic [7:0] port_a, dir_reg, mode_reg;
     logic [2:0] adc_ch;
+
+    // Simulated Ski Champ drive board (CSkiBoard) status state when cfg_ski=1.
+    // Returns 0xCF->0xCE->0xCD->0xCC over 20 frames, 0x80 once after ready,
+    // then responds to 0xD0..0xDF read-mode selects on port E (reg 4).
+    logic [20:0] ski_div;
+    logic [4:0]  ski_init_frames;
+    logic        ski_init_done;
+    logic [2:0]  ski_read_mode;
+    logic [7:0]  ski_status_flags;
+    logic [7:0]  ski_rdata;
 
     // -------------------------------------------------------------------------
     // 93C46 64x16 Serial EEPROM backed by 1 M20K + 64-bit written mask
@@ -89,11 +102,27 @@ module m3_io_5649 (
                           : in_sys_b0;
 
     always_comb begin
+        if (!ski_init_done) begin
+            if      (ski_init_frames < 5'd5)  ski_rdata = 8'hCF;
+            else if (ski_init_frames < 5'd10) ski_rdata = 8'hCE;
+            else if (ski_init_frames < 5'd15) ski_rdata = 8'hCD;
+            else if (ski_init_frames < 5'd20) ski_rdata = 8'hCC;
+            else                              ski_rdata = 8'h80;
+        end else begin
+            case (ski_read_mode)
+                3'd0:    ski_rdata = ski_status_flags;
+                3'd1:    ski_rdata = 8'hCF;
+                default: ski_rdata = 8'hFF;
+            endcase
+        end
+    end
+
+    always_comb begin
         case (reg_addr)
             4'h0:    reg_rdata = port_a;
             4'h1:    reg_rdata = port_b_val;
             4'h2:    reg_rdata = in_p1;
-            4'h3:    reg_rdata = in_p2;
+            4'h3:    reg_rdata = cfg_ski ? ski_rdata : in_p2;
             4'h4:    reg_rdata = out_port_e;
             4'h5:    reg_rdata = out_port_f;
             4'h6:    reg_rdata = in_dsw;
@@ -153,8 +182,13 @@ module m3_io_5649 (
             eep_cmd_sr     <= 9'd0;
             eep_cnt       <= 5'd0;
             eep_addr      <= 6'd0;
-            eep_data_sr   <= 16'd0;
-            eep_wrall_idx <= 6'd0;
+            eep_data_sr      <= 16'd0;
+            eep_wrall_idx    <= 6'd0;
+            ski_div          <= 21'd0;
+            ski_init_frames  <= 5'd0;
+            ski_init_done    <= 1'b0;
+            ski_read_mode    <= 3'd0;
+            ski_status_flags <= 8'd0;
         end else begin
             prev_clk <= eep_clk;
 
@@ -167,7 +201,12 @@ module m3_io_5649 (
             if (reg_req && reg_we) begin
                 case (reg_addr)
                     4'h0: port_a     <= reg_wdata;
-                    4'h4: out_port_e <= reg_wdata;
+                    4'h4: begin
+                        out_port_e <= reg_wdata;
+                        if (cfg_ski && reg_wdata[7:4] == 4'hD) begin
+                            ski_read_mode <= reg_wdata[2:0];
+                        end
+                    end
                     4'h5: out_port_f <= reg_wdata;
                     4'h8: dir_reg    <= reg_wdata;
                     4'hE: mode_reg   <= reg_wdata;
@@ -176,6 +215,31 @@ module m3_io_5649 (
                 endcase
             end else if (reg_req && !reg_we && reg_addr == 4'hF) begin
                 adc_ch <= adc_ch + 3'd1;
+            end
+
+            // Simulated Ski Champ drive board timing & read-side effects
+            if (cfg_ski) begin
+                if (!ski_init_done && ski_init_frames < 5'd20) begin
+                    if (ski_div == 21'(SKI_FRAME_CLKS - 1)) begin
+                        ski_div         <= 21'd0;
+                        ski_init_frames <= ski_init_frames + 5'd1;
+                    end else begin
+                        ski_div <= ski_div + 21'd1;
+                    end
+                end
+                if (reg_req && !reg_we && reg_addr == 4'h3) begin
+                    if (!ski_init_done) begin
+                        if (ski_init_frames == 5'd20) ski_init_done <= 1'b1;
+                    end else if (ski_read_mode == 3'd0) begin
+                        ski_status_flags <= ski_status_flags + 8'd1;
+                    end
+                end
+            end else begin
+                ski_div          <= 21'd0;
+                ski_init_frames  <= 5'd0;
+                ski_init_done    <= 1'b0;
+                ski_read_mode    <= 3'd0;
+                ski_status_flags <= 8'd0;
             end
 
             // 93C46 FSM

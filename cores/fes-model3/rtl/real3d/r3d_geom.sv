@@ -33,7 +33,7 @@ module r3d_geom
     // 32-bit read-only memory port (region: 0=cull_lo, 1=cull_hi, 2=poly_ram, 3=vrom)
     output logic        mem_req,
     output logic [1:0]  mem_region,
-    output logic [22:0] mem_addr,
+    output logic [23:0] mem_addr,
     input  logic        mem_ack,
     input  logic [31:0] mem_rdata,
 
@@ -257,8 +257,8 @@ module r3d_geom
     function automatic logic [1:0] cull_region(input logic [23:0] a);
         cull_region = (a >= 24'h80_0000) ? 2'd1 : 2'd0;
     endfunction
-    function automatic logic [22:0] cull_offset(input logic [23:0] a);
-        cull_offset = (a >= 24'h80_0000) ? {5'd0, a[17:0]} : {3'd0, a[19:0]};
+    function automatic logic [23:0] cull_offset(input logic [23:0] a);
+        cull_offset = (a >= 24'h80_0000) ? {6'd0, a[17:0]} : {4'd0, a[19:0]};
     endfunction
 
     function automatic logic [3:0] shared_cnt(input logic [3:0] m);
@@ -813,7 +813,7 @@ module r3d_geom
 
     task automatic call_mem(
         input logic [1:0]  reg_i,
-        input logic [22:0] addr_i,
+        input logic [23:0] addr_i,
         input state_t      ret_i
     );
         mem_req    <= 1'b1;
@@ -929,7 +929,7 @@ module r3d_geom
             reading_lod       <= 1'b0;
             mem_req           <= 1'b0;
             mem_region        <= 2'd0;
-            mem_addr          <= 23'd0;
+            mem_addr          <= 24'd0;
             fpu_start         <= 1'b0;
             fpu_op            <= FP32_ADD;
             fpu_a             <= 32'd0;
@@ -1050,7 +1050,7 @@ module r3d_geom
                  (state == ST_POLY_NEXT && (!poly_match_pass || poly_flip_pass)))) begin
                 mem_req <= 1'b1;
                 mem_region <= model_is_vrom ? 2'd3 : 2'd2;
-                mem_addr <= model_addr[22:0] + poly_pos[22:0];
+                mem_addr <= model_addr + poly_pos;
                 reading_header <= 1'b1;
                 step <= 0;
             end else if (hdr_word) begin
@@ -1060,7 +1060,7 @@ module r3d_geom
                     mem_req <= 1'b0;
                 end else begin
                     step <= step + 6'd1;
-                    mem_addr <= mem_addr + 23'd1;
+                    mem_addr <= mem_addr + 24'd1;
                 end
             end
             if (!EXT_FPU || state != ST_FPU_WAIT || fpu_gnt) fpu_start <= 1'b0;
@@ -2047,7 +2047,7 @@ module r3d_geom
                 // =============================================================
                 ST_MODEL_START: begin
                     model_is_vrom   <= (model_addr >= 24'h10_0000);
-                    // Upper 32 MiB VROM mirrors the lower 32 MiB (addr[22:0] wraps).
+                    // Full 24-bit VROM word address (64 MiB when cfg_vrom64=1; wrapped at Bank B when 0).
                     model_max_words <= (model_addr >= 24'h10_0000) ? (24'd0 - model_addr) : (24'h10_0000 - model_addr);
                     poly_pos        <= 24'd0;
                     step            <= 6'd0;
@@ -2089,7 +2089,7 @@ module r3d_geom
                     if (sub_step == 6'd4) begin
                         mem_req <= 1'b1;
                         mem_region <= model_is_vrom ? 2'd3 : 2'd2;
-                        mem_addr <= model_addr[22:0];
+                        mem_addr <= model_addr;
                         reading_header <= 1'b1;
                         state <= ST_POLY_HDR_RD;
                     end
@@ -2143,7 +2143,7 @@ module r3d_geom
                         end else begin
                             logic [19:0] caddr;
                             caddr = (color_table_addr[19:0] + {8'd0, poly_hdr[4][19:8]});
-                            call_mem(2'd2, {3'd0, caddr}, ST_POLY_CTBL_RD);
+                            call_mem(2'd2, {4'd0, caddr}, ST_POLY_CTBL_RD);
                         end
                     end
                 end
@@ -2170,14 +2170,14 @@ module r3d_geom
                     end else if (poly_vidx < poly_nverts) begin
                         logic [23:0] va;
                         va = model_addr + poly_pos + 24'd7;
-                        call_mem(model_is_vrom ? 2'd3 : 2'd2, va[22:0], ST_POLY_VERT_CVT);
+                        call_mem(model_is_vrom ? 2'd3 : 2'd2, va, ST_POLY_VERT_CVT);
                     end else begin
                         state <= ST_POLY_EMIT_SET;
                     end
                 end
 
                 ST_POLY_VERT_CVT: if (mem_ack) begin
-                    mem_addr <= mem_addr + 23'd1;
+                    mem_addr <= mem_addr + 24'd1;
                     if (step == 3) begin
                         poly_vidx <= poly_vidx + 3'd1;
                         step <= 0;

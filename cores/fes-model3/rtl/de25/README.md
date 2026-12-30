@@ -29,8 +29,9 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 | `0x02C0_0000` | 1 MiB | Real3D `tex_fifo` (`r3d_mem` reg 4) | R/W |
 | `0x0300_0000` | 8 MiB | Real3D texture RAM, 16×16 tiles, 2 bytes per texel | R/W |
 | `0x0380_0000` | 1 MiB | Real3D triangle overflow, 8,192 records | None |
-| `0x0400_0000` | 32 MiB | Real3D VROM (`r3d_mem` reg 3) | R/O |
+| `0x0400_0000` | 32 MiB | Real3D VROM low (`r3d_mem` reg 3, `r3d_mem_addr[23] == 0`) | R/O |
 | `0x0800_0000` | 128 MiB | Banked CROM (`sys_mem` reg 2) | R/O |
+| `0x1000_0000` | 32 MiB | Real3D VROM high (`r3d_mem` reg 3, `r3d_mem_addr[23] == 1 && cfg_vrom64`; wraps to `0x0400_0000` when `!cfg_vrom64`) | R/O |
 
 The triangle ring uses four full-width 256-bit beats per record and its own posted write count. An external read is eligible only after every selected record has received its write responses. Single-record reads handle unaligned starts and short tails. Four-record reads always start on a 512-byte boundary. A guest reset still drains accepted AXI reads and discards any remaining triangle data. Sound keeps strict read priority.
 
@@ -64,10 +65,11 @@ After the first depth clear, the write engine can clear the unused colour slot b
 
 Fog fills use the same burst addresses. The colour writer counts 62 accepted beats per scanline across burst boundaries and enables only lanes inside the requested rectangle. A partial fill preserves checkerboard marks. The rasterizer issues it only over a uniform region whose marks the frame clear has already reset.
 
-## Avalon-MM Host Map (`host_address[28:0]`)
+## Avalon-MM Host Map (`host_address[29:0]`)
 
-- `host_address[28] == 0`: 256 MiB Bank B aperture (R/W while `!running && !clear_active`; R/O while `running`).
-- `host_address[28] == 1`: Register page (`0x00` ID `"M3L1"`, `0x04` STATUS, `0x08` CMD `"RUN!"`/`"STOP"`/`"CLR!"`, `0x0C` CLEAR_STATUS, `0x10` CAP_INFO, `0x14` CAP_SEQ, `0x18..0x30` telemetry, `0x34..0x3C` I/O, `0x40..0x44` 93C46 EEPROM, `0x48` CAP_DROPPED, `0xA8` `CFG`: bit 0 `step15`, bit 1 `step20`, bit 2 `step21`, `0xAC` `SEC_KEY`: 32-bit `315-5881` encryption key, both writable while `!running`). Note: `EEP_CTRL`/`EEP_DATA` operates when `running == 1` (outside `guest_rst`).
+- `host_address[29:28] == 2'b00`: 256 MiB Bank B low aperture `0x0000_0000..0x0FFF_FFFF` (R/W while `!running && !clear_active`; R/O while `running`).
+- `host_address[29:28] == 2'b01`: Register page (`0x00` ID `"M3L1"`, `0x04` STATUS, `0x08` CMD `"RUN!"`/`"STOP"`/`"CLR!"`, `0x0C` CLEAR_STATUS, `0x10` CAP_INFO, `0x14` CAP_SEQ, `0x18..0x30` telemetry, `0x34..0x3C` I/O, `0x40..0x44` 93C46 EEPROM, `0x48` CAP_DROPPED, `0xA8` `CFG`: bit 0 `step15`, bit 1 `step20`, bit 2 `step21`, bit 3 `cfg_vrom64`, bit 4 `cfg_ski`, `0xAC` `SEC_KEY`: 32-bit `315-5881` encryption key, both writable while `!running`). Note: `EEP_CTRL`/`EEP_DATA` operates when `running == 1` (outside `guest_rst`).
+- `host_address[29:28] == 2'b10`: Upper 32 MiB Real3D VROM staging window `0x2000_0000..0x21FF_FFFF` mapped to physical Bank B `0x1000_0000..0x11FF_FFFF` (`ldr_addr[28] = host_address[29]`). Tilegen palette snooping is guarded with `!ldr_addr[28]` so upper-VROM uploads never alias onto Tilegen palette RAM.
 
 ## Display timing
 

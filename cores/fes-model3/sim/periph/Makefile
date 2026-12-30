@@ -23,7 +23,7 @@ SV_FILES := \
 VFLAGS := -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -I$(RTL_DIR)
 LINT_TOPS := m3_sdpram m3_tilegen m3_53c810 m3_r3d_dma m3_mpc105 m3_jtag m3_sec_5881 m3_io_5649 m3_rtc_72421 m3_usart_8251 m3_sys_regs m3_periph_top
 
-.PHONY: all lint test test-tilegen test-53c810 test-periph clean
+.PHONY: all lint test test-tilegen test-53c810 test-periph test-ski clean
 
 all: test
 
@@ -77,7 +77,17 @@ $(BUILD)/periph/Vm3_periph_top: $(SV_FILES) tb_periph.cpp
 test-periph: $(BUILD)/periph/Vm3_periph_top
 	./$(BUILD)/periph/Vm3_periph_top
 
-test: lint test-tilegen test-53c810 test-periph
+$(BUILD)/ski/Vm3_io_5649: $(RTL_DIR)/m3_sdpram.sv $(RTL_DIR)/m3_io_5649.sv tb_m3_ski.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j 6 -O3 --x-assign fast --x-initial fast \
+		--no-timing $(VFLAGS) --top-module m3_io_5649 -GSKI_FRAME_CLKS=4 \
+		-CFLAGS "-O2 -std=c++17" --Mdir $(BUILD)/ski \
+		$(RTL_DIR)/m3_sdpram.sv $(RTL_DIR)/m3_io_5649.sv $(SIM_DIR)/tb_m3_ski.cpp > $(BUILD)/ski.log || { tail -40 $(BUILD)/ski.log; exit 1; }
+
+test-ski: $(BUILD)/ski/Vm3_io_5649
+	./$(BUILD)/ski/Vm3_io_5649
+
+test: lint test-tilegen test-53c810 test-periph test-ski
 
 clean:
 	rm -rf $(BUILD)

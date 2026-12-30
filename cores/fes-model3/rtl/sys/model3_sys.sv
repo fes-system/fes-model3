@@ -25,6 +25,7 @@ module model3_sys #(
     input  logic        step15 = 1'b0,
     input  logic        step20 = 1'b0,
     input  logic        step21 = 1'b0,
+    input  logic        cfg_ski = 1'b0,
     input  logic [31:0] sec_key = 32'd0,
 
     // One pulse per requested output frame in the machine clock domain.
@@ -71,7 +72,7 @@ module model3_sys #(
     output logic        r3d_mem_req,
     output logic        r3d_mem_we,
     output logic [2:0]  r3d_mem_region,
-    output logic [22:0] r3d_mem_addr,
+    output logic [23:0] r3d_mem_addr,
     output logic [3:0]  r3d_mem_be,
     output logic [63:0] r3d_mem_wdata,
     input  logic        r3d_mem_ack,
@@ -380,7 +381,7 @@ module model3_sys #(
 
     logic        geom_mem_req, geom_mem_ack;
     logic [1:0]  geom_mem_region;
-    logic [22:0] geom_mem_addr;
+    logic [23:0] geom_mem_addr;
     logic [31:0] geom_mem_rdata;
 
     logic        txup_vrom_req, txup_vrom_ack;
@@ -644,6 +645,7 @@ module model3_sys #(
         .step15              (step15),
         .step20              (step20),
         .step21              (step21),
+        .cfg_ski             (cfg_ski),
         .sec_key             (sec_key),
         .tg_live_order, .tg_scan_order,
         .tg_reg_req          (tg_reg_req),
@@ -994,7 +996,7 @@ module model3_sys #(
         case (rm_sel)
             2'd1: begin
                 r3d_mem_region = host_fifo_region;
-                r3d_mem_addr   = host_fifo_addr;
+                r3d_mem_addr   = {1'b0, host_fifo_addr};
             end
             2'd2: begin
                 r3d_mem_region = {1'b0, geom_mem_region};
@@ -1005,7 +1007,7 @@ module model3_sys #(
                                  (txup_direct_en && txup_vrom_addr_o < 24'h10_0000) ? 3'd2 :
                                  3'd3;
                 r3d_mem_addr   = (txup_direct_en && txup_vrom_addr_o < 24'h10_0000) ?
-                                 {3'd0, txup_vrom_addr_o[19:0]} : txup_vrom_addr_o[22:0];
+                                 {4'd0, txup_vrom_addr_o[19:0]} : txup_vrom_addr_o;
             end
         endcase
     end

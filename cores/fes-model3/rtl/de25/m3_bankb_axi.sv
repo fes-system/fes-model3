@@ -28,7 +28,8 @@
 //   0x02E0_0000 (  2 MiB): Real3D upd_log  (r3d_mem reg 5, LE32)
 //   0x0300_0000 (  8 MiB): Real3D Texture RAM (tex_wr 16b / tc_mem 16x256b)
 //   0x0380_0000 (  1 MiB): Real3D triangle overflow (8192 x 128 B)
-//   0x0400_0000 ( 32 MiB): Real3D VROM (r3d_mem reg 3, guest R/O)
+//   0x0400_0000 ( 32 MiB): Real3D VROM low  (r3d_mem reg 3, [23]==0, guest R/O)
+//   0x1000_0000 ( 32 MiB): Real3D VROM high (r3d_mem reg 3, [23]==1 & cfg_vrom64=1, guest R/O)
 //   0x0600_0000 (  1 MiB): Sound Master SCSP RAM (snd_mem reg 0, BE16 <-> LE16)
 //   0x0610_0000 (  1 MiB): Sound Slave  SCSP RAM (snd_mem reg 1, BE16 <-> LE16)
 //   0x0620_0000 (512 KiB): Sound 68K Program ROM (snd_mem reg 2, guest R/O)
@@ -40,6 +41,7 @@ module m3_bankb_axi (
     input  logic         rst,
     input  logic         guest_rst,
     input  logic         memory_ready,
+    input  logic         cfg_vrom64 = 1'b0,
     output logic         axi_fault,
     output logic         axi_idle,
 
@@ -57,7 +59,7 @@ module m3_bankb_axi (
     input  logic         r3d_mem_req,
     input  logic         r3d_mem_we,
     input  logic [2:0]   r3d_mem_region,
-    input  logic [22:0]  r3d_mem_addr,
+    input  logic [23:0]  r3d_mem_addr,
     input  logic [3:0]   r3d_mem_be,
     input  logic [63:0]  r3d_mem_wdata,
     output logic         r3d_mem_ack,
@@ -176,15 +178,15 @@ module m3_bankb_axi (
     input  logic         ldr_req,
     input  logic         ldr_we,
     input  logic         ldr_clear_beat,
-    input  logic [27:2]  ldr_addr,
+    input  logic [28:2]  ldr_addr,
     input  logic [3:0]   ldr_be,
     input  logic [31:0]  ldr_wdata,
     output logic         ldr_started,
     output logic         ldr_ack,
     output logic [31:0]  ldr_rdata,
 
-    // 256-bit AXI4 master interface (LPDDR4 Bank B, 256 MiB window)
-    output logic [27:0]  axi_awaddr,
+    // 256-bit AXI4 master interface (LPDDR4 Bank B, 288 MiB active window)
+    output logic [28:0]  axi_awaddr,
     output logic [7:0]   axi_awlen,
     output logic         axi_awvalid,
     input  logic         axi_awready,
@@ -197,7 +199,7 @@ module m3_bankb_axi (
     input  logic [1:0]   axi_bresp,
     output logic         axi_bready,
 
-    output logic [27:0]  axi_araddr,
+    output logic [28:0]  axi_araddr,
     output logic [7:0]   axi_arlen,
     output logic         axi_arvalid,
     input  logic         axi_arready,
@@ -395,15 +397,17 @@ module m3_bankb_axi (
     end
     wire sys_ro = (sys_mem_region == 2'd1) || (sys_mem_region == 2'd2);
 
-    logic [27:0] r3d_byte_addr;
+    logic [28:0] r3d_byte_addr;
     always_comb begin
         unique case (r3d_mem_region)
-            3'd0:    r3d_byte_addr = {6'b0010_00, r3d_mem_addr[19:0], 2'b00};
-            3'd1:    r3d_byte_addr = {8'b0010_0100, r3d_mem_addr[17:0], 2'b00};
-            3'd2:    r3d_byte_addr = {6'b0010_10, r3d_mem_addr[19:0], 2'b00};
-            3'd3:    r3d_byte_addr = {3'b010, r3d_mem_addr[22:0], 2'b00};
-            3'd5:    r3d_byte_addr = {7'b0010_111, r3d_mem_addr[18:0], 2'b00};
-            default: r3d_byte_addr = {8'b0010_1100, r3d_mem_addr[17:0], 2'b00};
+            3'd0:    r3d_byte_addr = {7'b0_0010_00, r3d_mem_addr[19:0], 2'b00};
+            3'd1:    r3d_byte_addr = {9'b0_0010_0100, r3d_mem_addr[17:0], 2'b00};
+            3'd2:    r3d_byte_addr = {7'b0_0010_10, r3d_mem_addr[19:0], 2'b00};
+            3'd3:    r3d_byte_addr = (cfg_vrom64 && r3d_mem_addr[23])
+                                   ? {4'b1_000, r3d_mem_addr[22:0], 2'b00}
+                                   : {4'b0_010, r3d_mem_addr[22:0], 2'b00};
+            3'd5:    r3d_byte_addr = {8'b0_0010_111, r3d_mem_addr[18:0], 2'b00};
+            default: r3d_byte_addr = {9'b0_0010_1100, r3d_mem_addr[17:0], 2'b00};
         endcase
     end
     wire r3d_ro = (r3d_mem_region == 3'd3);
@@ -606,7 +610,7 @@ module m3_bankb_axi (
     // address and lane when reusing the AR registers for a third.
     typedef enum logic [2:0] { NEXT_NONE, NEXT_SYS, NEXT_TC, NEXT_GEO, NEXT_DS, NEXT_SND } follow_t;
     follow_t queued, held;
-    logic [27:5] held_beat;
+    logic [28:5] held_beat;
     logic [3:0] held_lane;
     wire already_sent = held != NEXT_NONE;
     wire follow_t first = already_sent ? held : queued;
@@ -627,7 +631,7 @@ module m3_bankb_axi (
     logic       wf_push_c;
     logic [3:0] wf_push_cls_c;
 
-    logic [27:5] rd_beat;
+    logic [28:5] rd_beat;
     logic [3:0]  rd_sub;
     logic [3:0]  rd_fill_cnt;
     logic [17:0] rd_fb_addr_r, rd_ds_addr_r;
@@ -725,9 +729,9 @@ module m3_bankb_axi (
     wire req_sys_rd = sys_mem_req && !sys_mem_we && !sys_ack_q;
     wire req_sys_wr = sys_mem_req &&  sys_mem_we && !sys_ack_q;
     logic geo_ack_q, geo_buffered;
-    logic [27:5] geo_beat;
+    logic [28:5] geo_beat;
     wire geo_forward = r3d_mem_req && !r3d_mem_we && !geo_ack_q && geo_buffered &&
-                       geo_beat == r3d_byte_addr[27:5] && !guest_rst && memory_ready &&
+                       geo_beat == r3d_byte_addr[28:5] && !guest_rst && memory_ready &&
                        !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
     wire req_r3d_rd = r3d_mem_req && !r3d_mem_we && !geo_ack_q && !geo_forward;
     wire req_r3d_wr = r3d_mem_req &&  r3d_mem_we && !geo_ack_q;
@@ -831,7 +835,7 @@ module m3_bankb_axi (
     // a 16 KiB cache of 32 aligned 512-byte lines. Hits can run while
     // scanout, texture and depth bursts occupy the AXI read channel.
     (* ramstyle = "M20K, no_rw_check" *) logic [255:0] geo_data [0:511];
-    (* ramstyle = "MLAB, no_rw_check" *) logic [13:0] geo_tag [0:31];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [14:0] geo_tag [0:31];
     logic [31:0] geo_valid;
     logic [255:0] geo_q;
     logic [2:0] geo_lane;
@@ -845,12 +849,12 @@ module m3_bankb_axi (
     assign r3d_mem_ack = geo_ack_q || geo_forward || geo_post;
 
     wire [4:0] geo_set = r3d_byte_addr[13:9];
-    wire r3d_rd_hit = geo_valid[geo_set] && geo_tag[geo_set] == r3d_byte_addr[27:14];
+    wire r3d_rd_hit = geo_valid[geo_set] && geo_tag[geo_set] == r3d_byte_addr[28:14];
     wire geo_re = req_r3d_rd && r3d_rd_hit && !guest_rst && memory_ready &&
                   !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
     wire geo_fill = rd_state == RD_R3D_FILL && axi_rready && axi_rvalid;
     wire log_entry = r3d_mem_region == 3'd5;
-    wire geo_stale = req_r3d_wr && (log_entry == (rd_beat[27:21] == 7'b0010_111));
+    wire geo_stale = req_r3d_wr && (log_entry == (rd_beat[28:21] == 8'b0_0010_111));
     wire geo_commit = geo_fill && &rd_fill_cnt && axi_rlast && !geo_error && !geo_stale &&
                       axi_rresp == 2'b00 && !guest_rst && memory_ready;
     // The host posts the destination of every update before
@@ -862,15 +866,15 @@ module m3_bankb_axi (
                        &r3d_byte_addr[4:3] && !(&r3d_byte_addr[8:5]);
     end
     wire read_ahead_log = log_advance && req_r3d_wr && !log_entry && !req_ldr;
-    wire [27:5] geo_source = read_ahead_log ? {geo_beat[27:9], geo_beat[8:5] + 4'd1} :
-                                               r3d_byte_addr[27:5];
+    wire [28:5] geo_source = read_ahead_log ? {geo_beat[28:9], geo_beat[8:5] + 4'd1} :
+                                               r3d_byte_addr[28:5];
     always_ff @(posedge clk) begin
         if (geo_fill)
             geo_data[{rd_beat[13:9], rd_fill_cnt}] <= axi_rdata;
         if (geo_commit)
-            geo_tag[rd_beat[13:9]] <= rd_beat[27:14];
+            geo_tag[rd_beat[13:9]] <= rd_beat[28:14];
         if (rst || guest_rst || !memory_ready || (ldr_req && ldr_we) ||
-            (req_r3d_wr && geo_beat == r3d_byte_addr[27:5]))
+            (req_r3d_wr && geo_beat == r3d_byte_addr[28:5]))
             geo_buffered <= 1'b0;
         else if (geo_re)
             geo_buffered <= 1'b1;
@@ -1081,7 +1085,7 @@ module m3_bankb_axi (
     wire pf_hit = pf_checked && pf_q == {1'b1, sys_byte_addr[27:14]};
     wire pf_fill = rd_state == RD_R && rd_client == RCL_SYS && axi_rready && axi_rvalid &&
                    !sys_aborted && !pf_reset && tgv_init[10] && rd_beat[13:9] != 0 &&
-                   sys_safe[line_group(rd_beat)] && axi_rresp == 0 && axi_rlast == (sys_left == 0);
+                   sys_safe[line_group(rd_beat[27:5])] && axi_rresp == 0 && axi_rlast == (sys_left == 0);
     wire sys_rd_elig = req_sys_rd && !sys_rd_hit && !sys_outstanding &&
                        (!pf_eligible || (pf_checked && !pf_hit)) && safe_now[sys_group];
     // Replay reads the disjoint log while posting the resulting writes
@@ -1093,8 +1097,8 @@ module m3_bankb_axi (
     // Log replay consumes four entries per beat, interleaved with
     // writes to disjoint cull and polygon addresses. Start its hint
     // earlier and fence only the matching side of the transfer.
-    logic [27:9] hint_line;
-    wire hint_log = hint_line[27:21] == 7'b0010_111;
+    logic [28:9] hint_line;
+    wire hint_log = hint_line[28:21] == 8'b0_0010_111;
     wire hint_write = req_r3d_wr && (log_entry == hint_log);
     wire hint_safe = hint_log ? wr_cls_cnt[CLS_LOG] == 0 : wr_cls_cnt[CLS_R3D] == 0;
     wire start_hint = !guest_rst && memory_ready && !req_ldr && !ldr_wr_inflight &&
@@ -1108,7 +1112,7 @@ module m3_bankb_axi (
             geo_hint <= 1'b0;
         else if ((geo_re && next_packet) || ((geo_re || geo_forward) && next_log)) begin
             geo_hint <= 1'b1;
-            hint_line <= r3d_byte_addr[27:9] + 1'b1;
+            hint_line <= r3d_byte_addr[28:9] + 1'b1;
         end
     end
 
@@ -1741,7 +1745,7 @@ module m3_bankb_axi (
             rd_client         <= RCL_SYS;
             rd_rr_ptr         <= 3'd0;
             wr_mask           <= 8'hff;
-            rd_beat           <= 23'd0;
+            rd_beat           <= 24'd0;
             rd_sub            <= 4'd0;
             rd_fill_cnt       <= 4'd0;
             tri_aborted       <= 1'b0;
@@ -1757,14 +1761,14 @@ module m3_bankb_axi (
             fbrd_stencil_r    <= 8'd0;
             work_slot         <= 2'd1;
             axi_fault         <= 1'b0;
-            axi_awaddr        <= 28'd0;
+            axi_awaddr        <= 29'd0;
             axi_awlen         <= 8'd0;
             axi_awvalid       <= 1'b0;
             axi_wstrb         <= 32'd0;
             axi_wlast         <= 1'b1;
             axi_wvalid        <= 1'b0;
             axi_bready        <= 1'b1;
-            axi_araddr        <= 28'd0;
+            axi_araddr        <= 29'd0;
             axi_arlen         <= 8'd0;
             axi_arvalid       <= 1'b0;
             axi_rready        <= 1'b0;
@@ -2111,14 +2115,14 @@ module m3_bankb_axi (
                                 wr_cur_is_ldr   <= 1'b1;
                                 wr_cur_cls      <= CLS_LDR;
                                 wr_cur_slot     <= 2'd0;
-                                axi_awaddr      <= {ldr_addr[27:5], 5'b00000};
+                                axi_awaddr      <= {ldr_addr[28:5], 5'b00000};
                                 axi_awlen       <= 8'd0;
                                 axi_awvalid     <= 1'b1;
                                 axi_wvalid      <= 1'b1;
                                 axi_wlast       <= 1'b1;
                                 aw_done         <= 1'b0;
                                 w_done          <= 1'b0;
-                                if (ldr_addr[27:17] == 11'b0001_0101_000) begin
+                                if (!ldr_addr[28] && ldr_addr[27:17] == 11'b0001_0101_000) begin
                                     if (ldr_clear_beat) begin
                                         pal_clr_active <= 1'b1;
                                         pal_clr_base   <= ldr_addr[16:5];
@@ -2140,7 +2144,7 @@ module m3_bankb_axi (
                                 wr_state <= WR_CLR_BURST;
                                 background <= 1'b1;
                                 spare_bursts <= spare_bursts + 1'b1;
-                                axi_awaddr <= {6'b0001_11, spare_slot, spare_bursts, 9'd0};
+                                axi_awaddr <= {7'b0_0001_11, spare_slot, spare_bursts, 9'd0};
                                 axi_awlen <= 8'd15;
                                 axi_awvalid <= 1'b1;
                                 axi_wvalid <= 1'b1;
@@ -2203,7 +2207,7 @@ module m3_bankb_axi (
                                 if (clr_next_beat[11:9] == 3'd7)
                                     clear_gap <= 3'd4;
                             end else if (b_cnt < 6'd32 && (!check_clear || check_ready)) begin
-                                axi_awaddr    <= {clr_next_beat, 5'b00000};
+                                axi_awaddr    <= {1'b0, clr_next_beat, 5'b00000};
                                 axi_awlen     <= 8'd15;
                                 axi_awvalid   <= 1'b1;
                                 axi_wstrb     <= clr_strobe;
@@ -2268,7 +2272,7 @@ module m3_bankb_axi (
                     wr_cur_is_ldr  <= 1'b0;
                     wr_cur_slot    <= wf_q[316:315];
                     wr_cur_cls     <= wf_q[314:311];
-                    axi_awaddr     <= {wf_q[310:288], 5'b00000};
+                    axi_awaddr     <= {1'b0, wf_q[310:288], 5'b00000};
                     axi_awlen      <= 8'd0;
                     axi_awvalid    <= 1'b1;
                     axi_wstrb      <= wf_q[287:256];
@@ -2365,14 +2369,14 @@ module m3_bankb_axi (
                 queued      <= NEXT_SND;
                 follow_lane <= snd_byte_addr[4:1];
                 snd_aborted <= 1'b0;
-                axi_araddr  <= {snd_byte_addr[27:5], 5'b0};
+                axi_araddr  <= {1'b0, snd_byte_addr[27:5], 5'b0};
                 axi_arlen   <= 8'd0;
                 axi_arvalid <= 1'b1;
             end else if (allow_system && follow_slot && sys_rd_elig) begin
                 queued      <= NEXT_SYS;
                 follow_lane <= {2'b0, sys_byte_addr[4:3]};
                 sys_aborted <= 1'b0;
-                axi_araddr  <= {sys_byte_addr[27:5], 5'b00000};
+                axi_araddr  <= {1'b0, sys_byte_addr[27:5], 5'b00000};
                 axi_arlen   <= 8'(read_ahead);
                 sys_left    <= read_ahead;
                 sys_first   <= 1'b1;
@@ -2384,7 +2388,7 @@ module m3_bankb_axi (
                 rd_fb_need_rgba_r <= 1'b0;
                 ds_fill_error <= 1'b0;
                 pair_depth <= follow_pair;
-                axi_araddr <= {8'h18, ds_read[17:7], 9'd0};
+                axi_araddr <= {9'h018, ds_read[17:7], 9'd0};
                 axi_arlen <= follow_pair ? 8'd31 : 8'd15;
                 axi_arvalid <= 1'b1;
             end else if (follow_slot && allow_graphics && (follow_tc || follow_geo)) begin
@@ -2393,12 +2397,12 @@ module m3_bankb_axi (
                 if (follow_tc) begin
                     queued     <= NEXT_TC;
                     tc_error   <= 1'b0;
-                    axi_araddr <= tc_byte_addr;
+                    axi_araddr <= {1'b0, tc_byte_addr};
                 end else begin
                     queued             <= NEXT_GEO;
                     geo_error          <= 1'b0;
                     geo_valid[geo_set] <= 1'b0;
-                    axi_araddr         <= {r3d_byte_addr[27:9], 9'b0};
+                    axi_araddr         <= {r3d_byte_addr[28:9], 9'b0};
                 end
             end else if (follow_slot && allow_graphics && rd_state == RD_TC_FILL &&
                          held != NEXT_TC && tc_mem_next[14] && !tc_error && wr_cls_cnt[CLS_TEX] == 0 && !req_tex) begin
@@ -2407,13 +2411,13 @@ module m3_bankb_axi (
                 anticipating <= 1'b1;
                 cancelled <= 1'b0;
                 queued       <= NEXT_TC;
-                axi_araddr   <= {5'b0011_0, tc_mem_next[13:0], 9'd0};
+                axi_araddr   <= {6'b0_0011_0, tc_mem_next[13:0], 9'd0};
                 axi_arlen    <= 8'd15;
                 axi_arvalid  <= 1'b1;
             end else if (!already_sent && has_follow && rd_state != RD_IDLE &&
                          (!axi_arvalid || axi_arready)) begin
                 held         <= queued;
-                held_beat    <= axi_araddr[27:5];
+                held_beat    <= axi_araddr[28:5];
                 held_lane    <= follow_lane;
                 queued       <= NEXT_NONE;
                 axi_arvalid  <= 1'b0;
@@ -2444,7 +2448,7 @@ module m3_bankb_axi (
                                        first == NEXT_TC ? RCL_TC : RCL_R3D;
                         if (depth_follow) ds_replied <= 1'b0;
                         rd_fill_cnt <= 4'd0;
-                        rd_beat     <= already_sent ? held_beat : axi_araddr[27:5];
+                        rd_beat     <= already_sent ? held_beat : axi_araddr[28:5];
                         rd_sub      <= already_sent ? held_lane : follow_lane;
                         if (!already_sent && axi_arvalid && !axi_arready) begin
                             axi_arvalid <= 1'b1;
@@ -2466,9 +2470,9 @@ module m3_bankb_axi (
                             rd_client       <= RCL_LDR;
                             ldr_started     <= 1'b1;
                             ldr_rd_inflight <= 1'b1;
-                            rd_beat         <= ldr_addr[27:5];
+                            rd_beat         <= ldr_addr[28:5];
                             rd_sub          <= {1'b0, ldr_addr[4:2]};
-                            axi_araddr      <= {ldr_addr[27:5], 5'b00000};
+                            axi_araddr      <= {ldr_addr[28:5], 5'b00000};
                             axi_arlen       <= 8'd0;
                             axi_arvalid     <= 1'b1;
                             rd_state        <= RD_AR;
@@ -2476,9 +2480,9 @@ module m3_bankb_axi (
                             if (snd_rd_elig) begin
                                 rd_client   <= RCL_SND;
                                 snd_aborted <= 1'b0;
-                                rd_beat     <= snd_byte_addr[27:5];
+                                rd_beat     <= {1'b0, snd_byte_addr[27:5]};
                                 rd_sub      <= snd_byte_addr[4:1];
-                                axi_araddr  <= {snd_byte_addr[27:5], 5'b00000};
+                                axi_araddr  <= {1'b0, snd_byte_addr[27:5], 5'b00000};
                                 axi_arlen   <= 8'd0;
                                 axi_arvalid <= 1'b1;
                                 rd_state    <= RD_AR;
@@ -2488,9 +2492,9 @@ module m3_bankb_axi (
                                 3'd0: begin // sys_rd
                                     rd_client <= RCL_SYS;
                                     sys_aborted <= 1'b0;
-                                    rd_beat   <= sys_byte_addr[27:5];
+                                    rd_beat   <= {1'b0, sys_byte_addr[27:5]};
                                     rd_sub    <= {2'b00, sys_byte_addr[4:3]};
-                                    axi_araddr  <= {sys_byte_addr[27:5], 5'b00000};
+                                    axi_araddr  <= {1'b0, sys_byte_addr[27:5], 5'b00000};
                                     axi_arlen   <= 8'(read_ahead);
                                     sys_left    <= read_ahead;
                                     sys_first   <= 1'b1;
@@ -2500,11 +2504,11 @@ module m3_bankb_axi (
                                 end
                                 3'd1: begin // geometry or upload data
                                     rd_client          <= RCL_R3D;
-                                    rd_beat            <= r3d_byte_addr[27:5];
+                                    rd_beat            <= r3d_byte_addr[28:5];
                                     rd_fill_cnt        <= 4'd0;
                                     geo_error          <= 1'b0;
                                     geo_valid[geo_set] <= 1'b0;
-                                    axi_araddr         <= {r3d_byte_addr[27:9], 9'b0};
+                                    axi_araddr         <= {r3d_byte_addr[28:9], 9'b0};
                                     axi_arlen          <= 8'd15;
                                     axi_arvalid        <= 1'b1;
                                     rd_state           <= RD_AR;
@@ -2513,7 +2517,7 @@ module m3_bankb_axi (
                                     rd_client   <= RCL_TC;
                                     rd_fill_cnt <= 4'd0;
                                     tc_error    <= 1'b0;
-                                    axi_araddr  <= tc_byte_addr;
+                                    axi_araddr  <= {1'b0, tc_byte_addr};
                                     axi_arlen   <= 8'd15;
                                     axi_arvalid <= 1'b1;
                                     rd_state    <= RD_AR;
@@ -2531,25 +2535,25 @@ module m3_bankb_axi (
                                     rd_scan_slot_r <= scan_slot;
                                     rd_scan_tag_r  <= {scan_slot, fb_scan_addr[17:7]};
                                     rd_fill_cnt <= 4'd0;
-                                    axi_araddr  <= map_busy ? map_burst_byte : fb_sc_burst_byte;
+                                    axi_araddr  <= {1'b0, map_busy ? map_burst_byte : fb_sc_burst_byte};
                                     axi_arlen   <= 8'd15;
                                     axi_arvalid <= 1'b1;
                                     rd_state    <= RD_AR;
                                 end
                                 3'd5: begin // tgv_rd
                                     rd_client <= RCL_TGV;
-                                    rd_beat   <= tgv_byte_addr[27:5];
+                                    rd_beat   <= {1'b0, tgv_byte_addr[27:5]};
                                     rd_sub    <= {1'b0, tgv_byte_addr[4:2]};
-                                    axi_araddr  <= {tgv_byte_addr[27:5], 5'b00000};
+                                    axi_araddr  <= {1'b0, tgv_byte_addr[27:5], 5'b00000};
                                     axi_arlen   <= 8'd0;
                                     axi_arvalid <= 1'b1;
                                     rd_state    <= RD_AR;
                                 end
                                 3'd6: begin // tgp_rd (direct AXI read; hot path uses ONCHIP_TG_PAL)
                                     rd_client   <= RCL_TGP;
-                                    rd_beat     <= tgp_byte_addr[27:5];
+                                    rd_beat     <= {1'b0, tgp_byte_addr[27:5]};
                                     rd_sub      <= {1'b0, tgp_byte_addr[4:2]};
-                                    axi_araddr  <= {tgp_byte_addr[27:5], 5'b00000};
+                                    axi_araddr  <= {1'b0, tgp_byte_addr[27:5], 5'b00000};
                                     axi_arlen   <= 8'd0;
                                     axi_arvalid <= 1'b1;
                                     rd_state    <= RD_AR;
@@ -2558,7 +2562,7 @@ module m3_bankb_axi (
                                     rd_client   <= RCL_TRI;
                                     rd_fill_cnt <= tri_rd_four ? 4'd15 : 4'd3;
                                     tri_aborted <= 1'b0;
-                                    axi_araddr  <= {TRI_BASE, tri_rd_addr, 7'd0};
+                                    axi_araddr  <= {1'b0, TRI_BASE, tri_rd_addr, 7'd0};
                                     axi_arlen   <= tri_rd_four ? 8'd15 : 8'd3;
                                     axi_arvalid <= 1'b1;
                                     rd_state    <= RD_AR;
@@ -2597,7 +2601,7 @@ module m3_bankb_axi (
                                  (!ds_map_valid || (!ds_map_collision && ds_written_q))) begin
                         // Fetch one 512-byte tile or a safe aligned pair.
                         rd_fill_cnt <= 4'd0;
-                        axi_araddr  <= {8'h18, rd_ds_addr_r[17:7], 9'd0};
+                        axi_araddr  <= {9'h018, rd_ds_addr_r[17:7], 9'd0};
                         ds_fill_error <= guest_rst || !memory_ready;
                         pair_depth  <= pair_safe;
                         axi_arlen   <= pair_safe ? 8'd31 : 8'd15;
@@ -2635,7 +2639,7 @@ module m3_bankb_axi (
                         unique case (rd_client)
                             RCL_SYS: if (sys_first && !sys_aborted && memory_ready && !guest_rst) begin
                                 sys_buf_v     <= axi_rresp == 2'b00 && axi_rlast == (sys_left == 0);
-                                sys_buf_tag   <= rd_beat;
+                                sys_buf_tag   <= rd_beat[27:5];
                                 sys_buf_data  <= axi_rdata;
                                 sys_ack_q   <= 1'b1;
                             end
@@ -2788,9 +2792,9 @@ module m3_bankb_axi (
                         slow_ack     <= 1'b1;
                         rd_state      <= RD_IDLE;
                     end else if (slot_wr_cnt[work_slot] == 6'd0) begin
-                        rd_beat     <= ca[27:5];
+                        rd_beat     <= {1'b0, ca[27:5]};
                         rd_sub      <= {1'b0, ca[4:2]};
-                        axi_araddr  <= {ca[27:5], 5'b00000};
+                        axi_araddr  <= {1'b0, ca[27:5], 5'b00000};
                         axi_arlen   <= 8'd0;
                         axi_arvalid <= 1'b1;
                         rd_state    <= RD_FBC_AR;
@@ -2810,7 +2814,7 @@ module m3_bankb_axi (
                         if ((axi_rresp != 2'b00) || !axi_rlast) axi_fault <= 1'b1;
                         axi_rready    <= 1'b0;
                         fbc_buf_v     <= 1'b1;
-                        fbc_buf_tag   <= rd_beat;
+                        fbc_buf_tag   <= rd_beat[27:5];
                         fbc_buf_data  <= axi_rdata;
                         col_return_lane <= rd_sub[2:0];
                         held_depth   <= fbrd_depth_r;

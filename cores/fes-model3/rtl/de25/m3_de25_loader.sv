@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Clean-room DE25-Nano Avalon-MM host loader, RAM clearer, input/EEPROM & telemetry bridge.
 //
-// 29-bit word-aligned byte address map (host_address[28:0], 32-bit words):
-//   host_address[28] == 0: 256 MiB LPDDR4 Bank B memory aperture
-//                          (R/W when !running && !clear_active; R/O when running)
-//   host_address[28] == 1: Control/status/telemetry register page
+// 30-bit word-aligned byte address map (host_address[29:0], 32-bit words):
+//   host_address[29:28] == 2'b00: 256 MiB LPDDR4 Bank B low aperture (0x0000_0000..0x0FFF_FFFF)
+//   host_address[29:28] == 2'b10: Upper 32 MiB VROM aperture mapped to Bank B 0x1000_0000..0x11FF_FFFF
+//                                 (R/W when !running && !clear_active; R/O when running)
+//   host_address[29:28] == 2'b01: Control/status/telemetry register page
 //     0x00 (R)  : ID           = 32'h4D334C31 ("M3L1")
 //     0x04 (R)  : STATUS       = {24'd0, cap_dropped_any, dbg_scsi_busy,
 //                                 dbg_r3d_busy, ~dbg_ppc_int_n, checkstop, axi_fault,
@@ -45,7 +46,7 @@
 //     0x9C (RW) : INPUT_ADC_LO = in_adc[31:0]  (ch3..ch0, reset 0x8080_8080)
 //     0xA0 (RW) : INPUT_ADC_HI = in_adc[63:32] (ch7..ch4, reset 0x8080_8080)
 //     0xA4 (R)  : DBG_SND_OVERRUNS = {16'd0, dbg_snd_overruns}
-//     0xA8 (RW) : CFG              = {29'd0, step21, step20, step15} (writable while !running, reset 0)
+//     0xA8 (RW) : CFG              = {27'd0, ski, vrom64, step21, step20, step15} (writable while !running, reset 0)
 //     0xAC (RW) : SEC_KEY          = 315-5881 32-bit encryption key (writable while !running, reset 0)
 //     0xE0 (R)  : LSU_WAIT     = clocks stalled in EX for memory operations
 //     0xE4 (R)  : FPU_WAIT     = clocks stalled in EX or ID waiting for FP
@@ -67,7 +68,7 @@ module m3_de25_loader #(
     input  logic        axi_idle,
 
     // Avalon-MM slave (32-bit, byte-addressed)
-    input  logic [28:0] host_address,
+    input  logic [29:0] host_address,
     input  logic [3:0]  host_byteenable,
     input  logic        host_read,
     input  logic        host_write,
@@ -87,6 +88,8 @@ module m3_de25_loader #(
     output logic        cfg_step15,
     output logic        cfg_step20,
     output logic        cfg_step21,
+    output logic        cfg_vrom64,
+    output logic        cfg_ski,
     output logic [31:0] cfg_sec_key,
     input  logic [7:0]  out_port_e,
     input  logic [7:0]  out_port_f,
@@ -155,7 +158,7 @@ module m3_de25_loader #(
     output logic        ldr_req,
     output logic        ldr_we,
     output logic        ldr_clear_beat,
-    output logic [27:2] ldr_addr,
+    output logic [28:2] ldr_addr,
     output logic [3:0]  ldr_be,
     output logic [31:0] ldr_wdata,
     input  logic        ldr_started,
@@ -198,14 +201,18 @@ module m3_de25_loader #(
     logic        cfg_step15_reg;
     logic        cfg_step20_reg;
     logic        cfg_step21_reg;
+    logic        cfg_vrom64_reg;
+    logic        cfg_ski_reg;
     logic [31:0] cfg_sec_key_reg;
 
     assign cfg_step15  = cfg_step15_reg;
     assign cfg_step20  = cfg_step20_reg;
     assign cfg_step21  = cfg_step21_reg;
+    assign cfg_vrom64  = cfg_vrom64_reg;
+    assign cfg_ski     = cfg_ski_reg;
     assign cfg_sec_key = cfg_sec_key_reg;
 
-    wire is_reg     = host_address[28];
+    wire is_reg     = (host_address[29:28] == 2'b01);
     wire [7:0] roff = host_address[7:0];
     wire is_mem     = !host_address[28] && (host_address[1:0] == 2'b00);
     wire host_req   = host_read || host_write;
@@ -230,7 +237,7 @@ module m3_de25_loader #(
                             (clear_active ? !axi_fault : mem_allowed);
     assign ldr_we         = clear_active ? 1'b1 : host_write;
     assign ldr_clear_beat = clear_active;
-    assign ldr_addr       = clear_active ? {clear_beat_addr, 3'b000} : host_address[27:2];
+    assign ldr_addr       = clear_active ? {1'b0, clear_beat_addr, 3'b000} : {host_address[29], host_address[27:2]};
     assign ldr_be         = clear_active ? 4'hF : host_byteenable;
     assign ldr_wdata      = clear_active ? 32'd0 : host_writedata;
 
@@ -396,6 +403,8 @@ module m3_de25_loader #(
             cfg_step15_reg     <= 1'b0;
             cfg_step20_reg     <= 1'b0;
             cfg_step21_reg     <= 1'b0;
+            cfg_vrom64_reg     <= 1'b0;
+            cfg_ski_reg        <= 1'b0;
             cfg_sec_key_reg    <= 32'd0;
             eep_ctrl_reg       <= 32'd0;
             eep_wdata_reg      <= 16'd0;
@@ -453,6 +462,8 @@ module m3_de25_loader #(
                             cfg_step15_reg <= host_writedata[0];
                             cfg_step20_reg <= host_writedata[1];
                             cfg_step21_reg <= host_writedata[2];
+                            cfg_vrom64_reg <= host_writedata[3];
+                            cfg_ski_reg    <= host_writedata[4];
                         end
                     end
                     8'hAC: begin
@@ -516,7 +527,7 @@ module m3_de25_loader #(
                         8'h9C: host_readdata <= in_adc[31:0];
                         8'hA0: host_readdata <= in_adc[63:32];
                         8'hA4: host_readdata <= {16'd0, dbg_snd_overruns};
-                        8'hA8: host_readdata <= {29'd0, cfg_step21_reg, cfg_step20_reg, cfg_step15_reg};
+                        8'hA8: host_readdata <= {27'd0, cfg_ski_reg, cfg_vrom64_reg, cfg_step21_reg, cfg_step20_reg, cfg_step15_reg};
                         8'hAC: host_readdata <= cfg_sec_key_reg;
                         8'hE0: host_readdata <= lsu_wait_count;
                         8'hE4: host_readdata <= fpu_wait_count;

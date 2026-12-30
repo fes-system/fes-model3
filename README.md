@@ -33,6 +33,15 @@ Supported titles on DE25-Nano:
   stream cipher + VLC line decompressor at `0xF01A_0000` / `0xFE1A_0000`, and
   128 KiB Security RAM at `0xF018_0000..0xF019_FFFF` mapped to Bank B
   `0x0102_0000..0x0103_FFFF`).
+- 64 MiB Real3D VROM and simulated `CSkiBoard`: `M3L1` `CFG` `0xA8` bit 3
+  (`cfg_vrom64`) enables 24-bit Real3D VROM word addressing with the upper
+  32 MiB staged via host cursor `0x2000_0000..0x21FF_FFFF` to Bank B
+  `0x1000_0000..0x11FF_FFFF` (guarded from Tilegen palette snooping; wrapped to
+  `0x0400_0000..0x05FF_FFFF` when `cfg_vrom64 == 0`). `CFG` `0xA8` bit 4
+  (`cfg_ski`) enables the simulated `CSkiBoard` drive board response on
+  `315-5649` for *Ski Champ* (`skichamp`). Supports non-MPEG 64 MiB-VROM Step
+  2.0 / 2.1 titles (`fvipers2`, `oceanhun`, `lamachin`, `eca`, `harley`,
+  `von2`, `skichamp`, `magtruck` and clones).
 
 Both steps use the same 150 MHz CPU clock and 100 MHz machine clock.
 Tilegen advances every 4,100 machine clocks, even during CPU stalls or
