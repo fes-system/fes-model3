@@ -46,14 +46,18 @@ module r3d_tex_cache (
     logic [255:0] even_q, odd_q;
     logic [3:0] x_q, row_q;
     wire [8:0] tag = {1'b1, tile_q[13:10], tile_q[6:3]};
-    // Forward the reservation to younger lookups. The tags in RAM
-    // change only when every row has arrived. Keep forwarding the
-    // most recent fill if a lookup was held across its final beat.
-    wire [17:0] tags = reserved && set_q == fill_index[5:0] ? fill_tags : tags_q;
+    // Write the tag on allocation. A younger tap for the same set
+    // uses the forwarded reservation instead of a colliding RAM read.
+    // The data reads below guard both ways that can be in flight.
+    logic [6:0] newest;
+    logic [13:0] upcoming;
+    logic pending;
+    wire [17:0] tags = reserved && newest[5:0] == set_q ? fill_tags : tags_q;
     wire hit0 = tags[8:0] == tag;
     wire hit1 = tags[17:9] == tag;
     wire hit = hit0 || hit1;
-    assign mem_next = {mem_req && lookup && !hit && !rst && !flush, tile_q};
+    assign mem_next = {mem_req && (pending || (lookup && !hit)) && !rst && !flush,
+                       pending ? upcoming : tile_q};
     wire way = hit ? hit1 : ~recent[set_q];
     wire [6:0] index_q = {way, set_q};
     wire [17:0] updated = way ? {tag, tags[8:0]} : {tags[17:9], tag};
@@ -61,7 +65,9 @@ module r3d_tex_cache (
     wire last = refill && (&mem_row);
 
     // A replacement may not overwrite a way with older queued reads.
-    // The mask may conservatively retain a group until the FIFO drains.
+    // Each group remembers the last position that references it.
+    // The FIFO leaves one position free, so this identity is unique
+    // for the lifetime of the entry, including across pointer wrap.
     (* ramstyle = "MLAB, no_rw_check" *) logic [14:0] taps [0:31];
     logic [4:0] put, get;
     logic [15:0] rows;
@@ -69,25 +75,35 @@ module r3d_tex_cache (
     wire empty = put == get;
     wire full = put + 1'b1 == get;
     wire [3:0] group_idx = {way, set_q[2:0]};
-    wire conflict = !empty && readers[group_idx];
-    // Row 15 writes the old address, tags and data at this edge. A
-    // waiting miss may reserve the next way at the same edge if it
-    // has no pending readers. The new row mask starts empty.
-    wire submit = lookup && !full && (hit || ((!mem_req || last) && !conflict));
+    wire another = get + 1'b1 != put;
+    (* ramstyle = "MLAB, no_rw_check" *) logic [4:0] tail [0:15];
+    wire conflict = readers[group_idx];
+    // A second miss may reserve its way before the current fill
+    // finishes. Issue younger hits into the FIFO in program order.
+    wire submit = lookup && !full && (hit || (!pending && !conflict));
+    wire allocate = submit && !hit;
     wire accept = req_valid && !busy;
-    assign busy = rst || flush || scrubbing || (lookup && !submit) ||
-                  (last && set_in == fill_index[5:0]);
+    assign busy = rst || flush || scrubbing || (lookup && !submit);
     wire [6:0] rd_index = taps[get][14:8];
     wire [3:0] rd_row = taps[get][7:4];
 
-    // Only read rows written on earlier clocks, never the active
+    // Read only rows written on earlier clocks, never the active
     // write port of a no_rw_check RAM. Even a one-texel tap reads
-    // both banks. Keep the final request queued until the tag commits
-    // so the sampler cannot finish a triangle with a fill in flight.
+    // both banks. Protect the last response until the fill commits.
+    // The pending tile cannot read until it becomes the active one.
+    // A younger accepted tag also keeps the client waiting, even if
+    // it misses. That tag must either submit or be held in lookup.
     wire ready_pair = rows[rd_row] && rows[rd_row + 4'd1];
-    wire another = get + 1'b1 != put;
     wire issue = !empty && (!mem_req ||
-                 (another && (rd_index != fill_index || ready_pair)));
+                 ((another || lookup || last) &&
+                  (rd_index != fill_index || ready_pair) &&
+                  (!pending || rd_index != newest)));
+
+    wire [3:0] retiring = {rd_index[6], rd_index[2:0]};
+    // A same-group submit always sets the bit, overriding a clear.
+    // Its data does not depend on the result of that read.
+    wire keep = submit && group_idx == retiring;
+    always_ff @(posedge clk) if (submit) tail[group_idx] <= put;
 
     // Interleave even and odd rows to read both without duplicating
     // storage. An odd starting row needs the next even row.
@@ -106,9 +122,9 @@ module r3d_tex_cache (
     wire [15:0] o1 = odd_q[{(x_q + 4'd1), 4'd0} +: 16];
     r3d_sdpram #(.WIDTH(18), .DEPTH(64), .RAM_STYLE("M20K, no_rw_check")) u_tags (
         .clk(clk),
-        .we(scrubbing || last), .waddr(scrubbing ? flush_idx : fill_index[5:0]),
-        .wdata(scrubbing ? 18'd0 : fill_tags),
-        .re(accept), .raddr(set_in), .rdata(tags_q)
+        .we(scrubbing || allocate), .waddr(scrubbing ? flush_idx : set_q),
+        .wdata(scrubbing ? 18'd0 : updated),
+        .re(accept && !(allocate && set_in == set_q)), .raddr(set_in), .rdata(tags_q)
     );
 
     logic read_q;
@@ -118,6 +134,8 @@ module r3d_tex_cache (
             flush_idx <= '0;
             recent <= '0;
             reserved <= 1'b0;
+            readers <= '0;
+            pending <= 1'b0;
             mem_req <= 1'b0;
             mem_addr <= '0;
             put <= '0;
@@ -138,9 +156,18 @@ module r3d_tex_cache (
                 tile_q <= tile;
                 offset_q <= {req_y[3:0], req_x[3:0]};
             end
-            if (empty) readers <= '0;
+            if (issue && !keep && tail[retiring] == get)
+                readers[retiring] <= 1'b0;
             if (refill) rows[mem_row] <= 1'b1;
-            if (last) mem_req <= 1'b0;
+            if (last) begin
+                mem_req <= pending;
+                pending <= 1'b0;
+                if (pending) begin
+                    fill_index <= newest;
+                    mem_addr <= upcoming;
+                    rows <= '0;
+                end
+            end
             if (submit) begin
                 taps[put] <= {index_q, offset_q};
                 readers[group_idx] <= 1'b1;
@@ -148,11 +175,15 @@ module r3d_tex_cache (
                 recent[set_q] <= way;
                 if (hit) dbg_hits <= dbg_hits + 1'b1;
                 else begin
-                    mem_req <= 1'b1;
-                    mem_addr <= tile_q;
-                    rows <= '0;
+                    newest <= index_q;
+                    upcoming <= tile_q;
                     reserved <= 1'b1;
-                    fill_index <= index_q;
+                    if (!mem_req || last) begin
+                        mem_req <= 1'b1;
+                        mem_addr <= tile_q;
+                        fill_index <= index_q;
+                        rows <= '0;
+                    end else pending <= 1'b1;
                     fill_tags <= updated;
                     dbg_misses <= dbg_misses + 1'b1;
                 end

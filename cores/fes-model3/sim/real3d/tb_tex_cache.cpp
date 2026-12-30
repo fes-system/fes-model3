@@ -20,6 +20,27 @@ struct Cache {
     std::deque<Tap> pending;
     unsigned cycles = 0, responses = 0, overlap = 0;
 
+    // Independent two-way LRU in acceptance order. Entries hold
+    // complete tile addresses plus one, with zero denoting empty.
+    struct Set { unsigned hot = 0, cold = 0; };
+    Set sets[64];
+    std::deque<unsigned> misses;
+    unsigned expected = 0;
+
+    void record(unsigned tile) {
+        const unsigned x = tile & 127, y = tile >> 7;
+        unsigned set = (x & 7) ^ (x >> 4) ^ ((y & 7) << 3) ^
+                       ((y >> 5) << 3) ^ ((x & 8) << 2);
+        auto& line = sets[set];
+        if (line.hot == tile + 1) return;
+        if (line.cold != tile + 1) {
+            ++expected;
+            misses.push_back(tile);
+        }
+        line.cold = line.hot;
+        line.hot = tile + 1;
+    }
+
     void check(bool ok, const char* message) {
         if (ok) return;
         std::fprintf(stderr, "FAIL: %s after %u responses at cycle %u\n", message, responses, cycles);
@@ -45,7 +66,16 @@ struct Cache {
         dut.clk = 0;
         dut.eval();
         const bool sent = tap && !dut.busy;
-        if (sent) pending.push_back(*tap);
+        if (dut.mem_req) {
+            check(!misses.empty() && misses.front() == dut.mem_addr, "fill order");
+            if (dut.mem_next & 0x4000)
+                check(misses.size() > 1 && misses[1] == (dut.mem_next & 0x3fff), "hint order");
+        }
+        if (row == 15) misses.pop_front();
+        if (sent) {
+            record(tap->tile);
+            pending.push_back(*tap);
+        }
         dut.clk = 1;
         dut.eval();
         if (dut.resp_valid) {
@@ -60,6 +90,8 @@ struct Cache {
             if (dut.mem_req) ++overlap;
         }
         check(!pending.empty() || !dut.mem_req, "finished before fill commit");
+        if (!dut.rst && !dut.flush && pending.empty())
+            check(misses.empty() && dut.dbg_misses == expected, "drained miss count");
         return sent;
     }
 
@@ -68,6 +100,9 @@ struct Cache {
         dut.rst = !flush;
         pending.clear();
         tick();
+        for (auto& set : sets) set = {};
+        misses.clear();
+        expected = 0;
         dut.flush = dut.rst = 0;
         while (dut.busy) tick();
         check(!dut.mem_req && !dut.dbg_hits && !dut.dbg_misses, "reset state");
@@ -137,6 +172,87 @@ int main(int argc, char** argv) {
         d.send({next, 13, 15});
         d.gap();
         d.check(d.responses == 4 && d.dut.dbg_hits == 2, "committed tags");
+        d.dut.final();
+    }
+
+    // The second miss reserves a way while tile zero fills. A hit
+    // to the reserved way and a third miss can both enter behind it.
+    // The hint must identify the second miss until the first commits.
+    for (unsigned cancel : {0u, 1u, 2u}) {
+        Cache d;
+        d.reset(false);
+        d.send({0, 0, 0});
+        d.send({1, 7, 0});
+        const Tap repeat{1, 8, 0}, third{2, 15, 15};
+        d.check(d.tick(&repeat), "second miss stalled lookup");
+        d.check(d.tick(&third), "pending hit stalled lookup");
+        for (int row = 0; row < 15; ++row) {
+            d.check(d.dut.mem_addr == 0 && d.dut.mem_next == 0x4001, "pending hint");
+            d.tick(nullptr, row);
+        }
+        d.check(d.responses == 1, "read pending data");
+        if (cancel) {
+            d.reset(cancel == 1);
+            d.send(repeat);
+            d.tick();
+            d.check(d.dut.mem_req && d.dut.mem_addr == 1, "stale reservation");
+            for (int row = 0; row < 16; ++row) d.tick(nullptr, row);
+            d.gap();
+            d.check(d.responses == 2, "response after pending cancellation");
+        } else {
+            d.tick(nullptr, 15);
+            d.check(d.dut.mem_addr == 1 && d.dut.mem_next == 0x4002, "lost third miss");
+            for (int row = 0; row < 16; ++row) d.tick(nullptr, row);
+            d.check(d.responses == 3 && d.dut.mem_addr == 2, "pending replies");
+            for (int row = 0; row < 16; ++row) d.tick(nullptr, row);
+            d.gap();
+            d.check(d.responses == 4 && d.dut.dbg_hits == 1, "third miss drain");
+        }
+        d.dut.final();
+    }
+
+    // All three tiles map to set zero. Touch the other way after
+    // consuming the first pair, then reserve the active way again.
+    // Neither the old row mask nor its data belongs to the new tile.
+    {
+        Cache d;
+        d.reset(false);
+        d.send({0x11, 0, 0});
+        d.tick();
+        for (int row = 0; row < 16; ++row) d.tick(nullptr, row);
+        d.gap();
+        d.send({0, 2, 0});
+        d.tick();
+        d.tick(nullptr, 0);
+        d.tick(nullptr, 1);
+        d.send({0x11, 8, 8});
+        d.send({0x22, 3, 0});
+        d.gap();
+        d.check(d.responses == 3 && d.dut.dbg_misses == 3, "same-way reservation");
+        for (int row = 2; row < 16; ++row) d.tick(nullptr, row);
+        d.gap();
+        d.check(d.responses == 3 && d.dut.mem_addr == 0x22, "stale ready rows");
+        for (int row = 0; row < 16; ++row) d.tick(nullptr, row);
+        d.gap();
+        d.check(d.responses == 4, "replacement response");
+        d.dut.final();
+    }
+
+    // Tile 0x80 can reuse the reader group of tile zero even
+    // while tile one remains in the queue, waiting for its rows.
+    {
+        Cache d;
+        d.reset(false);
+        d.send({0, 0, 15});
+        d.send({1, 3, 6});
+        d.send({0x80, 4, 0});
+        for (int row = 0; row < 16; ++row) d.tick(nullptr, row);
+        d.gap();
+        d.check(d.responses == 1 && d.dut.dbg_misses == 3, "held an idle reader group");
+        for (int i = 0; i < 2; ++i)
+            for (int row = 0; row < 16; ++row) d.tick(nullptr, row);
+        d.gap();
+        d.check(d.responses == 3, "reader group reuse");
         d.dut.final();
     }
 
