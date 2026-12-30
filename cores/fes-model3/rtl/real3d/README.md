@@ -35,7 +35,7 @@ The sampler holds each request until the cache accepts it. One lookup can return
 
 A FIFO with 31 usable slots separates tag lookup from data reads. Hits ahead of a miss can drain. During a fill the cache tracks which rows have been written. A tap to that way needs both rows to have arrived before its read. The final queued tap waits until the burst finishes, keeping the sampler active until the last row commits. Subsequent lookups can use a forwarded tag. A group mask protects ways with outstanding reads from replacement. A second miss holds the lookup stage and supplies a hint on `tc_mem_next`. The bridge may ignore the hint. Only the normal request can complete a fill.
 
-The refill port holds `tc_mem_req` and the tile number `{page, y[9:4], x[10:4]}` until row 15 arrives. Each `tc_mem_ack` qualifies one 256-bit row, indexed by `tc_mem_row`. Gaps are allowed. The cache writes the tag to RAM only after the final row. Texture uploads still use linear texel addresses and byte enables. Upload completion flushes all tags.
+The refill port holds `tc_mem_req` and the tile number `{page, y[9:4], x[10:4]}` until row 15 arrives. A waiting miss to an unoccupied reader group can take over the request on that edge without dropping it for a cycle. Each `tc_mem_ack` qualifies one 256-bit row, indexed by `tc_mem_row`. Gaps are allowed. The cache writes the tag to RAM only after the final row. Texture uploads still use linear texel addresses and byte enables. Upload completion flushes all tags.
 
 ## Rendering and scanout
 

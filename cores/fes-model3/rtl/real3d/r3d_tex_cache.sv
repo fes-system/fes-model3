@@ -70,7 +70,10 @@ module r3d_tex_cache (
     wire full = put + 1'b1 == get;
     wire [3:0] group_idx = {way, set_q[2:0]};
     wire conflict = !empty && readers[group_idx];
-    wire submit = lookup && !full && (hit || (!mem_req && !conflict));
+    // Row 15 writes the old address, tags and data at this edge. A
+    // waiting miss may reserve the next way at the same edge if it
+    // has no pending readers. The new row mask starts empty.
+    wire submit = lookup && !full && (hit || ((!mem_req || last) && !conflict));
     wire accept = req_valid && !busy;
     assign busy = rst || flush || scrubbing || (lookup && !submit) ||
                   (last && set_in == fill_index[5:0]);

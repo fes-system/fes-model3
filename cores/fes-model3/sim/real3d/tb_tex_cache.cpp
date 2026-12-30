@@ -110,6 +110,36 @@ int main(int argc, char** argv) {
         c.check(c.responses == 3, "response after cancellation");
     }
 
+    // A held miss can start at commit, including the other way
+    // of the same set (0x11). A different set in the same reader
+    // group (0x80) still has to wait for the pending read.
+    for (unsigned next : {1u, 0x82u, 0x2001u, 0x11u, 0x80u}) {
+        Cache d;
+        d.reset(false);
+        d.send({0, 15, 15});
+        d.send({next, 7, 0});
+        for (int r = 0; r < 16; ++r) {
+            d.check(d.dut.mem_req && d.dut.mem_addr == 0 &&
+                    d.dut.mem_next == (0x4000 | next), "held miss or hint");
+            d.tick(nullptr, r);
+        }
+        if (next == 0x80u) {
+            d.check(!d.dut.mem_req && d.dut.dbg_misses == 1, "overwrote a reader group");
+            d.tick();
+            d.tick();
+        }
+        d.check(d.dut.mem_req && d.dut.mem_addr == next && d.dut.dbg_misses == 2,
+                "late second fill");
+        for (int r = 0; r < 16; ++r) d.tick(nullptr, r);
+        d.gap();
+        d.check(d.responses == 2 && !d.dut.mem_req, "overlap responses");
+        d.send({0, 4, 14});
+        d.send({next, 13, 15});
+        d.gap();
+        d.check(d.responses == 4 && d.dut.dbg_hits == 2, "committed tags");
+        d.dut.final();
+    }
+
     // Repeated rows, adjacent tiles, distant pages and rapid replacement.
     std::mt19937 gen(76543);
     unsigned sent = 0, row = 0;
