@@ -958,9 +958,13 @@ module model3_sys #(
     // directly on the first cycle, lock the winner while stalled, and
     // allow a new grant immediately after either client completes.
     logic tv_busy, tv_owner, tv_rr;
+    // A pending pattern write must yield before arbitration. A transfer
+    // which already owns the bus completes normally, even if a scan
+    // started while it was waiting for its acknowledgement.
+    wire wait_for_scan;
     wire tv_render = tg_vram_rd_req && !tg_snapshot_req;
     wire tv_bus = tv_busy ? tv_owner :
-                  tg_vram_bus_req && (!tv_render || tv_rr);
+                  tg_vram_bus_req && !wait_for_scan && (!tv_render || tv_rr);
     assign tg_vram_scan = !tv_bus;
     assign tg_vram_req       = !rst && (tv_bus ? tg_vram_bus_req : tv_render);
     assign tg_vram_we        = tv_bus && tg_vram_bus_we;
@@ -1117,7 +1121,8 @@ module model3_sys #(
         .clk, .rst, .active(tg_in_active), .blank_start(tg_vbl_pulse),
         .draw(tg_draw_frame_pulse),
         .write_req(tg_vram_bus_req && tg_vram_bus_we),
-        .addr(tg_vram_bus_addr), .wait_for_draw
+        .scan_start(EXTERNAL_SCANOUT && fb_scan_sof), .scan_done(vid_frame_done),
+        .addr(tg_vram_bus_addr), .wait_for_draw, .wait_for_scan
     );
     wire capture_window = !EXTERNAL_SCANOUT ||
                           (tg_in_active && tg_active_y < 9'd376 && !wait_for_draw);
@@ -1250,10 +1255,20 @@ module m3_tile_update (
     input  logic active, blank_start, draw,
     input  logic write_req,
     input  logic [17:0] addr,
-    output logic wait_for_draw
+    input  logic scan_start, scan_done,
+    output logic wait_for_draw, wait_for_scan
 );
     logic drew, held;
-    wire uploading = active && drew && write_req && addr < 18'h3D800;
+    wire pattern_write = write_req && addr < 18'h3D800;
+    wire uploading = active && drew && pattern_write;
+    // Finish an older scan with its original pattern data. Once a new
+    // transfer is pending, the first upload wins over another scan.
+    logic scanning;
+    always_ff @(posedge clk) begin
+        if (rst || scan_done) scanning <= 1'b0;
+        else if (scan_start) scanning <= 1'b1;
+    end
+    assign wait_for_scan = scanning && pattern_write && (held || (active && drew));
     assign wait_for_draw = held || uploading;
     always_ff @(posedge clk) begin
         if (rst || draw) begin

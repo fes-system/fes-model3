@@ -32,6 +32,7 @@ int main(int argc, char **argv) {
             std::exit(1);
         }
     };
+    d.scan_start = d.scan_done = 0;
     d.rst = 1;
     tick(0, 0, 0, 0, 0, 0);
     d.rst = 0;
@@ -80,6 +81,39 @@ int main(int argc, char **argv) {
     tick(0, 0, 1, 0, 0, 0);
     tick(1, 1, 0, 1, 0, 1);
     tick(1, 0, 1, 0, 0, 0);
+    // Let the same store straddle blank and the end of a previous scan.
+    // The scan stays readable and a stalled store keeps its address.
+    for (unsigned a = 0; a < (1u << 18); ++a) {
+        bool pattern = a < 0x3d800;
+        tick(0, 0, 1, 0, 0, 0);
+        d.scan_start = 1;
+        tick(1, 0, 0, 0, 0, 0);
+        d.scan_start = 0;
+        tick(1, 0, 0, 0, a, 0);
+        if (d.wait_for_scan) return 1;
+        tick(1, 0, 0, 1, a, pattern);
+        if (!!d.wait_for_scan != pattern) return 1;
+        tick(1, 1, 0, 1, a, pattern);
+        if (!!d.wait_for_scan != pattern) return 1;
+        tick(0, 0, 0, 1, a, pattern);
+        if (!!d.wait_for_scan != pattern) return 1;
+        d.scan_done = 1;
+        tick(0, 0, 0, 1, a, pattern);
+        if (d.wait_for_scan) return 1;
+        d.scan_done = 0;
+        tick(0, 1, 0, 0, 0, 0);
+    }
+    d.scan_start = 1;
+    tick(1, 0, 0, 0, 0, 0);
+    d.scan_start = 0;
+    tick(1, 0, 0, 1, 0, 0);
+    if (d.wait_for_scan) return 1;
+    d.rst = 1;
+    tick(0, 0, 0, 0, 0, 0);
+    d.rst = 0;
+    tick(0, 0, 1, 0, 0, 0);
+    tick(1, 0, 0, 1, 0, 1);
+    if (d.wait_for_scan) return 1;
     std::printf("PASS: Tilegen upload across blank (%u clocks)\n", cycles);
     d.final();
 }
