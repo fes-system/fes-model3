@@ -2878,6 +2878,107 @@ int main(int argc, char** argv) {
     top->tg_vram_scan = 0;
     chk("map_snapshot_reject_error", map_ok && tile_ok && top->axi_fault, top->tg_vram_rdata);
 
+    // Region 3 (Backup RAM vs 315-5881 Security RAM) must preserve sys_mem_addr[14]
+    {
+        top->rst = 1;
+        top->guest_rst = 0;
+        top->axi_awready = 1;
+        top->axi_wready = 1;
+        top->axi_arready = 1;
+        top->axi_rvalid = 0;
+        top->axi_rresp = 0;
+        top->axi_rlast = 0;
+        top->axi_bresp = 0;
+        top->sys_mem_req = 0;
+        top->sys_mem_we = 0;
+        top->r3d_mem_req = 0;
+        top->tc_mem_req = 0;
+        top->tg_vram_req = 0;
+        top->tg_pal_req = 0;
+        top->fb_scan_req = 0;
+        top->snd_mem_req = 0;
+        top->ldr_req = 0;
+        aw_q.clear();
+        w_q.clear();
+        b_q.clear();
+        w_beats_in_burst = 0;
+        b_fast = true;
+        tick();
+        top->rst = 0;
+        tick();
+
+        auto reg3_wr_aw = [&](uint32_t addr, uint32_t* got_aw) -> bool {
+            *got_aw = 0;
+            bool acked = false, saw_aw = false;
+            top->sys_mem_req = 1;
+            top->sys_mem_we = 1;
+            top->sys_mem_region = 3;
+            top->sys_mem_addr = addr;
+            top->sys_mem_be = 0xFF;
+            top->sys_mem_wdata = 0x0102030405060708ULL;
+            for (int c = 0; c < 64; ++c) {
+                top->eval();
+                if (top->axi_awvalid && top->axi_awready && !saw_aw) {
+                    *got_aw = top->axi_awaddr;
+                    saw_aw = true;
+                }
+                if (top->sys_mem_ack) acked = true;
+                tick();
+                if (acked) top->sys_mem_req = 0;
+                if (acked && saw_aw && top->axi_idle) return true;
+            }
+            top->sys_mem_req = 0;
+            return false;
+        };
+
+        auto reg3_rd_ar = [&](uint32_t addr, uint32_t* got_ar) -> bool {
+            *got_ar = 0;
+            bool acked = false, saw_ar = false, feeding = false;
+            top->sys_mem_req = 1;
+            top->sys_mem_we = 0;
+            top->sys_mem_region = 3;
+            top->sys_mem_addr = addr;
+            top->sys_mem_be = 0xFF;
+            for (int c = 0; c < 64; ++c) {
+                top->eval();
+                bool r_hs = top->axi_rvalid && top->axi_rready;
+                if (top->axi_arvalid && top->axi_arready && !saw_ar) {
+                    *got_ar = top->axi_araddr;
+                    saw_ar = true;
+                    feeding = true;
+                }
+                if (top->sys_mem_ack) acked = true;
+                tick();
+                if (acked) top->sys_mem_req = 0;
+                if (r_hs) {
+                    top->axi_rvalid = 0;
+                    top->axi_rlast = 0;
+                } else if (feeding) {
+                    top->axi_rvalid = 1;
+                    top->axi_rlast = 1;
+                    top->axi_rresp = 0;
+                    for (int i = 0; i < 8; ++i) top->axi_rdata[i] = 0x11110000u + uint32_t(i);
+                    feeding = false;
+                }
+                if (acked && saw_ar && !top->axi_rvalid && top->axi_idle) return true;
+            }
+            top->sys_mem_req = 0;
+            top->axi_rvalid = 0;
+            top->axi_rlast = 0;
+            return false;
+        };
+
+        uint32_t aw_bk = 0, aw_sec = 0, ar_bk = 0, ar_sec = 0;
+        bool ok_wr_bk  = reg3_wr_aw(0x0000u, &aw_bk);
+        bool ok_wr_sec = reg3_wr_aw(0x4000u, &aw_sec);
+        bool ok_rd_bk  = reg3_rd_ar(0x0000u, &ar_bk);
+        bool ok_rd_sec = reg3_rd_ar(0x4000u, &ar_sec);
+        chk("reg3_backup_wr_addr",   ok_wr_bk  && aw_bk  == 0x01000000u && !top->axi_fault, aw_bk);
+        chk("reg3_security_wr_addr", ok_wr_sec && aw_sec == 0x01020000u && !top->axi_fault, aw_sec);
+        chk("reg3_backup_rd_addr",   ok_rd_bk  && ar_bk  == 0x01000000u && !top->axi_fault, ar_bk);
+        chk("reg3_security_rd_addr", ok_rd_sec && ar_sec == 0x01020000u && !top->axi_fault, ar_sec);
+    }
+
     std::printf("%s: m3_bankb_axi (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     delete top;
     return fails ? 1 : 0;

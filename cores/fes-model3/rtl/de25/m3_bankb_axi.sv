@@ -16,6 +16,7 @@
 //   0x0000_0000 (  8 MiB): Main RAM (sys_mem reg 0, BE64 <-> LE64 swapped)
 //   0x0080_0000 (  8 MiB): Fixed CROM (sys_mem reg 1, guest R/O)
 //   0x0100_0000 (128 KiB): Backup RAM (sys_mem reg 3, BE64 <-> LE64 swapped)
+//   0x0102_0000 (128 KiB): 315-5881 Security RAM (sys_mem reg 3, BE64 <-> LE64 swapped)
 //   0x0140_0000 (  1 MiB): Tilegen VRAM (tg_vram, LE32)
 //   0x0150_0000 (128 KiB): Tilegen Palette (tg_pal, LE32)
 //   0x0180_0000 (  2 MiB): Real3D Depth/Stencil (16x8 tiles, 4 B/px)
@@ -389,7 +390,7 @@ module m3_bankb_axi (
             2'd0:    sys_byte_addr = {5'b0000_0, sys_mem_addr[19:0], 3'b000};
             2'd1:    sys_byte_addr = {5'b0000_1, sys_mem_addr[19:0], 3'b000};
             2'd2:    sys_byte_addr = {1'b1, sys_mem_addr[23:0], 3'b000};
-            default: sys_byte_addr = {11'b0001_0000_000, sys_mem_addr[13:0], 3'b000};
+            default: sys_byte_addr = {10'b0001_0000_00, sys_mem_addr[14:0], 3'b000};
         endcase
     end
     wire sys_ro = (sys_mem_region == 2'd1) || (sys_mem_region == 2'd2);
