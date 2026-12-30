@@ -64,7 +64,7 @@ Fog fills use the same burst addresses. The colour writer counts 62 accepted bea
 ## Avalon-MM Host Map (`host_address[28:0]`)
 
 - `host_address[28] == 0`: 256 MiB Bank B aperture (R/W while `!running && !clear_active`; R/O while `running`).
-- `host_address[28] == 1`: Register page (`0x00` ID `"M3L1"`, `0x04` STATUS, `0x08` CMD `"RUN!"`/`"STOP"`/`"CLR!"`, `0x0C` CLEAR_STATUS, `0x10` CAP_INFO, `0x14` CAP_SEQ, `0x18..0x30` telemetry, `0x34..0x3C` I/O, `0x40..0x44` 93C46 EEPROM, `0x48` CAP_DROPPED). Note: `EEP_CTRL`/`EEP_DATA` operates when `running == 1` (outside `guest_rst`).
+- `host_address[28] == 1`: Register page (`0x00` ID `"M3L1"`, `0x04` STATUS, `0x08` CMD `"RUN!"`/`"STOP"`/`"CLR!"`, `0x0C` CLEAR_STATUS, `0x10` CAP_INFO, `0x14` CAP_SEQ, `0x18..0x30` telemetry, `0x34..0x3C` I/O, `0x40..0x44` 93C46 EEPROM, `0x48` CAP_DROPPED, `0xA8` `CFG`: bit 0 `step15`, bit 1 `step20`, writable while `!running`). Note: `EEP_CTRL`/`EEP_DATA` operates when `running == 1` (outside `guest_rst`).
 
 ## Display timing
 

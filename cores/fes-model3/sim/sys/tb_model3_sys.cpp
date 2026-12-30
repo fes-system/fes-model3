@@ -1354,6 +1354,102 @@ int main(int argc, char** argv) {
         m.frames_captured >= 1 && last_frame_px == uint32_t(SCREEN_W * SCREEN_H) &&
         last_frame_complete_rows == SCREEN_H, last_frame_px);
 
+    // Step 2.0 platform smoke (MPC106 0xFEC0/0xFEE0, 0xC2 Real3D DMA, 0xC0 unmapped, PVR/HID1)
+    {
+        std::fill(m.fixed_crom.begin() + 0x700000, m.fixed_crom.end(), 0);
+        std::fill(m.backup_ram.begin(), m.backup_ram.begin() + 0x100, 0);
+        SysMem::put_be32(m.main_ram, 0x1000u, 0x11223344u);
+        SysMem::put_be32(m.main_ram, 0x1004u, 0x55667788u);
+
+        Asm s20(0xFFF00100u);
+        s20.li32(30, 0xF00C0000u); // Backup RAM base
+        // PVR (287) and HID1 (1009)
+        s20.mfspr(3, 287); s20.stw(3, 0x04, 30);
+        s20.mfspr(3, 1009); s20.stw(3, 0x08, 30);
+        // MPC106 CONFIG_ADDR (0xFEC0_0CF8) and CONFIG_DATA (0xFEE0_0CFC)
+        s20.li32(10, 0xFEC00CF8u);
+        s20.li32(11, 0xFEE00CFCu);
+        // Dev 0 ID
+        s20.li32(3, 0x00000080u); s20.stw(3, 0, 10); s20.sync(); s20.lwz(4, 0, 11); s20.stw(4, 0x0C, 30);
+        // Dev 13 ID (0x8000_6800 LE -> 0x0068_0080 BE)
+        s20.li32(3, 0x00680080u); s20.stw(3, 0, 10); s20.sync(); s20.lwz(4, 0, 11); s20.stw(4, 0x10, 30);
+        // Dev 16 ID (0x8000_8000 LE -> 0x0080_0080 BE)
+        s20.li32(3, 0x00800080u); s20.stw(3, 0, 10); s20.sync(); s20.lwz(4, 0, 11); s20.stw(4, 0x14, 30);
+        // 0xC0 SCSI unmapped read -> must return 0xFFFF_FFFF
+        s20.li32(12, 0xC0000000u); s20.lwz(4, 0, 12); s20.stw(4, 0x18, 30);
+        // 0xC2 Real3D DMA command ID (0x2000_0000 LE -> 0x0000_0020 BE) -> expect 0xDB11_C316 BE
+        s20.li32(13, 0xC2000000u);
+        s20.li32(3, 0x00000020u); s20.stw(3, 0x10, 13); s20.sync();
+        s20.lwz(4, 0x14, 13); s20.stw(4, 0x1C, 30);
+        // DMA copy 2 words from 0x0000_1000 to 0xF800_0080 (Backup RAM + 0x80), IRQ en = 1
+        s20.li(3, 0x01); s20.stb(3, 0x0E, 13); s20.sync();
+        s20.li32(3, 0x00100000u); s20.stw(3, 0x00, 13); // src = 0x0000_1000 LE
+        s20.li32(3, 0x80000CF0u); s20.stw(3, 0x04, 13); // dst = 0xF00C_0080 LE
+        s20.li32(3, 0x02000000u); s20.stw(3, 0x08, 13); // len = 2 LE
+        s20.label("dma_wait");
+        s20.lbz(4, 0x0C, 13); s20.andi_(4, 4, 0x80); s20.cmpwi(0, 4, 0); s20.bne("dma_wait");
+        s20.lbz(4, 0x0C, 13); s20.stw(4, 0x20, 30);     // status with irq_pend bit 0
+        s20.li(3, 0x01); s20.stb(3, 0x0D, 13); s20.sync(); // ack IRQ
+        s20.lbz(4, 0x0C, 13); s20.stw(4, 0x24, 30);     // status after ack (0)
+        // Done sentinel
+        s20.li32(3, 0x57E20002u); s20.stw(3, 0x00, 30);
+        s20.label("s20_halt"); s20.b("s20_halt");
+        s20.resolve();
+        for (size_t i = 0; i < s20.words.size(); i++)
+            SysMem::put_be32(m.fixed_crom, 0x700100u + uint32_t(i * 4), s20.words[i]);
+
+        top->step15 = 0;
+        top->step20 = 1;
+        top->rst = 1;
+        top->sys_mem_ack = 0; top->r3d_mem_ack = 0; top->tex_ack = 0; top->tc_mem_ack = 0;
+        top->fb_rd_ack = 0; top->fb_wr_ack = 0; top->fb_scan_ack = 0; top->tg_vram_ack = 0; top->tg_pal_ack = 0;
+        for (int i = 0; i < 12; i++) step_clk();
+        top->rst = 0;
+
+        bool s20_done = false;
+        for (int c20 = 0; c20 < 40000; c20++) {
+            top->sys_mem_ack = 0;
+            if (top->sys_mem_req) {
+                uint32_t reg = top->sys_mem_region;
+                uint32_t off = top->sys_mem_addr << 3;
+                std::vector<uint8_t>* buf = (reg == 0) ? &m.main_ram :
+                                            (reg == 1) ? &m.fixed_crom :
+                                            (reg == 2) ? &m.banked_crom : &m.backup_ram;
+                uint32_t mask = uint32_t(buf->size() - 1);
+                if (top->sys_mem_we && (reg == 0 || reg == 3)) {
+                    uint8_t be = uint8_t(top->sys_mem_be);
+                    uint64_t w = uint64_t(top->sys_mem_wdata);
+                    for (int b = 0; b < 8; b++)
+                        if ((be >> (7 - b)) & 1) (*buf)[(off + b) & mask] = uint8_t(w >> (56 - b * 8));
+                } else {
+                    for (unsigned j = 0; j < 8; ++j) {
+                        uint32_t word = 0;
+                        for (unsigned b = 0; b < 4; ++b)
+                            word = (word << 8) | (*buf)[((off & ~31u) + 4*j + b) & mask];
+                        top->sys_mem_line[7-j] = word;
+                    }
+                }
+                top->sys_mem_ack = 1;
+            }
+            step_clk();
+            if (SysMem::get_be32(m.backup_ram, 0x00) == 0x57E20002u) { s20_done = true; break; }
+            if (top->checkstop) break;
+        }
+        chk("s20_done_sentinel", s20_done && !top->checkstop, SysMem::get_be32(m.backup_ram, 0x00));
+        chk("s20_pvr", SysMem::get_be32(m.backup_ram, 0x04) == 0x00071202u, SysMem::get_be32(m.backup_ram, 0x04));
+        chk("s20_hid1", SysMem::get_be32(m.backup_ram, 0x08) == 0x60000000u, SysMem::get_be32(m.backup_ram, 0x08));
+        chk("s20_mpc106_dev0", SysMem::get_be32(m.backup_ram, 0x0C) == 0x57100200u, SysMem::get_be32(m.backup_ram, 0x0C));
+        chk("s20_mpc106_dev13", SysMem::get_be32(m.backup_ram, 0x10) == 0xDB118617u, SysMem::get_be32(m.backup_ram, 0x10));
+        chk("s20_mpc106_dev16", SysMem::get_be32(m.backup_ram, 0x14) == 0xDB112718u, SysMem::get_be32(m.backup_ram, 0x14));
+        chk("s20_c0_unmapped", SysMem::get_be32(m.backup_ram, 0x18) == 0xFFFFFFFFu, SysMem::get_be32(m.backup_ram, 0x18));
+        chk("s20_r3d_dma_id", SysMem::get_be32(m.backup_ram, 0x1C) == 0xDB11C316u, SysMem::get_be32(m.backup_ram, 0x1C));
+        chk("s20_r3d_dma_irq_pend", SysMem::get_be32(m.backup_ram, 0x20) == 0x01u, SysMem::get_be32(m.backup_ram, 0x20));
+        chk("s20_r3d_dma_irq_ack", SysMem::get_be32(m.backup_ram, 0x24) == 0x00u, SysMem::get_be32(m.backup_ram, 0x24));
+        chk("s20_r3d_dma_word0", SysMem::get_be32(m.backup_ram, 0x80) == 0x11223344u, SysMem::get_be32(m.backup_ram, 0x80));
+        chk("s20_r3d_dma_word1", SysMem::get_be32(m.backup_ram, 0x84) == 0x55667788u, SysMem::get_be32(m.backup_ram, 0x84));
+        top->step20 = 0;
+    }
+
     delete top;
     std::printf("%s: model3_sys (cyc=%llu, retired=%llu, last_pc=0x%08X, scsi_busy=%llu, irq_low=%llu, max_y=%u, frames=%u, %d failures)\n",
                 fails ? "FAIL" : "PASS", (unsigned long long)cyc, (unsigned long long)retired,

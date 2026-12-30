@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Clean-room Motorola MPC105 PCI bridge (Address Map B) for Sega Model 3 Step 1.0.
-//   0xF0800CF8 (W):    CONFIG_ADDR (LE32 after BE->LE swap)
-//   0xF0C00CF8 (R/W):  CONFIG_DATA (byte-invariant LE, 8/16/32-bit)
-//   0xF8FFF000..FF(W): Direct internal Dev 0 register write
+// Clean-room Motorola MPC105 / MPC106 PCI bridge for Sega Model 3 Step 1.x / 2.x.
+//   Step 1.x (MPC105): 0xF0800CF8 (W) CONFIG_ADDR, 0xF0C00CF8 (RW) CONFIG_DATA, 0xF8FFF000 (W) dir
+//   Step 2.x (MPC106): 0xFEC00000..FEDFFFFF (W) CONFIG_ADDR, 0xFEE00000..FEEFFFFF (RW) CONFIG_DATA
 //
-// Bus 0 devices on Step 1.0:
-//   Dev 0  (0x00): MPC105       (0x00011057) — 256B config backed by 1 M20K
-//   Dev 13 (0x0D): Real3D Merc  (0x16C311DB) — Command + BAR0
-//   Dev 14 (0x0E): NCR 53C810A  (0x00011000) — Command + BAR0 + BAR1 (reset 0xC0000000)
+// Bus 0 devices:
+//   Dev 0  (0x00): MPC105 (0x00011057) / MPC106 (0x00021057) — 256B config backed by 1 M20K
+//   Dev 13 (0x0D): Real3D Merc (0x16C311DB Step 1.x / 0x178611DB Step 2.x) — Command + BAR0
+//   Dev 14 (0x0E): NCR 53C810A (0x00011000) — Command + BAR0 + BAR1 (reset 0xC0000000)
+//   Dev 16 (0x10): Step 2.x unknown device (0x182711DB)
 
 module m3_mpc105 (
     input  logic        clk,
     input  logic        rst,
+    input  logic        step20 = 1'b0,
 
     // CONFIG_ADDR write (LE32 value)
     input  logic        cfg_addr_we,
@@ -63,12 +64,17 @@ module m3_mpc105 (
 
     function automatic logic [31:0] dev0_reset_val(input logic [5:0] idx);
         case (idx)
-            6'h00:   dev0_reset_val = 32'h0001_1057; // Vendor 0x1057, Device 0x0001
+            6'h00:   dev0_reset_val = step20 ? 32'h0002_1057 : 32'h0001_1057; // Vendor 0x1057, Device 0x0001/0x0002
             6'h01:   dev0_reset_val = 32'h0080_0006; // Cmd/Status (0x04)
             6'h02:   dev0_reset_val = 32'h0006_0000; // Class/Rev  (0x08)
+            6'h03:   dev0_reset_val = step20 ? 32'h0000_0800 : 32'h0000_0000; // Cache Line (0x0C, MPC106)
+            6'h1C:   dev0_reset_val = step20 ? 32'h00CD_0000 : 32'h0000_0000; // Output Drv (0x70, MPC106)
             6'h2A:   dev0_reset_val = 32'h0010_FF00; // PICR1      (0xA8)
             6'h2B:   dev0_reset_val = 32'h060C_000C; // PICR2      (0xAC)
             6'h2E:   dev0_reset_val = 32'h0400_0000; //            (0xB8)
+            6'h30:   dev0_reset_val = step20 ? 32'h0000_0100 : 32'h0000_0000; // Err En 1   (0xC0, MPC106)
+            6'h38:   dev0_reset_val = step20 ? 32'h0042_0FFF : 32'h0000_0000; // Emu Cfg 1  (0xE0, MPC106)
+            6'h3A:   dev0_reset_val = step20 ? 32'h0020_0000 : 32'h0000_0000; // Emu Cfg 2  (0xE8, MPC106)
             6'h3C:   dev0_reset_val = 32'h0000_FF02; // MCCR1      (0xF0)
             6'h3D:   dev0_reset_val = 32'h0003_0000; // MCCR2      (0xF4)
             6'h3F:   dev0_reset_val = 32'h0000_0010; // MCCR4      (0xFC)
@@ -101,9 +107,10 @@ module m3_mpc105 (
     logic [3:0]  pend_be;
     logic [31:0] pend_wdata;
 
-    wire is_dev0 = cfg_en && (cfg_bus == 8'd0) && (cfg_fn == 3'd0) && (cfg_dev == 5'd0);
-    wire is_r3d  = cfg_en && (cfg_bus == 8'd0) && (cfg_fn == 3'd0) && (cfg_dev == 5'd13);
-    wire is_scsi = cfg_en && (cfg_bus == 8'd0) && (cfg_fn == 3'd0) && (cfg_dev == 5'd14);
+    wire is_dev0  = cfg_en && (cfg_bus == 8'd0) && (cfg_fn == 3'd0) && (cfg_dev == 5'd0);
+    wire is_r3d   = cfg_en && (cfg_bus == 8'd0) && (cfg_fn == 3'd0) && (cfg_dev == 5'd13);
+    wire is_scsi  = cfg_en && (cfg_bus == 8'd0) && (cfg_fn == 3'd0) && (cfg_dev == 5'd14);
+    wire is_dev16 = step20 && cfg_en && (cfg_bus == 8'd0) && (cfg_fn == 3'd0) && (cfg_dev == 5'd16);
 
     // Combinational RAM control so read/write commit with zero wasted hazard
     always_comb begin
@@ -179,7 +186,7 @@ module m3_mpc105 (
                                 endcase
                             end else begin
                                 case (cfg_idx)
-                                    6'h00:   cfg_data_rdata <= 32'h16C3_11DB;
+                                    6'h00:   cfg_data_rdata <= step20 ? 32'h1786_11DB : 32'h16C3_11DB;
                                     6'h01:   cfg_data_rdata <= {16'd0, r3d_cmd};
                                     6'h04:   cfg_data_rdata <= r3d_bar0;
                                     default: cfg_data_rdata <= 32'd0;
@@ -204,6 +211,10 @@ module m3_mpc105 (
                                     default: cfg_data_rdata <= 32'd0;
                                 endcase
                             end
+                            cfg_data_ack <= 1'b1;
+                        end else if (is_dev16) begin
+                            if (!cfg_data_we)
+                                cfg_data_rdata <= (cfg_idx == 6'h00) ? 32'h1827_11DB : 32'd0;
                             cfg_data_ack <= 1'b1;
                         end else begin
                             cfg_data_rdata <= 32'hFFFF_FFFF;

@@ -19,6 +19,7 @@ module m3_ppc_bridge (
 
     // System-domain control & interrupts (clk)
     input  logic        step15_i,
+    input  logic        step20_i = 1'b0,
     input  logic        int_n_i,
     input  logic        snoop_inv_en_i,
     input  logic [6:0]  snoop_inv_set_i,
@@ -26,6 +27,7 @@ module m3_ppc_bridge (
     // PPC-domain synchronized control & interrupts (ppc_clk)
     output logic        ppc_rst_o,
     output logic        ppc_step15_o,
+    output logic        ppc_step20_o,
     output logic        ppc_int_n_o,
     output logic        ppc_snoop_inv_en_o,
     output logic [6:0]  ppc_snoop_inv_set_o,
@@ -132,6 +134,7 @@ module m3_ppc_bridge (
     // -------------------------------------------------------------------------
     (* preserve *) logic        m_rst_ff;
     (* preserve *) logic        m_step15_ff;
+    (* preserve *) logic        m_step20_ff;
     (* preserve *) logic        m_int_n_ff;
     (* preserve *) logic        m_snoop_en_ff;
     (* preserve *) logic [6:0]  m_snoop_set_ff;
@@ -144,6 +147,7 @@ module m3_ppc_bridge (
 
     (* preserve *) logic        p_rst_cap_ff;
     (* preserve *) logic        p_step15_cap_ff;
+    (* preserve *) logic        p_step20_cap_ff;
     (* preserve *) logic        p_int_n_cap_ff;
     (* preserve *) logic        p_snoop_en_cap_ff;
     (* preserve *) logic [6:0]  p_snoop_set_cap_ff;
@@ -158,6 +162,7 @@ module m3_ppc_bridge (
     always_ff @(posedge ppc_clk) begin
         p_rst_cap_ff       <= m_rst_ff;
         p_step15_cap_ff    <= m_step15_ff;
+        p_step20_cap_ff    <= m_step20_ff;
         p_int_n_cap_ff     <= m_int_n_ff;
         p_snoop_en_cap_ff  <= m_snoop_en_ff;
         p_snoop_set_cap_ff <= m_snoop_set_ff;
@@ -171,6 +176,7 @@ module m3_ppc_bridge (
         // Second-stage level sync (intra-domain ppc_clk)
         ppc_rst_o      <= p_rst_cap_ff;
         ppc_step15_o   <= p_step15_cap_ff;
+        ppc_step20_o   <= p_step20_cap_ff;
         ppc_int_n_o    <= p_int_n_cap_ff;
     end
 
@@ -353,6 +359,7 @@ module m3_ppc_bridge (
         // Outgoing clk -> ppc_clk launch FFs
         m_rst_ff       <= rst;
         m_step15_ff    <= step15_i;
+        m_step20_ff    <= step20_i;
         m_int_n_ff     <= int_n_i;
         m_snoop_en_ff  <= snoop_inv_en_i;
         m_snoop_set_ff <= snoop_inv_set_i;

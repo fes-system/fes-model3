@@ -17,6 +17,7 @@ module r3d_raster
     input  logic         clk,
     input  logic         rst,
     input  logic         step15,
+    input  logic         step20 = 1'b0,
 
     // Optional external shared FP32 ALU client port (active when EXT_FPU=1)
     output logic         ext_fpu_req,
@@ -569,6 +570,7 @@ module r3d_raster
     wire signed [19:0] comb2_amb_spot_r = amb_int_q + (vp.spot_col[2] ? sp_lobe_q : 20'sd0);
     wire signed [19:0] comb2_amb_spot_g = amb_int_q + (vp.spot_col[1] ? sp_lobe_q : 20'sd0);
     wire signed [19:0] comb2_amb_spot_b = amb_int_q + (vp.spot_col[0] ? sp_lobe_q : 20'sd0);
+    wire step15_lum_en = step15 && !step20;
     wire signed [19:0] step15_lum_raw   = 20'sd4096 + sh_raw_q + amb_int_q;
     wire signed [19:0] step15_lum_f     = tri_r.fixed_shading
                                           ? (step15_lum_raw[19] ? 20'sd0 : step15_lum_raw)
@@ -589,7 +591,7 @@ module r3d_raster
     // from starting setup through the FIFO handshake.
     function automatic logic [2:0] next_plane(input logic [2:0] idx);
         if (idx < 3 && tri_in.textured)                                    next_plane = idx + 3'd1;
-        else if (idx < 4 && (tri_in.lighting || (step15 && tri_in.fixed_shading))) next_plane = 3'd4;
+        else if (idx < 4 && (tri_in.lighting || (step15_lum_en && tri_in.fixed_shading))) next_plane = 3'd4;
         else if (idx < 5 && prep_need_vz) next_plane = 3'd5;
         else if (idx < 6 && prep_need_fd) next_plane = 3'd6;
         else                              next_plane = 3'd7;
@@ -1671,7 +1673,7 @@ module r3d_raster
                     if (col_a_q < 20'sd128) begin // alpha < 1/32 (on registered col_a_q)
                         state <= ST_TRI_PX;
                     end else begin
-                        if (tri_r.lighting || step15) begin
+                        if (tri_r.lighting || step15_lum_en) begin
                             logic signed [19:0] dr, dg, db;
                             dr = mq0_res + mq4_res;
                             dg = mq1_res + mq4_res;

@@ -11,6 +11,7 @@ module ppc603e_spr
     input  logic        rst,
     input  logic        tb_tick,
     input  logic        step15,
+    input  logic        step20 = 1'b0,
 
     // Read interface
     input  logic [9:0]  r_addr,
@@ -209,9 +210,10 @@ module ppc603e_spr
             SPR_DEC:    r_data = dec_reg;
             SPR_SRR0:   r_data = srr0;
             SPR_SRR1:   r_data = srr1;
-            SPR_PVR:    r_data = step15 ? STEP15_PVR_VAL : PVR_VAL;
+            SPR_PVR:    r_data = (step15 && !step20) ? STEP15_PVR_VAL : PVR_VAL;
             SPR_HID1:   r_data = (rslot[5] && written[rslot[4:0]]) ? slot_value :
-                                 (step15 ? 32'hC000_0000 : 32'h0000_0000);
+                                 (step20 ? 32'h6000_0000 :
+                                  (step15 ? 32'hC000_0000 : 32'h0000_0000));
             SPR_DMISS:  r_data = dmiss;
             SPR_DCMP:   r_data = dcmp;
             SPR_HASH1:  r_data = hash1;

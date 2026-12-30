@@ -10,6 +10,7 @@
 module m3_bus (
     input  logic        clk,
     input  logic        rst,
+    input  logic        step20 = 1'b0,
 
     // Master 0: PPC 603e data port (64-bit BE)
     input  logic        d_req,
@@ -149,7 +150,15 @@ module m3_bus (
     output logic        sys_reg_we,
     output logic [3:0]  sys_reg_addr,
     output logic [7:0]  sys_reg_wdata,
-    input  logic [7:0]  sys_reg_rdata
+    input  logic [7:0]  sys_reg_rdata,
+
+    // Real3D DMA controller port (0xC200_0000..0xC200_00FF)
+    output logic        r3d_dma_reg_req,
+    output logic        r3d_dma_reg_we,
+    output logic [3:0]  r3d_dma_reg_addr,
+    output logic [3:0]  r3d_dma_reg_be,
+    output logic [31:0] r3d_dma_reg_wdata,
+    input  logic [31:0] r3d_dma_reg_rdata = 32'd0
 );
 
     function automatic logic [31:0] bswap32(input logic [31:0] x);
@@ -223,12 +232,13 @@ module m3_bus (
     } wt_src_t;
 
     typedef enum logic [2:0] {
-        MM_STAT  = 3'd0,
-        MM_IO    = 3'd1,
-        MM_USART = 3'd2,
-        MM_SYS   = 3'd3,
-        MM_RTC   = 3'd4,
-        MM_TGREG = 3'd5
+        MM_STAT   = 3'd0,
+        MM_IO     = 3'd1,
+        MM_USART  = 3'd2,
+        MM_SYS    = 3'd3,
+        MM_RTC    = 3'd4,
+        MM_TGREG  = 3'd5,
+        MM_R3DDMA = 3'd6
     } mm_src_t;
 
     typedef enum logic [1:0] {
@@ -444,6 +454,11 @@ module m3_bus (
             sys_reg_we         <= 1'b0;
             sys_reg_addr       <= 4'd0;
             sys_reg_wdata      <= 8'd0;
+            r3d_dma_reg_req    <= 1'b0;
+            r3d_dma_reg_we     <= 1'b0;
+            r3d_dma_reg_addr   <= 4'd0;
+            r3d_dma_reg_be     <= 4'd0;
+            r3d_dma_reg_wdata  <= 32'd0;
         end else begin
             // Default 1-cycle strobes/acks
             d_ack_q           <= 1'b0;
@@ -465,6 +480,8 @@ module m3_bus (
             usart_reg_we    <= 1'b0;
             sys_reg_req     <= 1'b0;
             sys_reg_we      <= 1'b0;
+            r3d_dma_reg_req <= 1'b0;
+            r3d_dma_reg_we  <= 1'b0;
 
             if (state == ST_IDLE || retire_store) begin
                 state <= ST_IDLE;
@@ -569,16 +586,19 @@ module m3_bus (
                     logic [31:0] a;
                     logic        beat_done;
                     logic [31:0] beat_rd;
+                    logic [31:0] w_le;
                     a         = cur_wbyte;
+                    w_le      = bswap32(cur_wdata);
                     beat_done = 1'b0;
                     beat_rd   = 32'hFFFF_FFFF;
 
-                    beat_data <= bswap32(cur_wdata);
+                    beat_data <= w_le;
                     beat_addr <= a[21:2];
                     beat_be   <= bitrev4(cur_be);
 
                     // Pre-drive combinational read addresses for zero-latency peripherals
-                    r3d_stat_addr  <= a[5:2];
+                    // (On Real3D DMA command write at 0xC200_0010, status word index is w_le[5:2].)
+                    r3d_stat_addr  <= (a[31:24] == 8'hC2) ? w_le[5:2] : a[5:2];
                     io_reg_addr    <= a[5:2];
                     usart_reg_addr <= a[2];
                     sys_reg_addr   <= a[5:2];
@@ -645,7 +665,16 @@ module m3_bus (
                             r3d_cfg_we    <= 1'b1;
                         end
                         beat_done = 1'b1;
-                    end else if (a[31:24] == 8'hC0 || a[31:24] == 8'hC1 || a[31:24] == 8'hF9) begin
+                    end else if (a[31:24] == 8'hC2) begin
+                        // Real3D DMA & command registers (0xC200_0000..0xC200_00FF)
+                        r3d_dma_reg_req   <= 1'b1;
+                        r3d_dma_reg_we    <= tx_we;
+                        r3d_dma_reg_addr  <= a[5:2];
+                        r3d_dma_reg_be    <= cur_be;
+                        r3d_dma_reg_wdata <= cur_wdata;
+                        mm_src            <= MM_R3DDMA;
+                        state             <= ST_MMIO_WT;
+                    end else if ((!step20 && a[31:24] == 8'hC0) || a[31:24] == 8'hC1 || a[31:24] == 8'hF9) begin
                         // NCR 53C810A byte registers
                         byte_tgt       <= BT_SCSI;
                         byte_idx       <= 2'd0;
@@ -687,22 +716,32 @@ module m3_bus (
                                 state  <= ST_MMIO_WT;
                             end
                             8'h80: begin // MPC105 CONFIG_ADDR (0xF080_0CF8)
-                                if (tx_we && a[11:2] == 10'h33E) begin
+                                if (!step20 && tx_we && a[11:2] == 10'h33E) begin
                                     pci_addr_we    <= 1'b1;
                                 end
                                 beat_done = 1'b1;
                             end
-                            8'hC0: begin // MPC105 CONFIG_DATA (0xF0C0_0CF8..0xF0C0_0CFF)
-                                if (a[11:3] == 9'h19F) begin
-                                    pci_data_req   <= 1'b1;
-                                    pci_data_we    <= tx_we;
-                                    wt_src         <= WT_PCI;
-                                    state          <= ST_BEAT_WT;
+                            default: begin
+                                if (step20 && a[23:21] == 3'b110) begin
+                                    // MPC106 CONFIG_ADDR (0xFEC0_0000..0xFEDF_FFFF, mirror 0xF0C0..0xF0DF)
+                                    if (tx_we) pci_addr_we <= 1'b1;
+                                    beat_done = 1'b1;
+                                end else if (step20 && a[23:20] == 4'hE) begin
+                                    // MPC106 CONFIG_DATA (0xFEE0_0000..0xFEEF_FFFF, mirror 0xF0E0..0xF0EF)
+                                    pci_data_req <= 1'b1;
+                                    pci_data_we  <= tx_we;
+                                    wt_src       <= WT_PCI;
+                                    state        <= ST_BEAT_WT;
+                                end else if (!step20 && a[23:16] == 8'hC0 && a[11:3] == 9'h19F) begin
+                                    // MPC105 CONFIG_DATA (0xF0C0_0CF8..0xF0C0_0CFF)
+                                    pci_data_req <= 1'b1;
+                                    pci_data_we  <= tx_we;
+                                    wt_src       <= WT_PCI;
+                                    state        <= ST_BEAT_WT;
                                 end else begin
                                     beat_done = 1'b1;
                                 end
                             end
-                            default: beat_done = 1'b1;
                         endcase
                     end else if (a[31:20] == 12'hF10) begin
                         // Tilegen VRAM (0xF100_0000..0xF10F_FFFF, 1 MiB)
@@ -722,7 +761,7 @@ module m3_bus (
                         tg_reg_we    <= tx_we;
                         mm_src       <= MM_TGREG;
                         state        <= ST_MMIO_WT;
-                    end else if (a[31:8] == 24'hF8FF_F0) begin
+                    end else if (!step20 && a[31:8] == 24'hF8FF_F0) begin
                         // MPC105 direct internal register writes (byte-iterated with 1-cyc gap)
                         if (tx_we) begin
                             byte_tgt       <= BT_PCID;
@@ -749,8 +788,9 @@ module m3_bus (
                         MM_IO:    beat_rd = {io_reg_rdata, 24'h000000};
                         MM_USART: beat_rd = {usart_reg_rdata, 24'h000000};
                         MM_SYS:   beat_rd = {sys_reg_rdata, 24'h000000};
-                        MM_RTC:   beat_rd = rtc_word_rdata;
-                        default:  beat_rd = bswap32(tg_reg_rdata);
+                        MM_RTC:    beat_rd = rtc_word_rdata;
+                        MM_R3DDMA: beat_rd = r3d_dma_reg_rdata;
+                        default:   beat_rd = bswap32(tg_reg_rdata);
                     endcase
                     finish_beat(beat_rd);
                 end
