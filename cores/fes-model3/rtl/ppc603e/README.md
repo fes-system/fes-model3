@@ -110,6 +110,10 @@ for the configuration of each fit.
   A plain scalar transfer can leave EX while it waits for memory. MEM
   keeps its PC and instruction until the last reply or a fault. An
   independent non-branch successor can execute on that last reply.
+  The LSU checks successor hazards in parallel with the D-cache hit.
+  A missing last reply still blocks both issue and advancement while
+  an older transfer is in MEM. A scalar held in EX can advance on its
+  own last reply. Other transfers must wait for completion.
   Branches wait for `mem_ahead` to clear so D-cache acks never feed
   branch redirects. Integer trap instructions (`tw`/`twi`) evaluate
   their 32-bit compare in a second registered cycle (`trap_eval_valid`)

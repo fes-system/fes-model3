@@ -1113,8 +1113,9 @@ module ppc603e
     assign ex_block_exec = wait_mem || ex_block_no_wmem;
     assign md_start  = is_md  && !md_started  && !ex_block_exec;
     wire store_wait = id_ex_dec.rd_fpr && fp_pending && !fpu_done && fp_dest == id_ex_dec.rs;
-    assign lsu_start = is_lsu && !lsu_started && (pipe_drained || simple_mem) &&
-                       !store_wait && !async_irq_any && !ex_block_exec;
+    wire lsu_ready_no_wmem = is_lsu && !lsu_started && (pipe_drained || simple_mem) &&
+                             !store_wait && !async_irq_any && !ex_block_no_wmem;
+    assign lsu_start = lsu_ready_no_wmem && !wait_mem;
     // A trapping operation may finish on the very next edge. Its
     // exception is a pulse, so launch only at a precise boundary,
     // including the last posted store.
@@ -1294,7 +1295,7 @@ module ppc603e
         endcase
     endfunction
 
-    wire mem_issue = lsu_start && simple_mem &&
+    wire mem_issue_no_wmem = lsu_ready_no_wmem && simple_mem &&
                      !msr[MSR_SE] && !id_ex_dec.is_serial &&
                      !(id_ex_dec.wr_ra && id_ex_dec.lsu_op == LSU_LOAD) &&
                      if_id_valid && !if_id_fault &&
@@ -1303,22 +1304,29 @@ module ppc603e
                                        id_ex_dec.lsu_op == LSU_FLOAD,
                                        mem_ahead,
                                        id_ra_hit, id_rb_hit, id_rs_hit, id_frc_hit);
+    wire mem_issue = mem_issue_no_wmem && !wait_mem;
     always_ff @(posedge clk) begin
         if (rst || ex_take_exc) mem_ahead <= 1'b0;
         else if (mem_issue) mem_ahead <= 1'b1;
         else if (lsu_last_ack) mem_ahead <= 1'b0;
     end
 
+    // Resolve the successor hazards in parallel with the D-cache hit.
+    // A reply can release an older MEM transfer or an already started
+    // scalar in EX. It cannot release an unissued or multi-beat op.
+    wire lsu_hold = is_lsu && !mem_issue_no_wmem && !(lsu_started && lsu_done);
+    wire need_ack = mem_ahead || lsu_hold;
+
     // Stall EX while waiting for sync exception drain, POW halt, trap eval, muldiv, FPU, or LSU completion.
     assign ex_stall = (id_ex_valid && !ex_take_exc) && (
-        wait_mem || checkstop_r || checkstop_enter ||
+        (need_ack && !lsu_last_ack) || checkstop_r || checkstop_enter ||
         (power_halt && !async_irq_ok) ||
         (is_alu_trap && !trap_eval_valid) ||
         (((id_ex_dec.unit == UNIT_EXC) || (id_ex_dec.unit == UNIT_ALU && alu_trap) ||
           trace_pending || iabr_hit || lsu_fault) && !pipe_drained) ||
         (is_md  && !md_done) ||
         (is_fpu && !fp_issue_no_wmem && !(fpu_started && fpu_done)) ||
-        (is_lsu && !mem_issue && !(lsu_started && (lsu_done || (simple_mem && lsu_last_ack))))
+        (lsu_hold && !(lsu_started && simple_mem))
     );
 
     assign dbg_lsu_stall = (ex_stall && is_lsu) || wait_mem;
