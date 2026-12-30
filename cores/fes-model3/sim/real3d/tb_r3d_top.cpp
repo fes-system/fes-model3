@@ -208,6 +208,18 @@ int main(int argc, char** argv) {
     scenes.push_back({"fog_overlap", false, false, [](r3d_ref::RefRenderer& r) {
         fog_pair(r, 7, 51); // crosses the left and bottom boundaries
     }, nullptr});
+    // Rasterize the same triangle into two disjoint fog rectangles.
+    // The sample at each centre must see the triangle after the other
+    // priority's depth was cleared. A stale coordinate reads sky.
+    scenes.push_back({"fog_los", false, false, [](r3d_ref::RefRenderer& r) {
+        fog_pair(r, 223, 101);
+        r.cull_hi[0] = 1u << 3;
+        r.cull_hi[2] = 0x100;
+        r.cull_hi[0x1c] = (116u << 20) | (80u << 4);
+        r.cull_lo[0x400] = 3u << 3;
+        r.cull_lo[0x402] = 0x100;
+        r.cull_lo[0x41c] = (117u << 20) | (255u << 4);
+    }, nullptr});
     // Tilt the near red quad so adjacent pixels require different fog
     // products, including when write backpressure holds a previous colour.
     // The far quad exercises both signs of delta with a factor above 1.
@@ -511,6 +523,11 @@ int main(int argc, char** argv) {
             uint32_t l0 = top->los_val[0], l1 = top->los_val[1];
             float f0 = bits2f(l0);
             if ((l0 & 1u) != 0 || std::fabs(f0 - 0.2f) > 0.01f || (l1 & 1u) != 1) los_ok = false;
+        } else if (sc.name == "fog_los") {
+            for (int k = 0; k < 4; ++k) {
+                const float expected = (k == 1 || k == 3) ? 0.25f : 0.f;
+                if (ref.los_val[k] != expected || bits2f(top->los_val[k]) != expected) los_ok = false;
+            }
         } else if (sc.name == "perf_bench") {
             // Runs immediately after priority_los without reset: LOS must be cleared.
             for (int k = 0; k < 4; k++) {
@@ -595,6 +612,7 @@ int main(int argc, char** argv) {
         if (sc.name == "gloss_window") {
             if (max_diff > 1 || fog_fills != (bulk ? 1u : 0u)) ok = false;
         }
+        if (sc.name == "fog_los" && max_diff > 1) ok = false;
         if (sc.name == "fog_window" || sc.name == "fog_nested" ||
             sc.name == "fog_overlap" || sc.name == "fog_clipped" || sc.name == "fog_empty") {
             const unsigned fills = sc.name == "fog_empty" ? 0 : sc.name == "fog_nested" ? 2 : 1;

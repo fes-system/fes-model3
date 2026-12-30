@@ -356,7 +356,8 @@ module r3d_top
     // Rasteriser / fog / LOS
     // -------------------------------------------------------------------------
     logic        r_vp_load, r_tri_valid, r_tri_ready, r_busy, r_done;
-    r3d_vp_t     r_vp_in;
+    logic [15:0] los_x_tbl [0:3], los_y_tbl [0:3];
+    logic [15:0] r_fog_x, r_fog_y, r_fog_w, r_fog_h;
     r3d_tri_t    r_tri_in;
     logic        r_clear_ds, r_clear_fb, r_fog_rect, r_los;
     logic        blocked;
@@ -380,7 +381,7 @@ module r3d_top
         .ext_fpu_res      (fpu_res),
         .ext_fpu_cmp      (fpu_cmp),
         .vp_load          (r_vp_load),
-        .vp_in            (r_vp_in),
+        .vp_in            (g_vp_cfg),
         .tri_valid        (r_tri_valid),
         .tri_ready        (r_tri_ready),
         .tri_in           (r_tri_in),
@@ -388,6 +389,10 @@ module r3d_top
         .cmd_clear_fb     (r_clear_fb),
         .cmd_clear_white  (blocked),
         .cmd_fog_rect     (r_fog_rect),
+        .fog_rect_x       (r_fog_x),
+        .fog_rect_y       (r_fog_y),
+        .fog_rect_w       (r_fog_w),
+        .fog_rect_h       (r_fog_h),
         .fog_rect_r       (r_fr),
         .fog_rect_g       (r_fg),
         .fog_rect_b       (r_fb),
@@ -396,6 +401,8 @@ module r3d_top
         .fog_rect_amb     (r_famb),
         .cmd_los          (r_los),
         .cmd_los_pri      (r_los_pri),
+        .cmd_los_x        (los_x_tbl[r_los_pri]),
+        .cmd_los_y        (los_y_tbl[r_los_pri]),
         .busy             (r_busy),
         .cmd_done         (r_done),
         .los_val          (los_val),
@@ -554,7 +561,6 @@ module r3d_top
     // Sequencer state
     logic [1:0]  seq_pri;
     logic        seq_ov;
-    logic [15:0] los_x_tbl [0:3], los_y_tbl [0:3];
 
     // Pre-scan scratch for ambient/scroll fog and LOS
     logic [23:0] pv_addr, pv_next;
@@ -574,24 +580,13 @@ module r3d_top
     logic [7:0]  sfog_a, sfog_r, sfog_g, sfog_b, sfog_amb, sfog_att;
     logic [15:0] sfog_x, sfog_y, sfog_w, sfog_h;
 
-    always_comb begin
-        r_vp_load = 1'b0;
-        r_vp_in   = '0;
-        if (r_fog_rect) begin
-            r_vp_load    = 1'b1;
-            r_vp_in.vp_x = fog_is_amb ? afog_x[afog_sel_pri] : sfog_x;
-            r_vp_in.vp_y = fog_is_amb ? afog_y[afog_sel_pri] : sfog_y;
-            r_vp_in.vp_w = fog_is_amb ? afog_w[afog_sel_pri] : sfog_w;
-            r_vp_in.vp_h = fog_is_amb ? afog_h[afog_sel_pri] : sfog_h;
-        end else if (r_los) begin
-            r_vp_load     = 1'b1;
-            r_vp_in.los_x = los_x_tbl[r_los_pri];
-            r_vp_in.los_y = los_y_tbl[r_los_pri];
-        end else if (tri_fetch && change_vp) begin
-            r_vp_load = 1'b1;
-            r_vp_in   = g_vp_cfg;
-        end
-    end
+    // Geometry holds this viewport until the first triangle is fetched.
+    // The rasterizer sees that triangle on the following cycle.
+    assign r_vp_load = tri_fetch && change_vp;
+    assign r_fog_x = fog_is_amb ? afog_x[afog_sel_pri] : sfog_x;
+    assign r_fog_y = fog_is_amb ? afog_y[afog_sel_pri] : sfog_y;
+    assign r_fog_w = fog_is_amb ? afog_w[afog_sel_pri] : sfog_w;
+    assign r_fog_h = fog_is_amb ? afog_h[afog_sel_pri] : sfog_h;
 
     function automatic logic [1:0] first_pri(input logic [3:0] seen);
         if (seen[0])      first_pri = 2'd0;

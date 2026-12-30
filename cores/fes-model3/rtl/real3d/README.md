@@ -59,6 +59,8 @@ Position, texture scale and normal decoding overlap the reads of each polygon. T
 
 A fully visible quad can prepare the fourth vertex while emitting its first triangle. It holds the projected coordinates and the clip RAM outputs through a FIFO stall. The geometry engine skips a repeated orientation only when all face tests have strictly negative finite results and the opposite orientation would be culled. Clipping reuses the first row of the transform pipeline.
 
+The rasteriser latches the geometry viewport when the first triangle in that viewport leaves the queue. The triangle becomes valid on the next cycle. An ambient or scroll fog fill supplies its own rectangle. A line-of-sight command supplies the coordinates for its priority. Neither command changes the stored geometry viewport. The `fog_los` test draws the same triangle into two disjoint fog rectangles and requires a depth of 0.25 at each centre and zero in both unused priority slots.
+
 Clip the viewport to the visible screen before narrowing its bounds. Its extents are 14 bits. Its Y origin can be negative. Triangles and fog rectangles use the same clipped bounds.
 
 The rasteriser keeps twelve fractional bits of projected position for coverage. A triangle with all three coordinates strictly between adjacent pixel centres on the same axis cannot cover a sample. Ties take the ordinary path. Two signed 27 by 27 products give each edge determinant. Subtract one unit for an edge that excludes ties under the top-left rule. Whole pixel steps add a multiple of 4096 to that value. Keep the upper 42 bits after the bias, advance them by the signed coordinate differences and test the sign.
