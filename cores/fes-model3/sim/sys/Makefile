@@ -51,7 +51,7 @@ ALL_SRCS := $(PPC_SRCS) $(R3D_SRCS) $(PERIPH_SRCS) $(SYS_SRCS)
 INC_FLAGS := -I$(PPC_DIR) -I$(R3D_DIR) -I$(PERIPH_DIR) -I$(SYS_DIR)
 LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM $(INC_FLAGS)
 
-.PHONY: all lint test test-sys test-raster test-native-pace test-r3d-host test-bus test-bridge clean
+.PHONY: all lint test test-sys test-raster test-native-pace test-tile-update test-scan-request test-r3d-host test-bus test-bridge clean
 
 all: test
 
@@ -88,6 +88,24 @@ test-native-pace:
 		|| { tail -40 $(BUILD)/native_pace.log; exit 1; }
 	./$(BUILD)/native_pace/Vm3_timing
 
+test-tile-update:
+	@mkdir -p $(BUILD)/tile_update
+	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
+		$(LINT_FLAGS) --top-module m3_tile_update \
+		-CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/tile_update $(ALL_SRCS) $(CURDIR)/tb_tile_update.cpp > $(BUILD)/tile_update.log \
+		|| { tail -40 $(BUILD)/tile_update.log; exit 1; }
+	./$(BUILD)/tile_update/Vm3_tile_update
+
+test-scan-request:
+	@mkdir -p $(BUILD)/scan_request
+	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
+		$(LINT_FLAGS) --top-module m3_scan_request \
+		-CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/scan_request $(ALL_SRCS) $(CURDIR)/tb_scan_request.cpp > $(BUILD)/scan_request.log \
+		|| { tail -40 $(BUILD)/scan_request.log; exit 1; }
+	./$(BUILD)/scan_request/Vm3_scan_request
+
 test-bridge:
 	@mkdir -p $(BUILD)/bridge
 	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 --x-assign fast --x-initial fast \
@@ -115,7 +133,7 @@ test-r3d-host:
 		|| { tail -40 $(BUILD)/r3d_host.log; exit 1; }
 	./$(BUILD)/r3d_host/Vm3_r3d_host
 
-test: lint test-sys test-bus test-bridge test-r3d-host test-raster test-native-pace
+test: lint test-sys test-bus test-bridge test-r3d-host test-raster test-native-pace test-tile-update test-scan-request
 
 clean:
 	rm -rf $(BUILD)

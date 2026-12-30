@@ -1032,9 +1032,13 @@ module model3_sys #(
     // directly on the first cycle, lock the winner while stalled, and
     // allow a new grant immediately after either client completes.
     logic tv_busy, tv_owner, tv_rr;
+    // A pending pattern write must yield before arbitration. A transfer
+    // which already owns the bus completes normally, even if a scan
+    // started while it was waiting for its acknowledgement.
+    wire wait_for_scan;
     wire tv_render = tg_vram_rd_req && !tg_snapshot_req;
     wire tv_bus = tv_busy ? tv_owner :
-                  tg_vram_bus_req && (!tv_render || tv_rr);
+                  tg_vram_bus_req && !wait_for_scan && (!tv_render || tv_rr);
     assign tg_vram_scan = !tv_bus;
     assign tg_vram_req       = !rst && (tv_bus ? tg_vram_bus_req : tv_render);
     assign tg_vram_we        = tv_bus && tg_vram_bus_we;
@@ -1172,8 +1176,7 @@ module model3_sys #(
     assign raw_valid = vid_state == VID_SCAN_ROW &&
                        (fb_scan_ack || scan_x == 9'd496 || raw_y == 9'd384);
     // The guest raster owns IRQ and draw timing. An external display
-    // can scan completed buffers independently. Coalesce a
-    // late request while a previous scan drains, never restart mid-row.
+    // can scan completed buffers independently, always between frames.
     wire frame_trig = EXTERNAL_SCANOUT ? scanout_tick :
                       (tg_in_active && !tg_in_active_prev);
 
@@ -1186,7 +1189,21 @@ module model3_sys #(
     assign vid_frame_done = comp_re_d2 && (comp_x_d2 == 9'd495) && (scan_y_d2 == 9'd383);
     // Sample a single guest raster. A request close to blank waits
     // through the register and name table writes in vertical blank.
-    wire capture_window = !EXTERNAL_SCANOUT || (tg_in_active && tg_active_y < 9'd376);
+    m3_scan_request u_scan_request (
+        .clk, .rst, .independent(EXTERNAL_SCANOUT), .frame_trig,
+        .scan_start(fb_scan_sof), .pending(vid_frame_pend)
+    );
+    wire wait_for_draw;
+    m3_tile_update u_tile_update (
+        .clk, .rst, .active(tg_in_active), .blank_start(tg_vbl_pulse),
+        .draw(tg_draw_frame_pulse),
+        .write_req(tg_vram_bus_req && tg_vram_bus_we),
+        .scan_start(EXTERNAL_SCANOUT && fb_scan_sof), .scan_done(vid_frame_done),
+        .scan_pending(EXTERNAL_SCANOUT && (vid_frame_pend || frame_trig)),
+        .addr(tg_vram_bus_addr), .wait_for_draw, .wait_for_scan
+    );
+    wire capture_window = !EXTERNAL_SCANOUT ||
+                          (tg_in_active && tg_active_y < 9'd376 && !wait_for_draw);
     assign fb_scan_sof = vid_state == VID_IDLE && (vid_frame_pend || frame_trig) &&
                          !tg_line_busy && capture_window;
     always_ff @(posedge clk) begin
@@ -1199,7 +1216,6 @@ module model3_sys #(
         if (rst) begin
             vid_state         <= VID_IDLE;
             tg_in_active_prev <= 1'b0;
-            vid_frame_pend    <= 1'b0;
             row_ready         <= 1'b0;
             prime_row         <= 1'b0;
             tg_line_start     <= 1'b0;
@@ -1223,8 +1239,6 @@ module model3_sys #(
 
             tg_in_active_prev <= tg_in_active;
 
-            // Save a scan request until the compositor can accept it.
-            if (frame_trig) vid_frame_pend <= 1'b1;
             if (tg_line_done) row_ready <= 1'b1;
 
             // 2-cycle pipeline matching m3_tilegen M20K + compositor latency
@@ -1240,7 +1254,6 @@ module model3_sys #(
                 VID_IDLE: begin
                     fb_scan_req <= 1'b0;
                     if (fb_scan_sof) begin
-                        vid_frame_pend <= 1'b0;
                         scan_y         <= 9'd0;
                         // OpenGL bottom-up, so the first row starts at 383 * 496.
                         prime_row     <= 1'b1;
@@ -1304,6 +1317,79 @@ module model3_sys #(
         end
     end
 
+endmodule
+
+// A pattern upload can delay a pending scan into the next display
+// interval. Count both requests, even if a new one arrives on the
+// clock we start the first scan. Coalesce further requests. Each
+// scan chooses a surface at the time of service, never in advance.
+module m3_scan_request (
+    input  logic clk, rst,
+    input  logic independent, frame_trig, scan_start,
+    output logic pending
+);
+    logic extra;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            pending <= 1'b0;
+            extra   <= 1'b0;
+        end else if (scan_start) begin
+            pending <= independent && (extra || (pending && frame_trig));
+            extra   <= extra && frame_trig;
+        end else if (frame_trig) begin
+            pending <= 1'b1;
+            extra   <= independent && pending;
+        end
+    end
+endmodule
+
+// The scan copies the map, but the pattern data stays live. Do not start
+// another scan partway through an active-field pattern upload. The next
+// draw can publish a consistent image. Allow a missing draw to defer at
+// most the rest of this field and the next. Map and palette writes and
+// tile-only software that never requests a draw do not arm the wait.
+module m3_tile_update (
+    input  logic clk, rst,
+    input  logic active, blank_start, draw,
+    input  logic write_req,
+    input  logic [17:0] addr,
+    input  logic scan_start, scan_done, scan_pending,
+    output logic wait_for_draw, wait_for_scan
+);
+    logic drew, held;
+    wire pattern_write = write_req && addr < 18'h3D800;
+    wire uploading = active && drew && pattern_write;
+    // Finish an older scan with its original pattern data. Once a new
+    // transfer is pending, the first upload wins over another scan.
+    logic scanning;
+    always_ff @(posedge clk) begin
+        if (rst || scan_done) scanning <= 1'b0;
+        else if (scan_start) scanning <= 1'b1;
+    end
+    // A guest may draw during every blank and then upload throughout
+    // every active interval. After two blanks with the same pending
+    // scan, give it the next window, including the first store edge.
+    logic [1:0] blanks;
+    always_ff @(posedge clk) begin
+        if (rst || scan_start || !scan_pending) blanks <= 2'b00;
+        else if (blank_start) blanks <= {blanks[0], 1'b1};
+    end
+    wire overdue = blanks[1];
+    wire changing = held || uploading;
+    assign wait_for_scan = (scanning || (overdue && active)) &&
+                           pattern_write && (held || (active && drew));
+    assign wait_for_draw = changing && !overdue;
+    always_ff @(posedge clk) begin
+        if (rst || draw) begin
+            drew <= !rst;
+            held <= 1'b0;
+        end else if (blank_start) begin
+            held <= drew && changing;
+            drew <= 1'b0;
+        end else if (uploading) begin
+            held <= 1'b1;
+        end
+    end
 endmodule
 
 // Tilegen and the PowerPC timers both measure elapsed time. The beam

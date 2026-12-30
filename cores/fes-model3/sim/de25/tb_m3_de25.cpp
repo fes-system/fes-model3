@@ -781,6 +781,18 @@ static void stage_synthetic_boot(Sim& sim) {
     wait_field(10);
     p.li32(3, 0x00510000u); p.stw(3, 0x20, 20);
     draw();
+    // A P1 input from the bench arrives partway through a scan.
+    // Replace the blue pattern in all eight rows, then publish it.
+    // The test IRQ handler clobbers r3. A store held until scan end
+    // can span VBlank, so keep both data words in untouched registers.
+    p.label("poll_p1");
+    p.lbz(4, 8, 16); p.cmpwi(0, 4, 0xFE);
+    p.beq("pattern"); p.b("poll_p1");
+    p.label("pattern");
+    p.li32(7, 0x01000000u); p.stw(7, 0x0C, 20);
+    p.li32(8, 0x22222222u);
+    for (int i = 0; i < 8; ++i) p.stw(8, int16_t(0x20 + i * 4), 18);
+    p.stw(7, 0x0C, 20);
     p.label("halt"); p.b("halt");
     p.resolve();
 
@@ -1207,6 +1219,38 @@ int main(int argc, char** argv) {
     chk("capture_after_block", last == sim.scan_ticks && !sim.cap.page_violations &&
         !sim.cap.range_violations, last);
     chk("five_completed_scenes", totals == 0x00050005, totals);
+
+    // The full height at x=10 is a repeating 8x8 pattern. Change
+    // it after the first 96 rows have reached the capture. The old
+    // frame must stay blue through its final row. The next one must
+    // show the new magenta background through its final row.
+    const auto next_slot = (s_base + CAP_SLOT_BYTES) % CAP_WIN_BYTES;
+    const auto progress = next_slot + CAP_SLOT_BYTES - 64u + 24u;
+    auto reached_stripe = [&]() {
+        return sim.cap.rd32(progress) == last + 1 &&
+               (sim.cap.rd32(progress + 4) & 0x3FFu) == 96;
+    };
+    while (sim.cyc < max_cycles && !reached_stripe()) sim.tick();
+    chk("pattern_scan_at_row_96", reached_stripe(), sim.cap.rd32(progress));
+    sim.host_write(REG_BASE + 0x34, 0xFFFFFEFFu);
+    for (unsigned frame = 0; frame < 2; ++frame) {
+        uint32_t ci = 0;
+        while (sim.cyc < max_cycles) {
+            sim.tick();
+            if ((sim.cyc & 0xFFFu) != 0) continue;
+            ci = sim.host_read(REG_BASE + 0x10);
+            if ((ci >> 16) != last) break;
+        }
+        chk("pattern_scan_progress", (ci >> 16) == last + 1, ci);
+        last = ci >> 16;
+        s_base = (ci & 3u) * CAP_SLOT_BYTES;
+        unsigned correct = 0;
+        for (int y = 0; y < SCREEN_H; ++y)
+            correct += frame ? is_mag(fvc_px(10, y)) : is_blu(fvc_px(10, y));
+        chk(frame ? "next_pattern" : "stable_pattern", correct == SCREEN_H, correct);
+    }
+    chk("pattern_capture_ok", !sim.cap.page_violations && !sim.cap.range_violations &&
+        !top->axi_fault && !top->checkstop, last);
 
     // 8b. Verify guest_hold halts running guest while keeping loader accessible
     top->guest_hold = 1;
