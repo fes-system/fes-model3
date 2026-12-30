@@ -1126,6 +1126,15 @@ int main(int argc, char** argv) {
                      (sim.cap.page_violations == 0) && (sim.cap.range_violations == 0);
     const uint32_t frames = sim.host_read(REG_BASE + 0x74);
     chk("one_render_and_one_fresh_scan", frames == 0x00010001u, frames);
+    uint32_t job = sim.host_read(REG_BASE + 0xac);
+    uint32_t cmd = sim.host_read(REG_BASE + 0xb0), draw = sim.host_read(REG_BASE + 0xb4);
+    uint32_t submit = sim.host_read(REG_BASE + 0xb8), start = sim.host_read(REG_BASE + 0xbc);
+    uint32_t end_stamp = sim.host_read(REG_BASE + 0xc4), scan = sim.host_read(REG_BASE + 0xc8);
+    uint32_t selected = sim.host_read(REG_BASE + 0xcc), ready = sim.host_read(REG_BASE + 0xd0);
+    chk("stamp_submit", job == 0x10001u && cmd <= submit && draw <= submit && submit < start, job);
+    chk("stamp_scan", selected == 0x10001u && start < end_stamp && end_stamp <= ready && ready <= scan, selected);
+    std::printf("stamp: cmd=%u draw=%u submit=%u start=%u done=%u eligible=%u scan=%u\n",
+                cmd, draw, submit, start, end_stamp, ready, scan);
     chk(sim.cross_window ? "dispatch_inside_window" : "one_capture_per_raster",
         scan_timing_ok && fc_after_r3d == sim.scan_ticks, observed);
     chk("fvc1_rast_beacon", beacon_ok, s0_bval);
