@@ -536,6 +536,8 @@ int main(int argc, char** argv) {
              sc.name == "viewport_order" || sc.name == "viewport_state") && bad_px != 0) ok = false;
         if ((sc.name == "spot_grid" || sc.name == "span_grid" || sc.name == "edge_units") &&
             max_diff != 0) ok = false;
+        if ((sc.name == "signed_fog" || sc.name == "signed_fog15" ||
+             sc.name == "clamped_fog") && max_diff > 1) ok = false;
         if (sc.name == "alpha_layers") {
             // Half of the first two strips and all of the last two.
             constexpr unsigned expected = 3 * 40 * 128;

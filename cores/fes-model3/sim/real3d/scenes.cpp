@@ -775,6 +775,51 @@ void expand_node(RefRenderer& r, unsigned a, uint32_t scale, uint32_t texture) {
     r.cull_lo[a + 2] = texture;
 }
 
+// A shade byte of 0x80 gives -1. Mix with cyan fog after lighting.
+// Test ordinary and 16x vertex colour plus fog intensity above one.
+void build_signed_fog(RefRenderer& r) {
+    uint32_t addr = 0x100;
+    for (int j = -1; j <= 1; ++j) {
+        PolyCfg p;
+        p.light_en = p.fixed_shade = true;
+        p.g = j == 0 ? 8 : 127;
+        p.b = j == 0 ? 4 : 63;
+        p.fog_mod = j == 1 ? 31 : 8;
+        p.last = j == 1;
+        float x = 2.5f * j;
+        p.v[0] = {x - .75f, -1, -4};
+        p.v[1] = {x + .75f, -1, -4};
+        p.v[2] = {x,          1, -4};
+        for (auto& v : p.v) v.fx_u8 = 0x80;
+        uint32_t next = write_poly(r, addr, p);
+        if (j == 0) r.poly_ram[addr + 4] |= 0x80; // translator map
+        if (r.step15) expand_positions(r, addr, 3);
+        addr = next;
+    }
+    write_cull_node(r, 0x100, 0x01000100u);
+    if (r.step15) expand_node(r, 0x100, 0, 0);
+    VpCfg vp;
+    vp.amb_int = 0;
+    vp.fog_start = vp.fog_g = vp.fog_b = 1;
+    setup_basic_vp(r, vp, 0x100);
+}
+
+template<bool Clamp>
+bool check_signed_fog(const RefRenderer& r, std::string& msg) {
+    for (int j = -1; j <= 1; ++j) {
+        uint32_t c = r.get_resolved_pixel(248 + 155 * j, 192);
+        int red = j == 1 && !Clamp ? 239 : 0;
+        int green = j == 1 ? 255 : (Clamp ? 128 : 64);
+        int blue = j == 1 ? 255 : (Clamp ? 128 : 96);
+        if (std::abs(int(pr(c)) - red) > 1 || std::abs(int(pg(c)) - green) > 1 ||
+            std::abs(int(pb(c)) - blue) > 1) {
+            msg = "signed fog colour mismatch at " + std::to_string(j);
+            return false;
+        }
+    }
+    return true;
+}
+
 // Visit the deepest child first. Each deferred sibling then draws from
 // the restored parent, making every depth visible in the triangle stream.
 // Exercise unchanged transforms, indexed matrices and translations both
@@ -1629,6 +1674,9 @@ std::vector<SceneDesc> get_all_scenes() {
         { "viewport_queue", false, false, build_viewport_queue, check_viewport_queue },
         { "viewport_edges", false, false, build_viewport_edges, check_viewport_edges },
         { "sample_grid", false, false, build_sample_grid, check_sample_grid },
+        { "signed_fog", false, false, build_signed_fog, check_signed_fog<false> },
+        { "signed_fog15", false, false, build_signed_fog, check_signed_fog<false>, true },
+        { "clamped_fog", true, false, build_signed_fog, check_signed_fog<true> },
         { "depth_pairs", false, false, build_depth_pairs, check_depth_pairs },
         { "edge_units", false, false, build_edge_units, check_edge_units },
         { "span_grid", false, false, build_span_grid, check_span_grid },

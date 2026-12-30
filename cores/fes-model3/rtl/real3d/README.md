@@ -95,6 +95,15 @@ idle sunlight multiplier. The result contributes to both RGB and alpha.
 When a spotlight needs the shared converter, the rasteriser saves fog
 during the depth comparison.
 
+The sunlight term may be negative for opaque pixels with sun clamping
+off. Keep its sign through specular addition and fog mixing, including
+the 16× translator map. Step 1.0 limits light intensity to one. All
+steps limit the upper RGB value to one before fog and clamp to the
+full output range after fog. See Supermodel's fragment shader in
+`Graphics/New3D/R3DShaderTriangles.h`, `main()`. The `signed_fog`,
+`signed_fog15` and `clamped_fog` scenes check these limits on cyan
+fog with a fixed shade of −1, including a fog factor above one.
+
 The sampler accepts a request on `req_valid && !busy`. It can accept later samples while earlier ones are in the cache or filter. Each response has one `resp_valid` pulse, in order. The sampler retains tap number, format and blend weights in a 64-entry queue until the matching response arrives. Dilation order and separate rounding of the horizontal, vertical and level blends are preserved.
 
 Mercury samples `block_culling` at frame start. A blocked draw clears the colour surface to opaque white, resets the line-of-sight results and skips geometry. It still produces a completed image. Both the bulk clear and per-pixel paths reset the checkerboard marks. A normal draw clears to transparent before traversal. See `RefRenderer::render_frame` in the local reference and Supermodel's `CNew3D::RenderFrame` in `Src/Graphics/New3D/New3D.cpp` for the colour choice.

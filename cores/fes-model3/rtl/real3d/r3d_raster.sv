@@ -181,10 +181,11 @@ module r3d_raster
         u8_to_q12 = $signed({8'd0, u, u[7:4]}) + $signed({19'd0, u[3]});
     endfunction
 
-    function automatic logic signed [19:0] clamp01_q12(input logic signed [19:0] x);
-        if (x[19])         clamp01_q12 = 20'sd0;
-        else if (|x[18:12]) clamp01_q12 = 20'sd4096;
-        else                clamp01_q12 = x;
+    // Preserve negative lighting through specular and fog. Only the
+    // upper limit applies before mixing. See Supermodel New3D
+    // R3DShaderTriangles.h main(). q12_to_u8 applies the final clamp.
+    function automatic logic signed [19:0] cap_q12(input logic signed [19:0] x);
+        cap_q12 = !x[19] && |x[18:12] ? 20'sd4096 : x;
     endfunction
 
     function automatic logic [7:0] q12_to_u8(input logic signed [19:0] x);
@@ -576,23 +577,23 @@ module r3d_raster
     //   fixed_shading -> colour.rgb *= (1.0 + fsFixedShade + ambient)
     //   otherwise     -> colour.rgb *= 1.5
     wire comb2_clamp_neg = sh_sun_q[19] && !vp.sun_clamp && (col_a_q < 20'sd4092);
-    wire signed [19:0] comb2_amb_spot_r = amb_int_q + (vp.spot_col[2] ? sp_lobe_q : 20'sd0);
-    wire signed [19:0] comb2_amb_spot_g = amb_int_q + (vp.spot_col[1] ? sp_lobe_q : 20'sd0);
-    wire signed [19:0] comb2_amb_spot_b = amb_int_q + (vp.spot_col[0] ? sp_lobe_q : 20'sd0);
+    function automatic logic signed [19:0] light_level(input logic signed [19:0] base,
+                                                       input logic use_spot);
+        logic signed [19:0] lit;
+        lit = base + (use_spot ? sp_lobe_q : 20'sd0);
+        light_level = step15 ? lit : cap_q12(lit);
+    endfunction
     wire step15_lum_en = step15 && !step20;
     wire signed [19:0] step15_lum_raw   = 20'sd4096 + sh_raw_q + amb_int_q;
     wire signed [19:0] step15_lum_f     = tri_r.fixed_shading
                                           ? (step15_lum_raw[19] ? 20'sd0 : step15_lum_raw)
                                           : 20'sd6144;
     wire signed [19:0] lr_eff = !tri_r.lighting ? step15_lum_f :
-                                comb2_clamp_neg ? (step15 ? (comb2_amb_spot_r[19] ? 20'sd0 : comb2_amb_spot_r)
-                                                          : clamp01_q12(comb2_amb_spot_r)) : lr_q;
+                                comb2_clamp_neg ? light_level(amb_int_q, vp.spot_col[2]) : lr_q;
     wire signed [19:0] lg_eff = !tri_r.lighting ? step15_lum_f :
-                                comb2_clamp_neg ? (step15 ? (comb2_amb_spot_g[19] ? 20'sd0 : comb2_amb_spot_g)
-                                                          : clamp01_q12(comb2_amb_spot_g)) : lg_q;
+                                comb2_clamp_neg ? light_level(amb_int_q, vp.spot_col[1]) : lg_q;
     wire signed [19:0] lb_eff = !tri_r.lighting ? step15_lum_f :
-                                comb2_clamp_neg ? (step15 ? (comb2_amb_spot_b[19] ? 20'sd0 : comb2_amb_spot_b)
-                                                          : clamp01_q12(comb2_amb_spot_b)) : lb_q;
+                                comb2_clamp_neg ? light_level(amb_int_q, vp.spot_col[0]) : lb_q;
 
     // A constant shade stays constant after perspective correction.
     // Avoid the reciprocal error amplified by the specular powers.
@@ -904,18 +905,18 @@ module r3d_raster
     wire write_slot = !fb_wr_req || fb_wr_ack;
     wire output_ready = !output_valid || skip_pixel || write_slot;
     wire finish_colour = state == ST_PX_COMB2;
-    // Keep fog with the output slot. Source and fog channels are
-    // clamped to 0..4096. The maximum factor is 31 * 256. Preserve
-    // signed Q12 round-to-nearest (+2048 before arithmetic shift),
-    // including densities above 1 and negative colour differences.
+    // Light can reach -1 and translator colours can reach 16. The
+    // pre-fog channel is therefore in [-65536,4096] in Q12. Keep
+    // +69632 in the difference and up to 31/16 for the fog weight.
     logic [12:0] output_fog;
-    function automatic logic [7:0] fog_channel(input logic [12:0] base, fog);
-        logic signed [13:0] diff;
-        logic signed [27:0] product;
+    function automatic logic [7:0] fog_channel(input logic signed [16:0] base,
+                                                input logic [12:0] fog);
+        logic signed [17:0] diff;
+        logic signed [31:0] product;
         logic signed [19:0] blended;
-        diff = $signed({1'b0, fog}) - $signed({1'b0, base});
-        product = diff * $signed({1'b0, output_fog}) + 28'sd2048;
-        blended = $signed({7'b0, base}) + 20'(product >>> 12);
+        diff = $signed({5'd0, fog}) - 18'(base);
+        product = diff * $signed({1'b0, output_fog}) + 32'sd2048;
+        blended = 20'(base) + 20'(product >>> 12);
         fog_channel = q12_to_u8(blended);
     endfunction
     wire take_sample = (state == ST_TRI_PX || finish_colour) && sample_pending;
@@ -1245,9 +1246,9 @@ module r3d_raster
                         fb_wr_req     <= 1'b1;
                         fb_wr_addr    <= output_addr;
                         fb_wr_rgba_we <= 1'b1;
-                        fb_wr_rgba    <= {fog_channel(col_r_q[12:0], fog_cr_q[12:0]),
-                                          fog_channel(col_g_q[12:0], fog_cg_q[12:0]),
-                                          fog_channel(col_b_q[12:0], fog_cb_q[12:0]),
+                        fb_wr_rgba    <= {fog_channel($signed(col_r_q[16:0]), fog_cr_q[12:0]),
+                                          fog_channel($signed(col_g_q[16:0]), fog_cg_q[12:0]),
+                                          fog_channel($signed(col_b_q[16:0]), fog_cb_q[12:0]),
                                           translucent ? q12_to_u8(col_a_q) : 8'd255};
                         fb_wr_mark    <= translucent;
                         fb_wr_ds_we   <= 1'b1;
@@ -1670,19 +1671,9 @@ module r3d_raster
                     if (!tri_r.lighting || !tri_r.specular) spec_lobe_q <= 0;
                     else if (tri_r.smooth_shading) spec_lobe_q <= $signed({7'd0, smooth_lobe});
                     else spec_lobe_q <= flat_spec_q;
-                    if (step15) begin
-                        logic signed [19:0] tmp_r, tmp_g, tmp_b;
-                        tmp_r = base_l + (vp.spot_col[2] ? sp_lobe_q : 20'sd0);
-                        tmp_g = base_l + (vp.spot_col[1] ? sp_lobe_q : 20'sd0);
-                        tmp_b = base_l + (vp.spot_col[0] ? sp_lobe_q : 20'sd0);
-                        lr_q <= tmp_r[19] ? 20'sd0 : tmp_r;
-                        lg_q <= tmp_g[19] ? 20'sd0 : tmp_g;
-                        lb_q <= tmp_b[19] ? 20'sd0 : tmp_b;
-                    end else begin
-                        lr_q <= clamp01_q12(base_l + (vp.spot_col[2] ? sp_lobe_q : 20'sd0));
-                        lg_q <= clamp01_q12(base_l + (vp.spot_col[1] ? sp_lobe_q : 20'sd0));
-                        lb_q <= clamp01_q12(base_l + (vp.spot_col[0] ? sp_lobe_q : 20'sd0));
-                    end
+                    lr_q <= light_level(base_l, vp.spot_col[2]);
+                    lg_q <= light_level(base_l, vp.spot_col[1]);
+                    lb_q <= light_level(base_l, vp.spot_col[0]);
                     state <= ST_PX_COMB2;
                 end
 
@@ -1697,15 +1688,15 @@ module r3d_raster
                             dr = mq0_res + mq4_res;
                             dg = mq1_res + mq4_res;
                             db = mq2_res + mq4_res;
-                            col_r_q <= clamp01_q12(dr);
-                            col_g_q <= clamp01_q12(dg);
-                            col_b_q <= clamp01_q12(db);
+                            col_r_q <= cap_q12(dr);
+                            col_g_q <= cap_q12(dg);
+                            col_b_q <= cap_q12(db);
                             if (tri_r.lighting && tri_orig_a_lt1 && !mq4_res[19] && (mq4_res > col_a_q))
                                 col_a_q <= mq4_res;
                         end else begin
-                            col_r_q <= clamp01_q12(col_r_q);
-                            col_g_q <= clamp01_q12(col_g_q);
-                            col_b_q <= clamp01_q12(col_b_q);
+                            col_r_q <= cap_q12(col_r_q);
+                            col_g_q <= cap_q12(col_g_q);
+                            col_b_q <= cap_q12(col_b_q);
                         end
                         state <= ST_TRI_PX;
                     end
