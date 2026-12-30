@@ -28,6 +28,7 @@ module ppc603e_icache (
     input  logic        discard,       // branch kills the current fetch
     output logic        cpu_ack,
     output logic [31:0] cpu_rdata,
+    input  logic        cross_page_ok,
     input  logic [15:0] link_hint,
     output logic [15:0] branch_hint,   // taken, page XOR and word within the page
     output logic [1:0]  confidence,
@@ -136,7 +137,6 @@ module ppc603e_icache (
         end
     end
     assign confidence = !clear_ptr[12] ? 2'd1 : use_dir ? bypass_dir : dir_q;
-    logic [7:0] hint_target;
 
     genvar w;
     generate
@@ -242,6 +242,7 @@ module ppc603e_icache (
                        ? (!inv_active && !flash_inv && !icbi_req && !bypass_now && cpu_req && match_next)
                        : ((state == ST_TAG) && !op_aborted && !flash_inv);
     wire hint_en = cached_hit_en && paddr_spec_ok;
+    logic [31:0] way_inst      [0:3];
     logic [15:0] way_hint      [0:3];
     logic [9:0]  way_peek_idx  [0:3];
     logic [11:0] way_dir_idx   [0:3];
@@ -267,8 +268,17 @@ module ppc603e_icache (
             end else begin
                 raw_hint = 16'd0;
             end
-            way_hint[i]      = hint_en ? raw_hint : 16'd0;
-            w_take           = !discard && way_hint[i][15];
+            // The tag comparison runs alongside restoration of the
+            // packed displacement and the translation test. The RAM
+            // probe is harmless even when a redirect is disallowed.
+            way_inst[i] = dw;
+            if (ht != 8'hff) begin
+                if (dw[27]) way_inst[i][24:18] = {7{dw[25]}};
+                else        way_inst[i][14:13] = {2{dw[15]}};
+            end
+            way_hint[i] = hint_en ? raw_hint : 16'd0;
+            if (!cross_page_ok && |raw_hint[14:10]) way_hint[i][15] = 1'b0;
+            w_take = !discard && hint_en && raw_hint[15];
             way_peek_idx[i]  = w_take ? way_hint[i][9:0] : next_index;
             way_dir_idx[i]   = {cpu_vaddr[13:12] ^ (w_take ? way_hint[i][11:10] : 2'b00), way_peek_idx[i]};
             way_dir_eq_wr[i] = (way_dir_idx[i] == write_index);
@@ -293,7 +303,6 @@ module ppc603e_icache (
         mem_addr   = cpu_paddr;
         cpu_ack    = 1'b0;
         cpu_rdata  = resp_data;
-        hint_target = 8'hff;
         icbi_ack   = (state == ST_ICBI_DONE);
 
         if (state == ST_IDLE) begin
@@ -308,7 +317,7 @@ module ppc603e_icache (
                 meta_raddr = icbi_vidx;
             end else if (!flash_inv && !bypass_now) begin
                 if (cpu_req && match_next && any_hit) begin
-                    {hint_target, cpu_rdata} = data_q[hit_way];
+                    cpu_rdata = way_inst[hit_way];
                 end
                 if (discard) begin
                     cpu_ack = cpu_req;
@@ -331,7 +340,7 @@ module ppc603e_icache (
             end
         end else if (state == ST_TAG) begin
             if (any_hit && !op_aborted && !flash_inv) begin
-                {hint_target, cpu_rdata} = data_q[hit_way];
+                cpu_rdata = way_inst[hit_way];
             end
             if (discard && !op_aborted && !flash_inv) begin
                 cpu_ack    = 1'b1;
@@ -379,10 +388,6 @@ module ppc603e_icache (
         // A taken hint only comes from an actual, cacheable hit.
         // A redirect always overrides it. Limit speculation to the
         // Model 3 main RAM and CROM physical windows on that bus.
-        if (hint_target != 8'hff) begin
-            if (cpu_rdata[27]) cpu_rdata[24:18] = {7{cpu_rdata[25]}};
-            else               cpu_rdata[14:13] = {2{cpu_rdata[15]}};
-        end
         branch_hint = hit_vec[0] ? way_hint[0] :
                       hit_vec[1] ? way_hint[1] :
                       hit_vec[2] ? way_hint[2] :

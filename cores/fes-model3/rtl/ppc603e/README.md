@@ -181,9 +181,11 @@ for the configuration of each fit.
   write-allocate) and `I` (cache-inhibited), and `CI_*`. Implements real
   `dcbf`, `dcbst`, `dcbi` (privileged, discards without WB), `icbi`, and
   `dcbz` (raises `0x0600` when `DCE=0`, `DLOCK=1`, `W=1`, `I=1`, or `CI_*` hits).
-  A normal hit returns at tag lookup. Per-way branch hints, peek indices,
-  and direction-table indices/write-hazard checks are precomputed in
-  parallel with tag comparison and muxed directly by `hit_vec`. Instruction
+  A normal hit returns at tag lookup. Each way restores the instruction
+  bits and checks whether the target needs a new page translation during
+  tag comparison. The check gates the branch prediction. It does not
+  gate the RAM lookup, which cannot issue a bus request. Peek indices
+  and direction-table hazards are also computed per way. Instruction
   hits also read the next sequential word or a predicted branch target,
   including across cache lines. A matching physical tag and page offset let the next
   fetch complete in one clock. A request to a different word, a bypass

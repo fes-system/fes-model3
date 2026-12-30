@@ -722,6 +722,12 @@ module ppc603e
     wire [15:0] link_hint = {link_known, i_req_vaddr[16:12] ^ link_pc[16:12],
                              link_pc[11:2]};
 
+    // A cross-page branch can reuse the hit's translation only in
+    // real mode or inside the same instruction BAT block.
+    wire cross_page_ok = !msr[MSR_IR] ||
+                         (imtlb_bat && imtlb_valid &&
+                          imtlb_vpage[31:17] == i_req_vaddr[31:17]);
+
     ppc603e_icache u_icache (
         .clk       (clk),
         .rst       (rst),
@@ -739,7 +745,7 @@ module ppc603e
         .discard   (ex_br_redir),
         .cpu_ack   (ic_cpu_ack),
         .cpu_rdata (ic_cpu_rdata),
-        .branch_hint, .link_hint, .confidence, .train,
+        .branch_hint, .link_hint, .cross_page_ok, .confidence, .train,
         .train_pc  (id_ex_pc[13:2]),
         .train_value(train_dir),
         .icbi_req  (icbi_req),
@@ -810,13 +816,8 @@ module ppc603e
     // -------------------------------------------------------------------------
     // Branch resolution in EX
     // -------------------------------------------------------------------------
-    // A cross-page branch can reuse the hit's translation only in
-    // real mode or inside the same instruction BAT block.
     wire [4:0] jump_mask = branch_hint[14:10];
-    wire cross_page_ok = !msr[MSR_IR] ||
-                         (imtlb_bat && imtlb_valid &&
-                          imtlb_vpage[31:17] == i_req_vaddr[31:17]);
-    wire predict = branch_hint[15] && (cross_page_ok || jump_mask == 5'd0);
+    wire predict = branch_hint[15];
     wire [31:12] jump_page = {i_req_vaddr[31:17], i_req_vaddr[16:12] ^ jump_mask};
     logic        br_ctr_dec;
     logic [31:0] br_ctr_next;

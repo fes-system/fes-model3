@@ -35,6 +35,7 @@ int main() {
         }
     };
     dut.link_hint = 0;
+    dut.cross_page_ok = 1;
     idle(128);
 
     constexpr uint32_t addr = 0x10002500, alias = addr + 0x1000;
@@ -216,6 +217,15 @@ int main() {
         revision = inst ^ pa;
         fetch(pa, 8, 0, 0, 0);
         fetch(pa, 0, 2, 0, hint);
+        // Translation restricts redirects, while a tag-only probe
+        // may still look up the target index. Exercise both settings
+        // on the same instruction without another refill.
+        if (hint && (unsigned(hint) & 1023) != ((pa >> 2) & 1023)) {
+            dut.cross_page_ok = 0;
+            fetch(pa, 0, 2, 0, (hint & 0x7c00) ? 0 : hint);
+            dut.cross_page_ok = 1;
+            fetch(pa, 0, 2, 0, hint);
+        }
     };
     branch(0x41010, 0x4082fff4, 0x8001);  // bne -12
     fetch(0x41004, 0, 1);
