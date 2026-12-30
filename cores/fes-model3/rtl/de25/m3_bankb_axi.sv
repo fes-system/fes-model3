@@ -886,6 +886,15 @@ module m3_bankb_axi (
     wire [31:0] geo_mask = log_entry ? (32'hFF << {r3d_byte_addr[4:3], 3'b000}) :
                            ({28'd0, r3d_mem_be} << {r3d_byte_addr[4:2], 2'b00});
     wire [31:0] geo_high = log_entry ? r3d_mem_wdata[63:32] : r3d_mem_wdata[31:0];
+    // Equal offsets in different 32 KiB pattern pages are common
+    // across layers. Mix the page into both halves of the set index.
+    // The full page stays in the tag, so the original offset is unique.
+    function automatic logic [9:0] tile_set(input logic [17:3] line);
+        tile_set = line[12:3] ^ {2{line[17:13]}};
+    endfunction
+    wire [9:0] tgv_set = tile_set(tg_vram_addr[17:3]);
+    wire [9:0] tgv_fill_set = tile_set(rd_beat[19:5]);
+
     // Tile patterns recur across rows. The single VRAM port holds the
     // request (including address) through ack, so a lookup cannot race a
     // CPU write. Invalidate the affected line as soon as the write posts.
@@ -916,14 +925,14 @@ module m3_bankb_axi (
         if (!tgv_init[10]) begin
             tgv_tags[tgv_init[9:0]] <= 6'd0;
         end else if (tgv_fill) begin
-            tgv_tags[rd_beat[14:5]] <= {axi_rresp == 2'b00 && axi_rlast, rd_beat[19:15]};
-            tgv_lines[rd_beat[14:5]] <= axi_rdata;
+            tgv_tags[tgv_fill_set] <= {axi_rresp == 2'b00 && axi_rlast, rd_beat[19:15]};
+            tgv_lines[tgv_fill_set] <= axi_rdata;
         end else if (req_tgv_wr) begin
-            tgv_tags[tg_vram_addr[12:3]] <= 6'd0;
+            tgv_tags[tgv_set] <= 6'd0;
         end
         if (tgv_lookup) begin
-            tgv_q     <= tgv_lines[tg_vram_addr[12:3]];
-            tgv_tag_q <= tgv_tags[tg_vram_addr[12:3]];
+            tgv_q     <= tgv_lines[tgv_set];
+            tgv_tag_q <= tgv_tags[tgv_set];
         end
     end
 
