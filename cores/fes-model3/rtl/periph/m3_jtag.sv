@@ -27,6 +27,7 @@ module m3_jtag (
     input  logic        rst,
     input  logic        step15,
     input  logic        step20 = 1'b0,
+    input  logic        step21 = 1'b0,
 
     // TAP pins from m3_sys_regs
     input  logic        trst_n,
@@ -59,11 +60,15 @@ module m3_jtag (
     localparam logic [31:0] ID_EARTH0_20  = 32'h416C_5057;
     localparam logic [31:0] ID_MARS_20    = 32'h316C_6057;
 
-    wire [31:0] id_jupiter = step20 ? ID_JUPITER_20 : (step15 ? ID_JUPITER_15 : ID_JUPITER_10);
-    wire [31:0] id_mercury = step20 ? ID_MERCURY_20 : (step15 ? ID_MERCURY_15 : ID_MERCURY_10);
-    wire [31:0] id_venus   = step20 ? ID_VENUS_20   : (step15 ? ID_VENUS_15   : ID_VENUS_10);
-    wire [31:0] id_earth0  = step20 ? ID_EARTH0_20  : (step15 ? ID_EARTH0_15  : ID_EARTH0_10);
-    wire [31:0] id_mars    = step20 ? ID_MARS_20    : (step15 ? ID_MARS_15    : ID_MARS_10);
+    localparam logic [31:0] ID_JUPITER_21 = 32'h516C_7057;
+    localparam logic [31:0] ID_EARTH0_21  = 32'h516C_5057;
+
+    wire step2x = step20 || step21;
+    wire [31:0] id_jupiter = step21 ? ID_JUPITER_21 : (step20 ? ID_JUPITER_20 : (step15 ? ID_JUPITER_15 : ID_JUPITER_10));
+    wire [31:0] id_mercury = step2x ? ID_MERCURY_20 : (step15 ? ID_MERCURY_15 : ID_MERCURY_10);
+    wire [31:0] id_venus   = step2x ? ID_VENUS_20   : (step15 ? ID_VENUS_15   : ID_VENUS_10);
+    wire [31:0] id_earth0  = step21 ? ID_EARTH0_21  : (step20 ? ID_EARTH0_20  : (step15 ? ID_EARTH0_15  : ID_EARTH0_10));
+    wire [31:0] id_mars    = step2x ? ID_MARS_20    : (step15 ? ID_MARS_15    : ID_MARS_10);
 
     localparam logic [4:0] IR_IDCODE   = 5'h03;
     localparam logic [4:0] IR_MODEWORD = 5'h08;
@@ -291,8 +296,8 @@ module m3_jtag (
                 tap_state <= next_tap(tap_state, tms);
             end else if (tck_fall) begin
                 case (tap_state)
-                    TAP_SHIFT_IR: tdo <= step20 ? ir_sr16[0] : ir_sr9[0];
-                    TAP_SHIFT_DR: tdo <= step20 ? dr_sr16    : dr_sr9;
+                    TAP_SHIFT_IR: tdo <= step2x ? ir_sr16[0] : ir_sr9[0];
+                    TAP_SHIFT_DR: tdo <= step2x ? dr_sr16    : dr_sr9;
                     TAP_UPDATE_IR: begin
                         ir_lat0  <= ir_sr0;
                         ir_lat1  <= ir_sr1;

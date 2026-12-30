@@ -59,6 +59,8 @@ struct Asm {
     }
     void lwz(int rt, int16_t d, int ra) { emit((32u << 26) | (uint32_t(rt) << 21) | (uint32_t(ra) << 16) | uint16_t(d)); }
     void stw(int rs, int16_t d, int ra) { emit((36u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | uint16_t(d)); }
+    void lwbrx(int rt, int ra, int rb) { emit((31u << 26) | (uint32_t(rt) << 21) | (uint32_t(ra) << 16) | (uint32_t(rb) << 11) | (534u << 1)); }
+    void stwbrx(int rs, int ra, int rb) { emit((31u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | (uint32_t(rb) << 11) | (662u << 1)); }
     void lbz(int rt, int16_t d, int ra) { emit((34u << 26) | (uint32_t(rt) << 21) | (uint32_t(ra) << 16) | uint16_t(d)); }
     void stb(int rs, int16_t d, int ra) { emit((38u << 26) | (uint32_t(rs) << 21) | (uint32_t(ra) << 16) | uint16_t(d)); }
     void cmpwi(int bf, int ra, int16_t si) { emit((11u << 26) | (uint32_t(bf) << 23) | (uint32_t(ra) << 16) | uint16_t(si)); }
@@ -116,7 +118,7 @@ struct SysMem {
     std::vector<uint8_t> main_ram;     // 8 MiB BE
     std::vector<uint8_t> fixed_crom;   // 8 MiB BE (0xFF800000..0xFFFFFFFF)
     std::vector<uint8_t> banked_crom;  // 128 MiB BE (16 x 8 MiB)
-    std::vector<uint8_t> backup_ram;   // 128 KiB BE
+    std::vector<uint8_t> backup_ram;   // 128 KiB Backup RAM + 128 KiB Security Board RAM
 
     std::vector<uint32_t> cull_lo;     // 4 MiB LE (1M words)
     std::vector<uint32_t> cull_hi;     // 1 MiB LE (256K words)
@@ -139,7 +141,7 @@ struct SysMem {
         main_ram.assign(8u * 1024 * 1024, 0);
         fixed_crom.assign(8u * 1024 * 1024, 0);
         banked_crom.assign(128u * 1024 * 1024, 0);
-        backup_ram.assign(128u * 1024, 0);
+        backup_ram.assign(256u * 1024, 0);
         cull_lo.assign(1u << 20, 0);
         cull_hi.assign(1u << 18, 0);
         poly_ram.assign(1u << 20, 0);
@@ -1448,6 +1450,125 @@ int main(int argc, char** argv) {
         chk("s20_r3d_dma_word0", SysMem::get_be32(m.backup_ram, 0x80) == 0x11223344u, SysMem::get_be32(m.backup_ram, 0x80));
         chk("s20_r3d_dma_word1", SysMem::get_be32(m.backup_ram, 0x84) == 0x55667788u, SysMem::get_be32(m.backup_ram, 0x84));
         top->step20 = 0;
+
+        // ---------------------------------------------------------------------
+        // Step 2.1 + 315-5881 Security Board end-to-end PPC integration check
+        // Exercises 0xFE18_0000 Security RAM (non-aliasing with Backup RAM at 0xFE0C_0000),
+        // 0xFE1A_0014/10/18/00/1C (stwbrx/lwbrx, busy polling, real vs298 key=0x29234E96),
+        // and Step 2.1 17-device JTAG IDCodes (Jupiter=0x516C7057, Earth0/1=0x516C5057).
+        // ---------------------------------------------------------------------
+        std::fill(m.fixed_crom.begin() + 0x700000, m.fixed_crom.end(), 0);
+        std::fill(m.backup_ram.begin(), m.backup_ram.end(), 0);
+        const uint16_t s21_ct[10] = {
+            0x9794u, 0xC452u, 0xD3FBu, 0x6C5Du, 0xA980u,
+            0x9D3Fu, 0xEC2Au, 0x84BFu, 0xD1B4u, 0xDE2Bu
+        };
+        const uint16_t s21_exp[8] = {
+            0xCAFEu, 0xBABEu, 0x1234u, 0x5678u,
+            0x9ABCu, 0xDEF0u, 0x0011u, 0x2233u
+        };
+        // Pre-seed Main RAM sentinel to ensure Backup RAM[0x00] stays separate from Security RAM[0x00]
+        SysMem::put_be32(m.backup_ram, 0x00, 0xBADC0FFEu);
+        Asm s21(0xFFF00100u);
+        s21.li32(30, 0xFE0C0000u); // Backup RAM base
+        s21.li32(29, 0xFE180000u); // Security RAM base
+        s21.li32(28, 0xFE1A0000u); // 315-5881 regs base
+        // Write 0x14 = 0
+        s21.li(3, 0);
+        s21.li(4, 0x14);
+        s21.stwbrx(3, 28, 4);
+        // Populate 10 ciphertext words using stwbrx at 4-byte stride (r3 holds BE16
+        // source word, matching vs298's lhzu+stwbrx so Security RAM[31:16] == s21_ct[i])
+        for (int i = 0; i < 10; i++) {
+            uint16_t be16 = uint16_t(((s21_ct[i] & 0xFFu) << 8) | (s21_ct[i] >> 8));
+            s21.li32(3, be16);
+            s21.li(4, i * 4);
+            s21.stwbrx(3, 29, 4);
+        }
+        // Set addrlo (0x10) = 0, subkey (0x18) = 0x4D33
+        s21.li(3, 0);
+        s21.li(4, 0x10);
+        s21.stwbrx(3, 28, 4);
+        s21.li32(3, 0x4D33u);
+        s21.li(4, 0x18);
+        s21.stwbrx(3, 28, 4);
+        s21.sync();
+        // Dummy first read of 0x1C -> returns 0xFFFF_0000 (lwbrx -> 0x0000_FFFF)
+        s21.li(4, 0x1C);
+        s21.lwbrx(3, 28, 4);
+        s21.stw(3, 0x04, 30);
+        // Poll 0x00 bit 0 (via lwbrx) and read 8 decrypted words into Backup RAM[0x10..0x2C]
+        s21.li(27, 0);
+        for (int i = 0; i < 8; i++) {
+            std::string pl = "s21_poll_" + std::to_string(i);
+            s21.label(pl);
+            s21.lwbrx(3, 28, 27);
+            s21.andi_(3, 3, 1);
+            s21.bne(pl);
+            s21.li(4, 0x1C);
+            s21.lwbrx(3, 28, 4);
+            s21.stw(3, int16_t(0x10 + i * 4), 30);
+        }
+        // Read Backup RAM[0x00] back into Main RAM? No, verify Backup RAM[0x00] untouched by 0xFE18 writes!
+        // Done sentinel at Backup RAM[0x08]
+        s21.li32(3, 0x57E20021u);
+        s21.stw(3, 0x08, 30);
+        s21.label("s21_halt"); s21.b("s21_halt");
+        s21.resolve();
+        for (size_t i = 0; i < s21.words.size(); i++)
+            SysMem::put_be32(m.fixed_crom, 0x700100u + uint32_t(i * 4), s21.words[i]);
+
+        top->step15 = 0;
+        top->step20 = 0;
+        top->step21 = 1;
+        top->sec_key = 0x29234E96u;
+        top->rst = 1;
+        top->sys_mem_ack = 0; top->r3d_mem_ack = 0; top->tex_ack = 0; top->tc_mem_ack = 0;
+        top->fb_rd_ack = 0; top->fb_wr_ack = 0; top->fb_scan_ack = 0; top->tg_vram_ack = 0; top->tg_pal_ack = 0;
+        for (int i = 0; i < 12; i++) step_clk();
+        top->rst = 0;
+
+        bool s21_done = false;
+        for (int c21 = 0; c21 < 60000; c21++) {
+            top->sys_mem_ack = 0;
+            if (top->sys_mem_req) {
+                uint32_t reg = top->sys_mem_region;
+                uint32_t off = top->sys_mem_addr << 3;
+                std::vector<uint8_t>* buf = (reg == 0) ? &m.main_ram :
+                                            (reg == 1) ? &m.fixed_crom :
+                                            (reg == 2) ? &m.banked_crom : &m.backup_ram;
+                uint32_t mask = uint32_t(buf->size() - 1);
+                if (top->sys_mem_we && (reg == 0 || reg == 3)) {
+                    uint8_t be = uint8_t(top->sys_mem_be);
+                    uint64_t w = uint64_t(top->sys_mem_wdata);
+                    for (int b = 0; b < 8; b++)
+                        if ((be >> (7 - b)) & 1) (*buf)[(off + b) & mask] = uint8_t(w >> (56 - b * 8));
+                } else {
+                    for (unsigned j = 0; j < 8; ++j) {
+                        uint32_t word = 0;
+                        for (unsigned b = 0; b < 4; ++b)
+                            word = (word << 8) | (*buf)[((off & ~31u) + 4*j + b) & mask];
+                        top->sys_mem_line[7-j] = word;
+                    }
+                }
+                top->sys_mem_ack = 1;
+            }
+            step_clk();
+            if (SysMem::get_be32(m.backup_ram, 0x08) == 0x57E20021u) { s21_done = true; break; }
+            if (top->checkstop) break;
+        }
+        chk("s21_done_sentinel", s21_done && !top->checkstop, SysMem::get_be32(m.backup_ram, 0x08));
+        chk("s21_backup_no_alias", SysMem::get_be32(m.backup_ram, 0x00) == 0xBADC0FFEu, SysMem::get_be32(m.backup_ram, 0x00));
+        chk("s21_sec_dummy_first", SysMem::get_be32(m.backup_ram, 0x04) == 0x0000FFFFu, SysMem::get_be32(m.backup_ram, 0x04));
+        for (int i = 0; i < 8; i++) {
+            uint32_t got = SysMem::get_be32(m.backup_ram, uint32_t(0x10 + i * 4));
+            uint32_t want = uint32_t(((s21_exp[i] & 0xFFu) << 8) | (s21_exp[i] >> 8));
+            char label[32];
+            std::snprintf(label, sizeof(label), "s21_sec_word_%d", i);
+            chk(label, got == want, got);
+        }
+        top->step21 = 0;
+        top->sec_key = 0;
     }
 
     delete top;

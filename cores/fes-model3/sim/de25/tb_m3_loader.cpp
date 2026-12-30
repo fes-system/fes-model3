@@ -383,25 +383,43 @@ int main(int argc, char** argv) {
     tb.write_reg(kRegBase + 0xA8u, 0x00000002u);
     uint32_t cfg20 = tb.read_reg(kRegBase + 0xA8u);
     tb.check("cfg_step20_write", cfg20 == 2u && tb.top.cfg_step15 == 0 && tb.top.cfg_step20 == 1, cfg20, 2u);
-    // Running guard: reset clear_status via a clean rst pulse, re-set step15, RUN!, verify writes ignored
+    // Step 2.1 write (bit 2 = 0x04) and SEC_KEY (0xAC) byte enables & running guard
+    tb.write_reg(kRegBase + 0xA8u, 0x00000004u);
+    uint32_t cfg21 = tb.read_reg(kRegBase + 0xA8u);
+    tb.check("cfg_step21_write", cfg21 == 4u && tb.top.cfg_step15 == 0 && tb.top.cfg_step20 == 0 && tb.top.cfg_step21 == 1, cfg21, 4u);
+    uint32_t sk0 = tb.read_reg(kRegBase + 0xACu);
+    tb.check("sec_key_reset", sk0 == 0u && tb.top.cfg_sec_key == 0u, sk0, 0u);
+    tb.write_reg(kRegBase + 0xACu, 0x29234E96u);
+    uint32_t sk1 = tb.read_reg(kRegBase + 0xACu);
+    tb.check("sec_key_write", sk1 == 0x29234E96u && tb.top.cfg_sec_key == 0x29234E96u, sk1, 0x29234E96u);
+    tb.write_reg(kRegBase + 0xACu, 0x0000CC00u, 0x2u);
+    uint32_t sk2 = tb.read_reg(kRegBase + 0xACu);
+    tb.check("sec_key_be_lane1", sk2 == 0x2923CC96u && tb.top.cfg_sec_key == 0x2923CC96u, sk2, 0x2923CC96u);
+    // Running guard: reset clear_status via a clean rst pulse, re-set step15 + sec_key, RUN!, verify writes ignored
     tb.top.rst = 1; tb.tick(); tb.tick(); tb.top.rst = 0; tb.tick();
     tb.write_reg(kRegBase + 0xA8u, 0x00000001u);
+    tb.write_reg(kRegBase + 0xACu, 0x29222AC8u);
     tb.top.memory_reset = 0;
     tb.top.memory_ready = 1;
     tb.top.guest_hold = 0;
     tb.top.axi_fault = 0;
     tb.top.axi_idle = 1;
     tb.write_reg(kRegBase + 0x08u, 0x52554E21u); // CMD_RUN
-    tb.write_reg(kRegBase + 0xA8u, 0x00000002u);
+    tb.write_reg(kRegBase + 0xA8u, 0x00000006u);
+    tb.write_reg(kRegBase + 0xACu, 0xDEADBEEFu);
     uint32_t cfg3 = tb.read_reg(kRegBase + 0xA8u);
-    tb.check("cfg_step15_locked_while_running", tb.top.running == 1 && cfg3 == 1u && tb.top.cfg_step15 == 1 && tb.top.cfg_step20 == 0, cfg3, 1u);
+    uint32_t sk_lk = tb.read_reg(kRegBase + 0xACu);
+    tb.check("cfg_step15_locked_while_running", tb.top.running == 1 && cfg3 == 1u && tb.top.cfg_step15 == 1 && tb.top.cfg_step20 == 0 && tb.top.cfg_step21 == 0, cfg3, 1u);
+    tb.check("sec_key_locked_while_running", sk_lk == 0x29222AC8u && tb.top.cfg_sec_key == 0x29222AC8u, sk_lk, 0x29222AC8u);
     tb.write_reg(kRegBase + 0x08u, 0x53544F50u); // CMD_STOP
     tb.write_reg(kRegBase + 0xA8u, 0x00000002u);
     uint32_t cfg20b = tb.read_reg(kRegBase + 0xA8u);
-    tb.check("cfg_step20_after_stop", tb.top.running == 0 && cfg20b == 2u && tb.top.cfg_step15 == 0 && tb.top.cfg_step20 == 1, cfg20b, 2u);
+    tb.check("cfg_step20_after_stop", tb.top.running == 0 && cfg20b == 2u && tb.top.cfg_step15 == 0 && tb.top.cfg_step20 == 1 && tb.top.cfg_step21 == 0, cfg20b, 2u);
     tb.write_reg(kRegBase + 0xA8u, 0x00000000u);
+    tb.write_reg(kRegBase + 0xACu, 0x00000000u);
     uint32_t cfg4 = tb.read_reg(kRegBase + 0xA8u);
-    tb.check("cfg_step15_clear_after_stop", tb.top.running == 0 && cfg4 == 0u && tb.top.cfg_step15 == 0 && tb.top.cfg_step20 == 0, cfg4, 0u);
+    uint32_t sk_clr = tb.read_reg(kRegBase + 0xACu);
+    tb.check("cfg_step15_clear_after_stop", tb.top.running == 0 && cfg4 == 0u && tb.top.cfg_step15 == 0 && tb.top.cfg_step20 == 0 && tb.top.cfg_step21 == 0 && sk_clr == 0u, cfg4, 0u);
 
     if (tb.failures == 0) {
         std::printf("PASS: m3_de25_loader axi_idle backpressure (%d/%d checks, 0 failures)\n",

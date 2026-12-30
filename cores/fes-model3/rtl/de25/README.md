@@ -18,6 +18,7 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 | `0x0000_0000` | 8 MiB | Main RAM (`sys_mem` reg 0) | R/W (BE64↔LE64) |
 | `0x0080_0000` | 8 MiB | Fixed CROM (`sys_mem` reg 1) | R/O |
 | `0x0100_0000` | 128 KiB | Backup RAM (`sys_mem` reg 3) | R/W (BE64↔LE64) |
+| `0x0102_0000` | 128 KiB | `315-5881` Security RAM (`sys_mem` reg 3, `0xF018_0000` / `0xFE18_0000`) | R/W (BE64↔LE64) |
 | `0x0140_0000` | 1 MiB | Tilegen VRAM (`tg_vram`) | R/W |
 | `0x0150_0000` | 128 KiB | Tilegen Palette (`tg_pal`) | R/W |
 | `0x0180_0000` | 2 MiB | Real3D depth/stencil, 16×8 tiles, 4 bytes per pixel | R/W |
@@ -66,7 +67,7 @@ Fog fills use the same burst addresses. The colour writer counts 62 accepted bea
 ## Avalon-MM Host Map (`host_address[28:0]`)
 
 - `host_address[28] == 0`: 256 MiB Bank B aperture (R/W while `!running && !clear_active`; R/O while `running`).
-- `host_address[28] == 1`: Register page (`0x00` ID `"M3L1"`, `0x04` STATUS, `0x08` CMD `"RUN!"`/`"STOP"`/`"CLR!"`, `0x0C` CLEAR_STATUS, `0x10` CAP_INFO, `0x14` CAP_SEQ, `0x18..0x30` telemetry, `0x34..0x3C` I/O, `0x40..0x44` 93C46 EEPROM, `0x48` CAP_DROPPED, `0xA8` `CFG`: bit 0 `step15`, bit 1 `step20`, writable while `!running`). Note: `EEP_CTRL`/`EEP_DATA` operates when `running == 1` (outside `guest_rst`).
+- `host_address[28] == 1`: Register page (`0x00` ID `"M3L1"`, `0x04` STATUS, `0x08` CMD `"RUN!"`/`"STOP"`/`"CLR!"`, `0x0C` CLEAR_STATUS, `0x10` CAP_INFO, `0x14` CAP_SEQ, `0x18..0x30` telemetry, `0x34..0x3C` I/O, `0x40..0x44` 93C46 EEPROM, `0x48` CAP_DROPPED, `0xA8` `CFG`: bit 0 `step15`, bit 1 `step20`, bit 2 `step21`, `0xAC` `SEC_KEY`: 32-bit `315-5881` encryption key, both writable while `!running`). Note: `EEP_CTRL`/`EEP_DATA` operates when `running == 1` (outside `guest_rst`).
 
 ## Display timing
 

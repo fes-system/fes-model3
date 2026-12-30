@@ -24,6 +24,8 @@ module model3_sys #(
     input  logic        rst,
     input  logic        step15 = 1'b0,
     input  logic        step20 = 1'b0,
+    input  logic        step21 = 1'b0,
+    input  logic [31:0] sec_key = 32'd0,
 
     // One pulse per requested output frame in the machine clock domain.
     input  logic        scanout_tick,
@@ -224,7 +226,8 @@ module model3_sys #(
     logic        tb_tick;
     logic        unused_power_halted;
     logic        ppc_rst, ppc_step15, ppc_step20, ppc_int_n_sync;
-    wire         step15_plus = step15 || step20;
+    wire         step20_plus = step20 || step21;
+    wire         step15_plus = step15 || step20_plus;
     logic        ppc_snoop_inv_en;
     logic [6:0]  ppc_snoop_inv_set;
     logic        cpu_checkstop, cpu_dbg_retire;
@@ -345,6 +348,13 @@ module model3_sys #(
     logic [3:0]  r3d_dma_reg_addr, r3d_dma_reg_be;
     logic [31:0] r3d_dma_reg_wdata, r3d_dma_reg_rdata;
 
+    logic        sec_reg_req, sec_reg_we, sec_reg_ack;
+    logic [3:0]  sec_reg_addr, sec_reg_be;
+    logic [31:0] sec_reg_wdata, sec_reg_rdata;
+    logic        sec_mem_req, sec_mem_ack;
+    logic [14:0] sec_mem_addr;
+    logic [15:0] sec_mem_rdata;
+
     logic [3:0]  r3d_stat_addr;
     logic [31:0] r3d_stat_rdata;
     logic        r3d_cmd_flush, r3d_tex_port_we, r3d_tex_port_full;
@@ -400,7 +410,7 @@ module model3_sys #(
         .ppc_clk            (ppc_clk),
         .rst                (rst),
         .step15_i           (step15),
-        .step20_i           (step20),
+        .step20_i           (step20_plus),
         .int_n_i            (ppc_int_n),
         .snoop_inv_en_i     (scsi_dma_ack && scsi_dma_we && (scsi_dma_addr[31:23] == 9'd0)),
         .snoop_inv_set_i    (scsi_dma_addr[11:5]),
@@ -546,7 +556,7 @@ module model3_sys #(
         .clk               (clk),
         .rst               (rst),
         .step15            (step15_plus),
-        .step20            (step20),
+        .step20            (step20_plus),
         .txup_start        (txup_start),
         .txup_vrom_addr    (txup_vrom_addr),
         .txup_direct_en    (txup_direct_en),
@@ -633,6 +643,8 @@ module model3_sys #(
         .rst                 (rst),
         .step15              (step15),
         .step20              (step20),
+        .step21              (step21),
+        .sec_key             (sec_key),
         .tg_live_order, .tg_scan_order,
         .tg_reg_req          (tg_reg_req),
         .tg_reg_we           (tg_reg_we),
@@ -742,7 +754,18 @@ module model3_sys #(
         .sys_reg_rdata       (sys_reg_rdata),
         .crom_bank           (crom_bank),
         .ppc_int_n           (ppc_int_n),
-        .dbg_led             (dbg_led)
+        .dbg_led             (dbg_led),
+        .sec_reg_req         (sec_reg_req),
+        .sec_reg_we          (sec_reg_we),
+        .sec_reg_addr        (sec_reg_addr),
+        .sec_reg_be          (sec_reg_be),
+        .sec_reg_wdata       (sec_reg_wdata),
+        .sec_reg_ack         (sec_reg_ack),
+        .sec_reg_rdata       (sec_reg_rdata),
+        .sec_mem_req         (sec_mem_req),
+        .sec_mem_addr        (sec_mem_addr),
+        .sec_mem_ack         (sec_mem_ack),
+        .sec_mem_rdata       (sec_mem_rdata)
     );
 
     // Track VBlank entry rising edge inside Tilegen (start of raster_line 409, one scanline
@@ -818,7 +841,7 @@ module model3_sys #(
     m3_bus u_bus (
         .clk                (clk),
         .rst                (rst),
-        .step20             (step20),
+        .step20             (step20_plus),
         .d_req              (ppc_d_req),
         .d_fill             (ppc_d_fill),
         .d_we               (ppc_d_we),
@@ -929,7 +952,18 @@ module model3_sys #(
         .sys_reg_we         (sys_reg_we),
         .sys_reg_addr       (sys_reg_addr),
         .sys_reg_wdata      (sys_reg_wdata),
-        .sys_reg_rdata      (sys_reg_rdata)
+        .sys_reg_rdata      (sys_reg_rdata),
+        .sec_reg_req        (sec_reg_req),
+        .sec_reg_we         (sec_reg_we),
+        .sec_reg_addr       (sec_reg_addr),
+        .sec_reg_be         (sec_reg_be),
+        .sec_reg_wdata      (sec_reg_wdata),
+        .sec_reg_ack        (sec_reg_ack),
+        .sec_reg_rdata      (sec_reg_rdata),
+        .sec_mem_req        (sec_mem_req),
+        .sec_mem_addr       (sec_mem_addr),
+        .sec_mem_ack        (sec_mem_ack),
+        .sec_mem_rdata      (sec_mem_rdata)
     );
 
     // -------------------------------------------------------------------------

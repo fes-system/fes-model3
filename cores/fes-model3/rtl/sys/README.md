@@ -5,9 +5,11 @@ Clean-room full mainboard integration (Milestone M3b) combining:
 - `ppc603e` (M1): PowerPC 603e integer + IEEE FP64 FPU + MMU + L1 caches (`150.0 MHz` `ppc_clk` on DE25; `step15` selects `PVR=0x00060103` and default `HID1=0xC000_0000`)
 - `m3_ppc_bridge.sv`: Self-aligning synchronous `3:2` (`150.0 MHz` `ppc_clk` ↔ `100.0 MHz` `clk`) FF-to-FF bridge with 0 combinational LUTs across the `3.333 ns` cross-domain edge pair, 0 false paths, four 64-bit beats per instruction or data line, `snoop_inv_*`, `int_n`, `step15`, `line_tick`, and 4-bit delta-accumulated telemetry counters
 - `r3d_top` (M2): Real3D Mercury Step 1.0 / Step 1.5 renderer
-- `m3_periph_top` (M3a): Tilegen + compositor, NCR 53C810A SCRIPTS DMA, MPC105
-  PCI bridge, 10-device Step 1.0 JTAG chain, `315-5649` I/O + `93C46` EEPROM,
-  RTC-72421, i8251 MIDI USART, and system/IRQ registers
+- `m3_periph_top` (M3a): Tilegen + compositor, NCR 53C810A SCRIPTS DMA, Real3D
+  DMA (`0xC200_0000`), MPC105/MPC106 PCI bridge, 10-device Step 1.x / 17-device
+  Step 2.x JTAG chain, `315-5881` security board (`0xF01A_0000`, disabled when
+  `sec_key == 0`), `315-5649` I/O + `93C46` EEPROM, RTC-72421, i8251 MIDI
+  USART, and system/IRQ registers
 - `m3_r3d_host.sv`: Real3D status/LOS registers (`0x8400_0000`), command port
   flush (`0x8800_0000`), 64-entry M20K VROM/Poly-RAM texture upload queue (`0x9000_0000`;
   2-word packet mode on Step 1.0, 3-word direct headerless mode on Step 1.5 routing
@@ -18,7 +20,9 @@ Clean-room full mainboard integration (Milestone M3b) combining:
   config regs (`0x9C00_0000`), and ping-pong / draw-frame / VBlank synchronization
 - `m3_bus.sv`: Rotating anti-starvation arbiter across PPC D-bus, PPC I-fetch,
   and NCR 53C810A DMA; fast 64-bit BE `sys_mem` path (Main RAM, Fixed CROM,
-  16×8 MiB Banked CROM, Backup RAM); 64->32->8 splitter and byte-address-invariant
+  16×8 MiB Banked CROM, Backup RAM, and 128 KiB `315-5881` Security RAM at
+  `0xF018_0000..0xF019_FFFF` / `0xFE18_0000` mapped to Bank B `0x0102_0000`);
+  64->32->8 splitter and byte-address-invariant
   BE<->LE bridge (with mandatory 1-cycle wait state on `0xF8FF_F000` MPC105
   direct writes and registered-ack masking in `ST_IDLE`). A main RAM store
   retires from the PPC data port when the bus captures its payload. The bus

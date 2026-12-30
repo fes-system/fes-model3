@@ -11,6 +11,8 @@ module m3_periph_top #(
     input  logic        rst,
     input  logic        step15 = 1'b0,
     input  logic        step20 = 1'b0,
+    input  logic        step21 = 1'b0,
+    input  logic [31:0] sec_key = 32'd0,
 
     // Tilegen
     input  logic        tg_reg_req,
@@ -139,7 +141,20 @@ module m3_periph_top #(
     output logic [7:0]  sys_reg_rdata,
     output logic [3:0]  crom_bank,
     output logic        ppc_int_n,
-    output logic [7:0]  dbg_led
+    output logic [7:0]  dbg_led,
+
+    // 315-5881 Security Board (0xF01A_0000..0xF01A_003F)
+    input  logic        sec_reg_req   = 1'b0,
+    input  logic        sec_reg_we    = 1'b0,
+    input  logic [3:0]  sec_reg_addr  = 4'd0,
+    input  logic [3:0]  sec_reg_be    = 4'd0,
+    input  logic [31:0] sec_reg_wdata = 32'd0,
+    output logic        sec_reg_ack,
+    output logic [31:0] sec_reg_rdata,
+    output logic        sec_mem_req,
+    output logic [14:0] sec_mem_addr,
+    input  logic        sec_mem_ack   = 1'b0,
+    input  logic [15:0] sec_mem_rdata = 16'd0
 );
 
     logic       tg_irq_ack_valid, irq_vblank_end, irq_vbl;
@@ -270,7 +285,7 @@ module m3_periph_top #(
     m3_mpc105 u_mpc105 (
         .clk            (clk),
         .rst            (rst),
-        .step20         (step20),
+        .step20         (step20 || step21),
         .cfg_addr_we    (pci_addr_we),
         .cfg_addr_wdata (pci_addr_wdata),
         .cfg_data_req   (pci_data_req),
@@ -294,6 +309,7 @@ module m3_periph_top #(
         .rst           (rst),
         .step15        (step15),
         .step20        (step20),
+        .step21        (step21),
         .trst_n        (jtag_trst_n),
         .tck           (jtag_tck),
         .tdi           (jtag_tdi),
@@ -376,6 +392,23 @@ module m3_periph_top #(
         .tg_irq_ack_mask  (tg_irq_ack_mask),
         .ppc_int_n        (ppc_int_n),
         .dbg_led          (dbg_led)
+    );
+
+    m3_sec_5881 u_sec (
+        .clk       (clk),
+        .rst       (rst),
+        .sec_key   (sec_key),
+        .reg_req   (sec_reg_req),
+        .reg_we    (sec_reg_we),
+        .reg_addr  (sec_reg_addr),
+        .reg_be    (sec_reg_be),
+        .reg_wdata (sec_reg_wdata),
+        .reg_ack   (sec_reg_ack),
+        .reg_rdata (sec_reg_rdata),
+        .mem_req   (sec_mem_req),
+        .mem_addr  (sec_mem_addr),
+        .mem_ack   (sec_mem_ack),
+        .mem_rdata (sec_mem_rdata)
     );
 
 endmodule

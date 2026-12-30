@@ -401,6 +401,110 @@ int main(int argc, char** argv) {
                       t->midi_tx_valid && (t->midi_tx_data == 0xB1);
     chk("usart_fifo_full_txrdy", full_blk && drained_ok);
 
+
+    // 7. Step 2.1 JTAG 17-device IDCODEs (Jupiter=0x516C7057, Earth0/1=0x516C5057)
+    t->step15 = 0; t->step20 = 0; t->step21 = 1;
+    t->rst = 1; for (int i = 0; i < 4; i++) tick(t); t->rst = 0;
+    for (int i = 0; i < 5; i++) jtag_clk(t, 1, 0);
+    jtag_clk(t, 0, 0); jtag_clk(t, 1, 0); jtag_clk(t, 0, 0); jtag_clk(t, 0, 0);
+    std::vector<int> dr21(296, 0);
+    for (int i = 0; i < 296; i++) dr21[i] = jtag_clk(t, i == 295 ? 1 : 0, 0);
+    auto extract32_21 = [&](int pos) {
+        uint32_t v = 0;
+        for (int b = 0; b < 32; b++) v |= uint32_t(dr21[pos + b]) << b;
+        return v;
+    };
+    bool id21_ok = extract32_21(3)   == 0x316C6057u && // Mars11
+                   extract32_21(35)  == 0x316C6057u && // Mars10
+                   extract32_21(68)  == 0x516C5057u && // Earth1
+                   extract32_21(103) == 0x316C6057u && // Mars01
+                   extract32_21(135) == 0x316C6057u && // Mars00
+                   extract32_21(168) == 0x516C5057u && // Earth0
+                   extract32_21(200) == 0x316C4057u && // Venus
+                   extract32_21(232) == 0x416C3057u && // Mercury
+                   extract32_21(264) == 0x516C7057u;   // Jupiter
+    chk("jtag_step21_17dev_idcodes", id21_ok);
+
+    // 8. 315-5881 Security Board: disabled, uncompressed (3 keys), VLC compressed + chained + 2b carry
+    auto sec_step = [&](const std::vector<uint16_t>& sec_ram) {
+        t->sec_mem_ack = 0;
+        if (t->sec_mem_req) {
+            uint16_t a = t->sec_mem_addr;
+            t->sec_mem_rdata = (a < sec_ram.size()) ? sec_ram[a] : 0u;
+            t->sec_mem_ack = 1;
+        }
+        tick(t);
+    };
+    auto sec_wr = [&](int idx, uint16_t le16, const std::vector<uint16_t>& sec_ram) {
+        uint32_t be_w = (uint32_t(le16 & 0xFFu) << 24) | (uint32_t(le16 >> 8) << 16);
+        t->sec_reg_req = 1; t->sec_reg_we = 1; t->sec_reg_addr = idx; t->sec_reg_be = 0xCu; t->sec_reg_wdata = be_w;
+        for (int i = 0; i < 64; i++) {
+            sec_step(sec_ram);
+            if (t->sec_reg_ack) break;
+        }
+        t->sec_reg_req = 0; t->sec_reg_we = 0;
+        sec_step(sec_ram);
+    };
+    auto sec_rd = [&](int idx, const std::vector<uint16_t>& sec_ram) -> uint32_t {
+        t->sec_reg_req = 1; t->sec_reg_we = 0; t->sec_reg_addr = idx; t->sec_reg_be = 0xFu;
+        uint32_t v = 0xDEADDEADu;
+        for (int i = 0; i < 20000; i++) {
+            sec_step(sec_ram);
+            if (t->sec_reg_ack) { v = t->sec_reg_rdata; break; }
+        }
+        t->sec_reg_req = 0;
+        sec_step(sec_ram);
+        return v;
+    };
+    auto run_sec_vec = [&](const char* name, uint32_t key, uint16_t sk,
+                           const std::vector<uint16_t>& ram, const std::vector<uint16_t>& exp,
+                           bool poll_busy) {
+        t->sec_key = key;
+        t->rst = 1; for (int i = 0; i < 4; i++) tick(t); t->rst = 0;
+        sec_wr(5, 0, ram);
+        sec_wr(4, 0, ram);
+        sec_wr(6, sk, ram);
+        uint32_t dummy = sec_rd(7, ram);
+        bool ok = (dummy == 0xFFFF0000u);
+        for (size_t i = 0; i < exp.size(); i++) {
+            if (poll_busy) {
+                for (int p = 0; p < 5000; p++) {
+                    if ((sec_rd(0, ram) & 0x01000000u) == 0u) break;
+                }
+            }
+            uint32_t got = sec_rd(7, ram);
+            uint32_t want = uint32_t(exp[i]) << 16;
+            if (got != want) {
+                std::fprintf(stderr, "    %s[%zu]: got=0x%08X want=0x%08X\n", name, i, got, want);
+                ok = false;
+            }
+        }
+        chk(name, ok);
+    };
+
+    // 8a. Disabled (sec_key=0)
+    {
+        std::vector<uint16_t> empty;
+        t->sec_key = 0;
+        t->rst = 1; for (int i = 0; i < 4; i++) tick(t); t->rst = 0;
+        bool dis_ok = (sec_rd(0, empty) == 0u) && (sec_rd(7, empty) == 0xFFFF0000u) && (sec_rd(1, empty) == 0xFFFFFFFFu);
+        chk("sec5881_disabled", dis_ok);
+    }
+    // 8b. Uncompressed vectors (vs298 w/ busy poll, vs2v991, oceanhun)
+    run_sec_vec("sec5881_unc_vs298_poll", 0x29234E96u, 0x4D33u,
+                {0x9794u, 0xC452u, 0xD3FBu, 0x6C5Du, 0xA980u, 0x9D3Fu, 0xEC2Au, 0x84BFu, 0xD1B4u, 0xDE2Bu}, {0xCAFEu, 0xBABEu, 0x1234u, 0x5678u, 0x9ABCu, 0xDEF0u, 0x0011u, 0x2233u}, true);
+    run_sec_vec("sec5881_unc_vs2v991", 0x29222AC8u, 0x4641u,
+                {0xE14Au, 0xC570u, 0x5CF4u, 0x3B5Cu, 0xD958u, 0x5B47u, 0xCE2Fu, 0xD5E8u}, {0xDEADu, 0xBEEFu, 0xA55Au, 0x5AA5u, 0x1357u, 0x2468u}, false);
+    run_sec_vec("sec5881_unc_oceanhun", 0x292B6A01u, 0x4641u,
+                {0x0782u, 0xC7D1u, 0x1D66u, 0x3C06u, 0xECCAu, 0xE5F7u}, {0x0102u, 0x0304u, 0x0506u, 0x0708u}, false);
+    // 8c. VLC compressed (2 lines: literal + copy -1/0/+1 + wrap) chained to uncompressed (bit2=11 < 14 carry)
+    run_sec_vec("sec5881_vlc_chain", 0x29234E96u, 0x4D33u,
+                {0x10F8u, 0x8F9Bu, 0x0144u, 0xAB36u, 0x8400u, 0xB273u, 0xA5BEu, 0x6ABFu, 0x5334u, 0x3071u, 0xB300u, 0xEB0Bu, 0x4532u, 0xE234u}, {0xAAAAu, 0xAAAAu, 0xAAAAu, 0xAAAAu, 0xBBBBu, 0xBBBBu, 0xCCCCu, 0xEEDDu, 0xAAAAu, 0xAAAAu, 0xAAAAu, 0xAAAAu, 0xBBBBu, 0xCCBBu, 0xCCBBu, 0xDD5Au, 0xFEEDu, 0xFACEu, 0xC0DEu, 0xD00Du}, true);
+    // 8d. VLC compressed with buffer_bit2 != 15 2-bit carry into next uncompressed header
+    run_sec_vec("sec5881_vlc_2b_carry", 0x29222AC8u, 0x4641u,
+                {0xAB5Cu, 0x0E67u, 0x850Eu, 0x69D6u, 0x2E28u, 0xE0DCu, 0xDE7Du, 0x78BCu, 0xC36Au}, {0x3333u, 0x3333u, 0x3333u, 0x3333u, 0x7777u, 0x7777u, 0x7777u, 0x7777u, 0x1122u, 0x3344u, 0x5566u, 0x7788u}, false);
+    t->step21 = 0; t->sec_key = 0;
+
     delete t;
     std::printf("%s: m3_periph_top (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;

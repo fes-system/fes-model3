@@ -158,7 +158,20 @@ module m3_bus (
     output logic [3:0]  r3d_dma_reg_addr,
     output logic [3:0]  r3d_dma_reg_be,
     output logic [31:0] r3d_dma_reg_wdata,
-    input  logic [31:0] r3d_dma_reg_rdata = 32'd0
+    input  logic [31:0] r3d_dma_reg_rdata = 32'd0,
+
+    // 315-5881 Security Board MMIO & RAM read ports
+    output logic        sec_reg_req,
+    output logic        sec_reg_we,
+    output logic [3:0]  sec_reg_addr,
+    output logic [3:0]  sec_reg_be,
+    output logic [31:0] sec_reg_wdata,
+    input  logic        sec_reg_ack   = 1'b1,
+    input  logic [31:0] sec_reg_rdata = 32'hFFFF_FFFF,
+    input  logic        sec_mem_req   = 1'b0,
+    input  logic [14:0] sec_mem_addr  = 15'd0,
+    output logic        sec_mem_ack,
+    output logic [15:0] sec_mem_rdata
 );
 
     function automatic logic [31:0] bswap32(input logic [31:0] x);
@@ -203,6 +216,13 @@ module m3_bus (
             region = 2'd3;
             raddr  = {10'd0, fa[16:3]};
             ro     = 1'b0;
+        end else if (((fa[31:24] == 8'hF0) || (fa[31:24] == 8'hFE)) &&
+                     (fa[23:17] == 7'b0001_100)) begin
+            // Security Board RAM: 0xF018_0000..0xF019_FFFF & 0xFE18..0xFE19 (128 KiB -> Bank B +0x0102_0000)
+            is_sys_mem_addr = 1'b1;
+            region = 2'd3;
+            raddr  = {9'd0, 1'b1, fa[16:3]};
+            ro     = 1'b0;
         end else begin
             is_sys_mem_addr = 1'b0;
             region = 2'd0;
@@ -228,7 +248,8 @@ module m3_bus (
         WT_TGV  = 3'd2,
         WT_TGP  = 3'd3,
         WT_PCI  = 3'd4,
-        WT_PORT = 3'd5
+        WT_PORT = 3'd5,
+        WT_SEC  = 3'd6
     } wt_src_t;
 
     typedef enum logic [2:0] {
@@ -261,7 +282,8 @@ module m3_bus (
     logic lower_word;
     wire [31:0] word_reply = lower_word ? d_rdata[31:0] : d_rdata[63:32];
     assign scsi_dma_rdata = word_reply;
-    wire fixed_match = !rst && state == ST_IDLE && i_req && !i_ack_q &&
+    logic sec_mem_busy, sec_mem_odd;
+    wire fixed_match = !rst && !sec_mem_busy && state == ST_IDLE && i_req && !i_ack_q &&
                        !i_fill && sys_mem_region == 2'd1 && (&i_addr[31:23]) &&
                        sys_mem_addr[19:2] == i_addr[22:5];
     wire [1:0] line_index = state == ST_IDLE ? i_addr[4:3] : stream_beat;
@@ -299,7 +321,7 @@ module m3_bus (
     logic [31:0] beat_data;
     logic [21:2] beat_addr;
     logic [3:0] beat_be;
-    assign sys_mem_we          = tx_we;
+    assign sys_mem_we          = !sec_mem_busy && tx_we;
     assign sys_mem_be          = tx_dbe;
     assign sys_mem_wdata       = tx_dwdata;
     assign r3d_bus_wdata       = beat_data;
@@ -353,12 +375,12 @@ module m3_bus (
     // grant. The main RAM writer has seen d_ack, so its next request can
     // arbitrate on the edge that retires the held write. Reads, line
     // refills and DMA return a registered ack and must first release it.
-    wire retire_store = state == ST_SYS_MEM && owner == 2'd0 && sys_mem_we && sys_mem_ack;
+    wire retire_store = !sec_mem_busy && state == ST_SYS_MEM && owner == 2'd0 && sys_mem_we && sys_mem_ack;
 
     // Release a main RAM store on its grant edge, as soon as the
     // bus takes ownership of all enabled bytes. No other request
     // can overtake it. Keep the registered response for other ports.
-    wire fast_store = !rst && (state == ST_IDLE || retire_store) &&
+    wire fast_store = !rst && !sec_mem_busy && (state == ST_IDLE || retire_store) &&
                       arb_valid && arb_sel == 2'd0 && d_we && d_addr[31:23] == 9'd0;
     assign d_ack = d_ack_q || fast_store;
 
@@ -459,11 +481,21 @@ module m3_bus (
             r3d_dma_reg_addr   <= 4'd0;
             r3d_dma_reg_be     <= 4'd0;
             r3d_dma_reg_wdata  <= 32'd0;
+            sec_reg_req        <= 1'b0;
+            sec_reg_we         <= 1'b0;
+            sec_reg_addr       <= 4'd0;
+            sec_reg_be         <= 4'd0;
+            sec_reg_wdata      <= 32'd0;
+            sec_mem_busy       <= 1'b0;
+            sec_mem_odd        <= 1'b0;
+            sec_mem_ack        <= 1'b0;
+            sec_mem_rdata      <= 16'd0;
         end else begin
             // Default 1-cycle strobes/acks
             d_ack_q           <= 1'b0;
             i_ack_q         <= 1'b0;
             scsi_dma_ack    <= 1'b0;
+            sec_mem_ack     <= 1'b0;
             r3d_cmd_flush   <= 1'b0;
             r3d_tex_port_we <= 1'b0;
             r3d_cfg_we      <= 1'b0;
@@ -483,7 +515,7 @@ module m3_bus (
             r3d_dma_reg_req <= 1'b0;
             r3d_dma_reg_we  <= 1'b0;
 
-            if (state == ST_IDLE || retire_store) begin
+            if ((state == ST_IDLE || retire_store) && !sec_mem_busy) begin
                 state <= ST_IDLE;
                 sys_mem_req <= 1'b0;
                 if (arb_valid) begin
@@ -715,6 +747,19 @@ module m3_bus (
                                 mm_src <= MM_RTC;
                                 state  <= ST_MMIO_WT;
                             end
+                            8'h1A: begin // 315-5881 Security Board registers (0xF01A_0000..0xF01A_003F)
+                                if (a[15:6] == 10'd0) begin
+                                    sec_reg_req   <= 1'b1;
+                                    sec_reg_we    <= tx_we;
+                                    sec_reg_addr  <= a[5:2];
+                                    sec_reg_be    <= cur_be;
+                                    sec_reg_wdata <= cur_wdata;
+                                    wt_src        <= WT_SEC;
+                                    state         <= ST_BEAT_WT;
+                                end else begin
+                                    beat_done = 1'b1;
+                                end
+                            end
                             8'h80: begin // MPC105 CONFIG_ADDR (0xF080_0CF8)
                                 if (!step20 && tx_we && a[11:2] == 10'h33E) begin
                                     pci_addr_we    <= 1'b1;
@@ -846,6 +891,14 @@ module m3_bus (
                                 got                = 1'b1;
                             end
                         end
+                        WT_SEC: begin
+                            if (sec_reg_ack) begin
+                                sec_reg_req <= 1'b0;
+                                sec_reg_we  <= 1'b0;
+                                beat_rd     = sec_reg_rdata;
+                                got         = 1'b1;
+                            end
+                        end
                         default: got = 1'b1;
                     endcase
 
@@ -903,6 +956,25 @@ module m3_bus (
 
                 default: state <= ST_IDLE;
             endcase
+
+            // Service 315-5881 Security RAM reads on sys_mem region 3 (Bank B +0x0102_0000)
+            if (sec_mem_busy) begin
+                if (sys_mem_ack) begin
+                    logic [63:0] sec_beat64;
+                    sec_beat64    = sys_mem_line[{~sys_mem_addr[1:0], 6'b0} +: 64];
+                    sys_mem_req  <= 1'b0;
+                    sec_mem_busy <= 1'b0;
+                    sec_mem_ack  <= 1'b1;
+                    sec_mem_rdata <= sec_mem_odd ? sec_beat64[31:16] : sec_beat64[63:48];
+                end
+            end else if (sec_mem_req && !sec_mem_ack && !sys_mem_req &&
+                         ((state == ST_IDLE && !arb_valid) || state == ST_BEAT_DIS || state == ST_BEAT_WT)) begin
+                sec_mem_busy   <= 1'b1;
+                sec_mem_odd    <= sec_mem_addr[0];
+                sys_mem_req    <= 1'b1;
+                sys_mem_region <= 2'd3;
+                sys_mem_addr   <= {9'd0, 1'b1, sec_mem_addr[14:1]};
+            end
         end
     end
 

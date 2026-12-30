@@ -95,7 +95,7 @@ int main(int argc, char** argv) {
 
     std::vector<uint8_t> main_ram(8u * 1024 * 1024, 0);
     std::vector<uint8_t> fixed_crom(8u * 1024 * 1024, 0);
-    std::vector<uint8_t> backup_ram(128u * 1024, 0);
+    std::vector<uint8_t> backup_ram(256u * 1024, 0);
 
     // Boot ROM at 0xFFF0_0100 (offset 0x700100 in fixed_crom)
     Asm boot(0xFFF00100u);
