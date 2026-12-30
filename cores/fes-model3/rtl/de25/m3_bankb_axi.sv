@@ -1394,7 +1394,20 @@ module m3_bankb_axi (
         logic [22:0] beat;
         logic [7:0]  mask;
     } combine_t;
-    combine_t col_group, ds_group;
+    // Rendering and replay usually happen in different phases. Use
+    // one open slot for colour or scene updates. Switching producer
+    // seals that slot even if the two streams happen to overlap.
+    combine_t shared_group, ds_group;
+    logic is_update;
+    // During replay each region-5 read is followed by a write to
+    // polygon or culling memory. Do not hold ordinary guest stores.
+    logic replay_dest;
+    always_ff @(posedge clk) begin
+        if (rst || guest_rst || !memory_ready || req_ldr || !r3d_mem_req)
+            replay_dest <= 1'b0;
+        else if (r3d_mem_ack)
+            replay_dest <= log_entry && !r3d_mem_we;
+    end
     // Compare each producer before arbitration. In particular, keep the
     // depth address multiplier out of the arbiter-to-FIFO address path.
     wire [22:0] col_beat = fb_wr_col_byte[27:5];
@@ -1402,44 +1415,57 @@ module m3_bankb_axi (
     wire [31:0] next_mask = wf_push_data_c.mask;
     wire add_col = wf_push_c && wf_push_cls_c == CLS_FB_COL;
     wire add_ds = wf_push_c && wf_push_cls_c == CLS_FB_DS;
-    wire join_col = col_group.active && add_col && col_beat == col_group.beat;
+    wire add_geo = wf_push_c && wf_push_cls_c == CLS_R3D;
+    wire add_upd = add_geo && replay_dest && &r3d_mem_be;
+    wire [22:0] upd_beat = r3d_byte_addr[27:5];
+    wire add_shared = add_col || add_upd;
+    always_ff @(posedge clk)
+        if (add_shared) is_update <= add_upd;
+    wire join_upd = shared_group.active && is_update && add_upd && upd_beat == shared_group.beat;
+    wire join_col = shared_group.active && !is_update && add_col && col_beat == shared_group.beat;
     wire join_ds = ds_group.active && add_ds && ds_beat == ds_group.beat;
-    wire [7:0] prior_lanes = join_col ? col_group.mask : join_ds ? ds_group.mask : 8'd0;
+    wire join_shared = join_col || join_upd;
+    wire [7:0] prior_lanes = join_shared ? shared_group.mask : join_ds ? ds_group.mask : 8'd0;
     wire [7:0] lanes;
-    wire [3:0] insert_at = join_col ? col_group.slot : join_ds ? ds_group.slot : wf_wr_ptr;
-    wire open_head = (col_group.active && wf_rd_ptr == col_group.slot) ||
+    wire [3:0] insert_at = join_shared ? shared_group.slot : join_ds ? ds_group.slot : wf_wr_ptr;
+    wire open_head = (shared_group.active && wf_rd_ptr == shared_group.slot) ||
                      (ds_group.active && wf_rd_ptr == ds_group.slot);
-    assign wf_push = wf_push_c && !(join_col || join_ds);
+    assign wf_push = wf_push_c && !(join_shared || join_ds);
 
     // Updating the mask separately permits arbitrary byte writes from
-    // other clients. Only framebuffer pixels may merge and these always
-    // replace whole 32-bit lanes. Reads cannot target an open entry.
+    // other clients. Only full 32-bit lanes can merge. A partial
+    // update must seal the prior group before later lanes can combine.
     (* ramstyle = "M20K, no_rw_check" *) logic [60:0] headers [0:15];
     wire [31:0] accumulated;
     always_ff @(posedge clk) begin
         if (wf_push_c) headers[insert_at] <= {wf_push_data_c.header, accumulated};
         if (wf_re) wf_q[316:256] <= headers[wf_rd_ptr];
     end
-    // Bounded from the first pixel even for continuous writes to one
+    // Bounded from the first store even for continuous writes to one
     // address. Close on reset or a fence so that the queue can drain.
     wire close_groups = guest_rst || !memory_ready || req_ldr || fb_clr_req ||
                         clr_pending || fb_frame_done;
+    // A region-5 read addresses disjoint memory. Close before
+    // any other geometry read, intervening partial store or idle.
+    wire close_upd = !r3d_mem_req || (!r3d_mem_we && !log_entry) ||
+                     (add_geo && !add_upd);
+    wire [22:0] accepted_beat = wf_push_data_c.header[22:0];
     for (genvar j = 0; j < 2; j++) begin : gen_group
         combine_t group_q;
-        wire add = (j == 0) ? add_col : add_ds;
-        wire reuse = (j == 0) ? join_col : join_ds;
-        if (j == 0) begin : gen_col
-            assign col_group = group_q;
+        wire add = (j == 0) ? add_shared : add_ds;
+        wire reuse = (j == 0) ? join_shared : join_ds;
+        if (j == 0) begin : gen_shared
+            assign shared_group = group_q;
         end else begin : gen_ds
             assign ds_group = group_q;
         end
         always_ff @(posedge clk) begin
             if (add) begin
                 group_q.slot <= insert_at;
-                group_q.beat <= j == 0 ? col_beat : ds_beat;
+                group_q.beat <= accepted_beat;
                 group_q.mask <= prior_lanes | lanes;
             end
-            if (rst || close_groups) begin
+            if (rst || close_groups || (j == 0 && !add && is_update && close_upd)) begin
                 group_q.active <= 1'b0;
                 group_q.age <= 0;
             end else if (add && !reuse) begin
