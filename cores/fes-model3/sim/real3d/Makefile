@@ -16,6 +16,7 @@ FP32_SIM := $(BUILD)/fp32/Vfp32_tb_top
 TXUP_SIM := $(BUILD)/tex_upload/Vr3d_tex_upload
 QUEUE_SIM := $(BUILD)/queue/Vr3d_tri_queue
 GEOM_SIM := $(BUILD)/geom/Vr3d_geom
+TXCA_SIM := $(BUILD)/tex_cache/Vr3d_tex_cache
 TXSP_SIM := $(BUILD)/tex_sample/Vtex_sample_tb_top
 TOP_SIM  := $(BUILD)/top/Vr3d_top
 FILL_SIM := $(BUILD)/top_bulk/Vr3d_top
@@ -23,9 +24,9 @@ BLK_SIM  := $(BUILD)/blk/Vr3d_blk_to_f32
 LOBE_SIM  := $(BUILD)/lobe/Vr3d_specular_lobe
 RCP_SIM   := $(BUILD)/fast_rcp/Vr3d_fast_rcp
 
-.PHONY: test ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-specular-lobe test-tex-upload test-tri-queue test-geom test-tex-sample test-top test-top-bulk clean
+.PHONY: test ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-specular-lobe test-tex-upload test-tri-queue test-geom test-tex-cache test-tex-sample test-top test-top-bulk clean
 
-test: ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-specular-lobe test-tex-upload test-tri-queue test-geom test-tex-sample test-top test-top-bulk
+test: ref lint test-fp32 test-blk-to-f32 test-fast-rcp test-specular-lobe test-tex-upload test-tri-queue test-geom test-tex-cache test-tex-sample test-top test-top-bulk
 
 $(REF_BIN): r3d_ref.hpp r3d_ref.cpp scenes.hpp scenes.cpp ref_main.cpp
 	@mkdir -p $(BUILD)
@@ -107,6 +108,15 @@ $(GEOM_SIM): $(SRCS) $(RTL)/r3d_fp32_luts.svh tb_geom.cpp r3d_ref.hpp r3d_ref.cp
 
 test-geom: $(GEOM_SIM)
 	./$(GEOM_SIM)
+
+$(TXCA_SIM): $(RTL)/r3d_sdpram.sv $(RTL)/r3d_tex_cache.sv tb_tex_cache.cpp
+	@mkdir -p $(BUILD)
+	$(VERILATOR) --cc --exe --build -j $(JOBS) -O3 --no-timing $(VFLAGS) \
+		--top-module r3d_tex_cache -CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/tex_cache $(RTL)/r3d_sdpram.sv $(RTL)/r3d_tex_cache.sv $(abspath tb_tex_cache.cpp) > $(BUILD)/txca.log || { tail -40 $(BUILD)/txca.log; exit 1; }
+
+test-tex-cache: $(TXCA_SIM)
+	./$(TXCA_SIM)
 
 $(TXSP_SIM): $(RTL)/r3d_sdpram.sv $(RTL)/r3d_tex_cache.sv $(RTL)/r3d_tex_sample.sv $(RTL)/r3d_fp32_luts.svh tex_sample_tb_top.sv tb_tex_sample.cpp
 	@mkdir -p $(BUILD)
