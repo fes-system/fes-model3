@@ -677,6 +677,29 @@ int main(int argc, char** argv) {
     read_cold(30, 0, 0);
     read_cold(31, 0x80000000u, 0);
     read_cold(24, 0, 0);
+    // One resident word is implicit zero. Its neighbour contains
+    // real samples, including minus zero. Check both kinds of reversal.
+    read_cold(32, 0, 0);
+    tick();
+    bool mask_ok = true;
+    auto sample = [&](unsigned pixel, unsigned depth, unsigned stencil, bool first) {
+        top->fb_rd_req = 1;
+        top->fb_rd_addr = pixel;
+        top->eval();
+        if (first) tick();
+        mask_ok &= top->fb_rd_ack && top->fb_rd_depth == depth &&
+                   top->fb_rd_stencil == stencil && !top->axi_arvalid;
+        tick();
+    };
+    sample(23, 0, 0, true);
+    sample(22, 0, 0, false);
+    sample(29, 0x3F123400u, 0x80, false);
+    sample(31, 0x80000000u, 0, false);
+    sample(29, 0x3F123400u, 0x80, false);
+    sample(32, 0, 0, false);
+    top->fb_rd_req = 0;
+    tick();
+    chk("depth_word_mask", mask_ok && !top->axi_fault, top->fb_rd_depth);
     read_cold(16 * 496 + 19 * 16 + 15, 0, 0); // evict tile 1 using tile 81
     zero_ok &= zero_bursts == 0;
     read_cold(31, 0x80000000u, 0);
@@ -925,18 +948,13 @@ int main(int argc, char** argv) {
         tick();
     }
     // Keep serving all lanes in both directions. Repeating an
-    // address is a new back-to-back request. Crossing the word
-    // boundary below still needs a synchronous read.
+    // address is a new back-to-back request. The predicted next
+    // word must stay available even when the stream turns back.
     extra_waits = 0;
     for (unsigned i : {6u, 4u, 2u, 0u, 0u, 2u, 4u, 6u, 3u, 7u})
         lanes_ok &= read_lane(240 + i, 0x10000 + i, los(i), true);
     chk("checkerboard_depth_lanes", lanes_ok && extra_waits == 0, extra_waits);
-    top->fb_rd_addr = 248;
-    top->eval();
-    lanes_ok &= !top->fb_rd_ack;
-    tick();
-    lanes_ok &= top->fb_rd_ack && top->fb_rd_depth == 0x10008;
-    tick();
+    lanes_ok &= read_lane(248, 0x10008, los(8), true);
     // A store to either the next or an earlier lane must prevent
     // stale forwarding, including when both accesses target lane 1.
     for (uint32_t depth : {0x3F80BEEFu, 0x3F80CAFEu}) {
@@ -962,6 +980,51 @@ int main(int argc, char** argv) {
     top->fb_rd_req = 0;
     tick();
     chk("consecutive_depth_lanes", lanes_ok && !top->axi_fault, top->fb_rd_depth);
+
+    // A continuous run crosses both halves of each tile and three
+    // tile boundaries. The last prediction selects an absent tile.
+    // Reversing must still see the resident data, never the missing
+    // line or an older tag from the next bank.
+    top->fb_rd_req = 1;
+    extra_waits = 0;
+    bool word_stream_ok = true;
+    for (unsigned i = 64; i < 128; ++i)
+        word_stream_ok &= read_lane(i, i ^ 0x2bcdef00u, los(i), i != 64);
+    for (unsigned i : {126u, 120u, 125u, 127u})
+        word_stream_ok &= read_lane(i, i ^ 0x2bcdef00u, los(i), true);
+    top->fb_rd_addr = 128;
+    top->eval();
+    word_stream_ok &= !top->fb_rd_ack && !top->axi_arvalid;
+    top->fb_rd_req = 0;
+    tick();
+    chk("depth_word_stream", word_stream_ok && !extra_waits && !top->axi_fault, extra_waits);
+
+    // Accept a store while the current hit looks ahead. On the next
+    // cycle request the stored pixel, including a split colour/Z store.
+    bool store_ok = true;
+    for (unsigned dual : {0u, 1u}) {
+        top->fb_rd_req = 1;
+        top->fb_rd_addr = 111;
+        tick();
+        top->fb_wr_addr = 112;
+        top->fb_wr_req = top->fb_wr_ds_we = 1;
+        top->fb_wr_rgba_we = dual;
+        top->fb_wr_depth = 0x3F804001u + dual;
+        top->fb_wr_stencil = los(dual);
+        store_ok &= read_lane(111, 111 ^ 0x2bcdef00u, los(111), true);
+        top->fb_rd_addr = 112;
+        top->eval();
+        for (int n = 0; n < 20 && !top->fb_wr_ack; ++n) {
+            store_ok &= !top->fb_rd_ack;
+            tick();
+        }
+        store_ok &= top->fb_wr_ack && !top->fb_rd_ack;
+        top->fb_wr_req = 0;
+        store_ok &= read_lane(112, 0x3F804001u + dual, los(dual), false);
+        top->fb_rd_req = 0;
+        tick();
+    }
+    chk("depth_word_store", store_ok && !extra_waits && !top->axi_fault, top->fb_rd_depth);
 
     // A cached Z read must still complete in one RAM access if another
     // master is waiting on AXI. A simultaneous update of that same word
@@ -1024,6 +1087,14 @@ int main(int argc, char** argv) {
     for (unsigned y = 0; y < 384; ++y) {
         read_depth(y * 496);
         read_depth(y * 496 + 495);
+        top->fb_rd_req = 1;
+        const unsigned end = y * 496 + 495;
+        correct &= read_lane(end, end ^ 0x2bcdef00u, los(end), false);
+        top->fb_rd_addr = y == 383 ? 0 : end + 1;
+        top->eval();
+        correct &= !top->fb_rd_ack && !top->axi_arvalid;
+        top->fb_rd_req = 0;
+        tick();
     }
     chk("depth_all_row_edges", correct && !top->axi_fault, bursts);
 
