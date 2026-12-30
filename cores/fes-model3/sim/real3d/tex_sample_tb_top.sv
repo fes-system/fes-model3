@@ -42,6 +42,7 @@ module tex_sample_tb_top (
     output logic [7:0]   out_a,
     output logic         out_discard,
 
+    output logic signed [31:0] dbg_log_q12,
     output logic [31:0]  dbg_hits,
     output logic [31:0]  dbg_misses
 );
@@ -117,4 +118,6 @@ module tex_sample_tb_top (
         .dbg_misses (dbg_misses)
     );
 
+    // With no pending pair, the shared log input is inv_w_f32.
+    assign dbg_log_q12 = 32'($signed(u_samp.log2_res));
 endmodule

@@ -283,6 +283,40 @@ static bool check_stream(Vtex_sample_tb_top* top, const std::vector<uint16_t>& t
     return false;
 }
 
+// Check both ends of all constant intervals. A single log has less
+// than 2.1/4096 error. Even with inv_w used twice and the final Q8
+// rounding, the total level error stays below one filter step.
+static bool check_log(Vtex_sample_tb_top* top) {
+    double worst = 0.0;
+    int prev = -1;
+    for (unsigned bin = 0; bin < 4096; ++bin) {
+        for (unsigned end : {0u, 2047u}) {
+            unsigned m = (bin << 11) + end;
+            top->inv_w_f32 = 0x3f800000u + m;
+            top->eval();
+            int got = int32_t(top->dbg_log_q12);
+            double expected = 4096 * std::log2(1.0 + std::ldexp(double(m), -23));
+            worst = std::max(worst, std::abs(got - expected));
+            if (got < prev || got > 4096 || worst >= 2.1) {
+                std::fprintf(stderr, "log mantissa %06x got %d after %d, expected %.6f\n",
+                             m, got, prev, expected);
+                return false;
+            }
+            prev = got;
+        }
+    }
+    for (int exp = 1; exp < 255; ++exp) {
+        top->inv_w_f32 = unsigned(exp) << 23;
+        top->eval();
+        if (int32_t(top->dbg_log_q12) != 4096 * (exp - 127)) {
+            std::fprintf(stderr, "log exponent %d failed\n", exp);
+            return false;
+        }
+    }
+    std::printf("  log: 4096 bins, 254 powers, maximum error %.4f Q12 units\n", worst);
+    return true;
+}
+
 // Wrap r3d_tex_sample + r3d_tex_cache in a single simulation via top-level wrapper
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
@@ -366,6 +400,32 @@ int main(int argc, char** argv) {
                              0.125f + texel / span, 0.25f + 1.5f / span, 1.0f, 256.0f});
     }
 
+    // The red and green levels differ by a full channel. Values
+    // just below log table entries exercise the neglected low bits.
+    const auto below = [](int n) {
+        return std::nextafter(float(n) / 512.0f, 0.0f);
+    };
+    for (auto [w, base] : {std::pair{259, 510}, {361, 388}, {510, 258}})
+        tests.push_back({"fine_level", 0, 0, 0, 0, 0, 0, 0, 0, false, false, true, false,
+                         false, 0, 0, 0.25f, 0.25f, below(w), below(base)});
+    // The signed logarithm can be outside an eight-bit exponent even
+    // when both inputs are normal. Clamp to the right end of the chain.
+    for (int exponent : {-65, 65})
+        tests.push_back({"large_level", 0, 0, 0, 0, 0, 0, 0, 0, false, false, true, false,
+                         false, 0, 0, 0.25f, 0.25f, std::ldexp(1.0f, exponent), 1.0f});
+
+    // An interpolated value within one float of a power of two
+    // selects a single group at level 0, 1 or 2. A zero-weight
+    // second level must not occupy the cache or evict another tile.
+    const auto exact_start = tests.size();
+    for (float base : {64.0f, 32.0f, 16.0f})
+        for (float b : {std::nextafter(base, 0.0f), base, std::nextafter(base, 2.0f * base)})
+            tests.push_back({"power_level", 0, 0, 0, 0, 0, 0, 0, 0, false, false, true, false,
+                             true, 2, 0, 0.25f, 0.25f, 0.125f, b});
+
+    tests.push_back({"no_detail_weight", 0, 0, 0, 0, 0, 0, 0, 0, false, false, true, false,
+                     true, 2, 3, 0.25f, 0.25f, 1.0f, 1.015625f});
+
     // Off-centre interpolation distinguishes even/odd row order,
     // a duplicated neighbour, and the two edges of the cache tile.
     for (int y = 0; y < 32; ++y)
@@ -377,12 +437,17 @@ int main(int argc, char** argv) {
             tests.push_back({ "tile_group", 0, 512, 96, 0, 0, 7, 0, 0, false, false, true, false,
                               false, 0, 0, (x + 0.75f) / 32, (y + 1.25f) / 32, 1.0f, 1.0f });
 
-    int fails = 0;
+    int fails = check_log(top) ? 0 : 1;
     std::printf("r3d_tex_cache + r3d_tex_sample verification (%zu cases)\n", tests.size());
     std::vector<uint64_t> expected;
     for (const auto& q : tests) {
         auto before = top->dbg_hits + top->dbg_misses;
         if (!run_sample(top, tex_ram, q, rng)) fails++;
+        if (expected.size() >= exact_start && expected.size() < quad_start &&
+            top->dbg_hits + top->dbg_misses - before != 1) {
+            std::fprintf(stderr, "expected one tap group near level boundary %.9g\n", q.lod_base);
+            ++fails;
+        }
         if (expected.size() >= quad_start) {
             unsigned x = unsigned(q.u * 32 - 0.5f), y = unsigned(q.v * 32 - 0.5f);
             unsigned groups = (1u + (x % 16 == 15)) * (1u + (y % 16 == 15));
