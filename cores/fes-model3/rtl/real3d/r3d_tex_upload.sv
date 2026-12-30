@@ -36,9 +36,7 @@ module r3d_tex_upload (
         ST_RD_HDR   = 3'd2,
         ST_LVL_INIT = 3'd3,
         ST_PIX_REQ  = 3'd4,
-        ST_PIX_WAIT = 3'd5,
-        ST_PIX_WR   = 3'd6,
-        ST_LVL_NEXT = 3'd7
+        ST_LVL_NEXT = 3'd5
     } state_t;
 
     state_t state;
@@ -157,11 +155,13 @@ module r3d_tex_upload (
         cur_dst_y     = lvl_y + ty_base[9:0]  + {6'd0, yy};
     end
 
-    // Prepare write data & byte enables from cached VROM word
+    // Forward an arriving word directly to a free store register.
+    // The cache also captures it if the store has to wait.
+    wire [31:0] source_word = vrom_req ? vrom_rdata : cache_data;
     logic [15:0] sel_u16;
     logic [7:0]  sel_byte;
     always_comb begin
-        sel_u16  = cur_half_hi ? cache_data[31:16] : cache_data[15:0];
+        sel_u16  = cur_half_hi ? source_word[31:16] : source_word[15:0];
         sel_byte = (xx[0] == 1'b0) ? sel_u16[15:8] : sel_u16[7:0];
     end
 
@@ -172,6 +172,9 @@ module r3d_tex_upload (
     assign tile_last_in_lvl   = pixel_last_in_tile &&
                                 (tx_base + {8'd0, tile_x} >= lvl_w) &&
                                 (ty_base + {8'd0, tile_y} >= lvl_h);
+
+    wire write_texel = hdr_16bit || hdr_wr_lsb || hdr_wr_msb;
+    wire word_ready = cache_valid && cache_addr == cur_vrom_word;
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -215,6 +218,7 @@ module r3d_tex_upload (
             cache_data    <= 32'd0;
         end else begin
             done <= 1'b0;
+            if (tex_ack) tex_req <= 1'b0;
             unique case (state)
                 ST_IDLE: begin
                     vrom_req <= 1'b0;
@@ -339,67 +343,28 @@ module r3d_tex_upload (
                     state         <= ST_PIX_REQ;
                 end
 
+                // The output registers own the request until acknowledgement.
+                // Advance the coordinates as soon as the texel is buffered.
+                // This allows the next source read to overlap a stalled store.
                 ST_PIX_REQ: begin
-                    if (!hdr_16bit && !hdr_wr_lsb && !hdr_wr_msb) begin
-                        // Byte-selects both off: skip write cleanly.
-                        state <= ST_PIX_WR;
-                    end else if (cur_sidx_u16 >= pkt_max_u16) begin
-                        // Guard against truncated packet.
-                        state <= ST_LVL_NEXT;
-                    end else if (cache_valid && (cache_addr == cur_vrom_word)) begin
-                        state <= ST_PIX_WR;
-                    end else begin
-                        vrom_req  <= 1'b1;
-                        vrom_addr <= cur_vrom_word;
-                        state     <= ST_PIX_WAIT;
-                    end
-                end
-
-                ST_PIX_WAIT: begin
-                    if (vrom_ack) begin
+                    if (vrom_req && vrom_ack) begin
                         vrom_req    <= 1'b0;
                         cache_valid <= 1'b1;
-                        cache_addr  <= cur_vrom_word;
+                        cache_addr  <= vrom_addr;
                         cache_data  <= vrom_rdata;
-                        state       <= ST_PIX_WR;
                     end
-                end
-
-                ST_PIX_WR: begin
-                    if (!tex_req) begin
-                        if (!hdr_16bit && !hdr_wr_lsb && !hdr_wr_msb) begin
-                            // Skip write, advance pixel immediately.
-                            if (tile_last_in_lvl) begin
-                                cur_u16_base <= tile_u16_off + tile_step_u16;
-                                state        <= ST_LVL_NEXT;
-                            end else begin
-                                if (xx + 4'd1 >= tile_x) begin
-                                    xx <= 4'd0;
-                                    if (yy + 4'd1 >= tile_y) begin
-                                        yy           <= 4'd0;
-                                        tile_u16_off <= tile_u16_off + tile_step_u16;
-                                        if (tx_base + {8'd0, tile_x} >= lvl_w) begin
-                                            tx_base <= 12'd0;
-                                            ty_base <= ty_base + {8'd0, tile_y};
-                                        end else begin
-                                            tx_base <= tx_base + {8'd0, tile_x};
-                                        end
-                                    end else begin
-                                        yy <= yy + 4'd1;
-                                    end
-                                end else begin
-                                    xx <= xx + 4'd1;
-                                end
-                                state <= ST_PIX_REQ;
-                            end
-                        end else begin
+                    if (write_texel && cur_sidx_u16 >= pkt_max_u16) begin
+                        state <= ST_LVL_NEXT;
+                    end else if (write_texel && !word_ready && !vrom_req) begin
+                        vrom_req  <= 1'b1;
+                        vrom_addr <= cur_vrom_word;
+                    end else if ((!vrom_req || vrom_ack) && (!tex_req || tex_ack)) begin
+                        if (write_texel) begin
                             tex_req   <= 1'b1;
                             tex_addr  <= {hdr_page, cur_dst_y, cur_dst_x};
                             tex_be    <= hdr_16bit ? 2'b11 : {hdr_wr_msb, hdr_wr_lsb};
                             tex_wdata <= hdr_16bit ? sel_u16 : {sel_byte, sel_byte};
                         end
-                    end else if (tex_ack) begin
-                        tex_req <= 1'b0;
                         if (tile_last_in_lvl) begin
                             cur_u16_base <= tile_u16_off + tile_step_u16;
                             state        <= ST_LVL_NEXT;
@@ -421,12 +386,13 @@ module r3d_tex_upload (
                             end else begin
                                 xx <= xx + 4'd1;
                             end
-                            state <= ST_PIX_REQ;
                         end
                     end
                 end
 
-                ST_LVL_NEXT: begin
+                // Do not complete or invalidate the texture cache while
+                // the final texel of this level is still outstanding.
+                ST_LVL_NEXT: if (!tex_req || tex_ack) begin
                     if (hdr_type == 8'h01 || lvl >= 4'd10 || lvl_w < 12'd4 || lvl_h < 12'd4 || cur_u16_base >= pkt_max_u16) begin
                         done  <= 1'b1;
                         state <= ST_IDLE;

@@ -148,6 +148,88 @@ int main(int argc, char** argv) {
     // partial store. Track AXI addresses and data independently.
     top->guest_rst = 0;
     tick();
+    // Upload eight tiles. AXI may accept the address or payload first.
+    // Revisit each beat around partial writes and interleave colour
+    // stores to verify the two users of the same combine slot.
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        constexpr unsigned count = 2048, base = 0x03400000, colour = 0x01d00000;
+        const unsigned pixels = mode == 2 ? count/2 : 0;
+        std::vector<uint8_t> expected(count*2), observed(count*2);
+        std::vector<uint32_t> rgba(pixels), painted(pixels);
+        struct Data { uint32_t mask, word[8]; };
+        std::deque<Data> payload;
+        std::deque<uint32_t> address;
+        unsigned pos = 0, pixel = 0, transfers = 0;
+        bool ok = true;
+        b_delay = 11;
+        for (unsigned cycle = 0; cycle < 40000; ++cycle) {
+            // The first and last full texels in each group target
+            // different halves of one 32-bit lane. Update each byte
+            // of the first texel separately between them.
+            const unsigned lane = mode ? pos/4*2 + (pos%4 == 3) : pos;
+            const unsigned be = mode && (pos%4 == 1 || pos%4 == 2) ? pos%4 : 3;
+            top->tex_req = pos < count;
+            top->tex_addr = 0x200000 | ((lane >> 8) << 4) |
+                            (((lane >> 4) & 15) << 11) | (lane & 15);
+            top->tex_be = be;
+            top->tex_wdata = uint16_t(0x76a9 + 0x4123*pos);
+            top->fb_wr_req = pixel < pixels;
+            top->fb_wr_rgba_we = top->fb_wr_req;
+            top->fb_wr_addr = pixel;
+            top->fb_wr_rgba = 0xa0186405u + 0x1020307u*pixel;
+            top->axi_awready = cycle % 5 == 4;
+            top->axi_wready = cycle % 5 == 1;
+            top->eval();
+            if (top->axi_awvalid && top->axi_awready) {
+                ok &= top->axi_awlen == 0;
+                address.push_back(top->axi_awaddr);
+            }
+            if (top->axi_wvalid && top->axi_wready) {
+                ok &= top->axi_wlast;
+                Data d{};
+                d.mask = top->axi_wstrb;
+                for (int i = 0; i < 8; ++i) d.word[i] = top->axi_wdata[i];
+                payload.push_back(d);
+            }
+            if (!address.empty() && !payload.empty()) {
+                const auto a = address.front();
+                const auto& d = payload.front();
+                ok &= !(a & 31) && d.mask;
+                if (a >= base && a < base + observed.size()) {
+                    ++transfers;
+                    for (int i = 0; i < 32; ++i)
+                        if ((d.mask >> i) & 1)
+                            observed[a-base+i] = uint8_t(d.word[i/4] >> (8*(i%4)));
+                } else if (a >= colour && a < colour + 4*pixels) {
+                    for (int i = 0; i < 8; ++i) {
+                        auto mask = (d.mask >> (4*i)) & 15;
+                        if (mask) painted[(a-colour)/4+i] = d.word[i];
+                        ok &= !mask || mask == 15;
+                    }
+                } else ok = false;
+                payload.pop_front();
+                address.pop_front();
+            }
+            tick();
+            if (top->tex_req && top->tex_ack) {
+                if (be & 1) expected[2*lane] = uint8_t(top->tex_wdata);
+                if (be & 2) expected[2*lane+1] = uint8_t(top->tex_wdata >> 8);
+                ++pos;
+            }
+            if (top->fb_wr_req && top->fb_wr_ack) rgba[pixel++] = top->fb_wr_rgba;
+            if (pos == count && pixel == pixels && top->axi_idle) break;
+        }
+        ok &= pos == count && pixel == pixels && top->axi_idle && !top->axi_fault &&
+              payload.empty() && address.empty() && b_q.empty() && aw_q.empty() && w_q.empty();
+        chk("tex_upload_bytes", ok && observed == expected && painted == rgba, mode);
+        if (!mode) chk("tex_upload_writes", transfers <= count/4, transfers);
+        top->tex_req = top->fb_wr_req = top->fb_wr_rgba_we = 0;
+        top->axi_awready = top->axi_wready = 1;
+        b_delay = 2;
+        tick();
+    }
+
+
     // Finish a short group with a read, with or without guest reset.
     // Also overlap log replay with colour writes to matching lanes.
     for (unsigned mode = 0; mode < 6; ++mode) {
@@ -1795,19 +1877,20 @@ int main(int argc, char** argv) {
         chk("depth_behind_texture", ok && !top->axi_fault, mode);
     }
 
-    // Polygon and ROM packets stop at a 4 MiB boundary. Log reads
-    // stop at 2 MiB and can overlap stores to the replay destination.
-    // In all three cases a stale fill must never become visible.
-    for (unsigned mode = 0; mode < 9; ++mode) {
-        const bool rom = mode == 1, log = mode >= 6;
-        const bool store = mode == 2 || mode == 3 || mode == 6 || mode == 7;
-        const bool reset = mode == 4, boundary = mode == 5 || mode == 8;
+    // Polygon and ROM packets stop at 4 MiB, the FIFO at 1 MiB.
+    // Log reads stop at 2 MiB and can overlap destination stores.
+    // A speculative fill must never expose stale data.
+    for (unsigned mode = 0; mode < 13; ++mode) {
+        const bool fifo = mode >= 9, rom = mode == 1, log = mode >= 6 && !fifo;
+        const bool store = mode == 2 || mode == 3 || mode == 6 || mode == 7 || mode == 10;
+        const bool reset = mode == 4 || mode == 11;
+        const bool boundary = mode == 5 || mode == 8 || mode == 12;
         const bool retry = (store && mode != 6) || reset;
-        const unsigned base = log ? 0x02e00000 : rom ? 0x04000000 : 0x02800000;
-        const unsigned line = boundary ? (log ? 0x1ffe00 : 0x3ffe00) : 0x20000 + mode * 1024;
+        const unsigned base = fifo ? 0x02c00000 : log ? 0x02e00000 : rom ? 0x04000000 : 0x02800000;
+        const unsigned line = boundary ? (fifo ? 0xffe00 : log ? 0x1ffe00 : 0x3ffe00) : 0x20000 + mode * 1024;
         const unsigned trigger = log ? 32 : 97;
         const unsigned item = log ? 16 : 17;
-        const unsigned region = log ? 5 : rom ? 3 : 2;
+        const unsigned region = fifo ? 4 : log ? 5 : rom ? 3 : 2;
         top->r3d_mem_region = region;
         top->r3d_mem_addr = line / 4 + trigger;
         top->r3d_mem_req = top->axi_arready = 1;
@@ -1862,6 +1945,27 @@ int main(int argc, char** argv) {
                   uint32_t(top->r3d_mem_rdata) == (retry ? 0xee00u : 0x2000u) + item;
             top->r3d_mem_req = 0;
             tick();
+            if (!log && !retry) {
+                // Revisit beat 12 across the edge of a swizzled tile.
+                // Neither visit should cause another speculative burst.
+                for (unsigned word : {98u, 104u, 99u}) {
+                    top->r3d_mem_addr = line/4 + word;
+                    top->r3d_mem_req = 1;
+                    tick();
+                    ok &= top->r3d_mem_ack && uint32_t(top->r3d_mem_rdata) == 0x1000 + word;
+                    top->r3d_mem_req = 0;
+                    for (int i = 0; i < 8; ++i) {
+                        tick();
+                        if (top->axi_arvalid) {
+                            ok = false;
+                            // Drain an unexpected burst so the next
+                            // case starts with an idle read channel.
+                            fill(line + 512, 0x2000, true);
+                            break;
+                        }
+                    }
+                }
+            }
             if (mode == 6) {
                 // Forward the last pair, post its destination, then
                 // immediately consume the next resident pair.

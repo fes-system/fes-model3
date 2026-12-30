@@ -1108,16 +1108,27 @@ module m3_bankb_axi (
     wire hint_safe = hint_log ? wr_cls_cnt[CLS_LOG] == 0 : wr_cls_cnt[CLS_R3D] == 0;
     wire start_hint = !guest_rst && memory_ready && !req_ldr && !ldr_wr_inflight &&
                       !ldr_rd_inflight && geo_hint && !hint_write && !axi_fault && hint_safe;
-    wire next_packet = (r3d_mem_region == 3'd2 || r3d_mem_region == 3'd3) &&
-                       r3d_byte_addr[8:5] == 4'd12 && !(&r3d_byte_addr[21:9]);
+    // A swizzled tile can revisit beat 12 after another beat. Do
+    // not evict and refill the same line for each of those accesses.
+    logic hinted;
+    wire [27:9] following = r3d_byte_addr[27:9] + 1'b1;
+    wire packet_region = ((r3d_mem_region == 3'd2 || r3d_mem_region == 3'd3) &&
+                          !(&r3d_byte_addr[21:9])) ||
+                         (r3d_mem_region == 3'd4 && !(&r3d_byte_addr[19:9]));
+    wire next_packet = packet_region && r3d_byte_addr[8:5] == 4'd12 &&
+                       (!hinted || hint_line != following);
     wire next_log = log_entry && r3d_byte_addr[8:2] == 7'd32 && !(&r3d_byte_addr[20:9]);
     always_ff @(posedge clk) begin
         if (rst || guest_rst || !memory_ready || req_ldr || fb_frame_done ||
-            hint_write || r3d_rd_elig || (rd_state == RD_IDLE && !has_follow && start_hint))
+            hint_write || r3d_rd_elig) begin
             geo_hint <= 1'b0;
-        else if ((geo_re && next_packet) || ((geo_re || geo_forward) && next_log)) begin
+            hinted   <= 1'b0;
+        end else if (rd_state == RD_IDLE && !has_follow && start_hint) begin
+            geo_hint <= 1'b0;
+        end else if ((geo_re && next_packet) || ((geo_re || geo_forward) && next_log)) begin
             geo_hint <= 1'b1;
-            hint_line <= r3d_byte_addr[27:9] + 1'b1;
+            hint_line <= following;
+            hinted    <= !log_entry;
         end
     end
 
@@ -1428,7 +1439,7 @@ module m3_bankb_axi (
         logic [3:0]  slot;
         logic [4:0]  age;
         logic [22:0] beat;
-        logic [7:0]  mask;
+        logic [15:0] mask;
     } combine_t;
     combine_t col_group, ds_group, upd_group;
     // During replay each region-5 read is followed by a write to
@@ -1442,20 +1453,28 @@ module m3_bankb_axi (
     end
     // Compare each producer before arbitration. In particular, keep the
     // depth address multiplier out of the arbiter-to-FIFO address path.
-    wire [22:0] col_beat = fb_wr_col_byte[27:5];
+    // Colour and texture occupy disjoint physical ranges. Share one
+    // slot between the two streams, sealing it on a change of beat.
+    wire tex_store = wf_push_c && wf_push_cls_c == CLS_TEX;
+    wire add_tex = tex_store && &tex_be;
+    wire close_tex = tex_store && !(&tex_be);
+    wire [22:0] col_beat = add_tex ? tex_byte_addr[27:5] : fb_wr_col_byte[27:5];
     wire [22:0] ds_beat = fb_ds_pend ? wf_dsa[27:5] : fb_wr_ds_byte[27:5];
     wire [31:0] next_mask = wf_push_data_c.mask;
-    wire add_col = wf_push_c && wf_push_cls_c == CLS_FB_COL;
+    wire add_rgba = wf_push_c && wf_push_cls_c == CLS_FB_COL;
+    wire add_col = add_rgba || add_tex;
     wire add_ds = wf_push_c && wf_push_cls_c == CLS_FB_DS;
     wire add_geo = wf_push_c && wf_push_cls_c == CLS_R3D;
     wire add_upd = add_geo && replay_dest && &r3d_mem_be;
     wire [22:0] upd_beat = r3d_byte_addr[27:5];
     wire join_upd = upd_group.active && add_upd && upd_beat == upd_group.beat;
-    wire join_col = col_group.active && add_col && col_beat == col_group.beat;
+    wire join_col = col_group.active &&
+                    ((add_rgba && fb_wr_col_byte[27:5] == col_group.beat) ||
+                     (add_tex && tex_byte_addr[27:5] == col_group.beat));
     wire join_ds = ds_group.active && add_ds && ds_beat == ds_group.beat;
-    wire [7:0] prior_lanes = join_col ? col_group.mask : join_ds ? ds_group.mask :
-                             join_upd ? upd_group.mask : 8'd0;
-    wire [7:0] lanes;
+    wire [15:0] prior_lanes = join_col ? col_group.mask : join_ds ? ds_group.mask :
+                             join_upd ? upd_group.mask : 16'd0;
+    wire [15:0] lanes;
     wire [3:0] insert_at = join_col ? col_group.slot : join_ds ? ds_group.slot :
                             join_upd ? upd_group.slot : wf_wr_ptr;
     wire open_head = (col_group.active && wf_rd_ptr == col_group.slot) ||
@@ -1464,8 +1483,9 @@ module m3_bankb_axi (
     assign wf_push = wf_push_c && !(join_col || join_ds || join_upd);
 
     // Updating the mask separately permits arbitrary byte writes from
-    // other clients. Only full 32-bit lanes can merge. A partial
-    // update must seal the prior group before later lanes can combine.
+    // other clients. Each enabled halfword has its own payload RAM.
+    // Byte-only texture stores and partial scene writes stay separate
+    // and seal the group before a subsequent full write can join.
     (* ramstyle = "M20K, no_rw_check" *) logic [60:0] headers [0:15];
     wire [31:0] accumulated;
     always_ff @(posedge clk) begin
@@ -1497,7 +1517,7 @@ module m3_bankb_axi (
                 group_q.beat <= j == 0 ? col_beat : j == 1 ? ds_beat : upd_beat;
                 group_q.mask <= prior_lanes | lanes;
             end
-            if (rst || close_groups || (j == 2 && close_upd)) begin
+            if (rst || close_groups || (j == 2 && close_upd) || (j == 0 && close_tex)) begin
                 group_q.active <= 1'b0;
                 group_q.age <= 0;
             end else if (add && !reuse) begin
@@ -1566,16 +1586,16 @@ module m3_bankb_axi (
     wire [63:0] shared_data = rst ? 64'd0 : stage_clear ? {2{clr_color}} :
                               stage_loader ? (ldr_clear_beat ? 64'd0 : {2{ldr_wdata}}) :
                               wf_push_data_c.pair_data;
-    for (genvar n = 0; n < 8; n++) begin : gen_wf_lane
-        (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] data [0:18];
-        assign lanes[n] = |next_mask[4*n +: 4];
-        assign accumulated[4*n +: 4] = next_mask[4*n +: 4] | {4{prior_lanes[n]}};
-        wire [31:0] value = !rst && tri_wr_grant ? tri_wr_data[32*n +: 32] :
-                            shared_data[32*(n%2) +: 32];
+    for (genvar n = 0; n < 16; n++) begin : gen_wf_lane
+        (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] data [0:18];
+        assign lanes[n] = |next_mask[2*n +: 2];
+        assign accumulated[2*n +: 2] = next_mask[2*n +: 2] | {2{prior_lanes[n]}};
+        wire [15:0] value = !rst && tri_wr_grant ? tri_wr_data[16*n +: 16] :
+                            shared_data[16*(n%4) +: 16];
         always_ff @(posedge clk) begin
             if (rst || stage_loader || stage_clear || (wf_push_c && lanes[n]))
                 data[data_slot] <= value;
-            if (!rst && send_payload) axi_wdata[32*n +: 32] <= data[out_slot];
+            if (!rst && send_payload) axi_wdata[16*n +: 16] <= data[out_slot];
         end
     end
 

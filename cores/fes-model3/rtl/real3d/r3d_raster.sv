@@ -1141,16 +1141,16 @@ module r3d_raster
     // even for malformed coordinates. At most 495 * 2^21 < 2^30.
     wire [2:0] past_span, before_short, before_long;
     wire [2:0] lower_rows, rising_edge;
-    // The next six clocks of setup have the edge slopes but no walk.
-    // Calculate the 3 and 15 step thresholds for one edge at a time,
-    // starting with the short distance at phase 31.
+    // Start the six thresholds after the preceding walk releases
+    // them. Every triangle needs at least plane zero, so phases
+    // 34 through 39 always finish before the next walk.
     logic [24:0] limits [0:5];
-    wire [20:0] slope = prep_step < 6'd33 ? prep_e_dx[0][20:0] :
-                        prep_step < 6'd35 ? prep_e_dx[1][20:0] : prep_e_dx[2][20:0];
+    wire [20:0] slope = prep_step < 6'd36 ? prep_e_dx[0][20:0] :
+                        prep_step < 6'd38 ? prep_e_dx[1][20:0] : prep_e_dx[2][20:0];
     wire [24:0] stride = {4'd0, slope};
     always_ff @(posedge clk) begin
-        if (prep_step >= 6'd31 && prep_step <= 6'd36) begin
-            limits[5] <= (prep_step[0] ? stride << 2 : stride << 4) - stride;
+        if (prep_step >= 6'd34 && prep_step <= 6'd39 && ps_idx == 0) begin
+            limits[5] <= (prep_step[0] ? stride << 4 : stride << 2) - stride;
             for (int j = 0; j < 5; j++) limits[j] <= limits[j+1];
         end
     end
@@ -1543,18 +1543,17 @@ module r3d_raster
                     edge2 <= d2;
                     ps_src <= 3'd0;
                     ps_idx <= 3'd0;
-                    prep_step <= 6'd10;
+                    prep_step <= 6'd31;
                 end
-                // Plane storage belongs to the accepted triangle through
-                // setup and until the walker issues its last pixel. Shading
-                // and writes use the fragment queues, so setup can reuse it then.
-                6'd10: if (state == ST_IDLE || (drawing && !walking)) prep_step <= 6'd31;
-                // Start a new plane every three cycles. Five clocks
-                // fill the DSP pipeline, followed by three conversions
-                // per plane on the shared FP32 to block converter.
-                6'd31, 6'd32, 6'd33, 6'd34, 6'd35: begin
-                    if (prep_step == 6'd33) ps_src <= next_plane(ps_src);
-                    prep_step <= prep_step + 6'd1;
+                // Start the first plane as soon as the gradient inputs
+                // are stable. Plane zero can repeat in the pipeline for
+                // as long as the preceding triangle owns the walker.
+                // Only advance the source when the 3-cycle cadence for
+                // all following planes can continue without a pause.
+                6'd31, 6'd32, 6'd34, 6'd35: prep_step <= prep_step + 6'd1;
+                6'd33: if (state == ST_IDLE || (drawing && !walking)) begin
+                    ps_src <= next_plane(ps_src);
+                    prep_step <= 6'd34;
                 end
                 6'd36, 6'd39: begin
                     if (prep_step == 6'd39) begin

@@ -20,7 +20,7 @@ references; no source code or ROM data is copied or included.
 | `r3d_geom.sv` | Viewport traversal, frustum culling, LOD selection, matrix/traversal stacks, pipelined position and normal transforms, flat/smooth lighting, and near-plane Sutherland-Hodgman clipper. |
 | `r3d_tex_cache.sv` | 64 KiB two-way M20K texture cache with 64 hashed sets of 16×16 tiles. Accepts one 2×2 group per clock on hits. |
 | `r3d_tex_sample.sv` | All 12 Step 1.0 texture formats, repeat/clamp/mirror wrapping, bilinear/trilinear/micro-texturing, pixel dilation, contour alpha discard, inverted RGB, and `transEdge`. |
-| `r3d_raster.sv` | Immediate-mode Q12.8 top-left edge rasteriser, reverse-Z test, perspective-correct interpolation, spotlight/specular/lighting, per-pixel fog, ambient fog rect, LOS capture, and pipelined 4-neighbour scanout resolve. |
+| `r3d_raster.sv` | Immediate-mode top-left edge rasteriser with twelve fractional bits, reverse-Z test, perspective-correct interpolation, spotlight/specular/lighting, per-pixel fog, ambient fog rect, LOS capture, and pipelined 4-neighbour scanout resolve. |
 | `r3d_top.sv` | Top-level Real3D core integrating uploader, geometry, texture cache, sampler, rasteriser, and a single shared `r3d_fp32` ALU (arbitrated between `u_geom` and `u_rast`). |
 
 ## Texture refills
@@ -35,7 +35,7 @@ The sampler holds each request until the cache accepts it. One lookup can return
 
 A FIFO with 31 usable slots separates tag lookup from data reads. Hits ahead of a miss can drain. During a fill the cache tracks which rows have been written. A tap to that way needs both rows to have arrived before its read. The final queued tap waits until the burst finishes, keeping the sampler active until the last row commits. Subsequent lookups can use a forwarded tag. A group mask protects ways with outstanding reads from replacement. A second miss holds the lookup stage and supplies a hint on `tc_mem_next`. The bridge may ignore the hint. Only the normal request can complete a fill.
 
-The refill port holds `tc_mem_req` and the tile number `{page, y[9:4], x[10:4]}` until row 15 arrives. A waiting miss to an unoccupied reader group can take over the request on that edge without dropping it for a cycle. Each `tc_mem_ack` qualifies one 256-bit row, indexed by `tc_mem_row`. Gaps are allowed. The cache writes the tag to RAM only after the final row. Texture uploads still use linear texel addresses and byte enables. Upload completion flushes all tags.
+The refill port holds `tc_mem_req` and the tile number `{page, y[9:4], x[10:4]}` until row 15 arrives. A waiting miss to an unoccupied reader group can take over the request on that edge without dropping it for a cycle. Each `tc_mem_ack` qualifies one 256-bit row, indexed by `tc_mem_row`. Gaps are allowed. The cache writes the tag to RAM only after the final row. Texture uploads use linear texel addresses and byte enables. The uploader can fetch the next source word while a store is outstanding. It holds each port stable until acknowledgement. Consecutive texels may keep `tex_req` high across an acknowledgement. Completion waits for the last store and flushes all cache tags.
 
 ## Rendering and scanout
 
@@ -68,6 +68,8 @@ Attribute planes use FP32 positions for both the first sample and the gradients.
 The walker can skip four or sixteen adjacent samples when a rising edge remains strictly negative at the last skipped pixel. The larger safe step wins. A step past the right bound finishes the row. If that same edge stays negative to the left and decreases on later rows, the next row can start at the advanced column. The walker limits the starting value and both slopes so none of those skipped samples can wrap the signed edge calculation. It updates the saved edge and attribute values together with the starting column. When an edge is negative and decreasing and cannot wrap by the end of the row, the rasteriser advances to the next row.
 
 Inverse W and the face dot product advance with coverage. Five parallel RAMs supply the horizontal, vertical, four-pixel or sixteen-pixel increments for U, V, LOD, shade and view Z one clock later. During setup, the two longer steps use the same write port as the one-pixel increments. The final write can overlap the first write to the next active plane. Setup also calculates the six edge thresholds in sequence. One fewer converter delay keeps these values aligned with the same pixel's reciprocal under backpressure.
+
+The next triangle's inverse W plane starts as soon as the gradient inputs are ready. Its input can repeat while the current walk owns the edge thresholds and plane storage. The next six clocks fill the thresholds for three edges and complete the first plane. Other enabled planes follow every three clocks.
 
 A triangle visits each covered pixel once. The walker rejects layers that cannot write before reserving a depth slot. A texture can only reduce the polygon alpha. In Q12, an alpha below 128 always fails the cutoff. Below 4092 only the selected checkerboard parity can draw, unless a specular highlight can increase the alpha. Both the active walk and the preview use these bounds. The final per-pixel test still handles sampled alpha and highlights.
 
@@ -165,7 +167,7 @@ Targets:
 - `lint`: `verilator --lint-only -Wall` across all top modules (0 warnings).
 - `test-fp32`: 100k vectors per op (`ADD`/`SUB`/`MUL`/`ITOF` `max_ulp=0`), and back-to-back reciprocal results checked against the scalar unit.
 - `test-blk-to-f32` checks continuous conversions, sign, rounding, saturation and underflow against the host integer-to-float conversion.
-- `test-tex-upload`: 9 bit-exact upload cases across the full 8 MiB `tex_ram`.
+- `test-tex-upload`: 12 bit-exact upload cases across the full 8 MiB `tex_ram`, including a 128×128 mip chain, a short packet and a headerless transfer. Checks both ports under independent stalls, delayed final writes and reset with a read and write outstanding.
 - `test-geom`: synthetic scenes vs golden reference (`ClippedTriRef`), including a strip with shared vertices and changing shading modes and overlapping viewports at the same priority. The traversal tests exercise 63 levels of matrix state, an inverse environment matrix and both orders of completion for detail-table reads and distance calculations. The VROM scenes check a mirrored model, a header and vertex crossing the 32 MiB boundary, and a truncated polygon at the end of the 24-bit address range.
 - `test-tex-sample`: 4,096 log intervals, 254 powers of two, 132 individual cases and two ordered streams of 1,056 and 960 samples covering all 12 formats, wrapping, mip/micro, 1,024-texel coordinates at all four micro scales, invert, contour, and dilation.
 - `test-resolve` checks six 496 × 384 images against a pixel reference, including transparent copies, alternating layers, edges, random stalls and reset with samples in flight. It checks every valid and idle cycle.
