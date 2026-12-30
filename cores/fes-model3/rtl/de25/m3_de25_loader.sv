@@ -115,6 +115,8 @@ module m3_de25_loader #(
     input  logic [3:0]  dbg_if_lsu,
     input  logic [3:0]  dbg_if_kill,
     input  logic        dbg_render_busy,
+    input  logic        dbg_submit, fb_flush, fb_frame_start, fb_scan_ready,
+    input  logic [1:0]  dbg_buffered,
     input  logic        dbg_draw,
     input  logic        dbg_vblank,
     input  logic [3:0]  dbg_retire,
@@ -367,6 +369,68 @@ module m3_de25_loader #(
         end
     end
 
+    // Diagnostic snapshots, all clocked on the 100 MHz side. Commands
+    // and draws may arrive in either order. The host can replace an
+    // unstarted submission. Save the selected pair at frame start.
+    logic [31:0] timer_q, command_at, draw_at, submit_at, paired_command, paired_draw;
+    // Record a replacement only if the previous pair was still
+    // pending. A coincident start consumes that pair before the new one.
+    logic timestamp_pending;
+    logic [15:0] replacements, submissions, starts;
+    logic [31:0] replaced_command, last_replaced_command, start_job, start_command, start_draw, start_submit;
+    logic [31:0] started_at, completed_at, scanned_at, scan_ids;
+    logic [31:0] eligible_at, taken_eligible, blank_at;
+    logic was_ready;
+    wire new_ready = !was_ready && fb_scan_ready;
+    always_ff @(posedge clk) begin
+        if (clear_perf) begin
+            timer_q      <= '0;
+            timestamp_pending <= 1'b0;
+            replacements      <= '0;
+            replaced_command  <= '0;
+            submissions  <= '0;
+            starts       <= '0;
+            start_job    <= '0;
+            scan_ids     <= '0;
+            was_ready    <= 1'b0;
+        end else begin
+            timer_q <= timer_q + 32'd1;
+            if (dbg_vblank && !was_blank) blank_at <= timer_q;
+            if (fb_flush) command_at <= timer_q;
+            if (dbg_submit || fb_frame_start) timestamp_pending <= dbg_submit;
+            if (dbg_draw) draw_at <= timer_q;
+            if (dbg_submit) begin
+                submissions <= submissions + 16'd1;
+                submit_at <= timer_q;
+                paired_command <= fb_flush ? timer_q : command_at;
+                paired_draw <= dbg_draw ? timer_q : draw_at;
+                if (timestamp_pending && !fb_frame_start) begin
+                    replacements <= replacements + 16'd1;
+                    replaced_command <= paired_command;
+                end
+            end
+            if (fb_frame_start) begin
+                starts <= starts + 16'd1;
+                start_job <= {starts + 16'd1, submissions};
+                last_replaced_command <= replaced_command;
+                start_command <= paired_command;
+                start_draw <= paired_draw;
+                start_submit <= submit_at;
+                started_at <= timer_q;
+            end
+            if (fb_frame_done) completed_at <= timer_q;
+            was_ready <= fb_scan_ready && !fb_scan_fresh;
+            if (new_ready) eligible_at <= timer_q;
+            if (fb_scan_fresh) begin
+                scanned_at <= timer_q;
+                taken_eligible <= new_ready ? timer_q : eligible_at;
+                // The queue always keeps the latest N completions.
+                // With none buffered, a simultaneous finish is the head.
+                scan_ids <= {scanned + 16'd1, rendered - 16'(dbg_buffered) + 16'd1};
+            end
+        end
+    end
+
     assign eep_host_addr  = eep_ctrl_reg[5:0];
     assign eep_host_we    = eep_ctrl_reg[31];
     assign eep_host_wdata = eep_wdata_reg;
@@ -499,6 +563,22 @@ module m3_de25_loader #(
                         8'hA0: host_readdata <= in_adc[63:32];
                         8'hA4: host_readdata <= {16'd0, dbg_snd_overruns};
                         8'hA8: host_readdata <= {30'd0, cfg_step20_reg, cfg_step15_reg};
+                        8'hDC: host_readdata <= 32'h44564E4A;
+                        8'hAC: host_readdata <= start_job;
+                        8'hB0: host_readdata <= start_command;
+                        8'hB4: host_readdata <= start_draw;
+                        8'hB8: host_readdata <= start_submit;
+                        8'hBC: host_readdata <= started_at;
+                        8'hC0: host_readdata <= {scanned, rendered};
+                        8'hC4: host_readdata <= completed_at;
+                        8'hC8: host_readdata <= scanned_at;
+                        8'hCC: host_readdata <= scan_ids;
+                        8'hD0: host_readdata <= taken_eligible;
+                        8'hD4: host_readdata <= blank_at;
+                        8'hD8: host_readdata <= {draws, vblanks};
+                        8'hF4: host_readdata <= last_replaced_command;
+                        8'hF8: host_readdata <= {replacements, submissions};
+                        8'hFC: host_readdata <= timer_q;
                         8'hE0: host_readdata <= lsu_wait_count;
                         8'hE4: host_readdata <= fpu_wait_count;
                         8'hE8: host_readdata <= if_wait_count;

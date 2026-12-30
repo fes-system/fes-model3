@@ -77,6 +77,7 @@ module m3_r3d_host (
     output logic        r3d_block_culling,
     output logic [3:0]  fb_frame_order,
     output logic        fb_pending,
+    output logic        dbg_submit,
     input  logic        r3d_frame_busy,
     input  logic        r3d_geometry_done,
     input  logic [31:0] los_val [0:3],
@@ -194,6 +195,7 @@ module m3_r3d_host (
     wire draw_now = tg_draw_frame_seen || tg_draw_frame_pulse;
     wire submit = !tg_ping_pong_flip && (tg_vbl || !pp_flipped) && cmd_now && draw_now;
 
+    assign dbg_submit = submit;
     assign fb_pending = render_pend || submit;
 
     wire upd_buf_active = r3d_frame_busy || r3d_frame_start ||
