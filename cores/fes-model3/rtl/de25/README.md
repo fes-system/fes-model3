@@ -26,6 +26,7 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 | `0x0240_0000` | 1 MiB | Real3D `cull_hi` (`r3d_mem` reg 1) | R/W |
 | `0x0280_0000` | 4 MiB | Real3D `poly_ram` (`r3d_mem` reg 2) | R/W |
 | `0x02C0_0000` | 1 MiB | Real3D `tex_fifo` (`r3d_mem` reg 4) | R/W |
+| `0x02E0_0000` | 2 MiB | Real3D update log (`r3d_mem` reg 5) | Private |
 | `0x0300_0000` | 8 MiB | Real3D texture RAM, 16×16 tiles, 2 bytes per texel | R/W |
 | `0x0380_0000` | 1 MiB | Real3D triangle overflow, 8,192 records | None |
 | `0x0400_0000` | 32 MiB | Real3D VROM (`r3d_mem` reg 3) | R/O |
@@ -40,6 +41,8 @@ A depth word in a raw dump stores the line-of-sight bit (stencil bit 7) in bit 3
 A depth-only hit uses one synchronous RAM read even when the AXI read channel is busy. Consecutive depth requests can use any lane of the same word, including checkerboard pixels two lanes apart during a refill. A hit must be behind the fill position or outside the sets the burst can still change. A conflicting store blocks this reuse. Separate tag lookup ports allow a previous pixel to update the cached depth while the next pixel is tested. The bridge serialises accesses to the updated word and read/write collisions on the same RAM beat. It waits for posted writes before refilling a tile.
 
 The posted write FIFO can issue one address/data pair per clock when both channels are ready. The registered head only advances when both halves of the previous write have transferred. An outstanding-response slot is reserved before each issue. Each grant uses a mask starting after the previous writer, wrapping to client zero if needed. The system bus and Real3D host can release a writable store at FIFO admission. PowerPC refill hits use the 32-byte system buffer even during an unrelated AXI read burst.
+
+Scene updates alternate a 64-bit log read with a destination store. Adjacent full-word stores to one 32-byte beat share one posted slot and one B response. The last full write to a lane wins. An intervening partial store closes the group and keeps its own byte mask. A gap in requests, a read outside the log, a fence, a full beat or a 16-clock age limit also closes the group. Geometry cache invalidation still runs on each store. A miss in destination RAM waits for all the posted destination writes to complete.
 
 A stream of single-beat stores can keep external memory serving writes
 while an accepted read is still waiting for its data. After 128 clocks
