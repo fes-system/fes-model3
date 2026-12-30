@@ -71,6 +71,7 @@ module m3_bankb_axi (
     input  logic         tc_mem_req,
     input  logic [13:0]  tc_mem_addr,
     input  logic [14:0]  tc_mem_next,
+    output logic [12:0]  gap_events,
     output logic         tc_mem_ack,
     output logic [3:0]   tc_mem_row,
     output logic [255:0] tc_mem_rdata,
@@ -2771,4 +2772,37 @@ module m3_bankb_axi (
         end
     end
 
+    // Passive timestamps for a single burst. An ACK is observed in the
+    // same clock as the cache sees it, one cycle past the AXI handshake.
+    logic old_tc, old_hint, got_row;
+    wire waiting_tc = tc_mem_req && !tc_mem_ack && !got_row;
+    wire waiting_turn = rd_state != RD_TC_FILL && rd_state != RD_VERIFY;
+    wire queued_tc = queued == NEXT_TC || held == NEXT_TC;
+    wire ar_tc = rd_state == RD_AR && rd_client == RCL_TC;
+    always_ff @(posedge clk) begin
+        if (rst || guest_rst || !memory_ready) begin
+            old_tc <= 0;
+            old_hint <= 0;
+            got_row <= 0;
+            gap_events <= '0;
+        end else begin
+            old_tc <= tc_mem_req;
+            old_hint <= anticipating;
+            if (!tc_mem_req) got_row <= 0;
+            else if (tc_mem_ack) got_row <= !(&tc_mem_row);
+            gap_events[ 0] <= tc_mem_req;
+            gap_events[ 1] <= tc_mem_req && !old_tc;
+            gap_events[ 2] <= tc_mem_req && tc_mem_ack;
+            gap_events[ 3] <= tc_mem_req && tc_mem_ack && &tc_mem_row;
+            gap_events[ 4] <= tc_mem_req && !tc_mem_ack && got_row;
+            gap_events[ 5] <= waiting_tc && rd_state==RD_TC_FILL;
+            gap_events[ 6] <= waiting_tc && rd_state==RD_VERIFY;
+            gap_events[ 7] <= waiting_tc && waiting_turn && queued_tc;
+            gap_events[ 8] <= waiting_tc && waiting_turn && !queued_tc && ar_tc;
+            gap_events[ 9] <= waiting_tc && waiting_turn && !queued_tc && !ar_tc;
+            gap_events[10] <= tc_mem_req && tc_mem_ack && &tc_mem_row && tc_mem_next[14];
+            gap_events[11] <= anticipating && !old_hint;
+            gap_events[12] <= rd_state==RD_VERIFY && !req_tc;
+        end
+    end
 endmodule

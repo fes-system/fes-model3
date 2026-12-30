@@ -84,6 +84,8 @@ int main(int argc, char** argv) {
 
     bool scan_fresh = false, sys_write = false;
     uint32_t draw_base = 0, scan_base = 0;
+    unsigned gap_cycles = 0, gap_rows = 0, gap_starts = 0, gap_hints = 0;
+    bool gap_ok = true, prior_tc = false, some_data = false;
     auto tick = [&]() {
         // A writable system word completes on FIFO admission.
         top->eval();
@@ -96,8 +98,23 @@ int main(int argc, char** argv) {
         bool w_last = top->axi_wlast != 0;
         bool b_hs  = top->axi_bvalid && top->axi_bready;
 
+        bool enabled = !top->rst && !top->guest_rst && top->memory_ready;
+        bool service = enabled && top->tc_mem_req;
+        bool beat = service && top->tc_mem_ack;
+        bool done = beat && top->tc_mem_row==15;
+        bool gap = service && !beat && some_data;
+        bool start = service && !prior_tc;
+        bool known = done && (top->tc_mem_next & 0x4000);
+        prior_tc = service;
+        if (!service || done) some_data=false;
+        else if (beat) some_data=true;
         top->clk = 1;
         top->eval();
+        unsigned events=top->gap_events;
+        gap_ok &= (events&31)==unsigned(service + 2*start + 4*beat + 8*done + 16*gap);
+        gap_ok &= bool(events&1024)==known;
+        gap_ok &= __builtin_popcount(events & 0x3f4)==int(service);
+        gap_cycles+=service; gap_rows+=beat; gap_starts+=start; gap_hints+=!!(events&2048);
 
         if (b_hs && !b_q.empty()) b_q.pop_front();
         if (aw_hs) {
@@ -2706,6 +2723,8 @@ int main(int argc, char** argv) {
     top->tg_vram_scan = 0;
     chk("map_snapshot_reject_error", map_ok && tile_ok && top->axi_fault, top->tg_vram_rdata);
 
+    std::printf("gap service=%u data=%u starts=%u hints=%u\n",gap_cycles,gap_rows,gap_starts,gap_hints);
+    chk("texture_clock_accounting",gap_ok && gap_cycles>gap_rows && gap_rows>=64 && gap_starts>=4 && gap_hints>=1, gap_cycles);
     std::printf("%s: m3_bankb_axi (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     delete top;
     return fails ? 1 : 0;
