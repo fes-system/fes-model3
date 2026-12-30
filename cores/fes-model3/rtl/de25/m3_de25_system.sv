@@ -240,12 +240,14 @@ module m3_de25_system #(
     // counters into arbitration, the raster or CPU execution.
     logic [11:0] tile_events;
     wire [63:0] scan_stats;
-    m3_scan_stats u_scan_stats (
-        .clk, .rst(rst || cap_rst), .vid_de, .vid_x, .vid_y, .vid_rgb,
-        .vid_frame_done, .cap_last_seq, .scan_stats
-    );
     wire wr_vram = tg_vram_req && tg_vram_we && tg_vram_ack;
     wire wr_pat = wr_vram && tg_vram_addr < 18'h3d800;
+    wire wr_pal = tg_pal_req && tg_pal_we && tg_pal_ack;
+    m3_scan_stats u_scan_stats (
+        .clk, .rst(rst || cap_rst), .vid_de, .vid_x, .vid_y, .vid_rgb,
+        .vid_frame_done, .cap_last_seq, .scan_stats,
+        .wr_pat, .wr_pal, .scan_begin(fb_scan_sof)
+    );
     always_ff @(posedge clk) begin
         tile_events[ 0] <= wr_pat && tg_vram_addr[17:16]==0;
         tile_events[ 1] <= wr_pat && tg_vram_addr[17:16]==1;
@@ -253,7 +255,7 @@ module m3_de25_system #(
         tile_events[ 3] <= wr_pat && tg_vram_addr[17:16]==3;
         tile_events[ 4] <= wr_vram && !wr_pat && tg_vram_addr < 18'h3e000;
         tile_events[ 5] <= wr_vram && tg_vram_addr >= 18'h3e000;
-        tile_events[ 6] <= tg_pal_req && tg_pal_we && tg_pal_ack;
+        tile_events[ 6] <= wr_pal;
         tile_events[ 7] <= wr_vram;
         tile_events[ 8] <= wr_vram && tg_vram_wdata==0;
         tile_events[ 9] <= dbg_vblank;
@@ -765,7 +767,7 @@ module m3_scan_stats (
     input  logic        vid_de,
     input  logic [8:0]  vid_x, vid_y,
     input  logic [23:0] vid_rgb,
-    input  logic        vid_frame_done,
+    input  logic        vid_frame_done, wr_pat, wr_pal, scan_begin,
     input  logic [31:0] cap_last_seq,
     output logic [63:0] scan_stats
 );
@@ -774,6 +776,27 @@ module m3_scan_stats (
     logic [2:0] edge_ch;
     logic black_q, valid_q;
     wire sample_px = vid_de && vid_x < 9'd496 && vid_y >= 9'd248 && vid_y < 9'd284;
+    // Record accepted writes from the scan request through the final
+    // observed pixel. The shorter palette interval includes pauses
+    // between the first and last observed pixel, including row gaps.
+    logic watch, inside_rows, pat_seen, pal_seen, row_pal;
+    always_ff @(posedge clk) begin
+        if (rst || scan_begin) begin
+            watch <= !rst;
+            inside_rows <= 1'b0;
+            pat_seen <= !rst && wr_pat;
+            pal_seen <= !rst && wr_pal;
+            row_pal <= 1'b0;
+        end else if (watch) begin
+            if (sample_px) inside_rows <= 1'b1;
+            if (sample_px && vid_x == 9'd495 && vid_y == 9'd283) watch <= 1'b0;
+            if (wr_pat) pat_seen <= 1'b1;
+            if (wr_pal) begin
+                pal_seen <= 1'b1;
+                if (inside_rows || sample_px) row_pal <= 1'b1;
+            end
+        end
+    end
     for (genvar i = 0; i < 3; i++) begin : g_diff
         wire signed [8:0] diff = $signed({1'b0, vid_rgb[i*8+:8]}) -
                                  $signed({1'b0, prev_px[i*8+:8]});
@@ -788,7 +811,7 @@ module m3_scan_stats (
             pixels <= 0;
             sharp <= 0;
             black <= 0;
-            scan_stats <= rst ? 64'd0 : {2'd0, sharp, black, cap_last_seq[15:0] + 16'd1, 1'b0, pixels};
+            scan_stats <= rst ? 64'd0 : {pat_seen, pal_seen, sharp, black, cap_last_seq[15:0] + 16'd1, row_pal, pixels};
         end else if (valid_q) begin
             pixels <= pixels + 1'd1;
             if (black_q) black <= black + 1'd1;

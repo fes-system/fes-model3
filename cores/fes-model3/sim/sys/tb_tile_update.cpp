@@ -32,7 +32,7 @@ int main(int argc, char **argv) {
             std::exit(1);
         }
     };
-    d.scan_start = d.scan_done = 0;
+    d.scan_pending = d.scan_start = d.scan_done = 0;
     d.rst = 1;
     tick(0, 0, 0, 0, 0, 0);
     d.rst = 0;
@@ -114,6 +114,51 @@ int main(int argc, char **argv) {
     tick(0, 0, 1, 0, 0, 0);
     tick(1, 0, 0, 1, 0, 1);
     if (d.wait_for_scan) return 1;
+    // A draw in every blank followed by a store on every active line
+    // must not keep a pending scan out indefinitely. On the third field
+    // the scan wins the first clock and protects its pattern data.
+    auto edge = [&]() {
+        d.clk = 0;
+        d.eval();
+        d.clk = 1;
+        d.eval();
+        ++cycles;
+    };
+    d.rst = 1;
+    edge();
+    d.rst = 0;
+    for (unsigned round = 0; round < 8; ++round) {
+        d.scan_pending = 1;
+        for (unsigned field = 0; field < 3; ++field) {
+            d.draw = 1;
+            d.active = d.write_req = d.blank_start = 0;
+            edge();
+            d.draw = 0;
+            d.active = d.write_req = 1;
+            d.addr = round;
+            d.eval();
+            if (!!d.wait_for_draw != (field < 2) || !!d.wait_for_scan != (field == 2)) {
+                std::fprintf(stderr, "FAIL: starved scan round %u field %u\n", round, field);
+                return 1;
+            }
+            d.scan_start = field == 2;
+            edge();
+            if (field == 2) {
+                d.scan_start = d.scan_pending = 0;
+                for (int i = 0; i < 10; ++i) {
+                    edge();
+                    if (!d.wait_for_scan) return 1;
+                }
+                d.scan_done = 1;
+                edge();
+                d.scan_done = 0;
+                if (d.wait_for_scan) return 1;
+            }
+            d.blank_start = 1;
+            d.write_req = d.active = 0;
+            edge();
+        }
+    }
     std::printf("PASS: Tilegen upload across blank (%u clocks)\n", cycles);
     d.final();
 }

@@ -197,7 +197,7 @@ int main(int argc, char** argv) {
     tb.check("fresh_vs_rendered", counts == 0x20003, counts, 0x20003);
 
     auto sig = tb.read_reg(kRegBase + 0xdc);
-    tb.check("probe_id", sig == 0x44564E43, sig, 0x44564E43);
+    tb.check("probe_id", sig == 0x44564E44, sig, 0x44564E44);
     for (unsigned i = 0; i < 128; i++) {
         tb.top.tile_events = i < 64 ? 0x803 : 2;
         tb.tick();

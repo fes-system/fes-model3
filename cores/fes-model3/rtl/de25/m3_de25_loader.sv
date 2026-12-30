@@ -508,7 +508,7 @@ module m3_de25_loader #(
                         8'hA0: host_readdata <= in_adc[63:32];
                         8'hA4: host_readdata <= {16'd0, dbg_snd_overruns};
                         8'hA8: host_readdata <= {30'd0, cfg_step20_reg, cfg_step15_reg};
-                        8'hDC: host_readdata <= 32'h44564E43;
+                        8'hDC: host_readdata <= 32'h44564E44;
                         8'hFC: host_readdata <= tile_time;
                         8'hAC: host_readdata <= tile_count[0];
                         8'hB0: host_readdata <= tile_count[1];

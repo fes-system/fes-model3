@@ -1162,6 +1162,7 @@ module model3_sys #(
         .draw(tg_draw_frame_pulse),
         .write_req(tg_vram_bus_req && tg_vram_bus_we),
         .scan_start(EXTERNAL_SCANOUT && fb_scan_sof), .scan_done(vid_frame_done),
+        .scan_pending(EXTERNAL_SCANOUT && (vid_frame_pend || frame_trig)),
         .addr(tg_vram_bus_addr), .wait_for_draw, .wait_for_scan
     );
     wire capture_window = !EXTERNAL_SCANOUT ||
@@ -1295,7 +1296,7 @@ module m3_tile_update (
     input  logic active, blank_start, draw,
     input  logic write_req,
     input  logic [17:0] addr,
-    input  logic scan_start, scan_done,
+    input  logic scan_start, scan_done, scan_pending,
     output logic wait_for_draw, wait_for_scan
 );
     logic drew, held;
@@ -1308,14 +1309,25 @@ module m3_tile_update (
         if (rst || scan_done) scanning <= 1'b0;
         else if (scan_start) scanning <= 1'b1;
     end
-    assign wait_for_scan = scanning && pattern_write && (held || (active && drew));
-    assign wait_for_draw = held || uploading;
+    // A guest may draw during every blank and then upload throughout
+    // every active interval. After two blanks with the same pending
+    // scan, give it the next window, including the first store edge.
+    logic [1:0] blanks;
+    always_ff @(posedge clk) begin
+        if (rst || scan_start || !scan_pending) blanks <= 2'b00;
+        else if (blank_start) blanks <= {blanks[0], 1'b1};
+    end
+    wire overdue = blanks[1];
+    wire changing = held || uploading;
+    assign wait_for_scan = (scanning || (overdue && active)) &&
+                           pattern_write && (held || (active && drew));
+    assign wait_for_draw = changing && !overdue;
     always_ff @(posedge clk) begin
         if (rst || draw) begin
             drew <= !rst;
             held <= 1'b0;
         end else if (blank_start) begin
-            held <= drew && wait_for_draw;
+            held <= drew && changing;
             drew <= 1'b0;
         end else if (uploading) begin
             held <= 1'b1;
