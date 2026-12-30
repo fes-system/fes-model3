@@ -1098,16 +1098,27 @@ module m3_bankb_axi (
     wire hint_safe = hint_log ? wr_cls_cnt[CLS_LOG] == 0 : wr_cls_cnt[CLS_R3D] == 0;
     wire start_hint = !guest_rst && memory_ready && !req_ldr && !ldr_wr_inflight &&
                       !ldr_rd_inflight && geo_hint && !hint_write && !axi_fault && hint_safe;
-    wire next_packet = (r3d_mem_region == 3'd2 || r3d_mem_region == 3'd3) &&
-                       r3d_byte_addr[8:5] == 4'd12 && !(&r3d_byte_addr[21:9]);
+    // A swizzled tile can revisit beat 12 after another beat. Do
+    // not evict and refill the same line for each of those accesses.
+    logic hinted;
+    wire [27:9] following = r3d_byte_addr[27:9] + 1'b1;
+    wire packet_region = ((r3d_mem_region == 3'd2 || r3d_mem_region == 3'd3) &&
+                          !(&r3d_byte_addr[21:9])) ||
+                         (r3d_mem_region == 3'd4 && !(&r3d_byte_addr[19:9]));
+    wire next_packet = packet_region && r3d_byte_addr[8:5] == 4'd12 &&
+                       (!hinted || hint_line != following);
     wire next_log = log_entry && r3d_byte_addr[8:2] == 7'd32 && !(&r3d_byte_addr[20:9]);
     always_ff @(posedge clk) begin
         if (rst || guest_rst || !memory_ready || req_ldr || fb_frame_done ||
-            hint_write || r3d_rd_elig || (rd_state == RD_IDLE && !has_follow && start_hint))
+            hint_write || r3d_rd_elig) begin
             geo_hint <= 1'b0;
-        else if ((geo_re && next_packet) || ((geo_re || geo_forward) && next_log)) begin
+            hinted   <= 1'b0;
+        end else if (rd_state == RD_IDLE && !has_follow && start_hint) begin
+            geo_hint <= 1'b0;
+        end else if ((geo_re && next_packet) || ((geo_re || geo_forward) && next_log)) begin
             geo_hint <= 1'b1;
-            hint_line <= r3d_byte_addr[27:9] + 1'b1;
+            hint_line <= following;
+            hinted    <= !log_entry;
         end
     end
 

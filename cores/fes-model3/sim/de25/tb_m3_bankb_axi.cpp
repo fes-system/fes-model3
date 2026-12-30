@@ -1806,19 +1806,20 @@ int main(int argc, char** argv) {
         chk("depth_behind_texture", ok && !top->axi_fault, mode);
     }
 
-    // Polygon and ROM packets stop at a 4 MiB boundary. Log reads
-    // stop at 2 MiB and can overlap stores to the replay destination.
-    // In all three cases a stale fill must never become visible.
-    for (unsigned mode = 0; mode < 9; ++mode) {
-        const bool rom = mode == 1, log = mode >= 6;
-        const bool store = mode == 2 || mode == 3 || mode == 6 || mode == 7;
-        const bool reset = mode == 4, boundary = mode == 5 || mode == 8;
+    // Polygon and ROM packets stop at 4 MiB, the FIFO at 1 MiB.
+    // Log reads stop at 2 MiB and can overlap destination stores.
+    // A speculative fill must never expose stale data.
+    for (unsigned mode = 0; mode < 13; ++mode) {
+        const bool fifo = mode >= 9, rom = mode == 1, log = mode >= 6 && !fifo;
+        const bool store = mode == 2 || mode == 3 || mode == 6 || mode == 7 || mode == 10;
+        const bool reset = mode == 4 || mode == 11;
+        const bool boundary = mode == 5 || mode == 8 || mode == 12;
         const bool retry = (store && mode != 6) || reset;
-        const unsigned base = log ? 0x02e00000 : rom ? 0x04000000 : 0x02800000;
-        const unsigned line = boundary ? (log ? 0x1ffe00 : 0x3ffe00) : 0x20000 + mode * 1024;
+        const unsigned base = fifo ? 0x02c00000 : log ? 0x02e00000 : rom ? 0x04000000 : 0x02800000;
+        const unsigned line = boundary ? (fifo ? 0xffe00 : log ? 0x1ffe00 : 0x3ffe00) : 0x20000 + mode * 1024;
         const unsigned trigger = log ? 32 : 97;
         const unsigned item = log ? 16 : 17;
-        const unsigned region = log ? 5 : rom ? 3 : 2;
+        const unsigned region = fifo ? 4 : log ? 5 : rom ? 3 : 2;
         top->r3d_mem_region = region;
         top->r3d_mem_addr = line / 4 + trigger;
         top->r3d_mem_req = top->axi_arready = 1;
@@ -1873,6 +1874,27 @@ int main(int argc, char** argv) {
                   uint32_t(top->r3d_mem_rdata) == (retry ? 0xee00u : 0x2000u) + item;
             top->r3d_mem_req = 0;
             tick();
+            if (!log && !retry) {
+                // Revisit beat 12 across the edge of a swizzled tile.
+                // Neither visit should cause another speculative burst.
+                for (unsigned word : {98u, 104u, 99u}) {
+                    top->r3d_mem_addr = line/4 + word;
+                    top->r3d_mem_req = 1;
+                    tick();
+                    ok &= top->r3d_mem_ack && uint32_t(top->r3d_mem_rdata) == 0x1000 + word;
+                    top->r3d_mem_req = 0;
+                    for (int i = 0; i < 8; ++i) {
+                        tick();
+                        if (top->axi_arvalid) {
+                            ok = false;
+                            // Drain an unexpected burst so the next
+                            // case starts with an idle read channel.
+                            fill(line + 512, 0x2000, true);
+                            break;
+                        }
+                    }
+                }
+            }
             if (mode == 6) {
                 // Forward the last pair, post its destination, then
                 // immediately consume the next resident pair.

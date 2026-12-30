@@ -36,8 +36,7 @@ module r3d_tex_upload (
         ST_RD_HDR   = 3'd2,
         ST_LVL_INIT = 3'd3,
         ST_PIX_REQ  = 3'd4,
-        ST_PIX_WAIT = 3'd5,
-        ST_LVL_NEXT = 3'd6
+        ST_LVL_NEXT = 3'd5
     } state_t;
 
     state_t state;
@@ -156,11 +155,13 @@ module r3d_tex_upload (
         cur_dst_y     = lvl_y + ty_base[9:0]  + {6'd0, yy};
     end
 
-    // Prepare write data & byte enables from cached VROM word
+    // Forward an arriving word directly to a free store register.
+    // The cache also captures it if the store has to wait.
+    wire [31:0] source_word = vrom_req ? vrom_rdata : cache_data;
     logic [15:0] sel_u16;
     logic [7:0]  sel_byte;
     always_comb begin
-        sel_u16  = cur_half_hi ? cache_data[31:16] : cache_data[15:0];
+        sel_u16  = cur_half_hi ? source_word[31:16] : source_word[15:0];
         sel_byte = (xx[0] == 1'b0) ? sel_u16[15:8] : sel_u16[7:0];
     end
 
@@ -346,13 +347,18 @@ module r3d_tex_upload (
                 // Advance the coordinates as soon as the texel is buffered.
                 // This allows the next source read to overlap a stalled store.
                 ST_PIX_REQ: begin
+                    if (vrom_req && vrom_ack) begin
+                        vrom_req    <= 1'b0;
+                        cache_valid <= 1'b1;
+                        cache_addr  <= vrom_addr;
+                        cache_data  <= vrom_rdata;
+                    end
                     if (write_texel && cur_sidx_u16 >= pkt_max_u16) begin
                         state <= ST_LVL_NEXT;
-                    end else if (write_texel && !word_ready) begin
+                    end else if (write_texel && !word_ready && !vrom_req) begin
                         vrom_req  <= 1'b1;
                         vrom_addr <= cur_vrom_word;
-                        state     <= ST_PIX_WAIT;
-                    end else if (!tex_req || tex_ack) begin
+                    end else if ((!vrom_req || vrom_ack) && (!tex_req || tex_ack)) begin
                         if (write_texel) begin
                             tex_req   <= 1'b1;
                             tex_addr  <= {hdr_page, cur_dst_y, cur_dst_x};
@@ -381,16 +387,6 @@ module r3d_tex_upload (
                                 xx <= xx + 4'd1;
                             end
                         end
-                    end
-                end
-
-                ST_PIX_WAIT: begin
-                    if (vrom_ack) begin
-                        vrom_req    <= 1'b0;
-                        cache_valid <= 1'b1;
-                        cache_addr  <= cur_vrom_word;
-                        cache_data  <= vrom_rdata;
-                        state       <= ST_PIX_REQ;
                     end
                 end
 
