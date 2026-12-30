@@ -1116,7 +1116,7 @@ module model3_sys #(
     m3_tile_update u_tile_update (
         .clk, .rst, .active(tg_in_active), .blank_start(tg_vbl_pulse),
         .draw(tg_draw_frame_pulse),
-        .write_done(tg_vram_bus_req && tg_vram_bus_we && tg_vram_bus_ack),
+        .write_req(tg_vram_bus_req && tg_vram_bus_we),
         .addr(tg_vram_bus_addr), .wait_for_draw
     );
     wire capture_window = !EXTERNAL_SCANOUT ||
@@ -1240,30 +1240,30 @@ module model3_sys #(
 
 endmodule
 
-// A tile map can refer to an image still being uploaded. The patterns
-// are live during scanout. If they changed during active video after a
-// draw, give the next draw a chance to publish the complete image. A
-// missing draw can defer the start of just one field. Ordinary map and
-// palette traffic, and software drawing only tiles, need no such wait.
+// The scan copies the map, but the pattern data stays live. Do not start
+// another scan partway through an active-field pattern upload. The next
+// draw can publish a consistent image. Allow a missing draw to defer at
+// most the rest of this field and the next. Map and palette writes and
+// tile-only software that never requests a draw do not arm the wait.
 module m3_tile_update (
     input  logic clk, rst,
     input  logic active, blank_start, draw,
-    input  logic write_done,
+    input  logic write_req,
     input  logic [17:0] addr,
     output logic wait_for_draw
 );
-    logic drew, changed;
+    logic drew, held;
+    wire uploading = active && drew && write_req && addr < 18'h3D800;
+    assign wait_for_draw = held || uploading;
     always_ff @(posedge clk) begin
         if (rst || draw) begin
             drew <= !rst;
-            changed <= 1'b0;
-            wait_for_draw <= 1'b0;
+            held <= 1'b0;
         end else if (blank_start) begin
+            held <= drew && wait_for_draw;
             drew <= 1'b0;
-            changed <= 1'b0;
-            wait_for_draw <= changed;
-        end else if (active && drew && write_done && addr < 18'h3D800) begin
-            changed <= 1'b1;
+        end else if (uploading) begin
+            held <= 1'b1;
         end
     end
 endmodule
