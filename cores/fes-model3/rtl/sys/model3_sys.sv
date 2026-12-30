@@ -1142,8 +1142,7 @@ module model3_sys #(
     assign raw_valid = vid_state == VID_SCAN_ROW &&
                        (fb_scan_ack || scan_x == 9'd496 || raw_y == 9'd384);
     // The guest raster owns IRQ and draw timing. An external display
-    // can scan completed buffers independently. Coalesce a
-    // late request while a previous scan drains, never restart mid-row.
+    // can scan completed buffers independently, always between frames.
     wire frame_trig = EXTERNAL_SCANOUT ? scanout_tick :
                       (tg_in_active && !tg_in_active_prev);
 
@@ -1156,6 +1155,10 @@ module model3_sys #(
     assign vid_frame_done = comp_re_d2 && (comp_x_d2 == 9'd495) && (scan_y_d2 == 9'd383);
     // Sample a single guest raster. A request close to blank waits
     // through the register and name table writes in vertical blank.
+    m3_scan_request u_scan_request (
+        .clk, .rst, .independent(EXTERNAL_SCANOUT), .frame_trig,
+        .scan_start(fb_scan_sof), .pending(vid_frame_pend)
+    );
     wire wait_for_draw;
     m3_tile_update u_tile_update (
         .clk, .rst, .active(tg_in_active), .blank_start(tg_vbl_pulse),
@@ -1179,7 +1182,6 @@ module model3_sys #(
         if (rst) begin
             vid_state         <= VID_IDLE;
             tg_in_active_prev <= 1'b0;
-            vid_frame_pend    <= 1'b0;
             row_ready         <= 1'b0;
             prime_row         <= 1'b0;
             tg_line_start     <= 1'b0;
@@ -1203,8 +1205,6 @@ module model3_sys #(
 
             tg_in_active_prev <= tg_in_active;
 
-            // Save a scan request until the compositor can accept it.
-            if (frame_trig) vid_frame_pend <= 1'b1;
             if (tg_line_done) row_ready <= 1'b1;
 
             // 2-cycle pipeline matching m3_tilegen M20K + compositor latency
@@ -1220,7 +1220,6 @@ module model3_sys #(
                 VID_IDLE: begin
                     fb_scan_req <= 1'b0;
                     if (fb_scan_sof) begin
-                        vid_frame_pend <= 1'b0;
                         scan_y         <= 9'd0;
                         // OpenGL bottom-up, so the first row starts at 383 * 496.
                         prime_row     <= 1'b1;
@@ -1284,6 +1283,30 @@ module model3_sys #(
         end
     end
 
+endmodule
+
+// A pattern upload can delay a pending scan into the next display
+// interval. Count both requests, even if a new one arrives on the
+// clock we start the first scan. Coalesce further requests. Each
+// scan chooses a surface at the time of service, never in advance.
+module m3_scan_request (
+    input  logic clk, rst,
+    input  logic independent, frame_trig, scan_start,
+    output logic pending
+);
+    logic extra;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            pending <= 1'b0;
+            extra   <= 1'b0;
+        end else if (scan_start) begin
+            pending <= independent && (extra || (pending && frame_trig));
+            extra   <= extra && frame_trig;
+        end else if (frame_trig) begin
+            pending <= 1'b1;
+            extra   <= independent && pending;
+        end
+    end
 endmodule
 
 // The scan copies the map, but the pattern data stays live. Do not start
