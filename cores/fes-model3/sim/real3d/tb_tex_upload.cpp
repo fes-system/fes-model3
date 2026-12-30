@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
+#include <cstdlib>
 #include <random>
 #include <vector>
 
@@ -24,50 +24,99 @@ static uint32_t encode_hdr(int x_px, int y_px, int page, int wc, int hc,
            ((uint32_t(type) & 0xFFu) << 24);
 }
 
-static uint64_t run_upload(Vr3d_tex_upload* top, const std::vector<uint32_t>& vrom,
-                           std::vector<uint16_t>& tex_ram, uint32_t addr, std::mt19937& rng,
-                           bool direct_en = false, uint32_t direct_hdr = 0) {
-    top->vrom_word_addr = addr;
-    top->direct_en = direct_en ? 1 : 0;
-    top->direct_hdr = direct_hdr;
-    top->start = 1;
+static void require(bool ok, const char* message) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", message);
+        std::exit(1);
+    }
+}
+
+static void tick(Vr3d_tex_upload* top) {
     top->clk = 0; top->eval();
     top->clk = 1; top->eval();
+}
+
+static uint64_t run_upload(Vr3d_tex_upload* top, const std::vector<uint32_t>& vrom,
+                           std::vector<uint16_t>& tex_ram, uint32_t addr, std::mt19937& rng,
+                           uint32_t hdr, size_t expected_writes, bool direct_en = false) {
+    top->vrom_ack = 0;
+    top->tex_ack = 0;
+    top->vrom_word_addr = addr;
+    top->direct_en = direct_en ? 1 : 0;
+    top->direct_hdr = hdr;
+    top->start = 1;
+    tick(top);
     top->start = 0;
 
+    // Change the command inputs immediately. All subsequent requests
+    // must use the latched header and address.
+    top->direct_hdr = ~hdr;
+    top->vrom_word_addr = 0;
+    top->direct_en = !direct_en;
+    size_t reads = 0, writes = 0;
+    unsigned final_stalls = 0;
+    bool overlap = false, replaced = false;
     int vwait = 0, twait = 0;
     uint64_t cycles = 0;
     while (cycles < 2000000) {
+        require(top->busy, "idle before completion");
+        const uint32_t va = top->vrom_addr, ta = top->tex_addr;
+        const uint16_t data = top->tex_wdata;
+        const uint8_t be = top->tex_be;
+        overlap |= top->vrom_req && top->tex_req;
         top->vrom_ack = 0;
         top->tex_ack = 0;
         if (top->vrom_req) {
             if (vwait == 0) {
                 top->vrom_ack = 1;
                 top->vrom_rdata = (top->vrom_addr < vrom.size()) ? vrom[top->vrom_addr] : 0;
-                vwait = int(rng() % 3);
+                ++reads;
+                vwait = (reads % 97 == 0) ? 13 : int(rng() % 3);
             } else {
                 vwait--;
             }
         }
         if (top->tex_req) {
-            if (twait == 0) {
+            require(writes < expected_writes, "unexpected write");
+            require(be == ((hdr & (1u << 23)) ? 3 : ((hdr >> 21) & 3)), "byte enables");
+            if (writes + 1 == expected_writes && final_stalls < 17) {
+                ++final_stalls;
+            } else if (twait == 0) {
                 top->tex_ack = 1;
-                uint32_t ta = top->tex_addr;
                 if (ta < tex_ram.size()) {
                     uint16_t old = tex_ram[ta];
                     if (top->tex_be & 1) old = uint16_t((old & 0xFF00u) | (top->tex_wdata & 0x00FFu));
                     if (top->tex_be & 2) old = uint16_t((old & 0x00FFu) | (top->tex_wdata & 0xFF00u));
                     tex_ram[ta] = old;
                 }
-                twait = int(rng() % 3);
+                ++writes;
+                twait = (writes % 61 == 0) ? 19 : int(rng() % 3);
             } else {
                 twait--;
             }
         }
-        top->clk = 0; top->eval();
-        top->clk = 1; top->eval();
+        const bool waiting_read = top->vrom_req && !top->vrom_ack;
+        const bool waiting_write = top->tex_req && !top->tex_ack;
+        tick(top);
         cycles++;
-        if (top->done) return cycles;
+        if (waiting_read)
+            require(top->vrom_req && top->vrom_addr == va, "read changed while stalled");
+        if (waiting_write)
+            require(top->tex_req && top->tex_addr == ta && top->tex_be == be &&
+                    top->tex_wdata == data, "write changed while stalled");
+        replaced |= top->tex_ack && top->tex_req;
+        if (top->done) {
+            require(!top->busy && !top->vrom_req && !top->tex_req, "unfinished transfer");
+            require(writes == expected_writes, "wrong write count");
+            // In these cases each pair uses one read, including the row
+            // revisits in byte mode. Headerless transfers skip two words.
+            require(reads == expected_writes / 2 + (direct_en ? 0 : 2), "wrong read count");
+            if (writes) {
+                require(final_stalls == 17, "final write was not stalled");
+                require(overlap && replaced, "missing source or write overlap");
+            }
+            return cycles;
+        }
     }
     std::fprintf(stderr, "TIMEOUT uploading VROM addr 0x%x\n", addr);
     std::exit(2);
@@ -113,6 +162,8 @@ int main(int argc, char** argv) {
         { "8b_msb_type00_32x32",   0x6000, encode_hdr(192, 0,   0, 0, 0, 0x00, false, true,  false), ((32*32) + (16*16) + (8*8) + (4*4))/2 },
         { "8b_both_type01_32x32",  0x7000, encode_hdr(256, 32,  1, 0, 0, 0x01, false, true,  true),  (32*32)/2 },
         { "8b_none_noop",          0x8000, encode_hdr(256, 64,  0, 0, 0, 0x01, false, false, false), (32*32)/2 },
+        { "16b_type00_128x128",    0x10001, encode_hdr(512, 0, 0, 2, 2, 0x00, true, true, true), 21844 },
+        { "16b_short_packet",      0xA000, encode_hdr(64, 128, 1, 0, 0, 0x01, true, false, false), 64 },
         { "type80_gamma_noop",     0x9000, encode_hdr(0,   0,   0, 0, 0, 0x80, true,  false, false), 256 },
     };
 
@@ -120,7 +171,9 @@ int main(int argc, char** argv) {
         auto payload = make_payload(c.n_u16);
         write_pkt(ref.vrom, c.addr, c.hdr, payload);
         ref.write_tex_port(c.addr);
-        uint64_t cyc = run_upload(top, ref.vrom, dut_tex, c.addr, rng);
+        const bool enabled = (c.hdr >> 24) <= 2 && ((c.hdr >> 21) & 7);
+        const size_t writes = !enabled ? 0 : c.n_u16 * ((c.hdr & (1u << 23)) ? 1 : 2);
+        uint64_t cyc = run_upload(top, ref.vrom, dut_tex, c.addr, rng, c.hdr, writes);
 
         int mismatches = 0;
         for (size_t i = 0; i < r3d_ref::TEX_RAM_TEXELS; i++) {
@@ -147,7 +200,30 @@ int main(int argc, char** argv) {
             ref.vrom[base + i] = uint32_t(payload[i * 2]) | (uint32_t(payload[i * 2 + 1]) << 16);
         }
         ref.upload_texture(hdr, payload.data(), payload.size());
-        uint64_t cyc = run_upload(top, ref.vrom, dut_tex, base, rng, true, hdr);
+        // Abort with a blocked write and a simultaneous outstanding read.
+        // Leave the first word buffered, then stall the second texel.
+        top->vrom_word_addr = base;
+        top->direct_en = 1;
+        top->direct_hdr = hdr;
+        top->tex_ack = top->vrom_ack = 0;
+        top->start = 1;
+        tick(top);
+        top->start = 0;
+        bool first = true;
+        for (int i = 0; i < 32 && !(top->tex_req && top->vrom_req); ++i) {
+            top->vrom_ack = top->vrom_req;
+            top->vrom_rdata = ~ref.vrom[top->vrom_addr];
+            top->tex_ack = top->tex_req && first;
+            if (top->tex_ack) first = false;
+            tick(top);
+        }
+        require(top->tex_req && top->vrom_req, "reset did not exercise both ports");
+        top->tex_ack = top->vrom_ack = 0;
+        top->rst = 1;
+        tick(top);
+        top->rst = 0;
+        require(!top->tex_req && !top->vrom_req && !top->busy && !top->done, "reset");
+        uint64_t cyc = run_upload(top, ref.vrom, dut_tex, base, rng, hdr, payload.size(), true);
         int mismatches = 0;
         for (size_t i = 0; i < r3d_ref::TEX_RAM_TEXELS; i++) {
             if (dut_tex[i] != ref.tex_ram[i]) mismatches++;
@@ -158,6 +234,6 @@ int main(int argc, char** argv) {
     }
 
     delete top;
-    std::printf("PASS: r3d_tex_upload (bit-exact across all %zu cases / 8 MiB tex_ram)\n", cases.size());
+    std::printf("PASS: r3d_tex_upload (bit-exact across all %zu cases / 8 MiB tex_ram)\n", cases.size() + 1);
     return 0;
 }

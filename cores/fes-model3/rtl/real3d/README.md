@@ -29,7 +29,7 @@ The sampler holds each request until the cache accepts it. One lookup can return
 
 A FIFO with 31 usable slots separates tag lookup from data reads. Hits ahead of a miss can drain. The first request for a missing tile waits until the fill finishes, while subsequent lookups can use a forwarded tag. A group mask protects ways with outstanding reads from replacement. A second miss holds the lookup stage and supplies a hint on `tc_mem_next`. The bridge may ignore the hint. Only the normal request can complete a fill.
 
-The refill port holds `tc_mem_req` and the tile number `{page, y[9:4], x[10:4]}` until row 15 arrives. Each `tc_mem_ack` qualifies one 256-bit row, indexed by `tc_mem_row`. Gaps are allowed. The cache writes the tag to RAM only after the final row. Texture uploads still use linear texel addresses and byte enables. Upload completion flushes all tags.
+The refill port holds `tc_mem_req` and the tile number `{page, y[9:4], x[10:4]}` until row 15 arrives. Each `tc_mem_ack` qualifies one 256-bit row, indexed by `tc_mem_row`. Gaps are allowed. The cache writes the tag to RAM only after the final row. Texture uploads use linear texel addresses and byte enables. The uploader can fetch the next source word while a store is outstanding. It holds each port stable until acknowledgement. Consecutive texels may keep `tex_req` high across an acknowledgement. Completion waits for the last store and flushes all cache tags.
 
 ## Rendering and scanout
 
@@ -117,7 +117,7 @@ Targets:
 - `lint`: `verilator --lint-only -Wall` across all top modules (0 warnings).
 - `test-fp32`: 100k vectors per op (`ADD`/`SUB`/`MUL`/`ITOF` `max_ulp=0`), and back-to-back reciprocal results checked against the scalar unit.
 - `test-blk-to-f32` checks continuous conversions, sign, rounding, saturation and underflow against the host integer-to-float conversion.
-- `test-tex-upload`: 9 bit-exact upload cases across the full 8 MiB `tex_ram`.
+- `test-tex-upload`: 12 bit-exact upload cases across the full 8 MiB `tex_ram`, including a 128×128 mip chain, a short packet and a headerless transfer. Checks both ports under independent stalls, delayed final writes and reset with a read and write outstanding.
 - `test-geom`: synthetic scenes vs golden reference (`ClippedTriRef`), including a strip with shared vertices and changing shading modes and overlapping viewports at the same priority. The traversal tests exercise 63 levels of matrix state, an inverse environment matrix and both orders of completion for detail-table reads and distance calculations. The VROM scenes check a mirrored model, a header and vertex crossing the 32 MiB boundary, and a truncated polygon at the end of the 24-bit address range.
 - `test-tex-sample`: 92 individual cases and two ordered streams of 736 and 960 samples covering all 12 formats, wrapping, mip/micro, invert, contour, and dilation.
 - `test-specular-lobe` checks all 65,536 combinations of signed input and shininess against sequential rounded squares and changes the input during a hold after each sample.
