@@ -438,6 +438,81 @@ bool check_sample_grid(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// Paint a wall twice at equal depth. In one block the last pixel
+// stays empty, in another it receives a much smaller depth. Only
+// those two pixels and the open strip should pass the blue draw.
+void build_depth_windows(RefRenderer& r) {
+    uint32_t addr = 0x100;
+    auto quad = [&](int x0, int y0, int x1, int y1, int z, uint32_t rgb, bool last = false) {
+        auto pos = [z](int x) { return (x - 128) * z / 128.f; };
+        PolyCfg p;
+        p.is_quad = true;
+        p.last = last;
+        p.r = uint8_t(rgb >> 16);
+        p.g = uint8_t(rgb >> 8);
+        p.b = uint8_t(rgb);
+        p.v[0] = {pos(x0), pos(y0), -float(z)};
+        p.v[1] = {pos(x1), pos(y0), -float(z)};
+        p.v[2] = {pos(x1), pos(y1), -float(z)};
+        p.v[3] = {pos(x0), pos(y1), -float(z)};
+        addr = write_poly(r, addr, p);
+    };
+    for (uint32_t rgb : {0xff0000u, 0x00ff00u}) {
+        // Rewriting the same 128 pixels in each split block
+        // must not certify any of the unpainted half.
+        quad(64, 64, 120, 192, 8, rgb);
+        quad(128, 64, 192, 99, 8, rgb);
+        quad(128, 100, 192, 192, 8, rgb);
+        quad(128, 99, 151, 100, 8, rgb);
+        quad(152, 99, 168, 100, 8, rgb);
+        quad(169, 99, 192, 100, 8, rgb);
+    }
+    quad(168, 99, 169, 100, 32, 0xff0000);
+    quad(64, 64, 192, 192, 16, 0x0000ff, true);
+    write_cull_node(r, 0x100, 0x01000100u);
+
+    // Clearing depth for priority one must expose a previously full
+    // column of blocks. Both priorities also read back depth for LOS.
+    addr = 0x400;
+    quad(80, 64, 96, 192, 64, 0xff0000, true);
+    write_cull_node(r, 0x120, 0x01000400u);
+    write_base_matrix(r, 0x1000, 0);
+    VpCfg vp;
+    vp.w = vp.h = 256;
+    vp.y = SCREEN_H - vp.h;
+    vp.b = -1;
+    vp.t = 1;
+    vp.los_x = 88;
+    vp.los_y = SCREEN_H - 128;
+    vp.child = 0x100;
+    vp.next = 0x800040u;
+    write_viewport(r, 0, vp);
+    vp.pri = 1;
+    vp.child = 0x120;
+    vp.next = 0x01000000u;
+    write_viewport(r, 0x40, vp);
+}
+
+bool check_depth_windows(const RefRenderer& r, std::string& msg) {
+    for (int y = 64; y < 192; ++y) {
+        for (int x = 64; x < 192; ++x) {
+            uint32_t c = r.get_resolved_pixel(x, SCREEN_H - 1 - y);
+            bool red = x >= 80 && x < 96;
+            bool blue = (x >= 120 && x < 128) || (y == 99 && (x == 151 || x == 168));
+            if ((pr(c) > 127) != red || (pg(c) > 127) != (!red && !blue) ||
+                (pb(c) > 127) != blue) {
+                msg = "depth window at " + std::to_string(x) + "," + std::to_string(y);
+                return false;
+            }
+        }
+    }
+    if (r.los_val[0] != 1.f / 8 || r.los_val[1] != 1.f / 64) {
+        msg = "depth window LOS";
+        return false;
+    }
+    return true;
+}
+
 // Cover the same pixels at two depths. Rotate the far quad by two
 // vertices so that its first triangle lies behind the one just drawn.
 // There are both shorter and longer strips than the fragment queue.
@@ -447,19 +522,21 @@ void build_depth_pairs(RefRenderer& r) {
     uint32_t addr = 0x100;
     int y = 16;
     for (int h : depth_pair_heights) {
-        for (int z : {8, 16}) {
+        // Two distinct depths in the same coarse bin. Both layers
+        // must read exact depth, even inside fully covered blocks.
+        for (float z : {7.75f, 8.f}) {
             auto pos = [z](int x) { return (x - 128) * z / 128.f; };
             PolyCfg p;
             p.is_quad = true;
-            p.r = z == 8 ? 255 : 0;
-            p.g = z == 16 ? 255 : 0;
+            p.r = z == 7.75f ? 255 : 0;
+            p.g = z == 8.f ? 255 : 0;
             p.b = 0;
-            p.last = h == 32 && z == 16;
-            p.v[0] = {pos(32), pos(y), -float(z)};
-            p.v[1] = {pos(64), pos(y), -float(z)};
-            p.v[2] = {pos(64), pos(y + h), -float(z)};
-            p.v[3] = {pos(32), pos(y + h), -float(z)};
-            if (z == 16) {
+            p.last = h == 32 && z == 8.f;
+            p.v[0] = {pos(32), pos(y), -z};
+            p.v[1] = {pos(64), pos(y), -z};
+            p.v[2] = {pos(64), pos(y + h), -z};
+            p.v[3] = {pos(32), pos(y + h), -z};
+            if (z == 8.f) {
                 std::swap(p.v[0], p.v[2]);
                 std::swap(p.v[1], p.v[3]);
             }
@@ -1521,6 +1598,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "sample_grid", false, false, build_sample_grid, check_sample_grid },
         { "depth_pairs", false, false, build_depth_pairs, check_depth_pairs },
         { "depth_tie", false, false, build_depth_tie, check_depth_tie },
+        { "depth_windows", false, false, build_depth_windows, check_depth_windows },
         { "edge_units", false, false, build_edge_units, check_edge_units },
         { "span_grid", false, false, build_span_grid, check_span_grid },
         { "vrom_alias",    false, false, build_vrom_tri<0x800100>, check_flat_tri },

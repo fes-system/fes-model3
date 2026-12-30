@@ -432,8 +432,10 @@ module m3_bankb_axi (
         tile = {y[8:3], col} - {5'b0, y[8:3]};
         depth_pixel = {tile, y[2:0], pixel[3:0]};
     endfunction
+    // Fold one tag bit into index bit four. Leave paired tiles next
+    // to each other. Invert this same XOR for the written-tile map.
     function automatic logic [5:0] depth_index(input logic [17:0] pixel);
-        depth_index = pixel[12:7] ^ {pixel[14:13], 4'd0};
+        depth_index = pixel[12:7] ^ {1'b0, pixel[13], 4'd0};
     endfunction
     function automatic logic [9:0] depth_beat(input logic [17:0] pixel);
         depth_beat = {depth_index(pixel), pixel[6:3]};
@@ -481,7 +483,8 @@ module m3_bankb_axi (
     (* ramstyle = "M20K, no_rw_check" *) logic [20:0] fbds_tag [0:63];
     logic [63:0] fbds_valid;
 
-    logic [255:0] fbds_q;
+    logic [255:0] fbds_words [0:1];
+    wire [255:0] fbds_q = fbds_words[fb_rd_addr[3]];
     logic [20:0] fbds_tag_q, fbds_update_tag_q;
     // The second registered tag read port lets a posted write check its
     // resident line in parallel with a new fragment's depth lookup.
@@ -495,11 +498,17 @@ module m3_bankb_axi (
     logic [20:0] fbds_wr_tag_d;
     logic [255:0] fbds_wr_data;
 
-    for (genvar n = 0; n < 8; n++) begin : gen_fbds_lane
-        (* ramstyle = "M20K, no_rw_check" *) logic [31:0] data [0:1023];
-        always_ff @(posedge clk) begin
-            if (fbds_wr_en[n]) data[fbds_wr_set] <= fbds_wr_data[32*n +: 32];
-            if (fbds_rd_en) fbds_q[32*n +: 32] <= data[fbds_rd_set];
+    // Separate banks for the halves of a 16-pixel row. Reading
+    // the next word keeps the other output intact at tile edges too.
+    for (genvar part = 0; part < 2; part++) begin : gen_fbds_part
+        for (genvar n = 0; n < 8; n++) begin : gen_fbds_lane
+            (* ramstyle = "M20K, no_rw_check" *) logic [31:0] data [0:511];
+            always_ff @(posedge clk) begin
+                if (fbds_wr_en[n] && fbds_wr_set[0] == part[0])
+                    data[fbds_wr_set[9:1]] <= fbds_wr_data[32*n +: 32];
+                if (fbds_rd_en && fbds_rd_set[0] == part[0])
+                    fbds_words[part][32*n +: 32] <= data[fbds_rd_set[9:1]];
+            end
         end
     end
     always_ff @(posedge clk) begin
@@ -1138,8 +1147,19 @@ module m3_bankb_axi (
     // cached lane reuse refer to this same beat. Keep the address
     // conversion off the acknowledgement path back to the rasterizer.
     logic [17:3] fetched_beat;
+    logic try_ahead;
+    wire [17:3] ahead_word = fb_rd_addr[17:3] + 15'd1;
+    // After pixel seven of either word, try the next word. An odd
+    // word advances the tile number. Do not cross the screen edge.
+    // The column is the base-32 digit sum modulo 31.
+    wire [6:0] column_sum = {3'd0, fb_rd_addr[17:14]} + {2'd0, fb_rd_addr[13:9]} +
+                            {2'd0, fb_rd_addr[8:4]};
+    wire row_end = column_sum == 7'd30 || column_sum == 7'd61;
+    wire [10:0] ahead_tile = fetched_beat[17:7] + {10'd0, fetched_beat[3]};
+    wire [17:0] ahead_depth = {ahead_tile, fetched_beat[6:4], !fetched_beat[3], 3'd0};
+    wire [17:0] ds_look = try_ahead ? ahead_depth : ds_read;
     always_ff @(posedge clk) begin
-        if (fbds_rd_en) fetched_beat <= ds_read[17:3];
+        if (fbds_rd_en) fetched_beat <= ds_look[17:3];
     end
     wire fbds_hit = fbds_prefix_q || (fbds_line_valid && fbds_tag_q[20:16] == fetched_beat[17:13]);
     // The client holds its request until ack. Return the registered
@@ -1147,7 +1167,9 @@ module m3_bankb_axi (
     logic slow_ack;
     logic [31:0] held_depth;
     logic [7:0] held_stencil;
-    wire [39:0] fbds_data = !fbds_prefix_q && !fbds_tag_q[{1'b0, fetched_beat[6:3]}] ? 40'd0 :
+    logic prior_word, prior_zero, back_hit;
+    wire beat_zero = !fbds_prefix_q && !fbds_tag_q[{1'b0, fetched_beat[6:3]}];
+    wire [39:0] fbds_data = (back_hit ? prior_zero : beat_zero) ? 40'd0 :
                             ext_ds(fbds_q, fb_rd_addr[2:0]);
     // A hit leaves all eight lanes on the registered outputs. The
     // next depth-only request can use any lane of that word, including
@@ -1168,11 +1190,24 @@ module m3_bankb_axi (
                          (depth_locked && !stable_fill) || modifying_beat || axi_fault;
     wire same_word = reuse_valid && fb_rd_req && !reuse_blocked &&
                      !slow_ack && fb_rd_addr[17:3] == previous_word;
-    wire fast_depth = ((fbds_checked && fbds_hit) || same_word) &&
+    // After a prediction, the previous half can still answer a reversal.
+    // Suppress it on any depth store or fill.
+    assign back_hit = prior_word && reuse_valid && fb_rd_req && !reuse_blocked &&
+                      !depth_locked && !slow_ack && ahead_word == previous_word &&
+                      !ds_upd_active && !fb_ds_pend && !(fb_wr_req && fb_wr_ds_we);
+    wire fast_depth = (((fbds_checked || same_word) && fbds_hit) || back_hit) &&
                       !fb_rd_need_rgba && !guest_rst && memory_ready;
+    // Read the next bank and tag on an otherwise idle hit cycle.
+    // The predicted address is only eligible for reuse on a tag hit.
+    // A real request must start the normal lookup before any refill.
+    assign try_ahead = fast_depth && !back_hit && !reuse_blocked && !depth_locked &&
+                       &fb_rd_addr[2:0] && !(fetched_beat[3] && row_end) &&
+                       !(ds_upd_active && ds_upd_set[9:4] == depth_index(ahead_depth));
     always_ff @(posedge clk) begin
         reuse_valid <= fast_depth && !reuse_blocked;
-        previous_word <= fb_rd_addr[17:3];
+        prior_word <= try_ahead || back_hit;
+        if (try_ahead) prior_zero <= beat_zero;
+        if (!back_hit) previous_word <= try_ahead ? ahead_word : fb_rd_addr[17:3];
     end
     assign fb_rd_ack = fast_depth || slow_ack;
     assign fb_rd_depth = fast_depth ? fbds_data[31:0] : held_depth;
@@ -1183,7 +1218,7 @@ module m3_bankb_axi (
         if (rst || guest_rst || !memory_ready || !req_fb_rd) fbds_checked <= 1'b0;
         else if (fbds_rd_en) fbds_checked <= 1'b1;
         if (fbds_rd_en) fbds_prefix_q <= fbds_prefix;
-        if (fbds_rd_en) fbds_line_valid <= fbds_valid[depth_index(ds_read)];
+        if (fbds_rd_en) fbds_line_valid <= fbds_valid[depth_index(ds_look)];
     end
     wire fbs_rd_elig  = map_busy ? (map_block != 7'd48 || wr_cls_cnt[CLS_TGV] == 0) :
                          req_fb_scn && !fbs_rd_hit && !fbs_hit_pending && (slot_wr_cnt[scan_slot] == 6'd0);
@@ -1550,7 +1585,7 @@ module m3_bankb_axi (
     // A loader write, reset or fault forces a fresh full sweep.
     (* ramstyle = "M20K, no_rw_check" *) logic ds_written [0:2047];
     logic ds_written_q, ds_map_valid, ds_map_collision;
-    wire [10:0] ds_upd_tile = {ds_upd_tag, ds_upd_set[9:4] ^ {ds_upd_tag[1:0], 4'd0}};
+    wire [10:0] ds_upd_tile = {ds_upd_tag, ds_upd_set[9:4] ^ {1'b0, ds_upd_tag[0], 4'd0}};
     wire ds_clear_tile = wr_state == WR_CLR_BURST && !background && !clr_is_fb_r && axi_awvalid && axi_awready;
     wire [10:0] ds_map_addr = ds_clear_tile ? axi_awaddr[19:9] : ds_upd_tile;
     // The rasterizer issues a clear in place of depth requests.
@@ -1626,6 +1661,9 @@ module m3_bankb_axi (
             memory_ready && !guest_rst && !req_ldr && !ldr_rd_inflight && !ldr_wr_inflight) begin
             fbds_rd_en  = 1'b1;
             fbds_rd_set = depth_beat(ds_read);
+        end else if (try_ahead) begin
+            fbds_rd_en  = 1'b1;
+            fbds_rd_set = depth_beat(ahead_depth);
         end
     end
 

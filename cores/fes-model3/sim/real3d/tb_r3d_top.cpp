@@ -538,6 +538,20 @@ int main(int argc, char** argv) {
              sc.name == "viewport_order" || sc.name == "viewport_state") && bad_px != 0) ok = false;
         if ((sc.name == "spot_grid" || sc.name == "span_grid" || sc.name == "edge_units") &&
             max_diff != 0) ok = false;
+        if (sc.name == "depth_windows") {
+            constexpr unsigned area = 128 * 128;
+            constexpr unsigned holes = 8 * 128 + 2;
+            constexpr unsigned written = 2 * (area - holes) + 1 + holes + 16 * 128;
+            constexpr unsigned all_reads = written + area - holes + 2;  // two LOS reads
+            const unsigned actual = top->dbg_px_shaded - shaded_start;
+            if (max_diff != 0 || actual != written || depth_reads > all_reads ||
+                depth_reads < written + 2 || (stall_depth && depth_reads > all_reads - area / 2) ||
+                bits2f(top->los_val[0]) != 1.f / 8 || bits2f(top->los_val[1]) != 1.f / 64) {
+                std::fprintf(stderr, "depth_windows diff=%d reads=%u writes=%u LOS=%.8g/%.8g\n",
+                             int(max_diff), depth_reads, actual, bits2f(top->los_val[0]), bits2f(top->los_val[1]));
+                ok = false;
+            }
+        }
         if (sc.name == "alpha_layers") {
             // Half of the first two strips and all of the last two.
             constexpr unsigned expected = 3 * 40 * 128;

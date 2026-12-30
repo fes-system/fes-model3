@@ -290,12 +290,13 @@ module r3d_raster
     endtask
 
     logic [17:0] direct_addr;
+    logic read_pending;
     task automatic call_fb_rd(
         input logic [17:0] addr_i,
         input state_t      ret_i,
         input logic        need_rgba_i
     );
-        fb_rd_req       <= 1'b1;
+        read_pending       <= 1'b1;
         direct_addr     <= addr_i;
         fb_rd_need_rgba <= need_rgba_i;
         rd_ret          <= ret_i;
@@ -691,6 +692,7 @@ module r3d_raster
         logic signed [13:0] shade;
         logic [31:0] vz;
         logic [6:0] sx, sy;
+        logic from_zero;
     } shade_t;
     logic drawing, walking;
     // Use the unused depth in the existing M20Ks to absorb
@@ -726,28 +728,107 @@ module r3d_raster
                              {tri_in.trans_layer, !tri_in.trans_layer} : 2'b11;
     wire visible = face_ok && walk_layers[cur_x[0] ^ cur_y[0]];
     wire issue = visiting && &covered && visible && has_room;
-    // Buffer each covered address under the same reservation as its
-    // attributes. A busy read port need not stall span traversal.
-    // Bypass an empty queue, including on an acknowledgement edge.
-    // Both the address and selection hold until the reply.
+    // A nonzero pixel can be populated from zero only once between
+    // depth clears. The reverse-Z test never allows a smaller value.
+    // Count only stores that survived all texture and parity checks.
+    // A 512-wide padded address space gives each 16x16 box a
+    // unique ten-bit index. Count and bound share one M20K.
+    localparam int BOX_H = 4;
+    localparam int INDEX_W = 14-BOX_H;
+    localparam int COUNT_W = 4+BOX_H;
+    localparam int Z_BITS = 12;
+    localparam int BOXES = 1 << INDEX_W;
+    localparam int TRACK_W = COUNT_W+Z_BITS;
+    logic [INDEX_W-1:0] output_box, write_box;
+    logic px_first, output_first, write_first;
+    logic erasing, updating, forward_step;
+    logic [INDEX_W-1:0] erase_index, update_index;
+    logic [Z_BITS-1:0] update_key;
+    logic [TRACK_W-1:0] raw_counts, last_counts;
+    wire [TRACK_W-1:0] stat = forward_step ? last_counts : raw_counts;
+    wire [COUNT_W-1:0] tally = stat[TRACK_W-1:Z_BITS];
+    wire [Z_BITS-1:0] minimum = stat[Z_BITS-1:0];
+    wire [Z_BITS-1:0] lesser = (|tally && minimum < update_key) ? minimum : update_key;
+    wire [TRACK_W-1:0] increment = {tally + 1'b1, lesser};
+    wire clear_bounds = state == ST_IDLE && cmd_clear_ds;
+    wire first_store = !erasing && drawing && fb_wr_req && fb_wr_ack && fb_wr_ds_we &&
+                       write_first && |fb_wr_depth[30:0];
+    wire forward_count = updating && write_box == update_index;
+    wire [INDEX_W-1:0] table_addr = erasing ? erase_index : update_index;
+    wire [INDEX_W-1:0] walk_box = {cur_y[8:BOX_H], cur_x[8:4]};
+    // One read port serves both counters and queries. First writes
+    // have priority. If a counter is being updated, a pixel in the
+    // same box gets an ordinary depth read instead.
+    logic floor_ok;
+    wire count_read = first_store && !forward_count;
+    wire safe_floor = !erasing && !count_read && !(updating && update_index == walk_box);
+    wire read_entry = count_read || (issue && safe_floor);
+    r3d_sdpram #(.WIDTH(TRACK_W), .DEPTH(BOXES), .RAM_STYLE("M20K, no_rw_check")) u_tally (
+        .clk, .we(erasing || updating), .waddr(table_addr), .wdata(erasing ? '0 : increment),
+        .re(read_entry), .raddr(count_read ? write_box : walk_box), .rdata(raw_counts));
+
+    // Clear in the background. Ignoring stores during the sweep can
+    // miss a full box, but it can never falsely certify one.
+    always_ff @(posedge clk) begin
+        if (rst || clear_bounds) begin
+            erasing <= 1'b1;
+            erase_index <= 0;
+            updating <= 1'b0;
+        end else begin
+            if (erasing) begin
+                erase_index <= erase_index + 1'b1;
+                if (&erase_index) erasing <= 1'b0;
+            end
+            updating <= first_store;
+        end
+        update_index <= write_box;
+        update_key <= fb_wr_depth[30 -: Z_BITS];
+        last_counts <= increment;
+        forward_step <= forward_count;
+        floor_ok <= safe_floor;
+    end
+
+    // Keep the bound with the same sample as its depth calculation.
+    // A coarse tie must use the exact comparison. Reads for fog and
+    // line of sight are independent of this rejection path.
+    logic [Z_BITS-1:0] floors [1:5];
+    always_ff @(posedge clk) begin
+        // A wrapped tally means either a new box (all zeros) or
+        // a complete box. A zero lower bound never permits a skip.
+        floors[1] <= floor_ok && raw_counts[TRACK_W-1:Z_BITS] == 0 ? raw_counts[Z_BITS-1:0] : '0;
+        for (int i=2; i<=5; i++) floors[i] <= floors[i-1];
+    end
+    // The address port can outrun the depth calculation. Use a
+    // conservative rejection only if the matching product is already
+    // in the queue. An empty queue bypasses immediately as before.
+    logic precluded, ready_skip, stored_skip;
     logic [FRAG_BITS-1:0] requested;
     wire waiting = requested != active_end;
-    wire launch_depth = drawing && (!fb_rd_req || fb_rd_ack) && (waiting || (issue && walking));
     logic queued;
     logic [17:0] queued_addr;
+    wire skip_read = drawing && ready_skip && stored_skip;
+    wire launch_depth = drawing && (!read_pending || fb_rd_ack || skip_read) &&
+                         (waiting || (issue && walking));
+    // Both cursors are at most 127 entries ahead of consumed.
+    // Reverse the numeric comparison if exactly one wrapped.
+    wire known = (requested < calculated) ^ (requested < consumed) ^ (calculated < consumed);
     r3d_sdpram #(.WIDTH(18), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_addresses (
         .clk, .we(issue), .waddr(reserved), .wdata(fb_idx_w),
         .re(launch_depth && waiting), .raddr(requested), .rdata(queued_addr));
+    assign fb_rd_req = read_pending && !skip_read;
     assign fb_rd_addr = queued ? queued_addr : direct_addr;
     always_ff @(posedge clk) begin
         if (rst) begin
             requested <= '0;
             queued <= 1'b0;
+            ready_skip <= 1'b0;
         end else if (!drawing) begin
             queued <= 1'b0;
+            ready_skip <= 1'b0;
         end else if (launch_depth) begin
             requested <= requested + 1'b1;
             queued <= waiting;
+            ready_skip <= known;
         end
     end
     // The head stays stable until tri_ready. Give the last plane one
@@ -807,6 +888,10 @@ module r3d_raster
         result_valid <= !rst && reciprocal_valid;
     end
 
+    r3d_sdpram #(.WIDTH(1), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("MLAB, no_rw_check")) u_hidden (
+        .clk, .we(result_valid), .waddr(calculated), .wdata(precluded),
+        .re(launch_depth && known), .raddr(requested), .rdata(stored_skip));
+    assign precluded = evaluated.depth[30 -: Z_BITS] < floors[5];
     logic [31:0] old_depth;
     logic head_valid;
     shade_t sample_meta;
@@ -906,7 +991,8 @@ module r3d_raster
     wire response = tri_r.textured ? ts_resp_valid : dispatch;
 
     r3d_sdpram #(.WIDTH($bits(shade_t)), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_shade (
-        .clk, .we(dispatch), .waddr(sent), .wdata({head.x, head.y, head.depth, head.shade, head.vz, axis_x, axis_y}),
+        .clk, .we(dispatch), .waddr(sent),
+        .wdata({head.x, head.y, head.depth, head.shade, head.vz, axis_x, axis_y, old_depth == 32'd0}),
         .re(next_sample), .raddr(shaded), .rdata(sample_meta));
     r3d_sdpram #(.WIDTH(33), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_colours (
         .clk, .we(response), .waddr(received), .wdata({ts_out_discard, ts_out_r, ts_out_g, ts_out_b, ts_out_a}),
@@ -928,12 +1014,14 @@ module r3d_raster
 
     wire pop = head_valid && (!pass_z || dispatch);
     wire fetch = (!head_valid || pop) && consumed != calculated && consumed != returned;
-    wire z_ack = drawing && fb_rd_req && fb_rd_ack;
+    // A hidden sample consumes the normal ordered response slot.
+    // No passing magnitude can equal the injected all-ones value.
+    wire z_ack = drawing && read_pending && (skip_read || fb_rd_ack);
     r3d_sdpram #(.WIDTH($bits(fragment_t)), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_fragments (
         .clk, .we(result_valid), .waddr(calculated), .wdata(evaluated),
         .re(fetch), .raddr(consumed), .rdata(head));
     r3d_sdpram #(.WIDTH(32), .DEPTH(1 << FRAG_BITS), .RAM_STYLE("M20K, no_rw_check")) u_depths (
-        .clk, .we(z_ack), .waddr(returned), .wdata(fb_rd_depth),
+        .clk, .we(z_ack), .waddr(returned), .wdata(skip_read ? 32'hffff_ffff : fb_rd_depth),
         .re(fetch), .raddr(consumed), .rdata(old_depth));
 
     always_ff @(posedge clk) begin
@@ -1109,7 +1197,7 @@ module r3d_raster
             output_valid <= 1'b0;
             walking <= 1'b0;
             cmd_done        <= 1'b0;
-            fb_rd_req       <= 1'b0;
+            read_pending       <= 1'b0;
             fb_rd_need_rgba <= 1'b0;
             direct_addr     <= 18'd0;
             fb_clr_req      <= 1'b0;
@@ -1164,9 +1252,9 @@ module r3d_raster
                 if (visiting && &covered && (!visible || issue))
                     dbg_px_tested <= dbg_px_tested + 32'd1;
                 if (dispatch) dbg_px_passed_z <= dbg_px_passed_z + 32'd1;
-                if (z_ack) fb_rd_req <= 1'b0;
+                if (z_ack) read_pending <= 1'b0;
                 if (launch_depth) begin
-                    fb_rd_req <= 1'b1;
+                    read_pending <= 1'b1;
                     direct_addr <= fb_idx_w;
                     fb_rd_need_rgba <= 1'b0;
                 end
@@ -1189,6 +1277,8 @@ module r3d_raster
                         fb_wr_mark    <= translucent;
                         fb_wr_ds_we   <= 1'b1;
                         fb_wr_depth   <= output_depth;
+                        write_box     <= output_box;
+                        write_first   <= output_first;
                         fb_wr_stencil <= tri_r.no_los_return ? 8'd0 : 8'h80;
                     end
                 end
@@ -1197,6 +1287,8 @@ module r3d_raster
                     output_addr   <= fb_idx(px_x, px_y);
                     output_parity <= px_x[0] ^ px_y[0];
                     output_depth  <= px_depth;
+                    output_first  <= px_first;
+                    output_box    <= {px_y[8:BOX_H], px_x[8:4]};
                 end
             end
             if (!EXT_FPU || state != ST_FPU_WAIT || fpu_gnt) fpu_start <= 1'b0;
@@ -1395,7 +1487,7 @@ module r3d_raster
 
             unique case (state)
                 ST_IDLE: begin
-                    fb_rd_req     <= 1'b0;
+                    read_pending     <= 1'b0;
                     fb_wr_req     <= 1'b0;
                     fb_wr_rgba_we <= 1'b0;
                     fb_wr_ds_we   <= 1'b0;
@@ -1493,7 +1585,7 @@ module r3d_raster
 
                 ST_FB_RD_WAIT: begin
                     if (fb_rd_ack) begin
-                        fb_rd_req <= 1'b0;
+                        read_pending <= 1'b0;
                         state     <= rd_ret;
                     end
                 end
@@ -1776,6 +1868,7 @@ module r3d_raster
                     px_x <= sample_meta.x;
                     px_y <= sample_meta.y;
                     px_depth <= sample_meta.depth;
+                    px_first <= sample_meta.from_zero;
                     px_vz_f <= sample_meta.vz;
                     tex_colour <= colour;
                     sh_raw_q <= {{6{sample_meta.shade[13]}}, sample_meta.shade};
