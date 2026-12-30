@@ -55,6 +55,17 @@ def main():
             case("fmadd", tiny, SIGN | other, 1 << ((i * 5) % 52), FPSCR_UE | rn)
             case("fmadds", tiny, other, ONE, FPSCR_UE | rn)
             case("fmuls", ONE - 1, 0, tiny, rn)
+        # Exact ties with either product leading bit. 1.5 times an odd
+        # low digit gives a half unit. Above 2 the unit doubles, so use
+        # even digits. Vary only the low double bit to test sticky.
+        for sign in (0, SIGN):
+            a = (ONE + (1 << 51)) | sign
+            for high in (0, 1):
+                for odd in (1, 3):
+                    c = ONE + (high << 51) + (odd << (29 + high))
+                    for delta in (-1, 0, 1):
+                        for op in ("fmuls", "fmadds", "fnmadds", "fmsubs", "fnmsubs"):
+                            case(op, a, SIGN, c + delta, rn | FPSCR_XE, 2 if not delta else 0)
         # Positive and negative exact cancellation, including -0.
         case("fsubs", ONE, ONE, 0, rn, 2)
         case("fnmsubs", ONE, ONE, ONE, rn, 3)

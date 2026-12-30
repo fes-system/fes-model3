@@ -1004,11 +1004,12 @@ module ppc603e_fpu
                             // multiplication. Only underflow needs more
                             // shifting before rounding.
                             if (cur_single && pe >= -14'sd126 && pe < 14'sd127) begin
-                                fast        = 1'b1;
-                                fast_sign   = ps ^ cur_neg_all;
-                                fast_exp    = pe;
-                                fast_mag    = {1'b0, pm[109:82]};
-                                fast_sticky = |pm[81:0];
+                                // Both factors are in [1,2), so product bit 105 or
+                                // 104 is set. Bypass the sum's cancellation shifter.
+                                // Bit 80 is sticky only when bit 105 leads.
+                                finish_normal(ps ^ cur_neg_all, 11'(pe + 14'sd1023),
+                                              pm[108:85], |mul_prod[79:0] ||
+                                              (mul_prod[105] && mul_prod[80]));
                             end else if (pe >= norm_emin) begin
                                 rnd_is_zero     <= 1'b0;
                                 rnd_tiny_before <= 1'b0;

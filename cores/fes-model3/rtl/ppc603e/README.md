@@ -149,10 +149,13 @@ for the configuration of each fit.
   With `FOLD_SINGLE=1`, a normal single-precision multiply can start
   on acceptance, including a fused operation with a normal or zero
   addend. A product of two `lfs` values needs only the upper partial product.
-  The unit can round a normal result directly from the product, the
-  exact sum or the cancellation normalizer. It keeps the guard bit and
-  sticky bits through the final rounding and retains the full path at
-  the exponent limits. Both schedules commit through `ST_FINISH`.
+  Multiplying two normalized significands places the leading bit at
+  position 105 or 104. A normal single product takes its fraction and
+  guard bit directly from that alignment, bypassing the sum normalizer.
+  An exact sum can round directly or use the cancellation normalizer.
+  All paths preserve guard and sticky bits through rounding. Results
+  at the exponent limits use the general packer. Both schedules commit
+  through `ST_FINISH`.
   Enabling underflow uses a normalized significand and an adjusted
   exponent, even if a wide input still falls below the single-precision
   range after adjustment. Only gradual underflow shifts the significand.
