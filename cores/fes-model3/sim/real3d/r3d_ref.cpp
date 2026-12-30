@@ -1481,6 +1481,10 @@ void RefRenderer::rasterize_tri(const TriState& tri, const ViewportState& vp) {
         bool tl1 = edge_top_left(sx2, sy2, sx0, sy0);
         bool tl2 = edge_top_left(sx0, sy0, sx1, sy1);
 
+        // A constant 1/w plane must give exactly the same depth in every
+        // triangle. Separately rounded barycentric weights can sum to
+        // slightly less than one and spuriously fail the GEQUAL test.
+        const bool constant_iw = iw0 == iw1 && iw1 == iw2;
         float z_bias = tri.layered ? LAYER_DEPTH_BIAS : 1.0f;
 
         for (int y = min_y; y <= max_y; y++) {
@@ -1500,7 +1504,7 @@ void RefRenderer::rasterize_tri(const TriState& tri, const ViewportState& vp) {
                 float b2 = e2 * inv_area;
                 float iw = b0 * iw0 + b1 * iw1 + b2 * iw2;
                 if (iw <= 0.0f) continue;
-                float depth = tri.proj_3_2 * iw * z_bias;
+                float depth = tri.proj_3_2 * (constant_iw ? iw0 : iw) * z_bias;
 
                 int idx = y * SCREEN_W + x;
                 stats.pixels_tested++;

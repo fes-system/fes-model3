@@ -496,6 +496,58 @@ bool check_depth_pairs(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// Noncongruent triangles in a single plane must be ordered by submission.
+// The blue triangle is farther away, with a different depth at each vertex.
+void build_depth_tie(RefRenderer& r) {
+    PolyCfg p;
+    p.r = 255; p.g = p.b = 0;
+    p.last = false;
+    p.v[0] = {-2.25f, -2.25f, -4.5f};
+    p.v[1] = { 2.25f, -2.25f, -4.5f};
+    p.v[2] = { 0,      2.25f, -4.5f};
+    uint32_t addr = write_poly(r, 0x100, p);
+
+    p.r = 0; p.g = 255;
+    p.v[0] = {-1.125f, -1.125f, -4.5f};
+    p.v[1] = { 1.125f, -1.125f, -4.5f};
+    p.v[2] = { 0,       1.125f, -4.5f};
+    addr = write_poly(r, addr, p);
+
+    p.g = 0; p.b = 255;
+    p.last = true;
+    p.v[0].z = -4.5078125f;
+    p.v[1].z = -5;
+    p.v[2].z = -6;
+    write_poly(r, addr, p);
+    write_cull_node(r, 0x100, 0x01000100u);
+    VpCfg vp;
+    setup_basic_vp(r, vp, 0x100);
+}
+
+bool check_depth_tie(const RefRenderer& r, std::string& msg) {
+    if (r.stats.tris_submitted != 3) {
+        msg = "depth tie geometry missing";
+        return false;
+    }
+    // Both visible triangles have height equal to base width. No edge
+    // passes through a pixel centre. Count both colours over the whole view.
+    int red = 0, green = 0;
+    for (int y = 0; y < SCREEN_H; ++y) {
+        for (int x = 0; x < SCREEN_W; ++x) {
+            uint32_t c = r.get_resolved_pixel(x, y);
+            red += pr(c) == 255;
+            green += pg(c) == 255;
+            if (pb(c) != 0) {
+                msg = "far triangle overwrote a nearer fragment";
+                return false;
+            }
+        }
+    }
+    if (red == 248 * 124 - 124 * 62 && green == 124 * 62) return true;
+    msg = "depth tie red=" + std::to_string(red) + " green=" + std::to_string(green);
+    return false;
+}
+
 // At Z = -256 one vertex unit moves an endpoint by 1/256 pixel.
 // Both side edges start on sample centres. A quarter-pixel offset
 // in Y makes the first right-edge value -64, 0 or +64 in Q16.
@@ -1468,6 +1520,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "viewport_queue", false, false, build_viewport_queue, check_viewport_queue },
         { "sample_grid", false, false, build_sample_grid, check_sample_grid },
         { "depth_pairs", false, false, build_depth_pairs, check_depth_pairs },
+        { "depth_tie", false, false, build_depth_tie, check_depth_tie },
         { "edge_units", false, false, build_edge_units, check_edge_units },
         { "span_grid", false, false, build_span_grid, check_span_grid },
         { "vrom_alias",    false, false, build_vrom_tri<0x800100>, check_flat_tri },
