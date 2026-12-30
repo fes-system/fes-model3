@@ -222,13 +222,21 @@ module r3d_raster
     );
         logic signed [10:0] shift;
         logic [39:0] mag;
+        (* multstyle = "dsp" *) logic [38:0] fine;
+        logic [15:0] factor;
         // Put the leading one at bit 38 and shift in one direction.
         // Bit 36 represents 2^(e_max - 127), so the binary point
         // moves by (e_max - exponent + 2). Saturate at either end.
         shift = $signed({1'b0, e_max}) - $signed({3'd0, x[30:23]}) + 11'sd2;
+        // Shift the significand by the low four bits in one DSP.
+        // The remaining choices are aligned on 16-bit boundaries.
+        factor = 16'h8000 >> shift[3:0];
+        fine = {1'b1, x[22:0]} * factor;
         if (x[30:23] == 0 || shift > 38) mag = 40'd0;
         else if (shift <= 0) mag = 40'h7F_FFFF_FFFF;
-        else mag = {2'b01, x[22:0], 15'd0} >> shift[5:0];
+        else if (shift[5]) mag = {33'd0, fine[38:32]};
+        else if (shift[4]) mag = {17'd0, fine[38:16]};
+        else mag = {1'b0, fine};
         f32_to_blk = x[31] ? -$signed(mag) : $signed(mag);
     endfunction
 
