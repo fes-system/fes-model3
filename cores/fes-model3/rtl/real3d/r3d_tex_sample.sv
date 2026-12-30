@@ -53,7 +53,7 @@ module r3d_tex_sample (
     output logic [7:0]  out_r,
     output logic [7:0]  out_g,
     output logic [7:0]  out_b,
-    output logic [7:0]  out_a,
+    output logic [12:0] out_a,
     output logic        out_discard
 );
 
@@ -146,81 +146,118 @@ module r3d_tex_sample (
     // Wrap coordinates modulo two. Repeat only consumes the
     // fractional bits. Mirror and a detail texture at half scale
     // also use the parity bit. No other integer bits reach the taps.
-    function automatic logic [16:0] f32_to_q16(input logic [31:0] x);
-        logic [39:0] shifted;
-        logic [16:0] mag;
+    // A 1024-wide base needs 10 index bits and 12 filter bits, plus a guard bit.
+    // Micro scale can reach 256, requiring eight more bits before
+    // selecting the detail coordinates.
+    function automatic logic [31:0] f32_to_q31(input logic [31:0] x);
+        logic [54:0] shifted;
+        logic [31:0] mag;
         logic [7:0] dist_r;
         dist_r = 8'd150 - x[30:23];
-        shifted = {1'b1, x[22:0], 16'd0} >> dist_r[5:0];
-        mag = (dist_r > 8'd39) ? 17'd0 : shifted[16:0];
-        f32_to_q16 = x[31] ? -mag : mag;
+        shifted = {1'b1, x[22:0], 31'd0} >> dist_r[5:0];
+        mag = (dist_r > 8'd54) ? 32'd0 : shifted[31:0];
+        f32_to_q31 = x[31] ? -mag : mag;
     endfunction
 
-    // Compute approximate signed Q8.8 log2(x) for positive normal FP32 x
-    function automatic logic signed [15:0] f32_log2_q8(input logic [31:0] x);
+    // The main table gives log2(1+i/256). For each group of 16 indices
+    // and each subinterval j, take the rounded midpoint of the extreme
+    // Q12 residuals log2(1+(i+r)/256) - table[i] at r=j/16,(j+1)/16.
+    // Preserve the first entry. Cap the rest at the smallest table step
+    // in the group so the approximation never goes backwards.
+    function automatic logic signed [21:0] f32_log2_q12(input logic [31:0] x);
+        localparam logic [4:0] RESIDUAL [0:15][0:15] = '{
+            '{5'd0, 5'd2, 5'd3, 5'd5, 5'd6, 5'd8, 5'd9, 5'd10, 5'd12, 5'd13, 5'd15, 5'd16, 5'd17, 5'd19, 5'd20, 5'd21},
+            '{5'd0, 5'd2, 5'd3, 5'd5, 5'd6, 5'd7, 5'd9, 5'd10, 5'd11, 5'd13, 5'd14, 5'd15, 5'd17, 5'd18, 5'd19, 5'd20},
+            '{5'd0, 5'd2, 5'd3, 5'd4, 5'd6, 5'd7, 5'd8, 5'd9, 5'd11, 5'd12, 5'd13, 5'd14, 5'd16, 5'd17, 5'd18, 5'd19},
+            '{5'd0, 5'd2, 5'd3, 5'd4, 5'd5, 5'd6, 5'd8, 5'd9, 5'd10, 5'd11, 5'd12, 5'd14, 5'd15, 5'd16, 5'd17, 5'd18},
+            '{5'd0, 5'd2, 5'd3, 5'd4, 5'd5, 5'd6, 5'd7, 5'd8, 5'd10, 5'd11, 5'd12, 5'd13, 5'd14, 5'd15, 5'd16, 5'd17},
+            '{5'd0, 5'd2, 5'd3, 5'd4, 5'd5, 5'd6, 5'd7, 5'd8, 5'd9, 5'd10, 5'd11, 5'd13, 5'd14, 5'd15, 5'd16, 5'd17},
+            '{5'd0, 5'd2, 5'd3, 5'd4, 5'd5, 5'd6, 5'd7, 5'd8, 5'd9, 5'd10, 5'd11, 5'd12, 5'd13, 5'd14, 5'd15, 5'd16},
+            '{5'd0, 5'd1, 5'd2, 5'd3, 5'd4, 5'd5, 5'd6, 5'd7, 5'd8, 5'd9, 5'd10, 5'd11, 5'd12, 5'd13, 5'd14, 5'd15},
+            '{5'd0, 5'd1, 5'd2, 5'd3, 5'd4, 5'd5, 5'd6, 5'd7, 5'd8, 5'd9, 5'd10, 5'd11, 5'd12, 5'd13, 5'd14, 5'd14},
+            '{5'd0, 5'd1, 5'd2, 5'd3, 5'd4, 5'd5, 5'd6, 5'd7, 5'd8, 5'd9, 5'd9, 5'd10, 5'd11, 5'd12, 5'd13, 5'd14},
+            '{5'd0, 5'd1, 5'd2, 5'd3, 5'd4, 5'd5, 5'd6, 5'd7, 5'd7, 5'd8, 5'd9, 5'd10, 5'd11, 5'd12, 5'd13, 5'd13},
+            '{5'd0, 5'd1, 5'd2, 5'd3, 5'd4, 5'd5, 5'd5, 5'd6, 5'd7, 5'd8, 5'd9, 5'd10, 5'd11, 5'd11, 5'd12, 5'd13},
+            '{5'd0, 5'd1, 5'd2, 5'd3, 5'd4, 5'd4, 5'd5, 5'd6, 5'd7, 5'd8, 5'd8, 5'd9, 5'd10, 5'd11, 5'd12, 5'd12},
+            '{5'd0, 5'd1, 5'd2, 5'd3, 5'd3, 5'd4, 5'd5, 5'd6, 5'd7, 5'd7, 5'd8, 5'd9, 5'd10, 5'd11, 5'd11, 5'd12},
+            '{5'd0, 5'd1, 5'd2, 5'd3, 5'd3, 5'd4, 5'd5, 5'd6, 5'd6, 5'd7, 5'd8, 5'd9, 5'd9, 5'd10, 5'd11, 5'd11},
+            '{5'd0, 5'd1, 5'd2, 5'd3, 5'd3, 5'd4, 5'd5, 5'd6, 5'd6, 5'd7, 5'd8, 5'd8, 5'd9, 5'd10, 5'd11, 5'd11}
+        };
         logic signed [9:0] e_unb;
-        logic [7:0] frac;
         logic [23:0] lut_v;
+        logic [4:0] delta;
         e_unb = {2'b00, x[30:23]} - 10'sd127;
         lut_v = log2_lut(x[22:15]);
-        // Round Q0.24 to Q0.8 (with simple rounding)
-        frac  = lut_v[23:16];
-        f32_log2_q8 = {e_unb[7:0], 8'd0} + {8'd0, frac};
+        delta = RESIDUAL[x[22:19]][x[14:11]];
+        f32_log2_q12 = {e_unb, lut_v[23:12]} + {17'd0, delta} + {21'd0, lut_v[11]};
     endfunction
 
-    // Linear blend of two 8-bit channels with 8-bit weight t (0..255; 256 -> exact b)
-    // Uses 1 signed 9x9 multiply instead of 2 unsigned 9x9 multiplies.
-    function automatic logic [7:0] lerp8(input logic [7:0] a, input logic [7:0] b, input logic [8:0] t);
+    // The Q12 weight ranges from zero to one inclusive. Use one
+    // signed product per channel and round once at each blend.
+    function automatic logic [7:0] lerp8(input logic [7:0] a, input logic [7:0] b, input logic [12:0] t);
         logic signed [9:0]  diff;
-        (* multstyle = "dsp" *) logic signed [19:0] prod;
-        logic signed [19:0] res;
+        (* multstyle = "dsp" *) logic signed [23:0] prod;
+        logic signed [23:0] res;
         diff = $signed({2'b00, b}) - $signed({2'b00, a});
-        prod = diff * $signed({1'b0, t}) + 20'sd128;
-        res  = $signed({12'd0, a}) + (prod >>> 8);
+        prod = diff * $signed({1'b0, t}) + 24'sd2048;
+        res  = $signed({16'd0, a}) + (prod >>> 12);
         // A convex combination of two bytes stays in the byte range.
         lerp8 = res[7:0];
     endfunction
 
-    function automatic logic [31:0] lerp_rgba(input logic [31:0] c0, input logic [31:0] c1, input logic [8:0] t);
-        lerp_rgba = {
-            lerp8(c0[31:24], c1[31:24], t),
-            lerp8(c0[23:16], c1[23:16], t),
-            lerp8(c0[15:8],  c1[15:8],  t),
-            lerp8(c0[7:0],   c1[7:0],   t)
-        };
+    function automatic logic [23:0] lerp_rgb(input logic [31:8] a, b, input logic [12:0] t);
+        return {lerp8(a[31:24], b[31:24], t),
+                lerp8(a[23:16], b[23:16], t),
+                lerp8(a[15:8], b[15:8], t)};
     endfunction
 
-    // Compute bilinear tap indices i0, i1 and Q0.8 frac from wrapped Q1.16 coord and log2(size)
+    // Keep Q12 alpha across both bilinear steps and the level blend.
+    // Quantising to a byte at each step can turn a discarded tap into
+    // a depth-writing pixel near the 1/32 coverage threshold.
+    function automatic logic [12:0] expand_a(input logic [7:0] a);
+        // Exact round(a * 4096 / 255) over the byte range.
+        return {1'b0, a, a[7:4]} + 13'(a[3]);
+    endfunction
+    function automatic logic [12:0] lerp_a(input logic [12:0] a, b, input logic [12:0] t);
+        logic signed [13:0] diff;
+        (* multstyle = "dsp" *) logic signed [27:0] prod;
+        diff = $signed({1'b0, b}) - $signed({1'b0, a});
+        prod = diff * $signed({1'b0, t}) + 28'sd2048;
+        return a + prod[24:12];
+    endfunction
+
+    // Scale into texel space with 13 fractional bits. The normal
+    // level multiplies by 2^log_sz. Detail multiplies by 128 and
+    // 2^(scale-2). Both use the same right shift from Q31.
     task automatic calc_tex_loc(
-        input  logic [1:0]         wmode,
-        input  logic [3:0]         log_sz,  // 0..10 (size = 1 << log_sz)
-        input  logic [16:0]        q_coord,
-        output logic [10:0]        i0,
-        output logic [10:0]        i1,
-        output logic [8:0]         frac_q8
+        input  logic [1:0]  wmode,
+        input  logic [3:0]  log_sz,
+        input  logic [31:0] uv,
+        input  logic        detail,
+        input  logic [3:0]  scale,
+        output logic [10:0] i0,
+        output logic [10:0] i1,
+        output logic [12:0] frac_q12
     );
-        logic [16:0] s_q16;    // [0, 1.0] in Q1.16
-        logic [26:0] tc_full;  // s * size - 0.5 in signed Q11.16
-        logic signed [27:0] tc_s;
-        logic signed [11:0] fl;
+        logic [31:0] phase;
+        logic [4:0] shift;
+        logic [23:0] scaled;
+        logic [11:0] fl;
         logic [10:0] sz_mask;
         sz_mask = (11'd1 << log_sz) - 11'd1;
 
-        if (wmode == 2'd2) begin
-            // Mirror: odd integer flips frac
-            if (q_coord[16]) begin
-                s_q16 = (q_coord[15:0] == 16'd0) ? 17'h10000 : (17'h10000 - {1'b0, q_coord[15:0]});
-            end else begin
-                s_q16 = {1'b0, q_coord[15:0]};
-            end
-        end else begin
-            s_q16 = {1'b0, q_coord[15:0]};
-        end
+        // Detail repeats with the interval parity bit at half scale.
+        // Mirroring operates on the original Q1.23 base coordinate.
+        phase = {detail && uv[31], uv[30:0]};
+        if (wmode == 2'd2 && uv[31])
+            phase[31:8] = 24'h800000 - {1'b0, uv[30:8]};
+        shift = detail ? 5'd13 - {1'b0, scale} : 5'd18 - {1'b0, log_sz};
+        scaled = 24'(phase >> shift);
 
-        tc_full = {10'd0, s_q16} << log_sz;
-        tc_s    = $signed({1'b0, tc_full}) - 28'sd32768; // subtract 0.5 in Q16
-        fl      = tc_s[27:16];
-        frac_q8 = {1'b0, tc_s[15:8]};
+        // Subtract half a texel by toggling the top fractional bit
+        // and borrowing one from the index if that bit was clear.
+        fl = {1'b0, scaled[23:13]} - {11'd0, !scaled[12]};
+        frac_q12 = {1'b0, !scaled[12], scaled[11:1]} + {12'd0, scaled[0]};
 
         if (wmode == 2'd0) begin
             // Repeat (modulo power-of-2 size)
@@ -251,18 +288,20 @@ module r3d_tex_sample (
 
     settings_t prep, cfg;
     logic prep_valid, prep_bad;
-    logic [16:0] prep_uq, r_uq, r_vq;
-    logic signed [15:0] prep_log, r_lod_q8;
+    logic [31:0] prep_uq, r_uq, r_vq;
+    logic signed [21:0] prep_log;
+    logic signed [15:0] r_lod_q8;
     logic [31:0] prep_v, prep_lb;
-    wire [16:0] q16_res = f32_to_q16(prep_valid ? prep_v : u_f32);
-    wire signed [15:0] log2_res = f32_log2_q8(prep_valid ? prep_lb : inv_w_f32);
+    wire [31:0] q31_res = f32_to_q31(prep_valid ? prep_v : u_f32);
+    wire signed [21:0] log2_res = f32_log2_q12(prep_valid ? prep_lb : inv_w_f32);
     assign busy = prep_valid;
 
     // One bilinear group per level. The second group is either the
     // adjacent mip level or the detail texture, never both.
     logic setup_valid, pass, second_is_micro;
     logic [3:0] i_level;
-    logic [8:0] blend_t, fx, fy;
+    logic [8:0] blend_t;
+    logic [12:0] fx, fy;
     logic [10:0] lx, i0, i1;
     logic [9:0] ly, j0, j1;
     logic page;
@@ -273,9 +312,8 @@ module r3d_tex_sample (
     logic [8:0]         st_frac_l;
     logic [1:0]         loc_wu, loc_wv;
     logic [3:0]         loc_lu, loc_lv;
-    logic [16:0]        loc_qu, loc_qv;
     logic [10:0]        loc_o0, loc_o1, loc_p0, loc_p1;
-    logic [8:0]         loc_f, loc_g;
+    logic [12:0]        loc_f, loc_g;
     logic [10:0]        st_cur_lx;
     logic [9:0]         st_cur_ly;
     logic               st_cur_page;
@@ -306,8 +344,6 @@ module r3d_tex_sample (
             loc_wv      = cfg.wv;
             loc_lu      = (({1'b0, cfg.twc} + 4'd5) > st_level) ? (({1'b0, cfg.twc} + 4'd5) - st_level) : 4'd0;
             loc_lv      = (({1'b0, cfg.thc} + 4'd5) > st_level) ? (({1'b0, cfg.thc} + 4'd5) - st_level) : 4'd0;
-            loc_qu      = r_uq;
-            loc_qv      = r_vq;
             st_cur_page = cfg.page;
             st_cur_lx   = mip_x_base(st_level) + (cfg.tx >> st_level);
             st_cur_ly   = mip_y_base(st_level) + (cfg.ty >> st_level);
@@ -316,15 +352,15 @@ module r3d_tex_sample (
             loc_wv      = 2'd0;
             loc_lu      = 4'd7;
             loc_lv      = 4'd7;
-            loc_qu      = (sc_sh_u >= 4'd2) ? (r_uq << (sc_sh_u - 4'd2)) : (r_uq >> 1);
-            loc_qv      = (sc_sh_v >= 4'd2) ? (r_vq << (sc_sh_v - 4'd2)) : (r_vq >> 1);
             st_cur_page = ~cfg.page;
             st_cur_lx   = cfg.mid[1] ? 11'd128 : 11'd0;
             st_cur_ly   = {1'b0, cfg.mid[2], cfg.mid[0], 7'd0};
         end
 
-        calc_tex_loc(loc_wu, loc_lu, loc_qu, loc_o0, loc_o1, loc_f);
-        calc_tex_loc(loc_wv, loc_lv, loc_qv, loc_p0, loc_p1, loc_g);
+        calc_tex_loc(loc_wu, loc_lu, r_uq, pass && second_is_micro, sc_sh_u,
+                     loc_o0, loc_o1, loc_f);
+        calc_tex_loc(loc_wv, loc_lv, r_vq, pass && second_is_micro, sc_sh_v,
+                     loc_p0, loc_p1, loc_g);
     end
 
     function automatic logic [31:0] dilate_rgb(input logic [31:0] dst, input logic [31:0] src);
@@ -333,7 +369,8 @@ module r3d_tex_sample (
 
     typedef struct packed {
         logic at, te, ta, inv, pass, second;
-        logic [8:0] fx, fy, blend;
+        logic [12:0] fx, fy;
+        logic [8:0] blend;
     } filter_t;
     typedef struct packed {
         filter_t filt;
@@ -365,7 +402,11 @@ module r3d_tex_sample (
                                      (pair_ok || issue_idx[0]);
     wire advance_level = level_valid && (!issue_valid || last_tap);
     wire advance_setup = setup_valid && (!level_valid || advance_level);
-    wire do_second = st_frac_l != 0 || (cfg.micro && r_lod_q8[15]);
+    // A sub-step blend contributes nothing. Only request a detail map
+    // when its quantised weight is nonzero.
+    wire [15:0] detail_weight = (16'd0 - r_lod_q8) >> ({2'd0, cfg.mml} + 4'd1);
+    wire use_detail = cfg.micro && r_lod_q8[15] && detail_weight != 0;
+    wire do_second = st_frac_l != 0 || use_detail;
     wire last_level = advance_setup && (pass || !do_second);
     wire accept_pair = prep_valid && (!setup_valid || last_level);
 
@@ -383,7 +424,7 @@ module r3d_tex_sample (
                          tex_h_code >= 6 ? 3'd0 : tex_h_code,
                          tex_fmt, wrap_u, wrap_v, alpha_test, trans_edge,
                          texture_alpha, inverted, micro_tex, micro_id, micro_min_lod};
-                prep_uq <= q16_res;
+                prep_uq <= q31_res;
                 prep_v <= v_f32;
                 prep_lb <= lod_base_f32;
                 prep_log <= log2_res;
@@ -392,12 +433,17 @@ module r3d_tex_sample (
                 prep_valid <= 1'b1;
             end
             if (accept_pair) begin
-                logic signed [15:0] l_sum;
-                l_sum = (prep_log <<< 1) + log2_res;
+                logic signed [21:0] l_sum;
+                // Keep the full exponent through the sum, round once
+                // to Q8 and saturate outside the useful mip/detail range.
+                l_sum = 22'sd8 - (prep_log <<< 1) - log2_res;
                 cfg <= prep;
                 r_uq <= prep_uq;
-                r_vq <= q16_res;
-                r_lod_q8 <= prep_bad ? 16'sd0 : -l_sum;
+                r_vq <= q31_res;
+                if (prep_bad) r_lod_q8 <= 16'sd0;
+                else if (l_sum > 22'sd131072) r_lod_q8 <= 16'sd8192;
+                else if (l_sum < -22'sd131072) r_lod_q8 <= -16'sd8192;
+                else r_lod_q8 <= l_sum[19:4];
                 prep_valid <= 1'b0;
                 pass <= 1'b0;
                 setup_valid <= 1'b1;
@@ -416,12 +462,9 @@ module r3d_tex_sample (
                     if (st_frac_l != 0) begin
                         second_is_micro <= 1'b0;
                         blend_t <= st_frac_l;
-                    end else if (cfg.micro && r_lod_q8[15]) begin
-                        logic [15:0] neg_lod, scaled;
-                        neg_lod = 16'd0 - r_lod_q8;
-                        scaled = neg_lod >> ({2'd0, cfg.mml} + 4'd1);
+                    end else if (use_detail) begin
                         second_is_micro <= 1'b1;
-                        blend_t <= scaled > 128 ? 9'd128 : scaled[8:0];
+                        blend_t <= detail_weight > 128 ? 9'd128 : detail_weight[8:0];
                     end else begin
                         second_is_micro <= 1'b0;
                         blend_t <= 0;
@@ -495,7 +538,8 @@ module r3d_tex_sample (
     // Preserve the ordered alpha dilations, including ties. Round both
     // horizontal interpolations before the vertical and level blends.
     logic [31:0] dilated [0:3];
-    logic [31:0] h0, h1, level_colour, base_colour, colour;
+    logic [31:8] h0, h1, level_colour, base_colour, colour;
+    logic [12:0] a0, a1, level_a, base_a, alpha;
     filter_t d_tag, h_tag, v_tag, out_tag;
     logic d_valid, h_valid, v_valid, out_valid;
     always_ff @(posedge clk) begin
@@ -518,11 +562,18 @@ module r3d_tex_sample (
         end
         dilated[0] <= p00; dilated[1] <= p10;
         dilated[2] <= p01; dilated[3] <= p11;
-        h0 <= lerp_rgba(dilated[0], dilated[1], d_tag.fx);
-        h1 <= lerp_rgba(dilated[2], dilated[3], d_tag.fx);
-        level_colour <= lerp_rgba(h0, h1, h_tag.fy);
-        if (v_valid && !v_tag.pass) base_colour <= level_colour;
-        colour <= v_tag.pass ? lerp_rgba(base_colour, level_colour, v_tag.blend) : level_colour;
+        h0 <= lerp_rgb(dilated[0][31:8], dilated[1][31:8], d_tag.fx);
+        h1 <= lerp_rgb(dilated[2][31:8], dilated[3][31:8], d_tag.fx);
+        level_colour <= lerp_rgb(h0, h1, h_tag.fy);
+        a0 <= lerp_a(expand_a(dilated[0][7:0]), expand_a(dilated[1][7:0]), d_tag.fx);
+        a1 <= lerp_a(expand_a(dilated[2][7:0]), expand_a(dilated[3][7:0]), d_tag.fx);
+        level_a <= lerp_a(a0, a1, h_tag.fy);
+        if (v_valid && !v_tag.pass) begin
+            base_colour <= level_colour;
+            base_a <= level_a;
+        end
+        colour <= v_tag.pass ? lerp_rgb(base_colour, level_colour, {v_tag.blend, 4'd0}) : level_colour;
+        alpha <= v_tag.pass ? lerp_a(base_a, level_a, {v_tag.blend, 4'd0}) : level_a;
     end
 
     always_ff @(posedge clk) begin
@@ -530,8 +581,8 @@ module r3d_tex_sample (
         out_r <= out_tag.inv ? ~colour[31:24] : colour[31:24];
         out_g <= out_tag.inv ? ~colour[23:16] : colour[23:16];
         out_b <= out_tag.inv ? ~colour[15:8] : colour[15:8];
-        out_a <= ((out_tag.at && !out_tag.te && colour[7:0] >= 32) ||
-                  (!out_tag.ta && !out_tag.at)) ? 8'd255 : colour[7:0];
-        out_discard <= out_tag.at && !out_tag.te && colour[7:0] < 32;
+        out_a <= ((out_tag.at && !out_tag.te && alpha >= expand_a(8'd32)) ||
+                  (!out_tag.ta && !out_tag.at)) ? 13'd4096 : alpha;
+        out_discard <= out_tag.at && !out_tag.te && alpha < expand_a(8'd32);
     end
 endmodule

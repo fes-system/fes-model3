@@ -205,11 +205,11 @@ static bool run_sample(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex
                 ok = (std::abs(int(top->out_r) - er) <= tol) &&
                      (std::abs(int(top->out_g) - eg) <= tol) &&
                      (std::abs(int(top->out_b) - eb) <= tol) &&
-                     (std::abs(int(top->out_a) - ea) <= tol);
+                     (std::abs(int((top->out_a * 255 + 2048) >> 12) - ea) <= tol);
             }
             std::printf("  %-24s %s  got=(%u,%u,%u,%u,d=%d) exp=(%d,%d,%d,%d,d=%d) cyc=%d\n",
                         q.name, ok ? "PASS" : "FAIL",
-                        top->out_r, top->out_g, top->out_b, top->out_a, int(gd),
+                        top->out_r, top->out_g, top->out_b, (top->out_a * 255 + 2048) >> 12, int(gd),
                         er, eg, eb, ea, int(edisc), cyc + 1);
             return ok;
         }
@@ -222,8 +222,8 @@ static bool run_sample(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex
 // reference. Replay them in a continuous stream, alternating formats,
 // mip counts and alpha rules while the cache stalls between refill rows.
 static uint64_t sample_result(Vtex_sample_tb_top* top) {
-    return (uint64_t(top->out_discard) << 32) | (uint64_t(top->out_r) << 24) |
-           (uint64_t(top->out_g) << 16) | (uint64_t(top->out_b) << 8) | top->out_a;
+    return (uint64_t(top->out_discard) << 37) | (uint64_t(top->out_r) << 29) |
+           (uint64_t(top->out_g) << 21) | (uint64_t(top->out_b) << 13) | top->out_a;
 }
 
 static bool check_stream(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex_ram,
@@ -234,30 +234,37 @@ static bool check_stream(Vtex_sample_tb_top* top, const std::vector<uint16_t>& t
     int wait = stall_first ? 120 : 0;
     unsigned row = 0;
     size_t tx = 0, rx = 0, pending = 0;
-    int anticipated = -1;
+    int anticipated = -1, filling = -1;
     unsigned confirmed = 0;
     const size_t count = tests.size() * 8;
     for (size_t cycle = 0; cycle < 500 * count; ++cycle) {
         top->req_valid = tx != count;
         if (tx < count) present(top, tests[tx % tests.size()]);
+        // A hint for the following tile can appear as soon as the
+        // new request starts, even before its first data beat.
+        if (top->mem_req && filling < 0 && anticipated >= 0)
+            wait = std::max(wait, 3);
         memory(top, tex_ram, wait, row, rng);
         top->clk = 0; top->eval();
-        // A hint identifies the next actual miss, not another tap
-        // in this fill. It stays valid until the current burst ends.
-        if (top->mem_req && row == 1 && top->mem_ack && anticipated >= 0) {
-            if (top->mem_addr != anticipated) {
-                std::fprintf(stderr, "expected tile %d, requested %u\n", anticipated, top->mem_addr);
-                return false;
+        if (top->mem_req && filling < 0) {
+            filling = top->mem_addr;
+            if (anticipated >= 0) {
+                if (filling != anticipated) {
+                    std::fprintf(stderr, "expected tile %d, requested %d\n", anticipated, filling);
+                    return false;
+                }
+                anticipated = -1;
+                ++confirmed;
             }
-            anticipated = -1;
-            ++confirmed;
         }
+        if (filling >= 0 && (!top->mem_req || top->mem_addr != filling)) return false;
         if (top->mem_next & 0x4000) {
             int tile = top->mem_next & 0x3fff;
-            if (!top->mem_req || tile == top->mem_addr ||
+            if (!top->mem_req || tile == filling ||
                 (anticipated >= 0 && anticipated != tile)) return false;
             anticipated = tile;
-        }
+        } else if (anticipated >= 0 && top->mem_req) return false;
+        if (top->mem_ack && top->mem_row == 15) filling = -1;
         if (top->req_valid && !top->busy) ++tx;
         top->clk = 1; top->eval();
         pending = std::max(pending, tx - rx);
@@ -269,11 +276,45 @@ static bool check_stream(Vtex_sample_tb_top* top, const std::vector<uint16_t>& t
         if (++rx == count) {
             std::printf("  stream: %zu ordered results, %zu outstanding, %u hints confirmed\n",
                         count, pending, confirmed);
-            return pending >= (stall_first ? 32u : 3u) && confirmed > 0 && anticipated == -1;
+            return pending >= (stall_first ? 32u : 3u) && confirmed > 0 && anticipated == -1 && filling == -1;
         }
     }
     std::fprintf(stderr, "stream timeout after %zu inputs and %zu responses\n", tx, rx);
     return false;
+}
+
+// Check both ends of all constant intervals. A single log has less
+// than 2.1/4096 error. Even with inv_w used twice and the final Q8
+// rounding, the total level error stays below one filter step.
+static bool check_log(Vtex_sample_tb_top* top) {
+    double worst = 0.0;
+    int prev = -1;
+    for (unsigned bin = 0; bin < 4096; ++bin) {
+        for (unsigned end : {0u, 2047u}) {
+            unsigned m = (bin << 11) + end;
+            top->inv_w_f32 = 0x3f800000u + m;
+            top->eval();
+            int got = int32_t(top->dbg_log_q12);
+            double expected = 4096 * std::log2(1.0 + std::ldexp(double(m), -23));
+            worst = std::max(worst, std::abs(got - expected));
+            if (got < prev || got > 4096 || worst >= 2.1) {
+                std::fprintf(stderr, "log mantissa %06x got %d after %d, expected %.6f\n",
+                             m, got, prev, expected);
+                return false;
+            }
+            prev = got;
+        }
+    }
+    for (int exp = 1; exp < 255; ++exp) {
+        top->inv_w_f32 = unsigned(exp) << 23;
+        top->eval();
+        if (int32_t(top->dbg_log_q12) != 4096 * (exp - 127)) {
+            std::fprintf(stderr, "log exponent %d failed\n", exp);
+            return false;
+        }
+    }
+    std::printf("  log: 4096 bins, 254 powers, maximum error %.4f Q12 units\n", worst);
+    return true;
 }
 
 // Wrap r3d_tex_sample + r3d_tex_cache in a single simulation via top-level wrapper
@@ -339,6 +380,52 @@ int main(int argc, char** argv) {
     tests.push_back({ "tile_page_wrap", 1, 2016, 992, 0, 0, 7, 0, 0, false, false, true, false,
                       false, 0, 0, 0.0f, 0.0f, 1.0f, 1.0f });
 
+    // 1024-wide base levels need 18 fractional bits to locate
+    // a sample within 1/256 of a texel. The maximum micro scale
+    // advances by four detail texels per 1/65536 of a base UV.
+    for (int y : {383, 384, 385})
+        for (int x : {383, 384, 385})
+            tex_ram[y * SHEET_W + x] = (x == 384 && y == 384) ? 0x7fff : 0;
+    const float edge = (384.5f - 1.0f / 256) / 1024;
+    for (int wrap : {0, 1, 2}) {
+        for (float uv : {edge, edge - 2.0f, 2.0f - edge})
+            tests.push_back({"fine_base", 0, 0, 0, 5, 5, 0, wrap, wrap,
+                             false, false, false, false, false, 0, 0, uv, uv, 1.0f, 1.0f});
+    }
+    for (int lod : {0, 1, 2, 3}) {
+        const float span = 1024.0f * float(1 << (1 << lod));
+        for (float texel : {1.5f, 3.75f, 4.5f, -2.25f})
+            tests.push_back({"fine_micro", 0, 0, 0, 5, 5, 0, 0, 0,
+                             false, false, false, false, true, 2, lod,
+                             0.125f + texel / span, 0.25f + 1.5f / span, 1.0f, 256.0f});
+    }
+
+    // The red and green levels differ by a full channel. Values
+    // just below log table entries exercise the neglected low bits.
+    const auto below = [](int n) {
+        return std::nextafter(float(n) / 512.0f, 0.0f);
+    };
+    for (auto [w, base] : {std::pair{259, 510}, {361, 388}, {510, 258}})
+        tests.push_back({"fine_level", 0, 0, 0, 0, 0, 0, 0, 0, false, false, true, false,
+                         false, 0, 0, 0.25f, 0.25f, below(w), below(base)});
+    // The signed logarithm can be outside an eight-bit exponent even
+    // when both inputs are normal. Clamp to the right end of the chain.
+    for (int exponent : {-65, 65})
+        tests.push_back({"large_level", 0, 0, 0, 0, 0, 0, 0, 0, false, false, true, false,
+                         false, 0, 0, 0.25f, 0.25f, std::ldexp(1.0f, exponent), 1.0f});
+
+    // An interpolated value within one float of a power of two
+    // selects a single group at level 0, 1 or 2. A zero-weight
+    // second level must not occupy the cache or evict another tile.
+    const auto exact_start = tests.size();
+    for (float base : {64.0f, 32.0f, 16.0f})
+        for (float b : {std::nextafter(base, 0.0f), base, std::nextafter(base, 2.0f * base)})
+            tests.push_back({"power_level", 0, 0, 0, 0, 0, 0, 0, 0, false, false, true, false,
+                             true, 2, 0, 0.25f, 0.25f, 0.125f, b});
+
+    tests.push_back({"no_detail_weight", 0, 0, 0, 0, 0, 0, 0, 0, false, false, true, false,
+                     true, 2, 3, 0.25f, 0.25f, 1.0f, 1.015625f});
+
     // Off-centre interpolation distinguishes even/odd row order,
     // a duplicated neighbour, and the two edges of the cache tile.
     for (int y = 0; y < 32; ++y)
@@ -350,12 +437,17 @@ int main(int argc, char** argv) {
             tests.push_back({ "tile_group", 0, 512, 96, 0, 0, 7, 0, 0, false, false, true, false,
                               false, 0, 0, (x + 0.75f) / 32, (y + 1.25f) / 32, 1.0f, 1.0f });
 
-    int fails = 0;
+    int fails = check_log(top) ? 0 : 1;
     std::printf("r3d_tex_cache + r3d_tex_sample verification (%zu cases)\n", tests.size());
     std::vector<uint64_t> expected;
     for (const auto& q : tests) {
         auto before = top->dbg_hits + top->dbg_misses;
         if (!run_sample(top, tex_ram, q, rng)) fails++;
+        if (expected.size() >= exact_start && expected.size() < quad_start &&
+            top->dbg_hits + top->dbg_misses - before != 1) {
+            std::fprintf(stderr, "expected one tap group near level boundary %.9g\n", q.lod_base);
+            ++fails;
+        }
         if (expected.size() >= quad_start) {
             unsigned x = unsigned(q.u * 32 - 0.5f), y = unsigned(q.v * 32 - 0.5f);
             unsigned groups = (1u + (x % 16 == 15)) * (1u + (y % 16 == 15));
