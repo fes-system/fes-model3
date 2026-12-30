@@ -741,6 +741,7 @@ qsys_top soc_inst (
     extra_qsf += "set_global_assignment -name IP_FILE model3/ip/EMIF_Qsys/EMIF_Qsys_emif_ddr4a_0.ip\n"
     extra_qsf += "set_instance_assignment -name AUTO_CLOCK_ENABLE_RECOGNITION OFF -to u_model3|u_sys|u_cpu|u_lsu\n"
     extra_qsf += 'set_instance_assignment -name AUTO_CLOCK_ENABLE_RECOGNITION OFF -to "u_model3|u_sys|u_cpu|fetch_pc[*]"\n'
+    extra_qsf += 'set_instance_assignment -name AUTO_CLOCK_ENABLE_RECOGNITION OFF -to "u_model3|u_sys|u_cpu|u_icache|meta_bypass[*]"\n'
     extra_qsf += "set_global_assignment -name IP_FILE model3/ip/EMIF_Qsys/EMIF_Qsys_reset_in.ip\n"
     extra_qsf += "set_global_assignment -name VERILOG_FILE model3/fes_mister_lpddr_calibration.v\n"
     extra_qsf += "set_global_assignment -name VERILOG_FILE model3/fes_de25_pcm_capture.v\n"
