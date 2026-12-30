@@ -139,6 +139,7 @@ module ppc603e
     logic        if_id_valid;
     logic        if_buf_pred, if_id_pred, id_ex_pred;
     logic [15:0] branch_hint;
+    logic        local_taken;
     logic [1:0]  confidence, if_buf_dir, if_id_dir, id_ex_dir, train_dir;
     logic        train;
     logic [31:0] if_id_pc;
@@ -739,7 +740,7 @@ module ppc603e
         .discard   (ex_br_redir),
         .cpu_ack   (ic_cpu_ack),
         .cpu_rdata (ic_cpu_rdata),
-        .branch_hint, .link_hint, .confidence, .train,
+        .branch_hint, .local_taken, .link_hint, .confidence, .train,
         .train_pc  (id_ex_pc[13:2]),
         .train_value(train_dir),
         .icbi_req  (icbi_req),
@@ -816,7 +817,7 @@ module ppc603e
     wire cross_page_ok = !msr[MSR_IR] ||
                          (imtlb_bat && imtlb_valid &&
                           imtlb_vpage[31:17] == i_req_vaddr[31:17]);
-    wire predict = branch_hint[15] && (cross_page_ok || jump_mask == 5'd0);
+    wire predict = local_taken || (branch_hint[15] && cross_page_ok);
     wire [31:12] jump_page = {i_req_vaddr[31:17], i_req_vaddr[16:12] ^ jump_mask};
     logic        br_ctr_dec;
     logic [31:0] br_ctr_next;
@@ -1113,8 +1114,9 @@ module ppc603e
     assign ex_block_exec = wait_mem || ex_block_no_wmem;
     assign md_start  = is_md  && !md_started  && !ex_block_exec;
     wire store_wait = id_ex_dec.rd_fpr && fp_pending && !fpu_done && fp_dest == id_ex_dec.rs;
-    assign lsu_start = is_lsu && !lsu_started && (pipe_drained || simple_mem) &&
-                       !store_wait && !async_irq_any && !ex_block_exec;
+    wire lsu_ready_no_wmem = is_lsu && !lsu_started && (pipe_drained || simple_mem) &&
+                             !store_wait && !async_irq_any && !ex_block_no_wmem;
+    assign lsu_start = lsu_ready_no_wmem && !wait_mem;
     // A trapping operation may finish on the very next edge. Its
     // exception is a pulse, so launch only at a precise boundary,
     // including the last posted store.
@@ -1294,7 +1296,7 @@ module ppc603e
         endcase
     endfunction
 
-    wire mem_issue = lsu_start && simple_mem &&
+    wire mem_issue_no_wmem = lsu_ready_no_wmem && simple_mem &&
                      !msr[MSR_SE] && !id_ex_dec.is_serial &&
                      !(id_ex_dec.wr_ra && id_ex_dec.lsu_op == LSU_LOAD) &&
                      if_id_valid && !if_id_fault &&
@@ -1303,22 +1305,29 @@ module ppc603e
                                        id_ex_dec.lsu_op == LSU_FLOAD,
                                        mem_ahead,
                                        id_ra_hit, id_rb_hit, id_rs_hit, id_frc_hit);
+    wire mem_issue = mem_issue_no_wmem && !wait_mem;
     always_ff @(posedge clk) begin
         if (rst || ex_take_exc) mem_ahead <= 1'b0;
         else if (mem_issue) mem_ahead <= 1'b1;
         else if (lsu_last_ack) mem_ahead <= 1'b0;
     end
 
+    // Resolve the successor hazards in parallel with the D-cache hit.
+    // A reply can release an older MEM transfer or an already started
+    // scalar in EX. It cannot release an unissued or multi-beat op.
+    wire lsu_hold = is_lsu && !mem_issue_no_wmem && !(lsu_started && lsu_done);
+    wire need_ack = mem_ahead || lsu_hold;
+
     // Stall EX while waiting for sync exception drain, POW halt, trap eval, muldiv, FPU, or LSU completion.
     assign ex_stall = (id_ex_valid && !ex_take_exc) && (
-        wait_mem || checkstop_r || checkstop_enter ||
+        (need_ack && !lsu_last_ack) || checkstop_r || checkstop_enter ||
         (power_halt && !async_irq_ok) ||
         (is_alu_trap && !trap_eval_valid) ||
         (((id_ex_dec.unit == UNIT_EXC) || (id_ex_dec.unit == UNIT_ALU && alu_trap) ||
           trace_pending || iabr_hit || lsu_fault) && !pipe_drained) ||
         (is_md  && !md_done) ||
         (is_fpu && !fp_issue_no_wmem && !(fpu_started && fpu_done)) ||
-        (is_lsu && !mem_issue && !(lsu_started && (lsu_done || (simple_mem && lsu_last_ack))))
+        (lsu_hold && !(lsu_started && simple_mem))
     );
 
     assign dbg_lsu_stall = (ex_stall && is_lsu) || wait_mem;

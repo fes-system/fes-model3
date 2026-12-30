@@ -39,6 +39,15 @@ def main():
     case("fmadds", ONE, ONE, ONE, 0, 3)
     case("fnmadds", ONE, SIGN, ONE, 0, 2)
     for rn in range(4):
+        # Exact midpoint at the guard digit of a sum near 2. Carry
+        # through every possible run of low ones, into the exponent
+        # for length 23. Include either side of the midpoint.
+        for sign in (0, SIGN):
+            for ones in range(24):
+                a = ONE + (((1 << ones) - 1) << 29)
+                for delta in (-1, 0, 1):
+                    b = a + (1 << 29) + delta
+                    case("fadds", sign | a, sign | b, 0, rn, 2)
         # Even with the +192 adjustment the result can be below -126.
         # The normal precision carry must not enter subnormal repacking.
         # 2^-1074 * (1 - 2^-53) carries on rounding to nearest.
@@ -55,6 +64,17 @@ def main():
             case("fmadd", tiny, SIGN | other, 1 << ((i * 5) % 52), FPSCR_UE | rn)
             case("fmadds", tiny, other, ONE, FPSCR_UE | rn)
             case("fmuls", ONE - 1, 0, tiny, rn)
+        # Exact ties with either product leading bit. 1.5 times an odd
+        # low digit gives a half unit. Above 2 the unit doubles, so use
+        # even digits. Vary only the low double bit to test sticky.
+        for sign in (0, SIGN):
+            a = (ONE + (1 << 51)) | sign
+            for high in (0, 1):
+                for odd in (1, 3):
+                    c = ONE + (high << 51) + (odd << (29 + high))
+                    for delta in (-1, 0, 1):
+                        for op in ("fmuls", "fmadds", "fnmadds", "fmsubs", "fnmsubs"):
+                            case(op, a, SIGN, c + delta, rn | FPSCR_XE, 2 if not delta else 0)
         # Positive and negative exact cancellation, including -0.
         case("fsubs", ONE, ONE, 0, rn, 2)
         case("fnmsubs", ONE, ONE, ONE, rn, 3)

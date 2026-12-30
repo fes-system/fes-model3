@@ -227,24 +227,25 @@ module ppc603e_lsu
     assign start_dbat_hit  = |start_m;
     logic [31:17] bat_pa_q;
     logic [3:0]   bat_wimg_q;
+    // Lower entries win even for overlapping BATs. Resolve two pairs
+    // in parallel so the final address need only select between them.
+    // On a miss the speculative data come from entry 3 as before. Both
+    // permission and probe eligibility must then be false.
+    wire first_pair = |start_m[1:0];
+    wire [20:0] bat_01 = start_m[0] ?
+        {start_ent_pa[0][31:17], dbat_l[0][6:3], start_ent_ok[0], start_ent_probe[0]} :
+        {start_ent_pa[1][31:17], dbat_l[1][6:3], start_ent_ok[1], start_ent_probe[1]};
+    wire [20:0] bat_23 = start_m[2] ?
+        {start_ent_pa[2][31:17], dbat_l[2][6:3], start_ent_ok[2], start_ent_probe[2]} :
+        {start_ent_pa[3][31:17], dbat_l[3][6:3], start_m[3] && start_ent_ok[3],
+                                               start_m[3] && start_ent_probe[3]};
+    wire [20:0] bat_pick = first_pair ? bat_01 : bat_23;
     always_ff @(posedge clk) begin
-        bat_pa_q   <= start_m[0] ? start_ent_pa[0][31:17] :
-                      start_m[1] ? start_ent_pa[1][31:17] :
-                      start_m[2] ? start_ent_pa[2][31:17] :
-                                   start_ent_pa[3][31:17];
-        bat_wimg_q <= start_m[0] ? dbat_l[0][6:3] :
-                      start_m[1] ? dbat_l[1][6:3] :
-                      start_m[2] ? dbat_l[2][6:3] :
-                                   dbat_l[3][6:3];
+        bat_pa_q   <= bat_pick[20:6];
+        bat_wimg_q <= bat_pick[5:2];
     end
-    wire start_bat_ok = start_m[0] ? start_ent_ok[0] :
-                        start_m[1] ? start_ent_ok[1] :
-                        start_m[2] ? start_ent_ok[2] :
-                        start_m[3] ? start_ent_ok[3] : 1'b0;
-    wire start_bat_probe_hit = start_m[0] ? start_ent_probe[0] :
-                               start_m[1] ? start_ent_probe[1] :
-                               start_m[2] ? start_ent_probe[2] :
-                               start_m[3] ? start_ent_probe[3] : 1'b0;
+    wire start_bat_ok = bat_pick[1];
+    wire start_bat_probe_hit = bat_pick[0];
     wire start_single_beat = (mem_size == 2'd0) ||
                              (mem_size == 2'd1 && ea[2:0] != 3'd7) ||
                              (mem_size == 2'd2 && (!ea[2] || ea[1:0] == 2'b00)) ||
@@ -330,7 +331,8 @@ module ppc603e_lsu
     logic [2:0]  st_rot_amt;
     logic [63:0] st_packed, st_rot_out, ld_rot_out;
     logic [7:0]  st_mask;
-    logic [63:0] ld_word, ld_fp_single;
+    logic [63:0] ld_word;
+    logic [66:0] fp_load_q;
     logic [31:0] ld_int_raw, ld_int_fmt;
 
     assign st_req_we  = (cur_op == LSU_STORE) || (cur_op == LSU_STWCX) ||
@@ -357,7 +359,14 @@ module ppc603e_lsu
         for (int i = 0; i < 8; i++)
             ld_word[63 - 8*i -: 8] = accum_be_q[7 - i] ? fp_accum[63 - 8*i -: 8] : ld_rot_out[63 - 8*i -: 8];
     end
-    assign ld_fp_single = fp_single_to_double_load(ld_word[63:32]);
+    // Break the D-cache to writeback path at the last normalization
+    // shift. Only a loaded subnormal can require a nonzero shift. Keep
+    // it with the result for forwarding after the next operation starts.
+    wire [66:0] fp_load = cur_size == 2'd3 ? {3'd0, ld_word} :
+                          {fp_single_load_fields(ld_word[63:32]), 29'd0};
+    assign fp_rf_wdata = {fp_load_q[63:52], fp_load_q[51:29] << fp_load_q[66:64],
+                          fp_load_q[28:0]};
+
     assign ld_int_raw   = (cur_size == 2'd0) ? {24'd0, ld_word[63:56]} :
                           (cur_size == 2'd1) ? {16'd0, ld_word[63:48]} :
                                                ld_word[63:32];
@@ -379,7 +388,10 @@ module ppc603e_lsu
         d_we      = 1'b0;
         d_cmo     = 3'd0;
         d_vaddr   = cur_ea[31:3];
-        d_addr    = cur_pa[31:3];
+        // A BAT probe is registered only on entry to ST_XLATE and
+        // clears on the next clock. Its address can feed the tag lookup
+        // directly. Only the line operations below change the beat.
+        d_addr    = {bat_lookup_q ? bat_pa_q : cur_pa[31:17], cur_pa[16:3]};
         d_be      = 8'd0;
         d_wdata   = 64'd0;
         icbi_req  = 1'b0;
@@ -398,7 +410,6 @@ module ppc603e_lsu
             ST_REQ, ST_XLATE: begin
                 d_req   = (state == ST_REQ) || bat_lookup_q;
                 d_we    = st_req_we;
-                d_addr  = {bat_lookup_q ? bat_pa_q : cur_pa[31:17], cur_pa[16:3]};
                 d_wdata = st_rot_out;
                 d_be    = split_second ? (8'hFF << 3'(4'd8 - {1'b0, byte_off})) : (st_mask >> cur_ea[2:0]);
             end
@@ -406,7 +417,6 @@ module ppc603e_lsu
             ST_MULT: begin
                 d_req  = 1'b1;
                 d_we   = (cur_op == LSU_STMW);
-                d_addr = cur_pa[31:3];
                 if (cur_ea[2]) begin
                     d_be    = 8'h0F;
                     d_wdata = {32'd0, rf_rdata};
@@ -419,14 +429,12 @@ module ppc603e_lsu
             ST_STR_RD: begin
                 d_req  = 1'b1;
                 d_we   = 1'b0;
-                d_addr = cur_pa[31:3];
                 d_be   = 8'h01 << (3'd7 - cur_ea[2:0]);
             end
 
             ST_STR_WR: begin
                 d_req   = 1'b1;
                 d_we    = 1'b1;
-                d_addr  = cur_pa[31:3];
                 d_be    = 8'h01 << (3'd7 - cur_ea[2:0]);
                 d_wdata = {8{rf_rdata[8*(3 - int'(byte_idx[1:0])) +: 8]}};
             end
@@ -436,7 +444,7 @@ module ppc603e_lsu
                     d_req   = 1'b1;
                     d_we    = 1'b1;
                     d_cmo   = 3'd4;
-                    d_addr  = {cur_pa[31:5], 2'b00};
+                    d_addr[4:3] = 2'b00;
                     d_be    = 8'hFF;
                     d_wdata = 64'd0;
                 end
@@ -451,7 +459,7 @@ module ppc603e_lsu
                     d_req   = 1'b1;
                     d_cmo   = (cur_op == LSU_DCBF)  ? 3'd1 :
                               (cur_op == LSU_DCBST) ? 3'd2 : 3'd3;
-                    d_addr  = {cur_pa[31:5], 2'b00};
+                    d_addr[4:3] = 2'b00;
                 end
             end
 
@@ -495,7 +503,7 @@ module ppc603e_lsu
         if (cur_op == LSU_FLOAD) begin
             fp_rf_we    <= 1'b1;
             fp_rf_waddr <= cur_reg;
-            fp_rf_wdata <= (cur_size == 2'd3) ? ld_word : ld_fp_single;
+            fp_load_q   <= fp_load;
         end else if (cur_op == LSU_LOAD || cur_op == LSU_LWARX) begin
             rf_we    <= 1'b1;
             rf_waddr <= cur_reg;
@@ -829,7 +837,7 @@ module ppc603e_lsu
                             if (cur_op == LSU_FLOAD) begin
                                 fp_rf_we    <= 1'b1;
                                 fp_rf_waddr <= cur_reg;
-                                fp_rf_wdata <= (cur_size == 2'd3) ? ld_word : ld_fp_single;
+                                fp_load_q   <= fp_load;
                             end else if (cur_op == LSU_LOAD) begin
                                 rf_we    <= 1'b1;
                                 rf_waddr <= cur_reg;

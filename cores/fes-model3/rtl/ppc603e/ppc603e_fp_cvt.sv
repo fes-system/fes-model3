@@ -136,11 +136,12 @@ package ppc603e_fp_pkg;
     endfunction
 
     // Architected lfs single->double load conversion (MPCFPE32B Appendix D.6).
-    // Parallel nibble CLZ + 2-stage shift keeps late D-cache load data shallow at 150 MHz.
-    function automatic logic [63:0] fp_single_to_double_load(input logic [31:0] w);
+    // Return the final shift and the upper 35 bits of the double.
+    // The LSU applies the fine shift to the registered fraction.
+    function automatic logic [37:0] fp_single_load_fields(input logic [31:0] w);
         logic        s, z0, z1, z2, z3, z4, z01, z0123, sh4, f_zero;
         logic [7:0]  e;
-        logic [22:0] f, f_pre, s_hi, fn, f_out;
+        logic [22:0] f, f_pre, s_hi;
         logic [1:0]  n0, n1, n2, n3, n4, n5, c_hi, lz_low;
         logic [4:0]  lz;
         logic [10:0] ed;
@@ -178,7 +179,6 @@ package ppc603e_fp_pkg;
         lz    = {c_hi, sh4, lz_low};
         f_pre = {f[21:0], 1'b0};
         s_hi  = z0123 ? {f_pre[6:0], 16'd0} : (z01 ? {f_pre[14:0], 8'd0} : f_pre);
-        fn    = s_hi << {sh4, lz_low};
 
         if (e == 8'hFF) begin
             ed = 11'h7FF;
@@ -187,8 +187,8 @@ package ppc603e_fp_pkg;
         end else begin
             ed = {e[7], {3{~e[7]}}, e[6:0]};
         end
-        f_out = (e == 8'd0) ? fn : f;
-        fp_single_to_double_load = {s, ed, f_out, 29'd0};
+        fp_single_load_fields = (e == 8'd0) ? {sh4, lz_low, s, ed, s_hi} :
+                                               {3'd0, s, ed, f};
     endfunction
 
 endpackage

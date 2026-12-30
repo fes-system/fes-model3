@@ -121,6 +121,27 @@ def segments():
         ])
         boot.append(d(16, 16, 0, (loop - len(boot)) * 4))  # bdnz
 
+    # Check every subnormal leading bit through the store bypass.
+    # Load a split single, then a raw double, then both signs of lfs.
+    operands = [0x3FF23456, 0x89ABCD80, 0x00000700, 0]
+    boot.extend(load(9, 0x50300))
+    for op, offset, high, low in [(48, 7, 0xB6CC0000, 0), (50, 0, 0x3FF23456, 0x89ABCD80)]:
+        boot.extend([d(op, 3, 9, offset), d(54, 3, 9, -8)])  # load then stfd
+        for part, expected in [(-8, high), (-4, low)]:
+            boot.extend([d(32, 13, 9, part), *load(15, expected), 0x7F0D7808])
+
+    for i in range(23):
+        bits = ((3 << 21) >> i) | ((i & 1) << 31)
+        value, = struct.unpack(">f", struct.pack(">I", bits))
+        operands.extend([bits, 0, *struct.unpack(">II", struct.pack(">d", value))])
+    yield 0x50300, operands
+    boot.extend([d(14, 8, 0, 23), mtspr(9, 8)])
+    loop = len(boot)
+    boot.extend([d(14, 9, 9, 16), d(48, 3, 9, 0), d(54, 3, 9, 0)])
+    for part in (0, 4):
+        boot.extend([d(32, 13, 9, part), d(32, 15, 9, part + 8), 0x7F0D7808])
+    boot.append(d(16, 16, 0, (loop - len(boot)) * 4))  # bdnz
+
     boot.extend([
         # With VSID and API zero, fill DTLB sets 31 and 0 with
         # nonadjacent physical pages. The tag changes at the wrap.

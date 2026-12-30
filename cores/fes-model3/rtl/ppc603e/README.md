@@ -94,8 +94,10 @@ for the configuration of each fit.
   EX/MEM and MEM/WB into EX, plus operand-register refresh while EX is stalled.
   The I-cache records targets of relative B within the same aligned
   128 KiB region and relative BC within the same 4 KiB page. A saved
-  target reuses redundant displacement sign bits. Each hit restores
-  the original opcode regardless of predicted direction. A branch to
+  target reuses redundant displacement sign bits. Each way restores
+  the original instruction and checks for a taken branch within the
+  page in parallel with tag lookup. Only an eligible hit can use that
+  result. Bypass and refill words pass through unchanged. A branch to
   another page needs real mode or a matching instruction BAT. An
   ordinary `blr` can use LR when older writers have resolved. EX can
   supply a link from an older branch directly.
@@ -110,6 +112,16 @@ for the configuration of each fit.
   A plain scalar transfer can leave EX while it waits for memory. MEM
   keeps its PC and instruction until the last reply or a fault. An
   independent non-branch successor can execute on that last reply.
+  Two pairs of data BAT entries select their physical tags, cache
+  attributes and permissions in parallel. The lowest matching entry
+  wins, and a miss cannot authorize a probe.
+  During an early BAT lookup the registered probe selects the translated
+  tag directly. Its enable lasts one cycle per eligible start, including
+  back-to-back starts. Line operations clear only the beat index.
+  The LSU checks successor hazards in parallel with the D-cache hit.
+  A missing last reply still blocks both issue and advancement while
+  an older transfer is in MEM. A scalar held in EX can advance on its
+  own last reply. Other transfers must wait for completion.
   Branches wait for `mem_ahead` to clear so D-cache acks never feed
   branch redirects. Integer trap instructions (`tw`/`twi`) evaluate
   their 32-bit compare in a second registered cycle (`trap_eval_valid`)
@@ -139,6 +151,10 @@ for the configuration of each fit.
   the nonzero remainder as sticky. This covers the possible one-bit
   normalization shift, the 24-bit significand and the rounding bits.
   Double results use all 56 quotient bits.
+  The LSU registers the sign, exponent, coarse fraction and remaining
+  zero-to-seven-bit shift together on a single load. Writeback and the
+  bypass paths use the same normalized result. Double loads use a zero
+  shift and preserve the entire payload.
   Nonzero subnormal operands normalize in parallel at one bit per clock.
   Normal adds, normalized subnormals and fused products share the
   magnitude comparator and aligner. The arithmetic unit aligns the first
@@ -149,10 +165,13 @@ for the configuration of each fit.
   With `FOLD_SINGLE=1`, a normal single-precision multiply can start
   on acceptance, including a fused operation with a normal or zero
   addend. A product of two `lfs` values needs only the upper partial product.
-  The unit can round a normal result directly from the product, the
-  exact sum or the cancellation normalizer. It keeps the guard bit and
-  sticky bits through the final rounding and retains the full path at
-  the exponent limits. Both schedules commit through `ST_FINISH`.
+  Multiplying two normalized significands places the leading bit at
+  position 105 or 104. A normal single product takes its fraction and
+  guard bit directly from that alignment, bypassing the sum normalizer.
+  An exact sum can round directly or use the cancellation normalizer.
+  All paths preserve guard and sticky bits through rounding. Results
+  at the exponent limits use the general packer. Both schedules commit
+  through `ST_FINISH`.
   Enabling underflow uses a normalized significand and an adjusted
   exponent, even if a wide input still falls below the single-precision
   range after adjustment. Only gradual underflow shifts the significand.

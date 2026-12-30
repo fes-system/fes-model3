@@ -59,6 +59,8 @@ int main() {
             }
             const bool ack = dut.cpu_ack;
             check(bool(dut.demand_return) == (ack && reads == 8), "wrong demand marker", pa);
+            check(bool(dut.local_taken) == ((dut.branch_hint & 0xfc00) == 0x8000),
+                  "wrong same-page prediction", pa);
             if (ack && hint >= 0)
                 check((dut.branch_hint & 0x8000 ? dut.branch_hint : 0) == hint,
                       "wrong local branch prediction", pa);
@@ -261,6 +263,8 @@ int main() {
     branch(0x63040, 0x4e800020, 0); // unresolved LR
     dut.link_hint = 0x9821;
     branch(0x63080, 0x4e800020, 0x9821);
+    dut.link_hint = 0x83a1;
+    branch(0x630a0, 0x4e800020, 0x83a1); // resolved LR within the page
     branch(0x630c0, 0x4e800021, 0); // bclrl
     branch(0x63100, 0x4d820020, 0); // conditional
     branch(0x63140, 0x4e800420, 0); // bctr
