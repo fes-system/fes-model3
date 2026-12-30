@@ -114,6 +114,7 @@ module r3d_top
     output logic [31:0]  dbg_nodes_visited,
     output logic [31:0]  dbg_nodes_culled,
     output logic [31:0]  dbg_tris_out,
+    output logic [27:0]  phase_events,
     output logic [31:0]  dbg_px_tested,
     output logic [31:0]  dbg_px_passed_z,
     output logic [31:0]  dbg_px_shaded,
@@ -354,6 +355,7 @@ module r3d_top
     // -------------------------------------------------------------------------
     // Rasteriser / fog / LOS
     // -------------------------------------------------------------------------
+    wire [21:0] raster_events;
     logic        r_vp_load, r_tri_valid, r_tri_ready, r_busy, r_done;
     r3d_vp_t     r_vp_in;
     r3d_tri_t    r_tri_in;
@@ -449,6 +451,7 @@ module r3d_top
         .fb_wr_depth      (fb_wr_depth),
         .fb_wr_stencil    (fb_wr_stencil),
         .fb_wr_ack        (fb_wr_ack),
+        .raster_events,
         .dbg_px_tested    (dbg_px_tested),
         .dbg_px_passed_z  (dbg_px_passed_z),
         .dbg_px_shaded    (dbg_px_shaded)
@@ -895,6 +898,17 @@ module r3d_top
         end
     end
 
+    // Both groups sample the same frame clock. Exclude idle intervals.
+    logic [27:22] top_events;
+    always_ff @(posedge clk) begin
+        phase_events <= top_events[22] ? {top_events, raster_events} : 28'd0;
+        top_events[22] <= frame_busy;
+        top_events[23] <= r_tri_ready && r_tri_valid;
+        top_events[24] <= tc_req_valid && tc_busy;
+        top_events[25] <= tc_mem_req;
+        top_events[26] <= g_tri_valid && !g_tri_ready;
+        top_events[27] <= state == ST_RUN_GEOM && !r_tri_valid && !r_busy;
+    end
 endmodule
 
 // A triangle occupies four 256-bit beats. Keep the oldest 512 entries
