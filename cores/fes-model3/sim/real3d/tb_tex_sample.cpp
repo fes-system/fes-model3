@@ -205,11 +205,11 @@ static bool run_sample(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex
                 ok = (std::abs(int(top->out_r) - er) <= tol) &&
                      (std::abs(int(top->out_g) - eg) <= tol) &&
                      (std::abs(int(top->out_b) - eb) <= tol) &&
-                     (std::abs(int(top->out_a) - ea) <= tol);
+                     (std::abs(int((top->out_a * 255 + 2048) >> 12) - ea) <= tol);
             }
             std::printf("  %-24s %s  got=(%u,%u,%u,%u,d=%d) exp=(%d,%d,%d,%d,d=%d) cyc=%d\n",
                         q.name, ok ? "PASS" : "FAIL",
-                        top->out_r, top->out_g, top->out_b, top->out_a, int(gd),
+                        top->out_r, top->out_g, top->out_b, (top->out_a * 255 + 2048) >> 12, int(gd),
                         er, eg, eb, ea, int(edisc), cyc + 1);
             return ok;
         }
@@ -222,8 +222,8 @@ static bool run_sample(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex
 // reference. Replay them in a continuous stream, alternating formats,
 // mip counts and alpha rules while the cache stalls between refill rows.
 static uint64_t sample_result(Vtex_sample_tb_top* top) {
-    return (uint64_t(top->out_discard) << 32) | (uint64_t(top->out_r) << 24) |
-           (uint64_t(top->out_g) << 16) | (uint64_t(top->out_b) << 8) | top->out_a;
+    return (uint64_t(top->out_discard) << 37) | (uint64_t(top->out_r) << 29) |
+           (uint64_t(top->out_g) << 21) | (uint64_t(top->out_b) << 13) | top->out_a;
 }
 
 static bool check_stream(Vtex_sample_tb_top* top, const std::vector<uint16_t>& tex_ram,

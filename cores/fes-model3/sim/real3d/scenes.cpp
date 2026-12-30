@@ -1023,6 +1023,72 @@ bool check_mip_micro(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// A 32x32 alpha mask covers an array of overlapping quads. Vary the
+// projection and polygon alpha independently so the product lands on
+// both sides of 1/32, including at a clipped edge.
+void build_alpha_boundary(RefRenderer& r) {
+    std::vector<uint16_t> tex(32 * 32), packet;
+    for (unsigned j = 0; j < tex.size(); ++j) {
+        const unsigned k = ((j / 32) ^ j) & 31;
+        tex[j] = k < 8 ? 0x7fff : (k < 21 ? 0x001f : 0xfc00);
+    }
+    swizzle_16bit_level(packet, tex.data(), 32, 32);
+    upload_via_vrom(r, 0x1000, encode_tex_hdr(0, 0, 0, 0, 0, 1, true, false, false), packet);
+
+    uint32_t tail = 0x100;
+    for (int j = 0; j < 128; ++j) {
+        PolyCfg p;
+        const int word = (19 * (j + 1)) & 127;
+        p.last = j == 127;
+        p.is_quad = p.textured = p.trans_layer = true;
+        p.tex_alpha = word & 64;
+        p.tex_np_raw = 0x8000;
+        p.poly_alpha_en = j % 9 != 0;
+        p.alpha_32 = (word + 6) & 31;
+        p.light_en = j & 2;
+        p.smooth = j & 4;
+        p.spec_en = word & 8;
+        p.spec_val = word & 63;
+        p.shininess = (j / 9) & 3;
+        p.r = (3 * j + 107) & 255;
+        p.g = (13 * j + 201) & 255;
+        p.b = (7 * j + 131) & 255;
+        const float x = float((j % 16) * 15 - 122) / 16;
+        const float y = float((j / 16) * 30 - 122) / 16;
+        const float z = -8.0f + (j % 7) * 0.0625f;
+        const float right = x + 1.53125f;
+        const float top = y + 1.5625f;
+        p.v[0] = {x,     y,   z, 0, 0, 127, 0,  0,  0};
+        p.v[1] = {right, y,   z, 0, 0, 127, 0, 32,  0};
+        p.v[2] = {right, top, z, 0, 0, 127, 0, 32, 32};
+        p.v[3] = {x,     top, z, 0, 0, 127, 0,  0, 32};
+        tail = write_poly(r, tail, p);
+    }
+    write_cull_node(r, 0x100, 0x01000100u);
+    VpCfg vp;
+    vp.w = vp.h = 256;
+    vp.y = SCREEN_H - vp.h;
+    vp.b = -1;
+    vp.t = vp.sun_z = 1;
+    vp.sun_int = 0.75f;
+    vp.amb_int = 0.25f;
+    setup_basic_vp(r, vp, 0x100);
+}
+
+bool check_alpha_boundary(const RefRenderer& r, std::string& msg) {
+    // At these two samples the reference alphas are 0.031221 and
+    // 0.031629 respectively. Only the latter should write depth.
+    const int below = 80 * SCREEN_W + 3;
+    const int above = 172 * SCREEN_W + 161;
+    if (r.raw_mark[below] || r.depth_buf[below] != 0 || !r.raw_mark[above] ||
+        (r.raw_rgba[above] & 255) != 8 || r.depth_buf[above] <= 0) {
+        msg = "alpha cut did not separate the two boundary samples";
+        return false;
+    }
+    return true;
+}
+
+
 // Exercise all 64 gain codes, both shading modes and all four powers.
 // With a quarter-strength sun even the highest highlight stays below
 // saturation. Change the gain between adjacent quads.
@@ -1424,6 +1490,7 @@ std::vector<SceneDesc> get_all_scenes() {
         { "cull_tree",     false, false, build_cull_tree,     check_cull_tree },
         { "tex_formats",   false, false, build_tex_formats,   check_tex_formats },
         { "mip_micro",     false, false, build_mip_micro,     check_mip_micro },
+        { "alpha_boundary", false, false, build_alpha_boundary, check_alpha_boundary },
         { "specular_gain", false, false, build_specular_gain, check_specular_gain },
         { "lighting_spec", false, false, build_lighting_spec, check_lighting_spec },
         { "spot_grid", false, false, build_spot_grid, check_spot_grid },

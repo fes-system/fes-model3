@@ -39,7 +39,7 @@ module tex_sample_tb_top (
     output logic [7:0]   out_r,
     output logic [7:0]   out_g,
     output logic [7:0]   out_b,
-    output logic [7:0]   out_a,
+    output logic [12:0]  out_a,
     output logic         out_discard,
 
     output logic signed [31:0] dbg_log_q12,

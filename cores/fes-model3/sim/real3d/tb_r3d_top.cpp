@@ -499,6 +499,17 @@ int main(int argc, char** argv) {
              sc.name == "viewport_order" || sc.name == "viewport_state") && bad_px != 0) ok = false;
         if ((sc.name == "spot_grid" || sc.name == "span_grid" || sc.name == "edge_units") &&
             max_diff != 0) ok = false;
+        if (sc.name == "alpha_boundary") {
+            if (max_diff > 2 || fb.mark != ref.raw_mark) ok = false;
+            for (int i = 0; i < W * H; ++i) {
+                if (bool(fb.depth[i]) != bool(ref.depth_buf[i])) {
+                    std::fprintf(stderr, "alpha_boundary changed depth coverage at %d,%d\n",
+                                 i % W, i / W);
+                    ok = false;
+                    break;
+                }
+            }
+        }
         if (sc.name == "specular_gain") {
             if (max_diff > 1 || ref.stats.pixels_shaded != 31744u) ok = false;
             if (bulk && !stall_depth && cycles > 80000u) {
