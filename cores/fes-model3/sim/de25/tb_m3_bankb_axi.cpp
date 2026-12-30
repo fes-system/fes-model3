@@ -1033,9 +1033,15 @@ int main(int argc, char** argv) {
     read_tile(0x350, 0x350, true);
     read_tile(0x3e000, 0x3e000, true);
     for (unsigned i = 0x350; i < 0x358; ++i) read_tile(i, i, false);
+    // Equal offsets in different 32 KiB pages coexist. Walk the same
+    // eight lanes in both directions without issuing another read.
     read_tile(0x2357, 0x2357, true);
-    read_tile(0x357, 0x357, true);
-    chk("tile_cache_lanes_and_alias", tile_ok, vram_reads);
+    for (unsigned i = 0x350; i < 0x358; ++i) {
+        read_tile(i, i, false);
+        read_tile(i + 0x2000, i + 0x2000, false);
+    }
+    chk("tile_cache_lanes_and_pages", tile_ok, vram_reads);
+    // Write the last address (page 1). Page 0 must stay resident.
     top->tg_vram_req = 1;
     top->tg_vram_we = 1;
     top->tg_vram_be = 1;
@@ -1044,8 +1050,9 @@ int main(int argc, char** argv) {
     tile_ok &= top->tg_vram_ack;
     top->tg_vram_req = 0;
     tick();
-    read_tile(0x357, 0x3AB, true);
-    read_tile(0x357, 0x3AB, false);
+    read_tile(0x357, 0x357, false);
+    read_tile(0x2357, 0x23AB, true);
+    read_tile(0x2357, 0x23AB, false);
     read_tile(0x3e000, 0x3e000, false);
     chk("tile_posted_invalidation", tile_ok && !top->axi_fault, vram_reads);
     top->guest_rst = 1;
@@ -1053,6 +1060,26 @@ int main(int argc, char** argv) {
     top->guest_rst = 0;
     read_tile(0x357, 0x1234, true);
     chk("tile_reset_miss", tile_ok && !top->axi_fault, vram_reads);
+
+    // With no writes the adjacent rows of 32 separate 8x8 patterns
+    // should take one DDR transaction per pattern. Then change pages
+    // and offsets together so they *do* alias. Never return another
+    // page's tag or payload, even when the low address bits move.
+    unsigned before_rows = vram_reads;
+    for (unsigned row = 0; row < 8; ++row) {
+        for (unsigned page = 0; page < 32; ++page) {
+            unsigned w = (page << 13) | 0x40 | row;
+            read_tile(w, w, row == 0);
+        }
+    }
+    chk("tile_pattern_rows", tile_ok && vram_reads == before_rows + 32, vram_reads - before_rows);
+    for (unsigned n = 0; n < 33; ++n) {
+        unsigned page = n % 32;
+        unsigned w = (page << 13) | ((0x31a ^ (page * 33)) << 3);
+        read_tile(w + 5, w + 5, true);
+        read_tile(w + 3, w + 3, false);
+    }
+    chk("tile_pattern_tag_conflict", tile_ok && !top->axi_fault, vram_reads);
 
     // Fill one scanout burst. Neither read hit should need a turn on
     // DDR, even if an unrelated Real3D AR is held under backpressure.
