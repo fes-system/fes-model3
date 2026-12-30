@@ -119,7 +119,9 @@ waits before bus arbitration until that scan finishes. This leaves
 the port free for the remaining rows. A transfer that owns the port
 keeps it through acknowledgement. The next draw reopens the window.
 An upload can cross a vertical blank. With no further draw the hold
-expires at the second blank.
+on starting a scan expires at the second blank. An unfinished scan
+still protects a deferred store until its last pixel, even across a
+draw or several blanks.
 
 A pending scan that has waited through two blanks gets the next
 eligible window even if the guest writes continuously after each

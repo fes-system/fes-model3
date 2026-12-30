@@ -1376,8 +1376,15 @@ module m3_tile_update (
     end
     wire overdue = blanks[1];
     wire changing = held || uploading;
-    assign wait_for_scan = (scanning || (overdue && active)) &&
-                           pattern_write && (held || (active && drew));
+    // A scan can stall across several blanks. Once it defers a
+    // pattern store, keep the store out of arbitration for the
+    // rest of that scan even if the upload window reopens.
+    logic deferred;
+    wire protect = (scanning || (overdue && active)) && (held || (active && drew));
+    assign wait_for_scan = pattern_write && (deferred || protect);
+    always_ff @(posedge clk) begin
+        deferred <= !rst && !scan_done && (scanning || scan_start) && wait_for_scan;
+    end
     assign wait_for_draw = changing && !overdue;
     always_ff @(posedge clk) begin
         if (rst || draw) begin

@@ -124,6 +124,43 @@ int main(int argc, char **argv) {
         d.eval();
         ++cycles;
     };
+    // A slow scan can outlast the two-blank limit on starting
+    // another one. Neither that limit nor a new draw may release
+    // a store that could still change the rows left to read.
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        d.rst = 1;
+        edge();
+        d.rst = 0;
+        d.draw = d.active = 1;
+        d.write_req = d.blank_start = 0;
+        d.scan_start = 1;
+        edge();
+        d.scan_start = d.draw = 0;
+        d.scan_pending = d.write_req = 1;
+        d.addr = 0x3d7ff;
+        edge();
+        for (unsigned field = 0; field < 4; ++field) {
+            d.active = 0;
+            d.blank_start = 1;
+            d.draw = mode == 1;
+            edge();
+            if (!d.wait_for_scan) {
+                std::fprintf(stderr, "FAIL: store escaped on blank %u, mode %u\n",
+                             field + 1, mode);
+                return 1;
+            }
+            d.active = 1;
+            d.blank_start = d.draw = 0;
+            edge();
+            if (!d.wait_for_scan || (field >= 1 && d.wait_for_draw)) return 1;
+        }
+        d.scan_pending = 0;
+        d.rst = mode == 2;
+        d.scan_done = !d.rst;
+        edge();
+        if (d.wait_for_scan) return 1;
+        d.scan_done = d.write_req = 0;
+    }
     d.rst = 1;
     edge();
     d.rst = 0;
