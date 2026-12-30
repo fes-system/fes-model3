@@ -43,8 +43,8 @@ module r3d_tex_cache (
     logic [7:0] offset_q;
     logic [6:0] fill_index;
     logic [17:0] fill_tags, tags_q;
-    logic [255:0] even_q, odd_q;
-    logic [3:0] x_q, row_q;
+    logic [31:0] even_q, odd_q;
+    logic odd_first;
     wire [8:0] tag = {1'b1, tile_q[13:10], tile_q[6:3]};
     // Write the tag on allocation. A younger tap for the same set
     // uses the forwarded reservation instead of a colliding RAM read.
@@ -108,18 +108,15 @@ module r3d_tex_cache (
     // Interleave even and odd rows to read both without duplicating
     // storage. An odd starting row needs the next even row.
     wire [2:0] even_row = rd_row[3:1] + {2'd0, rd_row[0]};
-    r3d_sdpram #(.WIDTH(256), .DEPTH(1024), .RAM_STYLE("M20K, no_rw_check")) u_even (
+    wire [3:0] column = taps[get][3:0];
+    r3d_tex_row u_even (
         .clk, .we(refill && !mem_row[0]), .waddr({fill_index, mem_row[3:1]}), .wdata(mem_rdata),
-        .re(issue), .raddr({rd_index, even_row}), .rdata(even_q)
+        .re(issue), .raddr({rd_index, even_row}), .column, .pair(even_q)
     );
-    r3d_sdpram #(.WIDTH(256), .DEPTH(1024), .RAM_STYLE("M20K, no_rw_check")) u_odd (
+    r3d_tex_row u_odd (
         .clk, .we(refill && mem_row[0]), .waddr({fill_index, mem_row[3:1]}), .wdata(mem_rdata),
-        .re(issue), .raddr({rd_index, rd_row[3:1]}), .rdata(odd_q)
+        .re(issue), .raddr({rd_index, rd_row[3:1]}), .column, .pair(odd_q)
     );
-    wire [15:0] e0 = even_q[{x_q, 4'd0} +: 16];
-    wire [15:0] e1 = even_q[{(x_q + 4'd1), 4'd0} +: 16];
-    wire [15:0] o0 = odd_q[{x_q, 4'd0} +: 16];
-    wire [15:0] o1 = odd_q[{(x_q + 4'd1), 4'd0} +: 16];
     r3d_sdpram #(.WIDTH(18), .DEPTH(64), .RAM_STYLE("M20K, no_rw_check")) u_tags (
         .clk(clk),
         .we(scrubbing || allocate), .waddr(scrubbing ? flush_idx : set_q),
@@ -190,17 +187,66 @@ module r3d_tex_cache (
             end
             read_q <= issue;
             if (issue) begin
-                row_q <= rd_row;
-                x_q <= taps[get][3:0];
+                odd_first <= rd_row[0];
                 get <= get + 1'b1;
             end
             resp_valid <= read_q;
             if (read_q) begin
-                resp_texel  <= row_q[0] ? o0 : e0;
-                resp_texel1 <= row_q[0] ? o1 : e1;
-                resp_texel2 <= row_q[0] ? e0 : o0;
-                resp_texel3 <= row_q[0] ? e1 : o1;
+                {resp_texel,  resp_texel1} <= odd_first ? odd_q : even_q;
+                {resp_texel2, resp_texel3} <= odd_first ? even_q : odd_q;
             end
         end
     end
+endmodule
+
+// A 2x2 tap uses one even and one odd column in each row. Split the
+// columns before writing. Each 120-bit port accepts eight low 15-bit
+// fields and reads two at a time. The remaining bit of each texel
+// uses a single 16-bit port. No extra cycle or read port is needed.
+module r3d_tex_row (
+    input  logic         clk, we,
+    input  logic [9:0]   waddr,
+    input  logic [255:0] wdata,
+    input  logic         re,
+    input  logic [9:0]   raddr,
+    input  logic [3:0]   column,
+    output logic [31:0]  pair
+);
+    (* ramstyle = "M20K, no_rw_check" *) logic [3:0][29:0] even [0:1023];
+    (* ramstyle = "M20K, no_rw_check" *) logic [3:0][29:0] odd  [0:1023];
+    (* ramstyle = "M20K, no_rw_check" *) logic [15:0] high [0:1023];
+
+    wire [119:0] even_word, odd_word;
+    wire [15:0] high_word;
+    for (genvar n = 0; n < 8; n++) begin : gen_columns
+        assign even_word[15*n +: 15] = wdata[32*n +: 15];
+        assign odd_word[15*n +: 15] = wdata[32*n+16 +: 15];
+        assign high_word[2*n] = wdata[32*n+15];
+        assign high_word[2*n+1] = wdata[32*n+31];
+    end
+
+    wire [2:0] even_x = column[3:1] + {2'd0, column[0]};
+    logic [29:0] even_q, odd_q;
+    logic [15:0] high_q;
+    logic [2:0] ex, ox;
+    logic swap;
+    always_ff @(posedge clk) begin
+        if (we) begin
+            even[waddr] <= even_word;
+            odd[waddr] <= odd_word;
+            high[waddr] <= high_word;
+        end
+        if (re) begin
+            even_q <= even[raddr][even_x[2:1]];
+            odd_q <= odd[raddr][column[3:2]];
+            high_q <= high[raddr];
+            ex <= even_x;
+            ox <= column[3:1];
+            swap <= column[0];
+        end
+    end
+
+    wire [15:0] e = {high_q[{ex, 1'b0}], ex[0] ? even_q[29:15] : even_q[14:0]};
+    wire [15:0] o = {high_q[{ox, 1'b1}], ox[0] ? odd_q[29:15] : odd_q[14:0]};
+    assign pair = swap ? {o, e} : {e, o};
 endmodule

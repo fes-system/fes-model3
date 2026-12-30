@@ -256,6 +256,28 @@ int main(int argc, char** argv) {
         d.dut.final();
     }
 
+    // Two resident tiles, both row banks, every column boundary,
+    // including wrap on both axes. Hits must remain back-to-back.
+    {
+        Cache d;
+        d.reset(false);
+        for (unsigned tile : {0u, 57u}) {
+            d.send({tile, 0, 0});
+            d.tick();
+            for (int row = 0; row < 16; ++row) d.tick(nullptr, row);
+            d.gap();
+        }
+        for (unsigned x = 0; x < 16; ++x)
+            for (unsigned y = 0; y < 16; ++y)
+                for (unsigned tile : {0u, 57u}) {
+                    const Tap sample{tile, x, y};
+                    d.check(d.tick(&sample), "resident pair stalled");
+                }
+        d.gap();
+        d.check(d.responses == 514 && d.dut.dbg_hits == 512, "resident pair count");
+        d.dut.final();
+    }
+
     // Repeated rows, adjacent tiles, distant pages and rapid replacement.
     std::mt19937 gen(76543);
     unsigned sent = 0, row = 0;
