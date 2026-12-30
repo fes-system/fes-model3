@@ -10,6 +10,7 @@ module m3_periph_top #(
     input  logic        clk,
     input  logic        rst,
     input  logic        step15 = 1'b0,
+    input  logic        step20 = 1'b0,
 
     // Tilegen
     input  logic        tg_reg_req,
@@ -57,6 +58,15 @@ module m3_periph_top #(
     input  logic        scsi_dma_ack,
     input  logic [31:0] scsi_dma_rdata,
     output logic        scsi_busy,
+
+    // Real3D DMA controller (0xC200_0000..0xC200_00FF)
+    input  logic        r3d_dma_reg_req = 1'b0,
+    input  logic        r3d_dma_reg_we = 1'b0,
+    input  logic [3:0]  r3d_dma_reg_addr = 4'd0,
+    input  logic [3:0]  r3d_dma_reg_be = 4'd0,
+    input  logic [31:0] r3d_dma_reg_wdata = 32'd0,
+    input  logic [31:0] r3d_stat_rdata = 32'hFFFF_FFFF,
+    output logic [31:0] r3d_dma_reg_rdata,
 
     // MPC105 PCI bridge
     input  logic        pci_addr_we,
@@ -134,8 +144,47 @@ module m3_periph_top #(
 
     logic       tg_irq_ack_valid, irq_vblank_end, irq_vbl;
     logic [7:0] tg_irq_ack_mask;
-    logic       scsi_irq, usart_irq;
+    logic       scsi_53c810_irq, r3d_dma_irq, usart_irq;
+    logic       scsi_53c810_busy, r3d_dma_busy;
     logic       jtag_trst_n, jtag_tck, jtag_tdi, jtag_tms, jtag_tdo;
+
+    // Locked round-robin mux for 53C810A and Real3D DMA onto the shared DMA master port
+    logic        u_scsi_dma_req, u_scsi_dma_we;
+    logic [31:2] u_scsi_dma_addr;
+    logic [3:0]  u_scsi_dma_be;
+    logic [31:0] u_scsi_dma_wdata;
+    logic        u_r3d_dma_req, u_r3d_dma_we;
+    logic [31:2] u_r3d_dma_addr;
+    logic [3:0]  u_r3d_dma_be;
+    logic [31:0] u_r3d_dma_wdata;
+
+    logic        dma_active, dma_owner_r3d, dma_rr;
+    wire         sel_r3d_dma = dma_active ? dma_owner_r3d :
+                               ((u_r3d_dma_req && !u_scsi_dma_req) ? 1'b1 :
+                                (u_scsi_dma_req && !u_r3d_dma_req) ? 1'b0 : dma_rr);
+
+    assign scsi_dma_req   = sel_r3d_dma ? u_r3d_dma_req   : u_scsi_dma_req;
+    assign scsi_dma_we    = sel_r3d_dma ? u_r3d_dma_we    : u_scsi_dma_we;
+    assign scsi_dma_addr  = sel_r3d_dma ? u_r3d_dma_addr  : u_scsi_dma_addr;
+    assign scsi_dma_be    = sel_r3d_dma ? u_r3d_dma_be    : u_scsi_dma_be;
+    assign scsi_dma_wdata = sel_r3d_dma ? u_r3d_dma_wdata : u_scsi_dma_wdata;
+    assign scsi_busy      = scsi_53c810_busy || r3d_dma_busy;
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            dma_active    <= 1'b0;
+            dma_owner_r3d <= 1'b0;
+            dma_rr        <= 1'b0;
+        end else if (scsi_dma_req && !scsi_dma_ack) begin
+            dma_active    <= 1'b1;
+            dma_owner_r3d <= sel_r3d_dma;
+        end else if (scsi_dma_req && scsi_dma_ack) begin
+            dma_active <= 1'b0;
+            dma_rr     <= ~sel_r3d_dma;
+        end else begin
+            dma_active <= 1'b0;
+        end
+    end
 
     m3_tilegen #(
         .STREAM_PALETTE(STREAM_PALETTE),
@@ -186,20 +235,42 @@ module m3_periph_top #(
         .reg_addr  (scsi_reg_addr),
         .reg_wdata (scsi_reg_wdata),
         .reg_rdata (scsi_reg_rdata),
-        .dma_req   (scsi_dma_req),
-        .dma_we    (scsi_dma_we),
-        .dma_addr  (scsi_dma_addr),
-        .dma_be    (scsi_dma_be),
-        .dma_wdata (scsi_dma_wdata),
-        .dma_ack   (scsi_dma_ack),
+        .dma_req   (u_scsi_dma_req),
+        .dma_we    (u_scsi_dma_we),
+        .dma_addr  (u_scsi_dma_addr),
+        .dma_be    (u_scsi_dma_be),
+        .dma_wdata (u_scsi_dma_wdata),
+        .dma_ack   (scsi_dma_ack && !sel_r3d_dma),
         .dma_rdata (scsi_dma_rdata),
-        .irq_out   (scsi_irq),
-        .busy      (scsi_busy)
+        .irq_out   (scsi_53c810_irq),
+        .busy      (scsi_53c810_busy)
+    );
+
+    m3_r3d_dma u_r3d_dma (
+        .clk            (clk),
+        .rst            (rst),
+        .reg_req        (r3d_dma_reg_req),
+        .reg_we         (r3d_dma_reg_we),
+        .reg_addr       (r3d_dma_reg_addr),
+        .reg_be         (r3d_dma_reg_be),
+        .reg_wdata      (r3d_dma_reg_wdata),
+        .r3d_stat_rdata (r3d_stat_rdata),
+        .reg_rdata      (r3d_dma_reg_rdata),
+        .dma_req        (u_r3d_dma_req),
+        .dma_we         (u_r3d_dma_we),
+        .dma_addr       (u_r3d_dma_addr),
+        .dma_be         (u_r3d_dma_be),
+        .dma_wdata      (u_r3d_dma_wdata),
+        .dma_ack        (scsi_dma_ack && sel_r3d_dma),
+        .dma_rdata      (scsi_dma_rdata),
+        .irq_out        (r3d_dma_irq),
+        .busy           (r3d_dma_busy)
     );
 
     m3_mpc105 u_mpc105 (
         .clk            (clk),
         .rst            (rst),
+        .step20         (step20),
         .cfg_addr_we    (pci_addr_we),
         .cfg_addr_wdata (pci_addr_wdata),
         .cfg_data_req   (pci_data_req),
@@ -222,6 +293,7 @@ module m3_periph_top #(
         .clk           (clk),
         .rst           (rst),
         .step15        (step15),
+        .step20        (step20),
         .trst_n        (jtag_trst_n),
         .tck           (jtag_tck),
         .tdi           (jtag_tdi),
@@ -299,7 +371,7 @@ module m3_periph_top #(
         .irq_vblank_end   (irq_vblank_end),
         .irq_vbl          (irq_vbl),
         .usart_irq        (usart_irq),
-        .scsi_irq         (scsi_irq),
+        .scsi_irq         (scsi_53c810_irq || r3d_dma_irq),
         .tg_irq_ack_valid (tg_irq_ack_valid),
         .tg_irq_ack_mask  (tg_irq_ack_mask),
         .ppc_int_n        (ppc_int_n),

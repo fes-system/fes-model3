@@ -109,6 +109,7 @@ module m3_de25_system #(
     wire [7:0]  in_sys_b0, in_sys_b1, in_p1, in_p2, in_dsw;
     wire [63:0] in_adc;
     wire        cfg_step15;
+    wire        cfg_step20;
     wire [7:0]  out_port_e, out_port_f;
     wire        eep_host_en, eep_host_we;
     wire [5:0]  eep_host_addr;
@@ -270,6 +271,7 @@ module m3_de25_system #(
         .ppc_clk           (ppc_clk),
         .rst               (guest_rst),
         .step15            (cfg_step15),
+        .step20            (cfg_step20),
         .scanout_tick,
         .in_sys_b0         (in_sys_b0 & ext_sys_b0),
         .in_sys_b1         (in_sys_b1 & ext_sys_b1),
@@ -652,6 +654,7 @@ module m3_de25_system #(
         .in_dsw            (in_dsw),
         .in_adc            (in_adc),
         .cfg_step15        (cfg_step15),
+        .cfg_step20        (cfg_step20),
         .out_port_e        (out_port_e),
         .out_port_f        (out_port_f),
         .eep_host_en       (eep_host_en),
