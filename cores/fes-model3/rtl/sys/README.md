@@ -107,6 +107,33 @@ outputs drive AXI W, including when W and AW stall independently.
 Separate rows hold zero, the clear colour and the loader word. A
 loader write waits one cycle for its row before issue.
 
+## Tilegen pattern changes during scanout
+
+A Tilegen draw and an external scan can occur in either order. The
+DE25 snapshots the scroll and name tables at scan start. A pattern
+under an old name can still change while Tilegen reads the image.
+
+After a draw, the first pattern store in active video closes the
+window for new scans. If a scan is already reading rows, the store
+waits before bus arbitration until that scan finishes. This leaves
+the port free for the remaining rows. A transfer that owns the port
+keeps it through acknowledgement. The next draw reopens the window.
+An upload can cross a vertical blank. With no further draw the hold
+on starting a scan expires at the second blank. An unfinished scan
+still protects a deferred store until its last pixel, even across a
+draw or several blanks.
+
+A pending scan that has waited through two blanks gets the next
+eligible window even if the guest writes continuously after each
+draw. The external display can keep two scan requests pending.
+Further requests coalesce until a scan starts. Each scan takes the
+surface available when it starts. The request queue stores no
+images. The guest raster and the standalone scan mode are unchanged.
+
+The guard covers pattern words below `0x3D800` in Tilegen VRAM.
+A palette write, a name table update or software streaming tiles
+without issuing draws cannot start a hold.
+
 ## Clocking and raster timing
 
 On DE25-Nano, a single 3-output IOPLL (`boards/de25nano/model3/machine_pll.ip`,
@@ -154,6 +181,11 @@ DE25 clock ratio, including independent reset release. `test-raster`
 reads TBL from a synthetic interrupt handler in both CPU modes. It checks
 DEC and VBlank wakeups and the Tilegen blank level under varying memory
 stalls, including a full frame with no instructions retired.
+
+`test-tile-update` checks the pattern boundary, waits across blank,
+reset during an upload and progress under continuous writes.
+`test-scan-request` compares pending requests against a count with
+simultaneous arrivals and starts in both scan modes.
 
 Optional local-only ROM-zip smoke mode (not invoked by `make test`):
 

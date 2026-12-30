@@ -118,7 +118,15 @@ Each of the 80 bursts takes one scanout arbitration turn. Earlier VRAM
 writes drain before the first burst. Writes to that range wait until
 the copy finishes. CPU reads use live data. The scan uses the copy only
 for that range, so palettes and pattern data outside it remain live.
+The [system arbiter](../sys/README.md#tilegen-pattern-changes-during-scanout)
+keeps an active-field pattern upload after a draw from changing tiles
+partway through an external scan.
 The standalone system bench uses the guest raster without the shell.
+
+The `test-de25` bench waits for the captured frame's 96th row
+watermark before prompting a PowerPC pattern replacement. In both
+display phases it checks every row of a single column in the current
+frame and the next, including the rows after the write request.
 
 Each Tilegen row page has an 8-bit generation. The compositor treats
 a different tag as transparent. A page is cleared on first use and
