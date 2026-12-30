@@ -52,6 +52,7 @@ struct LoaderTB {
         top.dbg_lsu_stall = top.dbg_fpu_stall = 0;
         top.dbg_if_wait = top.dbg_if_lsu = top.dbg_if_kill = 0;
         top.dbg_ibus = top.dbg_dbus = top.dbg_render_busy = 0;
+        top.lookup_events = 0;
         top.dbg_draw = top.dbg_vblank = 0;
         top.dbg_retire = 0;
         top.fb_frame_done = 0;
@@ -194,6 +195,19 @@ int main(int argc, char** argv) {
     uint32_t counts = tb.read_reg(kRegBase + 0x74);
     tb.check("fresh_vs_rendered", counts == 0x20003, counts, 0x20003);
 
+    auto sig = tb.read_reg(kRegBase + 0xdc);
+    tb.check("probe_id", sig == 0x44564E39, sig, 0x44564E39);
+    for (unsigned i = 0; i < 128; i++) {
+        tb.top.lookup_events = i < 64 ? 0x2003 : 2;
+        tb.tick();
+    }
+    tb.top.lookup_events = 0;
+    auto first = tb.read_reg(kRegBase + 0xac);
+    auto second = tb.read_reg(kRegBase + 0xb0);
+    auto last = tb.read_reg(kRegBase + 0xf8);
+    tb.check("probe_first", first == 64, first, 64);
+    tb.check("probe_second", second == 128, second, 128);
+    tb.check("probe_last", last == 64, last, 64);
     // VBlank is a level, draw requests are pulses, and the beacon
     // remains live across STOP. Use distinct counts to catch a port swap.
     tb.top.beacon_valid = 1;

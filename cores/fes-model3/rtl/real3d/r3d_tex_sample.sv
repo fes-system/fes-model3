@@ -41,6 +41,7 @@ module r3d_tex_sample (
     output logic        tc_req_page,
     output logic [10:0] tc_req_x,
     output logic [9:0]  tc_req_y,
+    output logic        tc_pair_rows,
     input  logic        tc_busy,
     input  logic        tc_resp_valid,
     input  logic [15:0] tc_resp_texel,
@@ -356,6 +357,7 @@ module r3d_tex_sample (
     filter_t issue_filter;
     wire pair_ok = (x1 == x0 + 11'd1) && !(&x0[3:0]);
     wire column_ok = (y1 == y0 + 10'd1) && !(&y0[3:0]);
+    assign tc_pair_rows = column_ok;
     assign tc_req_valid = issue_valid;
     assign tc_req_page = issue_page;
     assign tc_req_x = issue_idx[0] ? x1 : x0;

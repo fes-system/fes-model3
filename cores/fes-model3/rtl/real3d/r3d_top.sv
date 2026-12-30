@@ -100,6 +100,7 @@ module r3d_top
     output logic [31:0]  dbg_nodes_visited,
     output logic [31:0]  dbg_nodes_culled,
     output logic [31:0]  dbg_tris_out,
+    output logic [13:0]  lookup_events,
     output logic [31:0]  dbg_px_tested,
     output logic [31:0]  dbg_px_passed_z,
     output logic [31:0]  dbg_px_shaded,
@@ -257,6 +258,7 @@ module r3d_top
     logic        tc_req_valid, tc_req_page, tc_resp_valid, tc_busy;
     logic [10:0] tc_req_x;
     logic [9:0]  tc_req_y;
+    logic        tc_pair_rows;
     logic [15:0] tc_resp_texel, tc_resp_texel1, tc_resp_texel2, tc_resp_texel3;
 
     logic        ts_req_valid, ts_busy, ts_resp_valid;
@@ -323,6 +325,7 @@ module r3d_top
         .tc_req_page   (tc_req_page),
         .tc_req_x      (tc_req_x),
         .tc_req_y      (tc_req_y),
+        .tc_pair_rows,
         .tc_busy       (tc_busy),
         .tc_resp_valid (tc_resp_valid),
         .tc_resp_texel (tc_resp_texel),
@@ -881,4 +884,91 @@ module r3d_top
         end
     end
 
+    // Measure the effect of replacing a 16-row tile with two halves
+    // or four quarters. Preserve the same number of resident bytes.
+    logic [13:0] diag_tile;
+    logic [3:0] row;
+    logic pair_rows, diag_req, diag_clear, old_req;
+    wire [6:0] shadow_miss;
+    always_ff @(posedge clk) begin
+        diag_tile <= {tc_req_page,tc_req_y[9:4],tc_req_x[10:4]};
+        row <= tc_req_y[3:0];
+        pair_rows <= tc_pair_rows;
+        diag_req <= tc_req_valid && !tc_busy;
+        diag_clear <= rst || txup_done;
+        old_req <= tc_mem_req;
+        lookup_events <= {frame_busy, tc_mem_req, tc_req_valid && tc_busy,
+                          tc_mem_req && !old_req, diag_req,
+                          diag_req && pair_rows && &row[1:0],
+                          diag_req && pair_rows && &row[2:0], shadow_miss};
+    end
+    r3d_shadow_tags u_probe (
+        .clk, .reset(diag_clear), .tile(diag_tile), .row, .pair_rows,
+        .accept(diag_req), .miss(shadow_miss));
+endmodule
+
+module r3d_shadow_tags (
+    input  logic clk, reset, accept,
+    input  logic [13:0] tile,
+    input  logic [3:0] row,
+    input  logic pair_rows,
+    output logic [6:0] miss
+);
+    wire [5:0] idx = {tile[9:7],tile[2:0]} ^ {tile[3],tile[13:12],tile[6:4]};
+    logic [6:0] scrub;
+    always_ff @(posedge clk) scrub <= reset ? '0 : scrub[6] ? scrub : scrub+7'd1;
+    wire [3:0] last = row + {3'd0, pair_rows};
+    for (genvar n=0; n<7; ++n) begin : gen_tag
+        // Pair reads crossing a sector boundary touch both banks.
+        wire enable = n==0 ? 1'b1 :
+                      n<3 ? (row[3] == 1'(n-1) || last[3] == 1'(n-1)) :
+                            (row[3:2] == 2'(n-3) || last[3:2] == 2'(n-3));
+        r3d_tag_trace #(.WAYS(2), .STYLE(n < 3 ? "M20K, no_rw_check" : "MLAB, no_rw_check"))
+            u_tags (.clk, .reset, .accept(accept && enable), .scrub, .idx,
+                    .key({tile[13:10],tile[6:3]}), .miss(miss[n]));
+    end
+endmodule
+
+// Update the recency order on every access. A same-address forwarding
+// register also covers a read at the same time as the preceding write.
+module r3d_tag_trace #(
+    parameter int WAYS=2,
+    parameter string STYLE="M20K, no_rw_check",
+    localparam int IW=WAYS == 4 ? 5 : 6,
+    localparam int TW=8+$clog2(WAYS),
+    localparam int BW=TW*WAYS
+) (
+    input logic clk, reset, accept,
+    input logic [6:0] scrub,
+    input logic [IW-1:0] idx,
+    input logic [TW-2:0] key,
+    output logic miss
+);
+    logic pending, bypass;
+    logic [IW-1:0] row;
+    logic [TW-1:0] tag;
+    logic [BW-1:0] raw, saved, update;
+    wire [BW-1:0] old = bypass ? saved : raw;
+    logic found;
+    always_comb begin
+        found = 1'b0;
+        update = '0;
+        for (int n=0;n<WAYS;++n) begin
+            if (n==0) update[n*TW +: TW] = tag;
+            else update[n*TW +: TW] = found ? old[n*TW +: TW] : old[(n-1)*TW +: TW];
+            if (tag == old[n*TW +: TW]) found = 1'b1;
+        end
+    end
+    always_ff @(posedge clk) begin
+        pending <= !reset && accept;
+        bypass <= pending && row==idx;
+        row <= idx;
+        tag <= {1'b1,key};
+        saved <= update;
+        miss <= pending && !reset && !found;
+    end
+    r3d_sdpram #(.WIDTH(BW),.DEPTH(1<<IW),.RAM_STYLE(STYLE)) u_ram (
+        .clk, .we(!scrub[6] || pending), .waddr(scrub[6] ? row : scrub[IW-1:0]),
+        .wdata(scrub[6] ? update : '0), .re(accept), .raddr(idx), .rdata(raw)
+    );
 endmodule
