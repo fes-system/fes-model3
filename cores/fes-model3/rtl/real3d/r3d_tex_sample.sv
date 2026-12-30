@@ -150,12 +150,22 @@ module r3d_tex_sample (
     // Micro scale can reach 256, requiring eight more bits before
     // selecting the detail coordinates.
     function automatic logic [31:0] f32_to_q31(input logic [31:0] x);
-        logic [54:0] shifted;
+        (* multstyle = "dsp" *) logic [38:0] fine;
+        logic [15:0] factor;
         logic [31:0] mag;
         logic [7:0] dist_r;
         dist_r = 8'd150 - x[30:23];
-        shifted = {1'b1, x[22:0], 31'd0} >> dist_r[5:0];
-        mag = (dist_r > 8'd54) ? 32'd0 : shifted[31:0];
+        // A one-hot multiplier shifts within each 16-bit group.
+        // Bit 38 holds the hidden one when the fine shift is zero.
+        factor = 16'h8000 >> dist_r[3:0];
+        fine = {1'b1, x[22:0]} * factor;
+        case (dist_r[5:4])
+            2'd0: mag = {fine[15:0], 16'd0};
+            2'd1: mag = fine[31:0];
+            2'd2: mag = {9'd0, fine[38:16]};
+            2'd3: mag = {25'd0, fine[38:32]};
+        endcase
+        if (|dist_r[7:6]) mag = '0;
         f32_to_q31 = x[31] ? -mag : mag;
     endfunction
 
@@ -242,6 +252,8 @@ module r3d_tex_sample (
         logic [31:0] phase;
         logic [4:0] shift;
         logic [23:0] scaled;
+        logic [15:0] weight;
+        (* multstyle = "dsp" *) logic [30:0] hi, lo;
         logic [11:0] fl;
         logic [10:0] sz_mask;
         sz_mask = (11'd1 << log_sz) - 11'd1;
@@ -252,7 +264,13 @@ module r3d_tex_sample (
         if (wmode == 2'd2 && uv[31])
             phase[31:8] = 24'h800000 - {1'b0, uv[30:8]};
         shift = detail ? 5'd13 - {1'b0, scale} : 5'd18 - {1'b0, log_sz};
-        scaled = 24'(phase >> shift);
+        // Both halfwords move by the same amount. A one-hot weight
+        // leaves their contributions disjoint, including at a seam.
+        weight = 16'h8000 >> shift[3:0];
+        hi = phase[31:16] * weight;
+        lo = phase[15:0] * weight;
+        scaled = shift[4] ? {8'd0, hi[30:15]} :
+                            {hi[22:0], 1'b0} | {8'd0, lo[30:15]};
 
         // Subtract half a texel by toggling the top fractional bit
         // and borrowing one from the index if that bit was clear.

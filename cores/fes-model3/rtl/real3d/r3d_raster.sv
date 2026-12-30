@@ -426,11 +426,17 @@ module r3d_raster
         endcase
     end
 
-    wire signed [39:0] blk_in_res = f32_to_blk(conv_f_r, 10'd151);
-    wire signed [19:0] q12_conv_res =
-        (!blk_in_res[39] && (|blk_in_res[38:19])) ?  20'sd524287 :
-        ( blk_in_res[39] && (!(&blk_in_res[38:19]) || (blk_in_res[18:0] == 19'd0))) ? -20'sd524287 :
-        blk_in_res[19:0];
+    // Density and spotlight strength use a fixed Q12 scale. Exponents
+    // below 115 truncate to zero. At 134 even the implicit one exceeds
+    // the symmetric limit. Only 19 bits of the significand can survive.
+    function automatic logic signed [19:0] light_q12(input logic [31:0] x);
+        logic [18:0] mag;
+        if (x[30:23] >= 8'd134) mag = 19'h7FFFF;
+        else if (x[30:23] < 8'd115) mag = 0;
+        else mag = {1'b1, x[22:5]} >> (8'd133 - x[30:23]);
+        light_q12 = x[31] ? -$signed({1'b0, mag}) : $signed({1'b0, mag});
+    endfunction
+    wire signed [19:0] q12_conv_res = light_q12(conv_f_r);
 
     // Form the exclusive ends with the original 14-bit extents.
     // X is unsigned. The Y origin is 384 - (raw_y + height).
