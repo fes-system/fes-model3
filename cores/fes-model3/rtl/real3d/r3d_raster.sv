@@ -623,7 +623,7 @@ module r3d_raster
     r3d_fp32_lane #(.MUL(1)) mul_fx2 (.clk, .a(negate(y10)),.b(inv_area), .q(grad2[1]));
     r3d_fp32_lane #(.MUL(1)) mul_fy1 (.clk, .a(x02),        .b(inv_area), .q(grad1[2]));
     r3d_fp32_lane #(.MUL(1)) mul_fy2 (.clk, .a(x10),        .b(inv_area), .q(grad2[2]));
-    r3d_fp32_lane #(.MUL(1)) depth_scale (.clk, .a(tri_r.proj_3_2), .b(z_bias_f), .q(dz_scale_f));
+    r3d_fp32_lane #(.MUL(1)) depth_scale (.clk, .a(R3D_NEAR_PLANE), .b(z_bias_f), .q(dz_scale_f));
 
     // One attribute every three clocks. The three independent gradients
     // retain the scalar order base + ((factor1*d1) + (factor2*d2)).
@@ -713,7 +713,17 @@ module r3d_raster
     logic [FRAG_BITS-1:0] boundary;
     wire [FRAG_BITS-1:0] active_end = preview ? boundary : reserved;
     wire visiting = walking || (drawing && preview_valid && !preview_done);
-    wire issue = visiting && &covered && face_ok && has_room;
+    // Texture alpha is at most 1, so it cannot raise the polygon
+    // alpha. The cutoff precedes specular. Only a lit specular face
+    // with an originally translucent colour can become opaque later.
+    // Keep both samples in that case, and the final per-pixel check.
+    logic [1:0] walk_layers;
+    wire can_raise_alpha = tri_in.lighting && tri_in.specular && tri_in.orig_col_a < 8'd255;
+    wire [1:0] prep_layers = prep_ca_q < 20'sd128 ? 2'b00 :
+                             prep_ca_q < 20'sd4092 && !can_raise_alpha ?
+                             {tri_in.trans_layer, !tri_in.trans_layer} : 2'b11;
+    wire visible = face_ok && walk_layers[cur_x[0] ^ cur_y[0]];
+    wire issue = visiting && &covered && visible && has_room;
     // Buffer each covered address under the same reservation as its
     // attributes. A busy read port need not stall span traversal.
     // Bypass an empty queue, including on an acknowledgement edge.
@@ -751,7 +761,7 @@ module r3d_raster
             preview_valid <= preview;
         end
     end
-    wire advance = visiting && (issue || !(&covered) || !face_ok);
+    wire advance = visiting && (issue || !(&covered) || !visible);
     always_ff @(posedge clk) begin
         if (start_preview) boundary <= reserved;
     end
@@ -943,8 +953,8 @@ module r3d_raster
     // The RAM head stays stable until the sampler accepts the request.
     assign ts_req_valid     = enqueue && tri_r.textured;
     assign ts_tex_page      = tri_r.tex_page;
-    assign ts_tex_x         = tri_r.tex_x;
-    assign ts_tex_y         = tri_r.tex_y;
+    assign ts_tex_x         = {tri_r.tex_x, 5'b0};
+    assign ts_tex_y         = {tri_r.tex_y, 5'b0};
     assign ts_tex_w_code    = tri_r.tex_w_code;
     assign ts_tex_h_code    = tri_r.tex_h_code;
     assign ts_tex_fmt       = tri_r.tex_fmt;
@@ -1149,7 +1159,7 @@ module r3d_raster
         end else begin
             cmd_done <= 1'b0;
             if (drawing) begin
-                if (visiting && &covered && (!face_ok || issue))
+                if (visiting && &covered && (!visible || issue))
                     dbg_px_tested <= dbg_px_tested + 32'd1;
                 if (dispatch) dbg_px_passed_z <= dbg_px_passed_z + 32'd1;
                 if (z_ack) fb_rd_req <= 1'b0;
@@ -1442,6 +1452,7 @@ module r3d_raster
                         bg_uniform     <= 1'b0;
                         tri_r          <= tri_in;
                         tri_need_fd    <= prep_need_fd;
+                        walk_layers    <= prep_layers;
                         tri_fog_en     <= (vp.fog_density[30:23] != 8'd0) || (vp.fog_start[30:23] != 8'd0);
                         tri_spot_en    <= (vp.spot_extent[30:23] != 8'd0) && (vp.spot_col != 3'b000);
                         tri_orig_a_lt1 <= (tri_in.orig_col_a < 8'd255);
@@ -1781,9 +1792,9 @@ module r3d_raster
             // by PREP_READY. Keep its lighting and texture state until
             // the last pixel has been written.
             if (start_preview) begin
-                tri_r.proj_3_2 <= tri_in.proj_3_2;
                 z_bias_f <= tri_in.layered ? R3D_LAYER_DEPTH_BIAS : F32_ONE;
                 tri_need_fd <= prep_need_fd;
+                walk_layers <= prep_layers;
                 min_x <= prep_min_x; min_y <= prep_min_y;
                 max_x <= prep_max_x; max_y <= prep_max_y;
                 cur_x <= prep_min_x; cur_y <= prep_min_y;

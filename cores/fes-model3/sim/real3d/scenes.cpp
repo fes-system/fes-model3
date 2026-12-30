@@ -1163,6 +1163,62 @@ bool check_fog_layers(const RefRenderer& r, std::string& msg) {
     return true;
 }
 
+// Two checkerboard layers, a discarded strip, a specular strip
+// whose alpha rises above 1 and an opaque strip in one model.
+// Alternate across triangle boundaries to cover the preview walk.
+void build_alpha_layers(RefRenderer& r) {
+    std::vector<uint16_t> white(32 * 32, 0x7fff), packet;
+    swizzle_16bit_level(packet, white.data(), 32, 32);
+    upload_via_vrom(r, 0x1000, encode_tex_hdr(0, 0, 0, 0, 0, 1, true, false, false), packet);
+    uint32_t addr = 0x100;
+    for (int i = 0; i < 5; ++i) {
+        PolyCfg p;
+        p.is_quad = true;
+        p.last = i == 4;
+        p.poly_alpha_en = i != 4;
+        // 1 encodes 7/255, below the cutoff but nonzero at decode.
+        p.alpha_32 = i == 2 ? 1 : 16;
+        p.trans_layer = i == 1;
+        p.textured = i == 0;
+        p.tex_np_raw = 0x8000;
+        p.light_en = p.smooth = p.spec_en = i == 3;
+        p.spec_val = 63;
+        float x = float(16 + i * 48 - 128) / 16;
+        p.v[0] = {x,        -4, -8, 0, 0, 127, 0,  0,  0};
+        p.v[1] = {x + 2.5f, -4, -8, 0, 0, 127, 0, 32,  0};
+        p.v[2] = {x + 2.5f,  4, -8, 0, 0, 127, 0, 32, 32};
+        p.v[3] = {x,         4, -8, 0, 0, 127, 0,  0, 32};
+        addr = write_poly(r, addr, p);
+    }
+    write_cull_node(r, 0x100, 0x01000100u);
+    VpCfg vp;
+    vp.w = vp.h = 256;
+    vp.y = SCREEN_H - vp.h;
+    vp.b = -1;
+    vp.t = 1;
+    vp.sun_z = 1;
+    setup_basic_vp(r, vp, 0x100);
+}
+
+bool check_alpha_layers(const RefRenderer& r, std::string& msg) {
+    for (int i = 0; i < 5; ++i) {
+        for (int y = 64; y < 192; ++y) {
+            for (int x = 16 + i * 48; x < 56 + i * 48; ++x) {
+                const int addr = y * SCREEN_W + x;
+                const bool marked = i < 2 && ((x + y) & 1) == i;
+                const bool opaque = i >= 3;
+                if (bool(r.raw_mark[addr]) != marked ||
+                    (r.depth_buf[addr] != 0) != (marked || opaque) ||
+                    (opaque && (r.raw_rgba[addr] & 255) != 255)) {
+                    msg = "unexpected coverage on strip " + std::to_string(i);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 // --- Scene 8: trans_check ---
 void build_trans_check(RefRenderer& r) {
     // Opaque blue background quad
@@ -1327,7 +1383,7 @@ bool check_frustum_clip(const RefRenderer& r, std::string& msg) {
 
 // Two viewports in one pass. Geometry reaches the second viewport while
 // the first quad is still drawing and its second triangle is queued.
-void build_viewport_queue(RefRenderer& r) {
+void queued_viewports(RefRenderer& r, int extra) {
     write_base_matrix(r, 0x1000, 0);
     for (int side = 0; side < 2; ++side) {
         PolyCfg p;
@@ -1339,8 +1395,26 @@ void build_viewport_queue(RefRenderer& r) {
         p.v[1] = {  3, -3, -5, 0,0,127, 0,0,0 };
         p.v[2] = {  3,  3, -5, 0,0,127, 0,0,0 };
         p.v[3] = { -3,  3, -5, 0,0,127, 0,0,0 };
-        const uint32_t addr = 0x100 + side * 0x100;
-        write_poly(r, addr, p);
+        const uint32_t addr = 0x100 + side * 0x10000;
+        const int small = side ? 0 : extra;
+        p.last = !small;
+        uint32_t tail = write_poly(r, addr, p);
+
+        // A long run of tiny triangles behind the first surface
+        // lets geometry catch the rasterizer. The second viewport
+        // must still start at its exact marker in the overflow.
+        p.is_quad = false;
+        p.r = 0;
+        p.b = 255;
+        for (int i = 0; i < small; ++i) {
+            float x = ((i % 40) - 20) / 16.0f;
+            float y = ((i / 40) - 16) / 16.0f;
+            p.v[0] = { x, y, -6 };
+            p.v[1] = { x + 0.03125f, y, -6 };
+            p.v[2] = { x, y + 0.03125f, -6 };
+            p.last = i == small - 1;
+            tail = write_poly(r, tail, p);
+        }
 
         VpCfg vp;
         vp.w = SCREEN_W / 2;
@@ -1351,6 +1425,8 @@ void build_viewport_queue(RefRenderer& r) {
         write_viewport(r, side * 0x40, vp);
     }
 }
+void build_viewport_queue(RefRenderer& r) { queued_viewports(r, 0); }
+void build_viewport_spill(RefRenderer& r) { queued_viewports(r, 1400); }
 bool check_viewport_queue(const RefRenderer& r, std::string& msg) {
     for (int dx : {-30, 30}) {
         const auto left = r.get_resolved_pixel(SCREEN_W / 4 + dx, SCREEN_H / 2);
@@ -1382,11 +1458,13 @@ std::vector<SceneDesc> get_all_scenes() {
         { "lighting_spec", false, false, build_lighting_spec, check_lighting_spec },
         { "spot_grid", false, false, build_spot_grid, check_spot_grid },
         { "fog_layers",    false, false, build_fog_layers,    check_fog_layers },
+        { "alpha_layers",  false, false, build_alpha_layers, check_alpha_layers },
         { "trans_check",   false, false, build_trans_check,   check_trans_check },
         { "priority_los",  false, false, build_priority_los,  check_priority_los },
         { "perf_bench",    false, false, build_perf_bench,    check_perf_bench },
         { "vertex_strip",  false, false, build_vertex_strip,  check_vertex_strip },
         { "frustum_clip",  false, false, build_frustum_clip,  check_frustum_clip },
+        { "viewport_spill", false, false, build_viewport_spill, check_viewport_queue },
         { "viewport_queue", false, false, build_viewport_queue, check_viewport_queue },
         { "sample_grid", false, false, build_sample_grid, check_sample_grid },
         { "depth_pairs", false, false, build_depth_pairs, check_depth_pairs },
