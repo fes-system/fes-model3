@@ -282,7 +282,8 @@ module r3d_top
     logic [3:0]  ts_tex_fmt;
     logic [1:0]  ts_wrap_u, ts_wrap_v, ts_micro_min_lod;
     logic [31:0] ts_u_f32, ts_v_f32, ts_inv_w_f32, ts_lod_base_f32;
-    logic [7:0]  ts_out_r, ts_out_g, ts_out_b, ts_out_a;
+    logic [7:0]  ts_out_r, ts_out_g, ts_out_b;
+    logic [12:0] ts_out_a;
 
     r3d_tex_cache u_tcache (
         .clk        (clk),
