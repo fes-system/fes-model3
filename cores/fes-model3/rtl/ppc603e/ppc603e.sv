@@ -1003,7 +1003,7 @@ module ppc603e
     // the faulting PC in EX, which may be different from fetch_pc.
     assign exc_tlb_vsid = exc_is_dtlb ? d_lsu_sr[23:0] : sr_fault_vsid;
     wire [3:0] sr_move_addr = id_ex_dec.sys_op == SYS_MFSRIN ? ex_rb_fwd[31:28] : id_ex_dec.sr;
-`ifndef SYNTHESIS
+`ifdef VERILATOR
     always_ff @(posedge clk) begin
         if (!rst && exc_set_tlb_spr && exc_is_dtlb && d_sr_idx != lsu_tlb_miss_ea[31:28])
             $fatal(1, "DTLB miss changed segment before exception entry");

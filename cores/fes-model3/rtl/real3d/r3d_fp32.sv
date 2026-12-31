@@ -576,7 +576,7 @@ module r3d_fp32
                             FP32_SUB:  launch_add(DST_OUT);
                             FP32_MUL:  launch_mul(DST_OUT);
                             FP32_ITOF: if (RENDER_ONLY) begin
-`ifndef SYNTHESIS
+`ifdef VERILATOR
                                 if (a[31:17] != {15{a[16]}})
                                     $fatal(1, "Renderer integer outside signed 17-bit range");
 `endif
@@ -633,7 +633,7 @@ module r3d_fp32
                             FP32_FTOI, FP32_PF16, FP32_LOG2: if (RENDER_ONLY) begin
                                 res <= 32'h7FC0_0000;
                                 done <= 1'b1;
-`ifndef SYNTHESIS
+`ifdef VERILATOR
                                 $fatal(1, "Unsupported renderer conversion or LOG2");
 `endif
                             end else if (op == FP32_FTOI) begin

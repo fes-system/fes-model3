@@ -371,8 +371,12 @@ module r3d_tex_sample (
                      loc_p0, loc_p1, loc_g);
     end
 
-    function automatic logic [31:0] dilate_rgb(input logic [31:0] dst, input logic [31:0] src);
-        dilate_rgb = (src[7:0] > dst[7:0]) ? {src[31:8], dst[7:0]} : dst;
+    // Gate the comparisons so disabled dilation does not need a second
+    // output selector across the four RGB words.
+    function automatic logic [31:0] dilate_rgb(
+        input logic enable, input logic [31:0] dst, input logic [31:0] src
+    );
+        dilate_rgb = enable && src[7:0] > dst[7:0] ? {src[31:8], dst[7:0]} : dst;
     endfunction
 
     typedef struct packed {
@@ -562,12 +566,10 @@ module r3d_tex_sample (
         out_tag <= v_tag;
 
         p00 = taps[0]; p10 = taps[1]; p01 = taps[2]; p11 = taps[3];
-        if (group_filter.at) begin
-            p10 = dilate_rgb(p10, p00); p01 = dilate_rgb(p01, p00);
-            p00 = dilate_rgb(p00, p10); p11 = dilate_rgb(p11, p10);
-            p00 = dilate_rgb(p00, p01); p11 = dilate_rgb(p11, p01);
-            p01 = dilate_rgb(p01, p11); p10 = dilate_rgb(p10, p11);
-        end
+        p10 = dilate_rgb(group_filter.at, p10, p00); p01 = dilate_rgb(group_filter.at, p01, p00);
+        p00 = dilate_rgb(group_filter.at, p00, p10); p11 = dilate_rgb(group_filter.at, p11, p10);
+        p00 = dilate_rgb(group_filter.at, p00, p01); p11 = dilate_rgb(group_filter.at, p11, p01);
+        p01 = dilate_rgb(group_filter.at, p01, p11); p10 = dilate_rgb(group_filter.at, p10, p11);
         dilated[0] <= p00; dilated[1] <= p10;
         dilated[2] <= p01; dilated[3] <= p11;
         h0 <= lerp_rgb(dilated[0][31:8], dilated[1][31:8], d_tag.fx);

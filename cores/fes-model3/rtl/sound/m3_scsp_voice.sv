@@ -384,7 +384,6 @@ module m3_scsp_voice
     logic [31:0]        step_c;
     logic [10:0]        fns_plfo_c;
     logic signed [16:0] fm_sum_c;
-    logic signed [31:0] fm_shf_c;
     logic signed [31:0] interp_num_c;
     logic signed [24:0] att_lhs, channel_l, channel_r, channel_sum;
     logic signed [38:0] att_product, mvol_product_r;
@@ -418,7 +417,6 @@ module m3_scsp_voice
         fns_plfo_c   = 11'({1'b0, 1'b1, s_fns}) + plfo_r[10:0];
         step_c       = ({21'd0, fns_plfo_c} << (s_oct ^ 4'd8)) >> 4;
         fm_sum_c     = $signed({ring_x_q[15], ring_x_q}) + $signed({ring_y_q[15], ring_y_q});
-        fm_shf_c     = $signed({{16{fm_sum_c[16]}}, fm_sum_c[16:1]}) <<< 10;
         interp_num_c = 32'($signed(pcm_p1) * $signed({1'b0, 15'd16384 - {1'b0, cur_addr_r[13:0]}})
                          + $signed(pcm_p2) * $signed({2'b00, cur_addr_r[13:0]}));
 
@@ -897,26 +895,18 @@ module m3_scsp_voice
 
                 ST_SL_FM_RD: begin
                     logic signed [10:0] fms;
-                    logic [19:0] start_b, b1, b2;
-                    if (s_mdl >= 4'd5) begin
-                        logic signed [31:0] s2;
-                        s2  = fm_shf_c >>> (5'd25 - {1'b0, s_mdl});
-                        fms = $signed(s2[10:0]);
-                    end else begin
-                        fms = 11'sd0;
-                    end
-                    start_b = s_pcm8b ? s_sa : {s_sa[19:1], 1'b0};
-                    if (s_pcm8b) begin
-                        b1 = start_b + {2'b00, cur_addr_r[31:14]} + {{9{fms[10]}}, fms};
-                        b2 = start_b + {2'b00, nxt_addr_r[31:14]} + {{9{fms[10]}}, fms};
-                    end else begin
-                        b1 = start_b + {1'b0, cur_addr_r[31:14], 1'b0} + {{8{fms[10]}}, fms, 1'b0};
-                        b2 = start_b + {1'b0, nxt_addr_r[31:14], 1'b0} + {{8{fms[10]}}, fms, 1'b0};
-                        b1[0] = 1'b0;
-                        b2[0] = 1'b0;
-                    end
-                    mem_baddr1 <= b1;
-                    mem_baddr2 <= b2;
+                    logic [19:0] start_s, b1, b2;
+                    // The original left shift by 10 cancels ten places
+                    // of the arithmetic right shift (25 - MDL).
+                    fms = s_mdl < 4'd5 ? 11'sd0 :
+                          11'($signed(fm_sum_c[16:1]) >>> (4'd15 - s_mdl));
+                    // Apply modulation once in samples. Convert both
+                    // addresses back to bytes after the wrapping adds.
+                    start_s = (s_pcm8b ? s_sa : {1'b0, s_sa[19:1]}) + {{9{fms[10]}}, fms};
+                    b1 = start_s + {2'b00, cur_addr_r[31:14]};
+                    b2 = start_s + {2'b00, nxt_addr_r[31:14]};
+                    mem_baddr1 <= s_pcm8b ? b1 : {b1[18:0], 1'b0};
+                    mem_baddr2 <= s_pcm8b ? b2 : {b2[18:0], 1'b0};
                     if (s_ssctl == 2'd0) begin
                         mem_req  <= 1'b1;
                         mem_chip <= cur_chip;
@@ -962,7 +952,7 @@ module m3_scsp_voice
                     sr[9] <= sreg_o_q;
                     if (s_ssctl == 2'd0)
                         smp_raw_r <= $signed(interp_num_c[29:14]);
-                    ca  = back_r ? (cur_addr_r - step_c) : (cur_addr_r + step_c);
+                    ca  = cur_addr_r + (back_r ? ~step_c : step_c) + {31'd0, back_r};
                     if (ca[31:14] >= {2'b00, s_lsa} && !back_r && s_lpslnk && eg_state_r == EG_ATTACK)
                         eg_state_r <= EG_DECAY1;
                     cur_addr_r <= ca;

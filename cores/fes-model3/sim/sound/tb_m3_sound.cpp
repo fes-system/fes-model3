@@ -372,6 +372,58 @@ void test_fractional_loops(Harness& h) {
     std::printf("PASS: test_fractional_loops (all four modes with and without SDIR)\n");
 }
 
+// Hold the sound stack at a negative value so all MDL shifts can be
+// checked against the actual PCM reads. Each slot owns a disjoint 8 KiB
+// interval. The odd start address also checks 16-bit sample alignment.
+void test_modulated_addresses(Harness& h) {
+    h.mem.clear();
+    M68kAsm a;
+    a.move_sr(0x2700);
+    for (unsigned i = 0; i < 32; ++i)
+        a.move_w_imm_abs(0x0300, 0x10000c + 32 * i); // STWINH, SDIR
+    constexpr int ring = -27867;
+    for (unsigned i = 0; i < 64; ++i)
+        a.move_w_imm_abs(uint16_t(ring), 0x100600 + 2 * i);
+    for (int i = 31; i >= 0; --i) {
+        unsigned base = 0x100000 + 32 * i;
+        unsigned addr = 0x21001 + 0x2000 * i;
+        a.move_w_imm_abs(addr & 0xffff, base + 2);
+        a.move_w_imm_abs(512, base + 6);
+        a.move_w_imm_abs(31, base + 8);
+        a.move_w_imm_abs((i / 2) << 12, base + 14);
+        a.move_w_imm_abs(0x0140, base + 16); // advance 21/16 samples
+        a.move_w_imm_abs(0x0820 | (addr >> 16) | ((i & 1) << 4) |
+                         (i == 0 ? 0x1000 : 0), base);
+    }
+    a.bra_self();
+    a.load_into(h.mem);
+    h.reset();
+    std::vector<unsigned> reads[32];
+    for (int t = 0; t < 600000 && h.audio_samples < 200; ++t) {
+        h.tick();
+        unsigned word = h.dut.snd_mem_addr;
+        if (h.dut.snd_mem_ack && h.dut.snd_mem_region == 0 && word >= 0x10000 && word < 0x30000)
+            reads[(word - 0x10000) / 0x1000].push_back(word & 0xfff);
+    }
+    for (int i = 0; i < 32; ++i) {
+        int mdl = i / 2;
+        int fm = mdl < 5 ? 0 : (ring >> (15 - mdl));
+        fm = ((fm & 2047) ^ 1024) - 1024;
+        auto word = [&](int pos) -> unsigned {
+            return (i & 1) ? (0x1001 + fm + pos) / 2 : 0x800 + fm + pos;
+        };
+        std::vector<unsigned> want;
+        for (int n = 0; n < 32; ++n) {
+            int pos = n * 21 / 16;
+            want.push_back(word(pos));
+            if ((n * 21) % 16 && word(pos) != word(pos + 1)) want.push_back(word(pos + 1));
+        }
+        check(reads[i].size() >= want.size() && std::equal(want.begin(), want.end(), reads[i].begin()),
+              "SCSP modulated sample pair addresses");
+    }
+    std::printf("PASS: test_modulated_addresses (all 16 modulation depths, both PCM widths)\n");
+}
+
 void test_voices_loops_fm_stereo(Harness& h) {
     h.mem.clear();
     // Fill a 64-sample 16-bit sine wave in ram1 @ 0x10000 and ram2 @ 0x10000
@@ -928,6 +980,7 @@ int main(int argc, char** argv) {
     test_boot_and_memmap(h);
     test_midi_timers_irq(h);
     test_fractional_loops(h);
+    test_modulated_addresses(h);
     test_voices_loops_fm_stereo(h);
     test_program_bytes();
     test_dma_and_dsp(h);

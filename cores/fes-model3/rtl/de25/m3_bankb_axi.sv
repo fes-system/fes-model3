@@ -781,18 +781,17 @@ module m3_bankb_axi (
 
     // Fill an entire AXI beat but address a pair of words on the RAM
     // read port. Tilegen holds the word address through acknowledgement.
-    (* ramstyle = "M20K, no_rw_check" *) logic [3:0][63:0] map_names [0:1023];
     (* ramstyle = "M20K, no_rw_check" *) logic [3:0][63:0] map_rows [0:255];
     logic [63:0] names_q, rows_q;
+    m3_tile_pairs u_names (
+        .clk, .we(map_return && map_block[6]), .waddr({map_block[5:0], rd_fill_cnt}), .wdata(axi_rdata),
+        .re(map_request), .raddr(tg_vram_addr[12:1]), .rdata(names_q)
+    );
     always_ff @(posedge clk) begin
-        if (map_return && map_block[6])
-            map_names[{map_block[5:0], rd_fill_cnt}] <= axi_rdata;
         if (map_return && !map_block[6])
             map_rows[{map_block[3:0], rd_fill_cnt}] <= axi_rdata;
-        if (map_request) begin
-            names_q <= map_names[tg_vram_addr[12:3]][tg_vram_addr[2:1]];
-            rows_q  <= map_rows[tg_vram_addr[10:3]][tg_vram_addr[2:1]];
-        end
+        if (map_request)
+            rows_q <= map_rows[tg_vram_addr[10:3]][tg_vram_addr[2:1]];
     end
 
     // There is no need to reset the contents. A partial capture can
@@ -905,7 +904,6 @@ module m3_bankb_axi (
     // request (including address) through ack, so a lookup cannot race a
     // CPU write. Invalidate the affected line as soon as the write posts.
     // Misses still wait for outstanding TGV writes before going to DDR.
-    (* ramstyle = "M20K, no_rw_check" *) logic [3:0][63:0] tgv_lines [0:1023];
     (* ramstyle = "M20K, no_rw_check" *) logic [5:0] tgv_tags [0:1023];
     logic [63:0] tgv_q;
     logic [5:0] tgv_tag_q;
@@ -925,6 +923,11 @@ module m3_bankb_axi (
         end
     end
 
+    m3_tile_pairs u_patterns (
+        .clk, .we(tgv_fill && tgv_init[10]), .waddr(tgv_fill_set), .wdata(axi_rdata),
+        .re(tgv_lookup), .raddr({tgv_set, tg_vram_addr[2:1]}), .rdata(tgv_q)
+    );
+
     // A valid bit in the tag RAM avoids a wide resettable register array.
     // The scrub starts on guest release, before the first active scanline.
     always_ff @(posedge clk) begin
@@ -932,14 +935,10 @@ module m3_bankb_axi (
             tgv_tags[tgv_init[9:0]] <= 6'd0;
         end else if (tgv_fill) begin
             tgv_tags[tgv_fill_set] <= {axi_rresp == 2'b00 && axi_rlast, rd_beat[19:15]};
-            tgv_lines[tgv_fill_set] <= axi_rdata;
         end else if (req_tgv_wr) begin
             tgv_tags[tgv_set] <= 6'd0;
         end
-        if (tgv_lookup) begin
-            tgv_q     <= tgv_lines[tgv_set][tg_vram_addr[2:1]];
-            tgv_tag_q <= tgv_tags[tgv_set];
-        end
+        if (tgv_lookup) tgv_tag_q <= tgv_tags[tgv_set];
     end
 
     // The two SCSPs walk multiple independent delay lines. Interleave
@@ -2897,4 +2896,39 @@ module m3_sound_cache_word (
                 if (be[i]) words[waddr][i] <= wdata[i*8 +: 8];
         if (re) rdata <= words[raddr];
     end
+endmodule
+
+// A 4096-deep read port is five bits wide per M20K. Keep 60 bits
+// of each pair in twelve blocks and the remaining four nibbles per
+// line together in a thirteenth block. Only those nibbles need a mux.
+module m3_tile_pairs (
+    input  logic         clk, we, re,
+    input  logic [9:0]   waddr,
+    input  logic [255:0] wdata,
+    input  logic [11:0]  raddr,
+    output logic [63:0]  rdata
+);
+    (* ramstyle = "M20K, no_rw_check" *) logic [3:0][59:0] pairs [0:1023];
+    (* ramstyle = "M20K, no_rw_check" *) logic [15:0] high [0:1023];
+    wire [239:0] wpairs;
+    wire [15:0] whigh;
+    for (genvar n = 0; n < 4; ++n) begin : gen_split
+        assign wpairs[60*n +: 60] = wdata[64*n +: 60];
+        assign whigh[4*n +: 4] = wdata[64*n+60 +: 4];
+    end
+    logic [15:0] high_q;
+    logic [59:0] pair_q;
+    logic [1:0] index_q;
+    always_ff @(posedge clk) begin
+        if (we) begin
+            pairs[waddr] <= wpairs;
+            high[waddr] <= whigh;
+        end
+        if (re) begin
+            pair_q <= pairs[raddr[11:2]][raddr[1:0]];
+            high_q <= high[raddr[11:2]];
+            index_q <= raddr[1:0];
+        end
+    end
+    assign rdata = {high_q[index_q*4 +: 4], pair_q};
 endmodule
