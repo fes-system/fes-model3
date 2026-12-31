@@ -354,7 +354,7 @@ package ppc603e_pkg;
         logic        wr_lr;      // instruction writes LR
         logic        wr_ctr;     // instruction writes CTR
         fp_op_t      fp_op;      // FPU operation
-        logic [4:0]  frc;        // frC index (inst[10:6])
+        logic [4:0]  frc;        // third FPR index (frC or store source frS)
         logic        rd_fpr;     // reads FPR/FPSCR/CR1 (scoreboard)
         logic        wr_fpr;     // writes FPR
         logic        rd_fpscr;   // reads FPSCR

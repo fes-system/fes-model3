@@ -358,7 +358,9 @@ module r3d_top
     // Rasteriser / fog / LOS
     // -------------------------------------------------------------------------
     logic        r_vp_load, r_tri_valid, r_tri_ready, r_busy, r_done;
-    r3d_vp_t     r_vp_in;
+    logic [11:0] los_x, los_y, fog_x;
+    logic [15:0] fog_y;
+    logic [13:0] fog_w, fog_h;
     r3d_tri_t    r_tri_in;
     logic        r_clear_ds, r_clear_fb, r_fog_rect, r_los;
     logic        blocked;
@@ -382,7 +384,7 @@ module r3d_top
         .ext_fpu_res      (fpu_res),
         .ext_fpu_cmp      (fpu_cmp),
         .vp_load          (r_vp_load),
-        .vp_in            (r_vp_in),
+        .vp_in            (g_vp_cfg),
         .tri_valid        (r_tri_valid),
         .tri_ready        (r_tri_ready),
         .tri_in           (r_tri_in),
@@ -390,6 +392,10 @@ module r3d_top
         .cmd_clear_fb     (r_clear_fb),
         .cmd_clear_white  (blocked),
         .cmd_fog_rect     (r_fog_rect),
+        .fog_rect_x       (fog_x),
+        .fog_rect_y       (fog_y),
+        .fog_rect_w       (fog_w),
+        .fog_rect_h       (fog_h),
         .fog_rect_r       (r_fr),
         .fog_rect_g       (r_fg),
         .fog_rect_b       (r_fb),
@@ -397,6 +403,8 @@ module r3d_top
         .fog_rect_atten   (r_fatt),
         .fog_rect_amb     (r_famb),
         .cmd_los          (r_los),
+        .cmd_los_x        (los_x),
+        .cmd_los_y        (los_y),
         .cmd_los_pri      (r_los_pri),
         .busy             (r_busy),
         .cmd_done         (r_done),
@@ -571,28 +579,9 @@ module r3d_top
     logic        sfog_found;
     logic [1:0]  sfog_pri;
     logic [7:0]  sfog_a, sfog_r, sfog_g, sfog_b, sfog_amb, sfog_att;
-    logic [11:0] los_x, los_y, fog_x;
-    logic [15:0] fog_y;
-    logic [13:0] fog_w, fog_h;
-
-    always_comb begin
-        r_vp_load = 1'b0;
-        r_vp_in   = '0;
-        if (r_fog_rect) begin
-            r_vp_load    = 1'b1;
-            r_vp_in.vp_x = {4'd0, fog_x};
-            r_vp_in.vp_y = fog_y;
-            r_vp_in.vp_w = {2'd0, fog_w};
-            r_vp_in.vp_h = {2'd0, fog_h};
-        end else if (r_los) begin
-            r_vp_load     = 1'b1;
-            r_vp_in.los_x = {4'd0, los_x};
-            r_vp_in.los_y = {4'd0, los_y};
-        end else if (tri_fetch && change_vp) begin
-            r_vp_load = 1'b1;
-            r_vp_in   = g_vp_cfg;
-        end
-    end
+    // A viewport marker drains the rasterizer before it fetches the
+    // first triangle. Fog rectangles and LOS reads have their own bounds.
+    assign r_vp_load = tri_fetch && change_vp;
 
     function automatic logic [1:0] first_pri(input logic [3:0] seen);
         if (seen[0])      first_pri = 2'd0;

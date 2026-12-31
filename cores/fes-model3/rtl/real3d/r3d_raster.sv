@@ -43,6 +43,10 @@ module r3d_raster
     input  logic        cmd_clear_fb,
     input  logic        cmd_clear_white,
     input  logic        cmd_fog_rect,
+    input  logic [11:0] fog_rect_x,
+    input  logic [15:0] fog_rect_y,
+    input  logic [13:0] fog_rect_w,
+    input  logic [13:0] fog_rect_h,
     input  logic [7:0]  fog_rect_r,
     input  logic [7:0]  fog_rect_g,
     input  logic [7:0]  fog_rect_b,
@@ -50,6 +54,8 @@ module r3d_raster
     input  logic [7:0]  fog_rect_atten,
     input  logic [7:0]  fog_rect_amb,
     input  logic        cmd_los,
+    input  logic [11:0] cmd_los_x,
+    input  logic [11:0] cmd_los_y,
     input  logic [1:0]  cmd_los_pri,
     output logic        busy,
     output logic        cmd_done,
@@ -445,27 +451,45 @@ module r3d_raster
     // Form the exclusive ends with the original 14-bit extents.
     // X is unsigned. The Y origin is 384 - (raw_y + height).
     // Only the clipped viewport can be narrowed to screen coordinates.
-    wire r3d_vp_t screen_vp = vp_load ? vp_in : vp;
-    wire [15:0] right_x = screen_vp.vp_x + screen_vp.vp_w;
-    wire [15:0] end_y = screen_vp.vp_y + screen_vp.vp_h;
-    wire [9:0] view_x0 = screen_vp.vp_x >= 496 ? 10'd496 : screen_vp.vp_x[9:0];
+    wire [15:0] rect_x = cmd_fog_rect ? {4'd0, fog_rect_x} : vp_in.vp_x;
+    wire [15:0] rect_y = cmd_fog_rect ? fog_rect_y : vp_in.vp_y;
+    wire [15:0] rect_w = cmd_fog_rect ? {2'd0, fog_rect_w} : vp_in.vp_w;
+    wire [15:0] rect_h = cmd_fog_rect ? {2'd0, fog_rect_h} : vp_in.vp_h;
+    wire [15:0] right_x = rect_x + rect_w;
+    wire [15:0] end_y = rect_y + rect_h;
+    wire [9:0] view_x0 = rect_x >= 496 ? 10'd496 : rect_x[9:0];
     wire [9:0] view_x1 = right_x >= 496 ? 10'd496 : right_x[9:0];
-    wire [9:0] view_y0 = screen_vp.vp_y[15] ? 10'd0 :
-                         screen_vp.vp_y >= 384 ? 10'd384 : screen_vp.vp_y[9:0];
+    wire [9:0] view_y0 = rect_y[15] ? 10'd0 : rect_y >= 384 ? 10'd384 : rect_y[9:0];
     wire [9:0] view_y1 = end_y[15] ? 10'd0 : end_y >= 384 ? 10'd384 : end_y[9:0];
+
+    // Fog consumes the clipped rectangle directly. A triangle arrives
+    // after its viewport, so only the clipped bounds need holding.
+    logic [9:0] clip_x0, clip_x1, clip_y0, clip_y1;
+    always_ff @(posedge clk) begin
+        if (vp_load) begin
+            clip_x0 <= view_x0;
+            clip_x1 <= view_x1;
+            clip_y0 <= view_y0;
+            clip_y1 <= view_y1;
+        end
+    end
+`ifndef SYNTHESIS
+    always_ff @(posedge clk) begin
+        if (!rst && vp_load && (busy || tri_valid || cmd_fog_rect || cmd_los))
+            $fatal(1, "Viewport loaded before raster drain");
+    end
+`endif
 
     // 1x shared fb_idx (was 10x)
     logic [9:0] fb_x_sel, fb_y_sel;
     always_comb begin
-        r3d_vp_t ve_fb;
-        ve_fb    = vp_load ? vp_in : vp;
         fb_x_sel = cur_x;
         fb_y_sel = cur_y;
         case (state)
             ST_IDLE: begin
-                fb_x_sel = (ve_fb.los_x >= 16'd496) ? 10'd495 : ve_fb.los_x[9:0];
-                fb_y_sel = (ve_fb.los_y == 16'd0)   ? 10'd383 :
-                           (ve_fb.los_y >= 16'd384) ? 10'd0   : (10'd384 - ve_fb.los_y[9:0]);
+                fb_x_sel = (cmd_los_x >= 12'd496) ? 10'd495 : cmd_los_x[9:0];
+                fb_y_sel = (cmd_los_y == 12'd0)   ? 10'd383 :
+                           (cmd_los_y >= 12'd384) ? 10'd0   : (10'd384 - cmd_los_y[9:0]);
             end
             default: ;
         endcase
@@ -477,9 +501,7 @@ module r3d_raster
     // zero during setup. Keep the sum at 17 bits until the division.
     logic [16:0] d255_in0, d255_in1, d255_in2, d255_in3;
     always_comb begin
-        r3d_vp_t ve_d;
         logic [7:0] r, g, b, fg, bg;
-        ve_d = vp_load ? vp_in : vp;
         bg = 8'd0;
         case (state)
             ST_FOG_CALC: {r, g, b, fg} = {fog_rect_r, fog_rect_g, fog_rect_b, fog_rect_amb};
@@ -487,7 +509,7 @@ module r3d_raster
                 {r, g, b, fg} = {fog_amb_r, fog_amb_g, fog_amb_b, fog_a_r};
                 bg = fog_inva;
             end
-            default: {r, g, b, fg} = {ve_d.fog_r, ve_d.fog_g, ve_d.fog_b, ve_d.fog_ambient};
+            default: {r, g, b, fg} = {vp.fog_r, vp.fog_g, vp.fog_b, vp.fog_ambient};
         endcase
         d255_in0 = 17'(r) * 17'(fg) + 17'(fog_dst[31:24]) * 17'(bg);
         d255_in1 = 17'(g) * 17'(fg) + 17'(fog_dst[23:16]) * 17'(bg);
@@ -1310,11 +1332,9 @@ module r3d_raster
                         // Entire triangle is backfacing; drop immediately
                         prep_step <= PREP_SKIP;
                     end else begin
-                        r3d_vp_t ve;
                         logic f_en, s_en;
-                        ve   = vp_load ? vp_in : vp;
-                        f_en = (ve.fog_density[30:23] != 8'd0) || (ve.fog_start[30:23] != 8'd0);
-                        s_en = (ve.spot_extent[30:23] != 8'd0) && (ve.spot_col != 3'b000);
+                        f_en = (vp.fog_density[30:23] != 8'd0) || (vp.fog_start[30:23] != 8'd0);
+                        s_en = (vp.spot_extent[30:23] != 8'd0) && (vp.spot_col != 3'b000);
                         prep_need_fd <= fd0_pos || fd1_pos || fd2_pos;
                         prep_need_vz <= f_en || s_en;
                         prep_conv_f_r <= tri_in.v0.sx;
@@ -1369,10 +1389,10 @@ module r3d_raster
                     bmxx = (fx0 > fx1) ? ((fx0 > fx2) ? fx0 : fx2) : ((fx1 > fx2) ? fx1 : fx2);
                     bmny = (fy0 < fy1) ? ((fy0 < fy2) ? fy0 : fy2) : ((fy1 < fy2) ? fy1 : fy2);
                     bmxy = (fy0 > fy1) ? ((fy0 > fy2) ? fy0 : fy2) : ((fy1 > fy2) ? fy1 : fy2);
-                    vmnx = $signed(view_x0);
-                    vmxx = $signed(view_x1) - 10'sd1;
-                    vmny = $signed(view_y0);
-                    vmxy = $signed(view_y1) - 10'sd1;
+                    vmnx = $signed(clip_x0);
+                    vmxx = $signed(clip_x1) - 10'sd1;
+                    vmny = $signed(clip_y0);
+                    vmxy = $signed(clip_y1) - 10'sd1;
                     if (bmnx < vmnx) bmnx = vmnx;
                     if (bmxx > vmxx) bmxx = vmxx;
                     if (bmny < vmny) bmny = vmny;
@@ -1513,10 +1533,8 @@ module r3d_raster
                         else
                             state <= ST_FOG_CALC;
                     end else if (cmd_los) begin
-                        r3d_vp_t ve;
-                        ve = vp_load ? vp_in : vp;
                         los_pri_r <= cmd_los_pri;
-                        if (ve.los_x != 16'd0 || ve.los_y != 16'd0) begin
+                        if (cmd_los_x != 12'd0 || cmd_los_y != 12'd0) begin
                             call_fb_rd(fb_idx_w, ST_LOS_RD, 1'b0);
                         end else begin
                             cmd_done <= 1'b1;

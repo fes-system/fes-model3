@@ -361,10 +361,6 @@ module ppc603e
     assign fpr_waddr = lsu_fp_rf_we ? lsu_fp_rf_waddr : fp_dest;
     assign fpr_wdata = lsu_fp_rf_we ? lsu_fp_rf_wdata : fpu_fpr_res;
 
-    // FP ops reading frC are primary opcodes 59 (111011) and 63 (111111), both
-    // having inst[31] && inst[29]; FP stores (31 = 011111, 52..55 = 1101xx)
-    // have !(inst[31] && inst[29]) and encode frS in inst[25:21].
-    wire [4:0] id_frc = (if_id_inst[31] && if_id_inst[29]) ? if_id_inst[10:6] : if_id_inst[25:21];
     logic fpr_re;
     assign fpr_re = !ex_redirect && if_id_valid && !id_stall;
 
@@ -375,7 +371,7 @@ module ppc603e
         .ra_data (fpr_ra_data),
         .rb_addr (id_dec.rb),
         .rb_data (fpr_rb_data),
-        .rc_addr (id_frc),
+        .rc_addr (id_dec.frc),
         .rc_data (fpr_rc_data),
         .we      (fpr_we),
         .waddr   (fpr_waddr),
@@ -410,6 +406,9 @@ module ppc603e
         else if (fp_bypass && fp_dest == reg_num)       fp_operand = fpu_fpr_res;
         else                                           fp_operand = value;
     endfunction
+    // The third FPR port serves either frC or an FP store. Use its
+    // decoded address for both bypass comparisons, including on stalls.
+    wire [63:0] fp_c_or_store = fp_operand(id_ex_dec.frc, fpr_rc_data);
     ppc603e_fpu #(.FOLD_SINGLE(FOLD_SINGLE)) u_fpu (
         .clk       (clk),
         .rst       (rst),
@@ -418,7 +417,7 @@ module ppc603e
         .op        (id_ex_dec.fp_op),
         .fra       (fp_operand(id_ex_dec.ra, fpr_ra_data)),
         .frb       (fp_operand(id_ex_dec.rb, fpr_rb_data)),
-        .frc       (fp_operand(id_ex_dec.frc, fpr_rc_data)),
+        .frc       (fp_c_or_store),
         .fpscr_in  (fpu_finish && fpu_wr_fpscr ? fpu_fpscr_out : fpscr),
         .fm        (id_ex_dec.crm),
         .imm4      (id_ex_dec.rb[4:1]),
@@ -676,7 +675,7 @@ module ppc603e
         .nb_field    (id_ex_dec.sh),
         .xer_cnt     (xer_fwd[6:0]),
         .store_val    (ex_rs_fwd),
-        .fp_store_val (fp_operand(id_ex_dec.rs, fpr_rc_data)),
+        .fp_store_val (fp_c_or_store),
         .rf_raddr     (lsu_rf_raddr),
         .rf_rdata     (rf_rs_data),
         .rf_we        (lsu_rf_we),

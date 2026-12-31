@@ -171,7 +171,8 @@ module r3d_geom
     // Each row has a bank, so a multiply reads all four rows at once.
     // Pages 0..63 belong to their depth. Pages 64/65 alternate for the
     // initial viewport matrix and intermediate products during a reset.
-    // 0x420..0x43f keep the coordinate rotation, LOD and frustum scratch.
+    // 0x420..0x428 keep the 3x3 coordinate rotation. The inverse uses
+    // 0x429..0x42b, followed by LOD and frustum scratch at 0x42c..0x43f.
     // u_mram_b holds a general right operand at 0..15 and a translation
     // at 16..31. They share the bottom row (0,0,0,1) of the first page.
     // -------------------------------------------------------------------------
@@ -185,7 +186,7 @@ module r3d_geom
     logic        mram_b_we, mram_b_re, mm_translate;
     logic [4:0]  mram_b_waddr, mram_b_raddr;
     logic [31:0] mram_b_wdata, mram_b_rdata;
-    logic [31:0] inv_t0, inv_t1, inv_t2;
+    localparam logic [5:0] INV_BASE = 6'd41;
 
     logic        mram_a_re_eff;
     logic [10:0] mram_a_raddr_eff;
@@ -244,12 +245,10 @@ module r3d_geom
         endcase
     endfunction
 
-    // Operand source mux codes for ST_FPU_RD1 -> ST_FPU_RD2
-    localparam logic [1:0] SRC_IMM = 2'd0;
-    localparam logic [1:0] SRC_MA  = 2'd1;
-    localparam logic [1:0] SRC_MB  = 2'd2;
-    logic [1:0]  fpu_a_src, fpu_b_src;
-    logic [31:0] fpu_a_imm, fpu_b_imm;
+    // Operand pairs for ST_FPU_RD1 -> ST_FPU_RD2. The LOD operations
+    // use one RAM operand, the inverse matrix product uses both.
+    typedef enum logic [1:0] {MB_MA, LOD_MA, MA_RESULT} operand_pair_t;
+    operand_pair_t fpu_pair;
 
     // Helper: decode 24-bit culling RAM word address into {region, addr}
     function automatic logic cull_addr_ok(input logic [23:0] a);
@@ -805,25 +804,21 @@ module r3d_geom
 
     task automatic call_fpu_m(
         input r3d_fp32_op_t op_i,
-        input logic [1:0]   a_src_i,
-        input logic [31:0]  a_imm_i,
-        input logic [1:0]   b_src_i,
-        input logic [31:0]  b_imm_i,
+        input operand_pair_t pair_i,
         input logic [5:0]   ma_addr_i,
         input logic [4:0]   mb_addr_i,
         input state_t       ret_i
     );
-        fpu_op    <= op_i;
-        fpu_a_src <= a_src_i;
-        fpu_a_imm <= a_imm_i;
-        fpu_b_src <= b_src_i;
-        fpu_b_imm <= b_imm_i;
-        fpu_ret   <= ret_i;
-        if (a_src_i == SRC_MA || b_src_i == SRC_MA) begin
-            mram_a_re    <= 1'b1;
-            mram_a_raddr <= scratch(ma_addr_i);
-        end
-        if (a_src_i == SRC_MB || b_src_i == SRC_MB) begin
+        fpu_op       <= op_i;
+        fpu_pair     <= pair_i;
+        fpu_ret      <= ret_i;
+        mram_a_re    <= 1'b1;
+        mram_a_raddr <= scratch(ma_addr_i);
+        // Keep a non-memory operand in its final register while the
+        // read is outstanding. The shared FPU sees neither until start.
+        if (pair_i == LOD_MA) fpu_a <= lod_scale;
+        if (pair_i == MA_RESULT) fpu_b <= fpu_res;
+        if (pair_i == MB_MA) begin
             mram_b_re    <= 1'b1;
             mram_b_raddr <= mb_addr_i;
         end
@@ -1008,13 +1003,7 @@ module r3d_geom
             mram_b_raddr      <= 5'd0;
             mram_b_wdata      <= 32'd0;
             mat_page          <= MAT_INIT;
-            inv_t0            <= 32'd0;
-            inv_t1            <= 32'd0;
-            inv_t2            <= 32'd0;
-            fpu_a_src         <= SRC_IMM;
-            fpu_b_src         <= SRC_IMM;
-            fpu_a_imm         <= 32'd0;
-            fpu_b_imm         <= 32'd0;
+            fpu_pair          <= MB_MA;
             sh_src            <= 3'd0;
             mat_sp            <= 7'd0;
             trav_sp           <= 10'd0;
@@ -1142,10 +1131,9 @@ module r3d_geom
 
                 ST_FPU_RD2: begin
                     fpu_start <= 1'b1;
-                    fpu_a     <= (fpu_a_src == SRC_MA) ? mram_a_rdata :
-                                 (fpu_a_src == SRC_MB) ? mram_b_rdata : fpu_a_imm;
-                    fpu_b     <= (fpu_b_src == SRC_MA) ? mram_a_rdata :
-                                 (fpu_b_src == SRC_MB) ? mram_b_rdata : fpu_b_imm;
+                    if (fpu_pair == MA_RESULT) fpu_a <= mram_a_rdata;
+                    else fpu_b <= mram_a_rdata;
+                    if (fpu_pair == MB_MA) fpu_a <= mram_b_rdata;
                     state     <= ST_FPU_WAIT;
                 end
 
@@ -1405,11 +1393,9 @@ module r3d_geom
                     // the three offsets in ST_MAT_INV_CALC.
                     basis = crot_idx(step[3:0] - 4'd3);
                     if (step < 3 && is_inv_mat) begin
-                        case (step[1:0])
-                            2'd0:    inv_t0 <= mem_rdata;
-                            2'd1:    inv_t1 <= mem_rdata;
-                            default: inv_t2 <= mem_rdata;
-                        endcase
+                        mram_a_we    <= 1'b1;
+                        mram_a_waddr <= scratch(INV_BASE + step);
+                        mram_a_wdata <= mem_rdata;
                     end else begin
                         mram_b_we    <= 1'b1;
                         mram_b_wdata <= mem_rdata;
@@ -1441,26 +1427,26 @@ module r3d_geom
 
                 ST_MAT_INV_CALC: begin
                     case (sub_step)
-                        6'd0:  begin sub_step <= 6'd1;  call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t0, 6'd0, 5'd0, ST_MAT_INV_CALC); end
-                        6'd1:  begin acc <= fpu_res; sub_step <= 6'd2;  call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t1, 6'd0, 5'd4, ST_MAT_INV_CALC); end
+                        6'd0:  begin sub_step <= 6'd1;  call_fpu_m(FP32_MUL, MB_MA, INV_BASE + 6'd0, 5'd0, ST_MAT_INV_CALC); end
+                        6'd1:  begin acc <= fpu_res; sub_step <= 6'd2;  call_fpu_m(FP32_MUL, MB_MA, INV_BASE + 6'd1, 5'd4, ST_MAT_INV_CALC); end
                         6'd2:  begin sub_step <= 6'd3;  call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
-                        6'd3:  begin acc <= fpu_res; sub_step <= 6'd4;  call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t2, 6'd0, 5'd8, ST_MAT_INV_CALC); end
+                        6'd3:  begin acc <= fpu_res; sub_step <= 6'd4;  call_fpu_m(FP32_MUL, MB_MA, INV_BASE + 6'd2, 5'd8, ST_MAT_INV_CALC); end
                         6'd4:  begin sub_step <= 6'd5;  call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
                         6'd5:  begin
                             mram_b_we <= 1'b1; mram_b_waddr <= 5'd12; mram_b_wdata <= {~fpu_res[31], fpu_res[30:0]};
-                            sub_step <= 6'd6;  call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t0, 6'd0, 5'd1, ST_MAT_INV_CALC);
+                            sub_step <= 6'd6;  call_fpu_m(FP32_MUL, MB_MA, INV_BASE + 6'd0, 5'd1, ST_MAT_INV_CALC);
                         end
-                        6'd6:  begin acc <= fpu_res; sub_step <= 6'd7;  call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t1, 6'd0, 5'd5, ST_MAT_INV_CALC); end
+                        6'd6:  begin acc <= fpu_res; sub_step <= 6'd7;  call_fpu_m(FP32_MUL, MB_MA, INV_BASE + 6'd1, 5'd5, ST_MAT_INV_CALC); end
                         6'd7:  begin sub_step <= 6'd8;  call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
-                        6'd8:  begin acc <= fpu_res; sub_step <= 6'd9;  call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t2, 6'd0, 5'd9, ST_MAT_INV_CALC); end
+                        6'd8:  begin acc <= fpu_res; sub_step <= 6'd9;  call_fpu_m(FP32_MUL, MB_MA, INV_BASE + 6'd2, 5'd9, ST_MAT_INV_CALC); end
                         6'd9:  begin sub_step <= 6'd10; call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
                         6'd10: begin
                             mram_b_we <= 1'b1; mram_b_waddr <= 5'd13; mram_b_wdata <= {~fpu_res[31], fpu_res[30:0]};
-                            sub_step <= 6'd11; call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t0, 6'd0, 5'd2, ST_MAT_INV_CALC);
+                            sub_step <= 6'd11; call_fpu_m(FP32_MUL, MB_MA, INV_BASE + 6'd0, 5'd2, ST_MAT_INV_CALC);
                         end
-                        6'd11: begin acc <= fpu_res; sub_step <= 6'd12; call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t1, 6'd0, 5'd6, ST_MAT_INV_CALC); end
+                        6'd11: begin acc <= fpu_res; sub_step <= 6'd12; call_fpu_m(FP32_MUL, MB_MA, INV_BASE + 6'd1, 5'd6, ST_MAT_INV_CALC); end
                         6'd12: begin sub_step <= 6'd13; call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
-                        6'd13: begin acc <= fpu_res; sub_step <= 6'd14; call_fpu_m(FP32_MUL, SRC_MB, 32'd0, SRC_IMM, inv_t2, 6'd0, 5'd10, ST_MAT_INV_CALC); end
+                        6'd13: begin acc <= fpu_res; sub_step <= 6'd14; call_fpu_m(FP32_MUL, MB_MA, INV_BASE + 6'd2, 5'd10, ST_MAT_INV_CALC); end
                         6'd14: begin sub_step <= 6'd15; call_fpu(FP32_ADD, acc, fpu_res, ST_MAT_INV_CALC); end
                         6'd15: begin
                             mram_b_we <= 1'b1; mram_b_waddr <= 5'd14; mram_b_wdata <= {~fpu_res[31], fpu_res[30:0]};
@@ -1890,7 +1876,7 @@ module r3d_geom
                         end
                     end else begin
                         sub_step <= 6'd0;
-                        call_fpu_m(FP32_CMP, SRC_IMM, lod_scale, SRC_MA, 32'd0, 6'd62, 5'd0, ST_LOD_PICK);
+                        call_fpu_m(FP32_CMP, LOD_MA, 6'd62, 5'd0, ST_LOD_PICK);
                     end
                 end
 
@@ -1923,10 +1909,10 @@ module r3d_geom
                                 call_mem(cull_region(node_w[5][23:0]), cull_offset(node_w[5][23:0]), ST_LOD_TBL_RD);
                             end else begin
                                 sub_step <= 6'd1;
-                                call_fpu_m(FP32_SUB, SRC_IMM, lod_scale, SRC_MA, 32'd0, 6'd62, 5'd0, ST_LOD_PICK);
+                                call_fpu_m(FP32_SUB, LOD_MA, 6'd62, 5'd0, ST_LOD_PICK);
                             end
                         end
-                        6'd1: begin sub_step <= 6'd2; call_fpu_m(FP32_MUL, SRC_MA, 32'd0, SRC_IMM, fpu_res, 6'd63, 5'd0, ST_LOD_PICK); end
+                        6'd1: begin sub_step <= 6'd2; call_fpu_m(FP32_MUL, MA_RESULT, 6'd63, 5'd0, ST_LOD_PICK); end
                         6'd2: begin
                             logic [31:0] na;
                             na = fpu_res[31] ? F32_ZERO : (({1'b0, fpu_res[30:0]} > F32_ONE) ? F32_ONE : fpu_res);
@@ -1949,10 +1935,10 @@ module r3d_geom
                                 sub_step        <= 6'd15;
                             end else if (mlod == 2'd3) begin
                                 sub_step <= 6'd12;
-                                call_fpu_m(FP32_SUB, SRC_IMM, lod_scale, SRC_MA, 32'd0, {3'b111, mlod, 1'b0}, 5'd0, ST_LOD_PICK);
+                                call_fpu_m(FP32_SUB, LOD_MA, {3'b111, mlod, 1'b0}, 5'd0, ST_LOD_PICK);
                             end else begin
                                 sub_step <= 6'd11;
-                                call_fpu_m(FP32_CMP, SRC_IMM, lod_scale, SRC_MA, 32'd0, {3'b111, mlod, 1'b0}, 5'd0, ST_LOD_PICK);
+                                call_fpu_m(FP32_CMP, LOD_MA, {3'b111, mlod, 1'b0}, 5'd0, ST_LOD_PICK);
                             end
                         end
                         6'd11: begin
@@ -1969,13 +1955,13 @@ module r3d_geom
                         6'd21: begin
                             if (mram_a_rdata[24]) begin
                                 sub_step <= 6'd12;
-                                call_fpu_m(FP32_SUB, SRC_IMM, lod_scale, SRC_MA, 32'd0, {3'b111, mlod, 1'b0}, 5'd0, ST_LOD_PICK);
+                                call_fpu_m(FP32_SUB, LOD_MA, {3'b111, mlod, 1'b0}, 5'd0, ST_LOD_PICK);
                             end else begin
                                 mlod     <= mlod + 2'd1;
                                 sub_step <= 6'd10;
                             end
                         end
-                        6'd12: begin sub_step <= 6'd13; call_fpu_m(FP32_MUL, SRC_MA, 32'd0, SRC_IMM, fpu_res, {3'b111, mlod, 1'b1}, 5'd0, ST_LOD_PICK); end
+                        6'd12: begin sub_step <= 6'd13; call_fpu_m(FP32_MUL, MA_RESULT, {3'b111, mlod, 1'b1}, 5'd0, ST_LOD_PICK); end
                         6'd13: begin
                             logic [31:0] na;
                             na = fpu_res[31] ? F32_ZERO : (({1'b0, fpu_res[30:0]} > F32_ONE) ? F32_ONE : fpu_res);
