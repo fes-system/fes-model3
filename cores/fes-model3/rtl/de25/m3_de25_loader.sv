@@ -3,7 +3,7 @@
 //
 // 30-bit word-aligned byte address map (host_address[29:0], 32-bit words):
 //   host_address[29:28] == 2'b00: 256 MiB LPDDR4 Bank B low aperture (0x0000_0000..0x0FFF_FFFF)
-//   host_address[29:28] == 2'b10: Upper 32 MiB VROM aperture mapped to Bank B 0x1000_0000..0x11FF_FFFF
+//   host_address[29:28] == 2'b10: VROM high then DSB2 ROM, 32 MiB each at 0x1000_0000 and 0x1200_0000
 //                                 (R/W when !running && !clear_active; R/O when running)
 //   host_address[29:28] == 2'b01: Control/status/telemetry register page
 //     0x00 (R)  : ID           = 32'h4D334C31 ("M3L1")
@@ -46,7 +46,7 @@
 //     0x9C (RW) : INPUT_ADC_LO = in_adc[31:0]  (ch3..ch0, reset 0x8080_8080)
 //     0xA0 (RW) : INPUT_ADC_HI = in_adc[63:32] (ch7..ch4, reset 0x8080_8080)
 //     0xA4 (R)  : DBG_SND_OVERRUNS = {16'd0, dbg_snd_overruns}
-//     0xA8 (RW) : CFG              = {27'd0, ski, vrom64, step21, step20, step15} (writable while !running, reset 0)
+//     0xA8 (RW) : CFG              = {25'd0, dsb2_32m, dsb2, ski, vrom64, step21, step20, step15} (writable while !running, reset 0)
 //     0xAC (RW) : SEC_KEY          = 315-5881 32-bit encryption key (writable while !running, reset 0)
 //     0xE0 (R)  : LSU_WAIT     = clocks stalled in EX for memory operations
 //     0xE4 (R)  : FPU_WAIT     = clocks stalled in EX or ID waiting for FP
@@ -90,6 +90,8 @@ module m3_de25_loader #(
     output logic        cfg_step21,
     output logic        cfg_vrom64,
     output logic        cfg_ski,
+    output logic        cfg_dsb2,
+    output logic        cfg_dsb2_32m,
     output logic [31:0] cfg_sec_key,
     input  logic [7:0]  out_port_e,
     input  logic [7:0]  out_port_f,
@@ -190,7 +192,7 @@ module m3_de25_loader #(
 
     transfer_t   transfer;
     clear_t      clear_status;
-    logic [1:0]  clear_phase; // 0=main, 1=gfx, 2=snd
+    logic [1:0]  clear_phase; // 0=main, 1=gfx, 2=snd, 3=DSB2
     logic [20:0] clear_idx;
 
     logic [31:0] retire_cnt;
@@ -229,7 +231,9 @@ module m3_de25_loader #(
     wire clear_last_main = (clear_phase == 2'd0) && (clear_idx == 21'(CLEAR_MAIN_BEATS - 1));
     wire clear_last_gfx  = (clear_phase == 2'd1) && (clear_idx == 21'(CLEAR_GFX_BEATS - 1));
     wire clear_last_snd  = (clear_phase == 2'd2) && (clear_idx == 21'(CLEAR_SND_BEATS - 1));
-    wire [22:0] clear_beat_addr = (clear_phase == 2'd2) ? (SND_BASE_BEAT + {2'd0, clear_idx}) :
+    wire clear_last_dsb = (clear_phase == 2'd3) && (clear_idx == 21'd4095);
+    wire [22:0] clear_beat_addr = (clear_phase == 2'd3) ? {11'h315, clear_idx[11:0]} :
+                                  (clear_phase == 2'd2) ? (SND_BASE_BEAT + {2'd0, clear_idx}) :
                                   (clear_phase == 2'd1) ? (GFX_BASE_BEAT + {2'd0, clear_idx}) :
                                                           (MAIN_BASE_BEAT + {2'd0, clear_idx});
 
@@ -299,7 +303,10 @@ module m3_de25_loader #(
                     end else begin
                         clear_status <= CLR_DONE;
                     end
-                end else if (clear_last_snd) begin
+                end else if (clear_last_snd && cfg_dsb2) begin
+                    clear_phase <= 2'd3;
+                    clear_idx   <= 21'd0;
+                end else if (clear_last_snd || clear_last_dsb) begin
                     clear_status <= CLR_DONE;
                 end else begin
                     clear_idx <= clear_idx + 21'd1;
@@ -427,6 +434,8 @@ module m3_de25_loader #(
             cfg_step21_reg     <= 1'b0;
             cfg_vrom64_reg     <= 1'b0;
             cfg_ski_reg        <= 1'b0;
+            cfg_dsb2           <= 1'b0;
+            cfg_dsb2_32m       <= 1'b0;
             cfg_sec_key_reg    <= 32'd0;
             eep_ctrl_reg       <= 32'd0;
             eep_wdata_reg      <= 16'd0;
@@ -486,6 +495,10 @@ module m3_de25_loader #(
                             cfg_step21_reg <= host_writedata[2];
                             cfg_vrom64_reg <= host_writedata[3];
                             cfg_ski_reg    <= host_writedata[4];
+                            if (!clear_active) begin
+                                cfg_dsb2       <= host_writedata[5];
+                                cfg_dsb2_32m   <= host_writedata[6];
+                            end
                         end
                     end
                     8'hAC: begin
@@ -544,7 +557,7 @@ module m3_de25_loader #(
                         8'h9C: host_readdata <= in_adc[31:0];
                         8'hA0: host_readdata <= in_adc[63:32];
                         8'hA4: host_readdata <= {16'd0, dbg_snd_overruns};
-                        8'hA8: host_readdata <= {27'd0, cfg_ski_reg, cfg_vrom64_reg, cfg_step21_reg, cfg_step20_reg, cfg_step15_reg};
+                        8'hA8: host_readdata <= {25'd0, cfg_dsb2_32m, cfg_dsb2, cfg_ski_reg, cfg_vrom64_reg, cfg_step21_reg, cfg_step20_reg, cfg_step15_reg};
                         8'hAC: host_readdata <= cfg_sec_key_reg;
                         default: host_readdata <= 32'h0000_0000;
                     endcase

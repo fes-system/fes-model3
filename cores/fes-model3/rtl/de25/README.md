@@ -6,12 +6,12 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 
 ## Modules
 
-- `m3_bankb_axi.sv`: Unified 256-bit AXI4 bridge & arbiter targeting FPGA LPDDR4 Bank B (256 MiB window zero-extended to 30-bit EMIF address). Serves all 9 `model3_sys` memory ports with rotating round-robin arbitration, BE64↔LE64 swapping on `sys_mem`, guest ROM write protection, a 32-byte system read buffer, a 16 KiB geometry and upload read cache, a write-through depth/stencil cache holding 64 tiles, and the host loader. Scanout uses 128-pixel bursts and Tilegen uses a 32 KiB direct-mapped VRAM cache. Both can return hits while DDR serves another client. Posted VRAM writes invalidate their line. Reset and loader writes trigger a 1,024-cycle tag scrub before guest VRAM reads resume.
+- `m3_bankb_axi.sv`: Unified 256-bit AXI4 bridge & arbiter targeting FPGA LPDDR4 Bank B (29-bit address window zero-extended to the 30-bit EMIF address). Serves all 9 `model3_sys` memory ports with rotating round-robin arbitration, BE64↔LE64 swapping on `sys_mem`, guest ROM write protection, a 32-byte system read buffer, a 16 KiB geometry and upload read cache, a write-through depth/stencil cache holding 64 tiles, and the host loader. Scanout uses 128-pixel bursts and Tilegen uses a 32 KiB direct-mapped VRAM cache. Both can return hits while DDR serves another client. Posted VRAM writes invalidate their line. Reset and loader writes trigger a 1,024-cycle tag scrub before guest VRAM reads resume.
 - `m3_fvc1_capture.sv`: Synchronous 100 MHz `FVC1` (`BGRX8888`) raw-frame DDR capture writer (`496×384`, 3×2 MiB slots at word offset `0x000A_0000` / byte `0x00A0_0000`, stride `200` 128-bit words = `3,200` B/row, 4 KiB burst boundary splitting, `TRAILER+3` stripe watermark every 16 lines, slot-0 `TRAILER+4` `"RAST"` beacon).
 - `m3_de25_loader.sv`: 32-bit Avalon-MM host loader, hardware zero-clear FSM (`CLR!` over Main RAM + GFX RAM while preserving ROMs and Backup RAM), board input/EEPROM registers, and live telemetry.
 - `m3_de25_system.sv`: Top-level wrapper (100 MHz machine, 150 MHz CPU) integrating `model3_sys`, `m3_bankb_axi`, `m3_fvc1_capture`, and `m3_de25_loader`.
 
-## LPDDR4 Bank B Memory Map (256 MiB)
+## LPDDR4 Bank B Memory Map
 
 | Base | Size | Region | Guest Access |
 | --- | --- | --- | --- |
@@ -31,8 +31,14 @@ Uses FES's shared CPU-based HDMI system (`de25-video-tiers.md` Option 2 / `cpu-h
 | `0x0300_0000` | 8 MiB | Real3D texture RAM, 16×16 tiles, 2 bytes per texel | R/W |
 | `0x0380_0000` | 1 MiB | Real3D triangle overflow, 8,192 records | None |
 | `0x0400_0000` | 32 MiB | Real3D VROM low (`r3d_mem` reg 3, `r3d_mem_addr[23] == 0`) | R/O |
+| `0x0600_0000` | 2 MiB | Master and slave SCSP RAM | R/W |
+| `0x0620_0000` | 512 KiB | Main sound program | R/O |
+| `0x0628_0000` | 128 KiB | DSB2 program | R/O |
+| `0x062A_0000` | 128 KiB | DSB2 work RAM | R/W |
+| `0x0700_0000` | 16 MiB | SCSP sample ROM | R/O |
 | `0x0800_0000` | 128 MiB | Banked CROM (`sys_mem` reg 2) | R/O |
 | `0x1000_0000` | 32 MiB | Real3D VROM high (`r3d_mem` reg 3, `r3d_mem_addr[23] == 1 && cfg_vrom64`; wraps to `0x0400_0000` when `!cfg_vrom64`) | R/O |
+| `0x1200_0000` | 32 MiB | DSB2 compressed audio, two 16 MiB banks | R/O |
 
 The triangle ring uses four full-width 256-bit beats per record and its own posted write count. An external read is eligible only after every selected record has received its write responses. Single-record reads handle unaligned starts and short tails. Four-record reads always start on a 512-byte boundary. A guest reset still drains accepted AXI reads and discards any remaining triangle data. Sound keeps strict read priority.
 
@@ -71,8 +77,48 @@ Fog fills use the same burst addresses. The colour writer counts 62 accepted bea
 ## Avalon-MM Host Map (`host_address[29:0]`)
 
 - `host_address[29:28] == 2'b00`: 256 MiB Bank B low aperture `0x0000_0000..0x0FFF_FFFF` (R/W while `!running && !clear_active`; R/O while `running`).
-- `host_address[29:28] == 2'b01`: Register page (`0x00` ID `"M3L1"`, `0x04` STATUS, `0x08` CMD `"RUN!"`/`"STOP"`/`"CLR!"`, `0x0C` CLEAR_STATUS, `0x10` CAP_INFO, `0x14` CAP_SEQ, `0x18..0x30` telemetry, `0x34..0x3C` I/O, `0x40..0x44` 93C46 EEPROM, `0x48` CAP_DROPPED, `0xA8` `CFG`: bit 0 `step15`, bit 1 `step20`, bit 2 `step21`, bit 3 `cfg_vrom64`, bit 4 `cfg_ski`, `0xAC` `SEC_KEY`: 32-bit `315-5881` encryption key, both writable while `!running`). Note: `EEP_CTRL`/`EEP_DATA` operates when `running == 1` (outside `guest_rst`).
+- `host_address[29:28] == 2'b01`: Register page (`0x00` ID `"M3L1"`, `0x04` STATUS, `0x08` CMD `"RUN!"`/`"STOP"`/`"CLR!"`, `0x0C` CLEAR_STATUS, `0x10` CAP_INFO, `0x14` CAP_SEQ, `0x18..0x30` telemetry, `0x34..0x3C` I/O, `0x40..0x44` 93C46 EEPROM, `0x48` CAP_DROPPED, `0xA8` `CFG`: bit 0 `step15`, bit 1 `step20`, bit 2 `step21`, bit 3 `cfg_vrom64`, bit 4 `cfg_ski`, bit 5 `cfg_dsb2`, bit 6 `cfg_dsb2_32m`, `0xAC` `SEC_KEY`: 32-bit `315-5881` encryption key, both writable while `!running`). Note: `EEP_CTRL`/`EEP_DATA` operates when `running == 1` (outside `guest_rst`).
 - `host_address[29:28] == 2'b10`: Upper 32 MiB Real3D VROM staging window `0x2000_0000..0x21FF_FFFF` mapped to physical Bank B `0x1000_0000..0x11FF_FFFF` (`ldr_addr[28] = host_address[29]`). Tilegen palette snooping is guarded with `!ldr_addr[28]` so upper-VROM uploads never alias onto Tilegen palette RAM.
+
+### Optional DSB2 audio
+
+The default configuration leaves the digital sound board reset and passes
+the existing sound port and audio through unchanged. The Step 2.1 bit alone
+does not enable it. Loading a game through the current FES catalog still
+uses the main sound board alone. The following interface is for bring-up.
+
+1. With the guest stopped, set `CFG` bit 5, plus bit 6 for a second 16 MiB
+   bank. Set these before `CLR!` so the clear includes DSB2 work RAM.
+2. Stage the 68000 program at `0x0628_0000` with each big-endian word
+   stored low byte first, like the main sound program. Stage raw Layer II
+   bytes in file order at host addresses `0x2200_0000..0x23FF_FFFF`.
+   The high window translates those to Bank B `0x1200_0000..0x13FF_FFFF`.
+3. Start the guest as usual. The two sound CPUs execute independently.
+   Only one transaction owns the sound port at a time. The DSB2 CPU and
+   decoder take idle slots between main sound requests.
+
+The board mirrors accepted mainboard MIDI bytes into a 32-byte receive
+queue. The model implements the receive side of the UART, level 1 receive
+and 1 kHz level 2 timer interrupts, and the low byte of the MPEG control
+port. It covers play, stop, loop start, channel selection and stereo gain.
+It does not model UART transmission or separate front and rear speakers.
+The 11 MHz CPU rate follows the estimate in Supermodel `CDSB2::RunFrame`.
+See [Supermodel DSB.cpp](https://github.com/trzy/Supermodel/blob/master/Src/Model3/DSB.cpp)
+for `WriteMPEGFIFO` and [MAME dsb2.cpp](https://github.com/mamedev/mame/blob/master/src/mame/sega/dsb2.cpp)
+for `dsb2_map` and `system_control_w`. The bank bit comes from inverted
+system control bit 3 and is latched at play on a two-bank board.
+
+The [CD-i Layer II decoder and test model](https://github.com/fes-system/fes-cdi/tree/626f3f080672b8403b3f517f768b2e041e139f41/cores/fes-cdi)
+are GPL-3.0-or-later. The Model 3 copy maps the small tables into separate
+memories and uses serial field extraction, degrouping and rounding. Both CPUs use the shared `m68000` selected by `fes/core.toml`.
+The chip runs both the decoder and the stereo mixer. HDMI and the PCM2 ring
+sample the same output.
+
+The sound suite compares generated Layer II streams with the integer model
+and boots an original DSB2 program against a stalling sound port. The DE25
+`+dsb2` case sends commands from a synthetic PowerPC program and checks
+the returned work RAM values, main sound MIDI count and captured stereo PCM.
+Neither test needs game data.
 
 ## Display timing
 

@@ -112,7 +112,7 @@ module m3_de25_system #(
     wire        cfg_step20;
     wire        cfg_step21;
     wire        cfg_vrom64;
-    wire        cfg_ski;
+    wire        cfg_ski, cfg_dsb2, cfg_dsb2_32m;
     wire [31:0] cfg_sec_key;
     wire [7:0]  out_port_e, out_port_f;
     wire        eep_host_en, eep_host_we;
@@ -256,6 +256,12 @@ module m3_de25_system #(
     // Sound board memory & telemetry wires
     wire        snd_mem_req, snd_mem_we, snd_mem_ack;
     wire [1:0]  snd_mem_region, snd_mem_be;
+    wire        bank_snd_req, bank_snd_we, bank_snd_ack;
+    wire [2:0]  bank_snd_region;
+    wire [23:1] bank_snd_addr;
+    wire [1:0]  bank_snd_be;
+    wire [15:0] bank_snd_wdata;
+    wire signed [15:0] scsp_left, scsp_right;
     wire [23:1] snd_mem_addr;
     wire [15:0] snd_mem_wdata, snd_mem_rdata;
     wire signed [15:0] snd_raw_left, snd_raw_right;
@@ -466,8 +472,22 @@ module m3_de25_system #(
         .in_valid  (snd_audio_valid),
         .in_left   (snd_raw_left),
         .in_right  (snd_raw_right),
-        .out_left  (audio_left),
-        .out_right (audio_right)
+        .out_left  (scsp_left),
+        .out_right (scsp_right)
+    );
+
+    // Both boards hear each accepted mainboard MIDI byte. The optional
+    // digital sound board has no path back to the mainboard receiver.
+    m3_dsb2 #(.CLK_HZ(CYCLES_PER_SEC)) u_dsb (
+        .clk, .rst(guest_rst), .enable(cfg_dsb2), .banked(cfg_dsb2_32m),
+        .midi_valid(midi_tx_valid && midi_tx_ready), .midi_data(midi_tx_data),
+        .scsp_req(snd_mem_req), .scsp_we(snd_mem_we), .scsp_region(snd_mem_region),
+        .scsp_addr(snd_mem_addr), .scsp_be(snd_mem_be), .scsp_wdata(snd_mem_wdata),
+        .scsp_ack(snd_mem_ack), .scsp_left, .scsp_right,
+        .mem_req(bank_snd_req), .mem_we(bank_snd_we), .mem_region(bank_snd_region),
+        .mem_addr(bank_snd_addr), .mem_be(bank_snd_be), .mem_wdata(bank_snd_wdata),
+        .mem_ack(bank_snd_ack), .mem_rdata(snd_mem_rdata),
+        .audio_left, .audio_right
     );
 
     m3_bankb_axi u_bankb (
@@ -563,13 +583,13 @@ module m3_de25_system #(
         .tg_pal_snoop_addr (tg_pal_snoop_addr),
         .tg_pal_snoop_be   (tg_pal_snoop_be),
         .tg_pal_snoop_wdata(tg_pal_snoop_wdata),
-        .snd_mem_req       (snd_mem_req),
-        .snd_mem_we        (snd_mem_we),
-        .snd_mem_region    (snd_mem_region),
-        .snd_mem_addr      (snd_mem_addr),
-        .snd_mem_be        (snd_mem_be),
-        .snd_mem_wdata     (snd_mem_wdata),
-        .snd_mem_ack       (snd_mem_ack),
+        .snd_mem_req       (bank_snd_req),
+        .snd_mem_we        (bank_snd_we),
+        .snd_mem_region    (bank_snd_region),
+        .snd_mem_addr      (bank_snd_addr),
+        .snd_mem_be        (bank_snd_be),
+        .snd_mem_wdata     (bank_snd_wdata),
+        .snd_mem_ack       (bank_snd_ack),
         .snd_mem_rdata     (snd_mem_rdata),
         .ldr_req        (ldr_req),
         .ldr_we         (ldr_we),
@@ -682,6 +702,8 @@ module m3_de25_system #(
         .cfg_step21        (cfg_step21),
         .cfg_vrom64        (cfg_vrom64),
         .cfg_ski           (cfg_ski),
+        .cfg_dsb2          (cfg_dsb2),
+        .cfg_dsb2_32m      (cfg_dsb2_32m),
         .cfg_sec_key       (cfg_sec_key),
         .out_port_e        (out_port_e),
         .out_port_f        (out_port_f),

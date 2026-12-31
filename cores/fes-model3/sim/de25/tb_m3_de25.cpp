@@ -11,6 +11,7 @@
 //   - Optional local-only ROM-zip mode: --vf3-zip <path> [--cycles N]
 
 #include "Vm3_de25_system.h"
+#include "../sound/m3_dsb2_fixture.h"
 #include "verilated.h"
 
 #include <zlib.h>
@@ -43,7 +44,9 @@ static constexpr uint32_t PCM2_HEAD_WORD = PCM2_BASE_WORD + 4096u;
 static constexpr uint32_t PCM2_BYTES     = (4096u + 1u) * 16u;
 static constexpr uint32_t PCM2_MAGIC     = 0x324D4350u;
 
-static constexpr uint32_t BANKB_SIZE      = 256u * 1024 * 1024;
+// Preserve bit 28 for both VROM high and MPEG ROM accesses. The
+// runtime decoder exposes a 29-bit physical Bank B address.
+static constexpr uint32_t BANKB_SIZE      = 512u * 1024 * 1024;
 static constexpr uint32_t REG_BASE        = 0x10000000u;
 static constexpr uint32_t MAIN_RAM_BASE   = 0x00000000u;
 static constexpr uint32_t FIXED_CROM_BASE = 0x00800000u;
@@ -887,6 +890,66 @@ static bool load_vf3_into_bankb(const std::string& path, AxiBankB& axi) {
     return true;
 }
 
+// Exercise the real path from a PPC write through both 68000s, the high
+// ROM window and the network PCM ring. The main sound CPU runs a silent
+// program, so only the optional board can account for the stereo samples.
+static int dsb2_test(Sim& sim) {
+    constexpr uint32_t cfg = REG_BASE + 0xa8, cmd = REG_BASE + 8;
+    sim.host_write(cfg, 0x64); // Step 2.1, DSB2, two 16 MiB banks
+    sim.host_write(0x06200000, 0x10000000); // SCSP CPU SSP and PC
+    sim.host_write(0x06200004, 0x01000060);
+    sim.host_write(0x06200100, 0x60fe60fe);
+    auto rom = dsb2test::program();
+    for (unsigned i = 0; i < rom.size(); i += 2)
+        sim.host_write(0x06280000 + 2*i, rom[i] | (uint32_t(rom[i+1]) << 16));
+
+    const auto frame = dsb2test::noise_frame();
+    constexpr uint32_t media = 0x23000000 + dsb2test::start;
+    for (unsigned i = 0; i < frame.size(); i += 4) {
+        uint32_t data = 0;
+        for (unsigned j = 0; j < 4; ++j) data |= uint32_t(frame[i+j]) << (8*j);
+        // Load at an odd byte offset using overlapping word transactions.
+        sim.host_write((media & ~3u) + i, data << 24, 8);
+        sim.host_write((media & ~3u) + i + 4, data >> 8, 7);
+    }
+
+    Asm p(0xfff00100);
+    // Allow time for the main sound board's reset vector copy.
+    p.li(3, 512); p.mtctr(3);
+    p.label("boot"); p.bdnz("boot");
+    p.li32(17, 0xf0080000);
+    p.li(3, 0x4e); p.stb(3, 4, 17);
+    p.li(3, 5); p.stb(3, 4, 17);
+    for (int v : {0x14, 0, 1, 0x23, 0x24, 0, 3, 0x63, 0x74}) {
+        p.li(3, v); p.stb(3, 0, 17);
+    }
+    p.label("wait"); p.b("wait"); p.resolve();
+    for (unsigned i = 0; i < p.words.size(); ++i)
+        sim.stage_be32(FIXED_CROM_BASE, 0x700100 + 4*i, p.words[i]);
+    sim.host_write(cmd, 0x52554e21);
+    for (int i = 0; i < 900000; ++i) sim.tick();
+
+    unsigned seq = sim.cap.pcm2_rd32(4096 * 16);
+    unsigned base = ((seq - 1) & 63) * 1024;
+    unsigned stereo = 0;
+    for (unsigned i = 0; i < 128; ++i) {
+        uint32_t lr = sim.cap.pcm2_rd32(base + 64 + 4*i);
+        if (uint16_t(lr) && (lr >> 16) && uint16_t(lr) != (lr >> 16)) ++stereo;
+    }
+    uint32_t crc = ::crc32(0, &sim.cap.pcm2_mem[base + 64], 512);
+    uint32_t snd = sim.host_read(REG_BASE + 0x68);
+    uint32_t echo = sim.host_read(0x062a0000);
+    bool ok = sim.top->running && !sim.top->axi_fault && !sim.top->checkstop &&
+              (snd & 1) && (snd >> 16) == 9 && echo == 0x0374a55au &&
+              seq && stereo > 96 && sim.cap.pcm2_rd32(base) == seq &&
+              sim.cap.pcm2_rd32(base + 4) == PCM2_MAGIC &&
+              sim.cap.pcm2_rd32(base + 24) == crc;
+    std::printf("%s: Step 2.1 DSB2 MIDI and PCM2 (main %08x echo %08x seq %u stereo %u)\n",
+                ok ? "PASS" : "FAIL", snd, echo, seq, stereo);
+    sim.host_write(cmd, 0x53544f50);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     std::string vf3_zip;
@@ -922,6 +985,12 @@ int main(int argc, char** argv) {
     top->memory_reset = 0;
     top->memory_ready = 1;
     for (int i = 0; i < 4; i++) sim.tick();
+
+    if (Verilated::commandArgsPlusMatch("dsb2")[0]) {
+        int result = dsb2_test(sim);
+        delete top;
+        return result;
+    }
 
     bool vf3_mode = !vf3_zip.empty();
     if (vf3_mode) {

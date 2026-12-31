@@ -23,7 +23,8 @@ struct LoaderTB {
     Vm3_de25_loader top;
     int checks = 0;
     int failures = 0;
-    uint32_t clear_beats = 0;
+    uint32_t clear_beats = 0, dsb_beats = 0;
+    bool dsb_clear_ok = true;
     bool req_inflight = false;
 
     LoaderTB() {
@@ -103,6 +104,12 @@ struct LoaderTB {
         top.ldr_ack     = do_ack ? 1 : 0;
         if (do_start && top.ldr_clear_beat) {
             clear_beats++;
+            uint32_t addr = top.ldr_addr << 2;
+            if (addr >= 0x06200000u) {
+                dsb_clear_ok &= addr == 0x062a0000u + dsb_beats * 32 &&
+                                top.ldr_we && top.ldr_wdata == 0 && top.ldr_be == 15;
+                ++dsb_beats;
+            }
         }
 
         top.clk = 1;
@@ -458,7 +465,7 @@ int main(int argc, char** argv) {
     tb.top.axi_fault = 0;
     tb.top.axi_idle = 1;
     tb.write_reg(kRegBase + 0x08u, 0x52554E21u); // CMD_RUN
-    tb.write_reg(kRegBase + 0xA8u, 0x00000006u);
+    tb.write_reg(kRegBase + 0xA8u, 0x00000066u);
     tb.write_reg(kRegBase + 0xACu, 0xDEADBEEFu);
     uint32_t cfg3 = tb.read_reg(kRegBase + 0xA8u);
     uint32_t sk_lk = tb.read_reg(kRegBase + 0xACu);
@@ -473,6 +480,21 @@ int main(int argc, char** argv) {
     uint32_t cfg4 = tb.read_reg(kRegBase + 0xA8u);
     uint32_t sk_clr = tb.read_reg(kRegBase + 0xACu);
     tb.check("cfg_step15_clear_after_stop", tb.top.running == 0 && cfg4 == 0u && tb.top.cfg_step15 == 0 && tb.top.cfg_step20 == 0 && tb.top.cfg_step21 == 0 && sk_clr == 0u, cfg4, 0u);
+
+    tb.check("dsb_disabled_no_clear", tb.dsb_beats == 0, tb.dsb_beats, 0);
+    tb.write_reg(kRegBase + 0xA8u, 0x64u);
+    tb.write_reg(kRegBase + 0xA8u, 0, 0xeu);
+    uint32_t cfg_dsb = tb.read_reg(kRegBase + 0xA8u);
+    tb.check("dsb_config", cfg_dsb == 0x64 && tb.top.cfg_dsb2 && tb.top.cfg_dsb2_32m, cfg_dsb, 0x64);
+    tb.write_reg(kRegCmd, kCmdClr);
+    tb.write_reg(kRegBase + 0xA8u, 0x04u);
+    tb.check("dsb_locked_during_clear", tb.top.cfg_dsb2 && tb.top.cfg_dsb2_32m, tb.top.cfg_dsb2, 1);
+    for (int i = 0; i < 20000; ++i) tb.tick();
+    uint32_t dsb_done = tb.read_reg(kRegClrStatus);
+    tb.check("dsb_ram_clear", dsb_done == 0x4D334302u && tb.dsb_clear_ok && tb.dsb_beats == 4096,
+             tb.dsb_beats, 4096);
+    tb.reset_dut();
+    tb.check("dsb_off_after_reset", !tb.top.cfg_dsb2 && !tb.top.cfg_dsb2_32m, tb.top.cfg_dsb2, 0);
 
     if (tb.failures == 0) {
         std::printf("PASS: m3_de25_loader axi_idle backpressure (%d/%d checks, 0 failures)\n",

@@ -2,7 +2,7 @@
 VERILATOR ?= verilator
 BUILD     ?= build
 FES_ROOT  ?= ../../../../../fes-system-main
-FES_REF   ?= b34aa73e79bfabdc3e18f10a900860e1ce4596f8
+FES_REF   ?= e27744c575eaf065b8b8e1f5d522851852b8de20
 
 PPC_DIR    := ../../rtl/ppc603e
 R3D_DIR    := ../../rtl/real3d
@@ -66,7 +66,9 @@ SOUND_SRCS := \
 	$(SOUND_DIR)/m3_scsp_dsp.sv \
 	$(SOUND_DIR)/m3_scsp_voice.sv \
 	$(SOUND_DIR)/m3_sound_board.sv \
-	$(SOUND_DIR)/m3_audio_resampler.sv
+	$(SOUND_DIR)/m3_audio_resampler.sv \
+	$(SOUND_DIR)/cdi_fmv_mp2.sv \
+	$(SOUND_DIR)/m3_dsb2.sv
 
 DE25_SRCS := \
 	$(PCM_CAP_SRC) \
@@ -151,6 +153,7 @@ test-de25: fetch-m68k
 		-CFLAGS "-O2 -std=c++17" -LDFLAGS "-lz" \
 		--Mdir $(BUILD)/de25 $(ALL_SRCS) $(CURDIR)/tb_m3_de25.cpp > $(BUILD)/de25.log \
 		|| { tail -40 $(BUILD)/de25.log; exit 1; }
+	./$(BUILD)/de25/Vm3_de25_system +dsb2
 	./$(BUILD)/de25/Vm3_de25_system
 	./$(BUILD)/de25/Vm3_de25_system +cross-window
 

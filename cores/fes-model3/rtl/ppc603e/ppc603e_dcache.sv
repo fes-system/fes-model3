@@ -277,10 +277,16 @@ module ppc603e_dcache #(
     logic bypass_write;
     logic [1:0] prior_way;
     logic [63:0] prior_word;
-    // The store merge and the load response use the same way. Select
-    // it once, then forward the posted word only on a matching hit.
-    wire [63:0] hit_data = data_q[hit_way];
-    wire forward_prior = bypass_write && hit_way == prior_way;
+    // Keep the way encoder off the translated load path. The data mux
+    // and posted-word forwarding use the same lowest-match priority as
+    // hit_way, including its way 3 default when no tag matches.
+    wire [3:0] selected = {!(|hit_vec[2:0]), hit_vec[2] && !(|hit_vec[1:0]),
+                           hit_vec[1] && !hit_vec[0], hit_vec[0]};
+    wire [63:0] hit_data = ({64{selected[0]}} & data_q[0]) |
+                           ({64{selected[1]}} & data_q[1]) |
+                           ({64{selected[2]}} & data_q[2]) |
+                           ({64{selected[3]}} & data_q[3]);
+    wire forward_prior = bypass_write && selected[prior_way];
     wire following_post = state == ST_TAG && store_pending && cpu_req && post &&
                           !op_aborted && !flash_inv && !snoop_due && !cpu_i_eff && dce &&
                           (!older || mem_ack);
