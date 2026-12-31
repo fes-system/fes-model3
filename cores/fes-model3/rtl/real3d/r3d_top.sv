@@ -211,7 +211,8 @@ module r3d_top
     logic [23:0] g_mem_addr;
     r3d_vp_t     g_vp_cfg;
     logic        g_tri_valid, g_tri_ready, g_vp_valid, vp_hold;
-    r3d_tri_t    g_tri_out;
+    logic [255:0] g_tri_out;
+    logic [1:0]   g_tri_word;
 
     r3d_geom #(.EXT_FPU(1'b1)) u_geom (
         .clk               (clk),
@@ -245,6 +246,7 @@ module r3d_top
         .tri_valid         (g_tri_valid),
         .tri_ready         (g_tri_ready),
         .tri_out           (g_tri_out),
+        .tri_word          (g_tri_word),
         .dbg_nodes_visited (dbg_nodes_visited),
         .dbg_nodes_culled  (dbg_nodes_culled),
         /* verilator lint_off PINCONNECTEMPTY */
@@ -519,14 +521,14 @@ module r3d_top
     wire tri_drained = no_triangles && !r_busy && !clearing;
     wire change_vp = vp_hold && tri_rd == vp_first;
     assign g_tri_ready = state == ST_RUN_GEOM && queue_ready;
-    wire tri_push = g_tri_valid && g_tri_ready;
+    wire tri_push = g_tri_valid && g_tri_ready && &g_tri_word;
     wire tri_fetch = !clearing && front_available && (!r_tri_valid || r_tri_ready) &&
                      (!change_vp || (!r_tri_valid && !r_busy));
 
     r3d_tri_queue tri_fifo (
         .clk, .rst,
         .push_valid(g_tri_valid && state == ST_RUN_GEOM), .push_ready(queue_ready),
-        .data_in(g_tri_out), .tail(tri_wr), .head(tri_rd),
+        .data_in(g_tri_out), .push_word(g_tri_word), .tail(tri_wr), .head(tri_rd),
         .available(front_available), .fetch(tri_fetch), .data_out(r_tri_in),
         .tri_wr_req, .tri_wr_addr, .tri_wr_data, .tri_wr_grant, .tri_wr_pending,
         .tri_rd_req, .tri_rd_addr, .tri_rd_four, .tri_rd_valid, .tri_rd_data, .tri_rd_last
@@ -908,7 +910,8 @@ module r3d_tri_queue
     input  logic clk, rst,
     input  logic push_valid,
     output logic push_ready,
-    input  r3d_tri_t data_in,
+    output logic [1:0] push_word,
+    input  logic [255:0] data_in,
     output logic [13:0] tail, head,
     output logic available,
     input  logic fetch,
@@ -934,19 +937,23 @@ module r3d_tri_queue
     wire [13:0] backlog = tail - resident;
     wire [9:0] used = resident[9:0] - head[9:0];
     wire direct = !used[9] && backlog == 0 && word_out == 0;
-    wire [1023:0] record_in = {4'd0, data_in};
+    // Beat zero contains three LOD bases, four unused bits and the
+    // material. Append one base to each following vertex on readout.
     wire [1023:0] record_out;
-    assign data_out = r3d_tri_t'(record_out);
+    assign data_out = {record_out[511:256],  record_out[255:224],
+                       record_out[767:512],  record_out[223:192],
+                       record_out[1023:768], record_out[191:160],
+                       record_out[155:0]};
     assign available = head != resident;
 
     // Before the first grant the producer may use a newly freed local
     // slot. After it, stay on the same record until the final grant.
     assign tri_wr_req  = push_valid && !direct && !backlog[13];
     assign tri_wr_addr = {tail[12:0], word_out};
-    wire [1:0] beat = direct ? word_in : word_out;
-    assign tri_wr_data = record_in[{beat, 8'd0} +: 256];
+    assign push_word = direct ? word_in : word_out;
+    assign tri_wr_data = data_in;
     wire send = tri_wr_req && tri_wr_grant;
-    assign push_ready = direct ? &word_in : (send && &word_out);
+    assign push_ready = direct || send;
     wire local_word = push_valid && direct;
     wire write_front = local_word || tri_rd_valid;
 
@@ -970,7 +977,7 @@ module r3d_tri_queue
             tri_rd_four <= 1'b0;
         end else begin
             if (fetch) head <= head + 1'b1;
-            if (push_valid && push_ready) tail <= tail + 1'b1;
+            if (push_valid && push_ready && &push_word) tail <= tail + 1'b1;
             if (send) word_out <= word_out + 1'b1;
             if (write_front && &word_in)
                 resident <= resident + 1'b1;
@@ -985,7 +992,7 @@ module r3d_tri_queue
             if (tri_rd_valid && tri_rd_last) tri_rd_req <= 1'b0;
         end
     end
-    // The local path uses the same serializer as the ring. Store
+    // Geometry supplies the same four beats for both paths. Store
     // 240 bits of each word in six 40-bit RAMs. Commit the remaining
     // 16 bits from each word together in two more RAMs on word four.
     wire [255:0] front_data = tri_rd_valid ? tri_rd_data : tri_wr_data;

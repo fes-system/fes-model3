@@ -43,10 +43,10 @@ int main(int argc, char **argv) {
         if (offer && !offering) {
             for (auto &v : next) v = rng();
             next[0] = pushed;
-            next[31] &= 0x0fffffff;
+            next[4] &= 0x0fffffff; // four unused bits in the header
             offering = true;
         }
-        for (int i = 0; i < 32; ++i) q.data_in[i] = next[i];
+        for (int i = 0; i < 8; ++i) q.data_in[i] = next[word * 8 + i];
         q.push_valid = !reset && offering;
         q.tri_wr_pending = posted.size();
         q.tri_wr_grant = !reset && grant && posted.size() < 48;
@@ -84,6 +84,7 @@ int main(int argc, char **argv) {
             memory.at(w.address) = w.words;
             valid.at(w.address) = w.current;
         }
+        if (q.push_valid) check(q.push_word == word, "input beat");
         if (q.tri_wr_req && q.tri_wr_grant) {
             unsigned address = (pushed & 8191) * 4 + word;
             check(!valid.at(address) && q.tri_wr_addr == address, "live entry overwritten");
@@ -94,8 +95,7 @@ int main(int argc, char **argv) {
             }
             posted.push_back(w);
             if (word == 3) ++spills;
-            word = (word + 1) & 3;
-            check(q.push_ready == (word == 0), "partial push");
+            check(q.push_ready, "grant without acceptance");
         }
         if (q.tri_rd_valid) {
             valid.at(rx++) = false;
@@ -104,10 +104,25 @@ int main(int argc, char **argv) {
         const bool fetch = q.fetch;
         if (fetch) check(!expected.empty(), "empty read");
         if (q.push_valid && q.push_ready) {
-            check(!word, "partial direct push");
-            expected.push_back(next);
-            offering = false;
-            if (!(++pushed & 16383)) ++wraps;
+            word = (word + 1) & 3;
+            if (!word) {
+                // Assemble the rasterizer's packed triangle independently,
+                // copying every bit including the three split LOD fields.
+                Record packed{};
+                for (unsigned bit = 0; bit < 1020; ++bit) {
+                    unsigned src = bit;
+                    if (bit >= 156) {
+                        unsigned vertex = 2 - (bit - 156) / 288;
+                        unsigned pos = (bit - 156) % 288;
+                        src = pos < 32 ? 224 - 32 * vertex + pos :
+                                         256 * (1 + vertex) + pos - 32;
+                    }
+                    packed[bit / 32] |= ((next[src / 32] >> (src % 32)) & 1u) << (bit % 32);
+                }
+                expected.push_back(packed);
+                offering = false;
+                if (!(++pushed & 16383)) ++wraps;
+            }
         }
         q.clk = 1;
         q.eval();
