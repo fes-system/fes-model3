@@ -1431,6 +1431,8 @@ module ppc603e
     always_comb begin
         logic [31:0] xer_next;
         logic [31:0] cr_next;
+        logic [3:0]  cr_field;
+        logic        wr_cr_field;
         logic [31:0] res_val;
         logic        wr_xer_n, wr_cr_n;
 
@@ -1439,6 +1441,8 @@ module ppc603e
         ex_out.inst = id_ex_inst;
         xer_next    = xer_fwd;
         cr_next     = cr_fwd;
+        cr_field    = 4'd0;
+        wr_cr_field = 1'b0;
         res_val     = 32'd0;
         wr_xer_n    = 1'b0;
         wr_cr_n     = 1'b0;
@@ -1466,8 +1470,8 @@ module ppc603e
                         ex_out.rd_val = res_val;
                     end
                     if (id_ex_dec.wr_cr_fld) begin
-                        cr_next[31 - 4*int'(id_ex_dec.crf_d) -: 4] = alu_cmp_cr;
-                        wr_cr_n = 1'b1;
+                        cr_field    = alu_cmp_cr;
+                        wr_cr_field = 1'b1;
                     end else if (id_ex_dec.rc) begin
                         cr_next[31:28] = calc_cr0(res_val, xer_next[31]);
                         wr_cr_n = 1'b1;
@@ -1531,14 +1535,13 @@ module ppc603e
                             wr_cr_n = 1'b1;
                         end
                         CR_MCRF: begin
-                            cr_next[31 - 4*int'(id_ex_dec.crf_d) -: 4] =
-                                cr_fwd[31 - 4*int'(id_ex_dec.crf_s) -: 4];
-                            wr_cr_n = 1'b1;
+                            cr_field    = cr_fwd[31 - 4*int'(id_ex_dec.crf_s) -: 4];
+                            wr_cr_field = 1'b1;
                         end
                         CR_MCRXR: begin
-                            cr_next[31 - 4*int'(id_ex_dec.crf_d) -: 4] = xer_fwd[31:28];
+                            cr_field    = xer_fwd[31:28];
+                            wr_cr_field = 1'b1;
                             xer_next[31:28] = 4'b0000;
-                            wr_cr_n  = 1'b1;
                             wr_xer_n = 1'b1;
                         end
                         default: begin
@@ -1638,8 +1641,8 @@ module ppc603e
                     logic [31:0] eff_fpscr;
                     eff_fpscr = fpu_wr_fpscr ? fpu_fpscr_out : fpscr;
                     if (fpu_wr_crf) begin
-                        cr_next[31 - 4*int'(id_ex_dec.crf_d) -: 4] = fpu_crf_out;
-                        wr_cr_n = 1'b1;
+                        cr_field    = fpu_crf_out;
+                        wr_cr_field = 1'b1;
                     end else if (id_ex_dec.rc) begin
                         // CR1 = FPSCR[0:3] = {FX, FEX, VX, OX}
                         cr_next[27:24] = eff_fpscr[31:28];
@@ -1653,6 +1656,13 @@ module ppc603e
             if (wr_xer_n) begin
                 ex_out.wr_xer  = 1'b1;
                 ex_out.xer_val = xer_next;
+            end
+            // Compare, move and FP instructions select a four-bit result
+            // before a single destination decode. Other CR writes still
+            // use their fixed field, bit or field mask.
+            if (wr_cr_field) begin
+                cr_next[31 - 4*int'(id_ex_dec.crf_d) -: 4] = cr_field;
+                wr_cr_n = 1'b1;
             end
             if (wr_cr_n) begin
                 ex_out.wr_cr  = 1'b1;
