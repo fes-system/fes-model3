@@ -351,9 +351,9 @@ module ppc603e_fpu
     wire staged_mag_ge = (fusing ? product_mag[109:57] : ma) >= mb;
     wire exp_gt = accepting ? accept_exp_gt : staged_exp_gt;
     wire exp_eq = accepting ? accept_exp_eq : staged_exp_eq;
-    wire mx_ge_my = accepting ? accept_mag_ge : staged_mag_ge;
     wire swap_neq = !xzero && (yzero || exp_gt);
-    wire swap = swap_neq || (!xzero && exp_eq && mx_ge_my);
+    wire staged_swap = !xzero && (yzero || staged_exp_gt || (staged_exp_eq && staged_mag_ge));
+    wire swap = accepting ? (accept_exp_gt || (accept_exp_eq && accept_mag_ge)) : staged_swap;
     wire [13:0] exp_diff_xy = accepting ? ({3'd0, fra[62:52]} - {3'd0, frb[62:52]}) : (staged_ex - eb);
     wire [13:0] exp_diff_yx = accepting ? ({3'd0, frb[62:52]} - {3'd0, fra[62:52]}) : (eb - staged_ex);
     wire [13:0] distance = (xzero || yzero || exp_eq) ? 14'd0 :
@@ -365,7 +365,13 @@ module ppc603e_fpu
     wire [109:0] pre_smaller = (converting || swap_neq) ? my : mx;
     wire [2:0] fine = converting ? ~ey[2:0] : distance[2:0];
     wire [109:0] shifted_smaller = pre_smaller >> fine;
-    wire [109:0] eq_smaller = swap ? my : mx;
+    // Only the unrounded product can have bits below position 57.
+    // In ST_MUL_WAIT the compare always uses staged operands. Keep the
+    // accepting-edge compare off the low 57 bits of both accumulators.
+    wire [109:0] larger = {swap ? mx[109:57] : my[109:57],
+                           staged_swap ? mx[56:0] : 57'd0};
+    wire [109:0] eq_smaller = {swap ? my[109:57] : mx[109:57],
+                               staged_swap ? 57'd0 : mx[56:0]};
     wire [109:0] aligned = (!converting && exp_eq) ? eq_smaller : shifted_smaller;
     // The product has at least four trailing zeros and an addend
     // has 57, so only shifts of five to seven can lose low bits.
@@ -373,7 +379,7 @@ module ppc603e_fpu
         begin
             sign_b     <= swap ? sx : sy;
             exp_b      <= (swap ? ex : ey) - (accepting ? 14'sd1023 : 14'sd0);
-            acc_b      <= {2'd0, swap ? mx : my};
+            acc_b      <= {2'd0, larger};
             acc_a      <= {2'd0, aligned};
             acc_sticky <= distance[2] &&
                 ((|distance[1:0] && pre_smaller[4]) ||
@@ -596,7 +602,7 @@ module ppc603e_fpu
                     // Stage alignment datapath unconditionally from registered operands.
                     sign_b     <= swap ? sa : (sb ^ cur_is_sub);
                     exp_b      <= swap ? ex : ey;
-                    acc_b      <= {2'd0, swap ? mx : my};
+                    acc_b      <= {2'd0, larger};
                     acc_a      <= {2'd0, aligned};
                     acc_sticky <= distance[2] &&
                         ((|distance[1:0] && pre_smaller[4]) ||
