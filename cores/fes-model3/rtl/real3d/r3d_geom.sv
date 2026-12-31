@@ -661,25 +661,8 @@ module r3d_geom
         endcase
     endfunction
 
-    // Projection uses one viewport parameter at a time. While the FPU
-    // finishes the preceding operation, read the next coefficient.
-    logic cv_zero, cw_zero;
-    logic [1:0] proj_index;
-    logic [31:0] proj_param;
-    always_comb begin
-        case (sub_step)
-            6'd9, 6'd11: proj_index = 2'd1; // cw
-            6'd12:       proj_index = 2'd3; // jo
-            6'd14:       proj_index = 2'd2; // io
-            default:     proj_index = 2'd0; // cv
-        endcase
-    end
-    r3d_sdpram #(.WIDTH(32), .DEPTH(4), .RAM_STYLE("MLAB, no_rw_check")) projection (
-        .clk, .we(!rst && state == ST_VP_RD && mem_ack && step[5:2] == 4'd2),
-        .waddr(step[1:0]), .wdata(mem_rdata),
-        .re(state == ST_FPU_WAIT && fpu_ret == ST_VP_PROJ),
-        .raddr(proj_index), .rdata(proj_param)
-    );
+    // Current viewport scratch
+    logic [31:0] vp_cv, vp_cw, vp_io, vp_jo;
 
     // Latch the affine rows of one column per clock for the model.
     // The final translation column arrives as the header read starts.
@@ -1205,8 +1188,10 @@ module r3d_geom
                         6'h05: vp_cfg.sun_dir_x <= mem_rdata;
                         6'h06: vp_cfg.sun_dir_y <= {~mem_rdata[31], mem_rdata[30:0]};
                         6'h07: vp_cfg.sun_int   <= mem_rdata; // clamp below
-                        6'h08: cv_zero <= mem_rdata[30:23] == 8'd0;
-                        6'h09: cw_zero <= mem_rdata[30:23] == 8'd0;
+                        6'h08: vp_cv <= mem_rdata;
+                        6'h09: vp_cw <= mem_rdata;
+                        6'h0A: vp_io <= mem_rdata;
+                        6'h0B: vp_jo <= mem_rdata;
                         6'h0C, 6'h0D, 6'h0E, 6'h0F,
                         6'h10, 6'h11, 6'h12, 6'h13: begin
                             mram_a_we    <= 1'b1;
@@ -1301,7 +1286,7 @@ module r3d_geom
                         6'd7: begin vp_wf <= fpu_res; sub_step <= 6'd8; call_fpu(FP32_ITOF, {16'd0, vp_cfg.vp_h}, 32'd0, ST_VP_PROJ); end
                         6'd8: begin
                             vp_hf <= fpu_res;
-                            if (cv_zero || cw_zero) begin
+                            if (vp_cv[30:23] == 8'd0 || vp_cw[30:23] == 8'd0) begin
                                 reg_c    <= F32_ONE;
                                 reg_d    <= F32_ONE;
                                 p00      <= F32_ONE;
@@ -1312,20 +1297,20 @@ module r3d_geom
                                 state    <= ST_VP_SPOT;
                             end else begin
                                 sub_step <= 6'd9;
-                                call_fpu(FP32_RCP, proj_param, 32'd0, ST_VP_PROJ);
+                                call_fpu(FP32_RCP, vp_cv, 32'd0, ST_VP_PROJ);
                             end
                         end
-                        6'd9: begin reg_c <= fpu_res; sub_step <= 6'd10; call_fpu(FP32_RCP, proj_param, 32'd0, ST_VP_PROJ); end
+                        6'd9: begin reg_c <= fpu_res; sub_step <= 6'd10; call_fpu(FP32_RCP, vp_cw, 32'd0, ST_VP_PROJ); end
                         6'd10: begin
                             reg_d <= fpu_res; // 1/cw = t - b
                             // l = -jo/cv, r = (1-jo)/cv -> p00 = 2/(r-l) = 2*cv, p02 = (r+l)/(r-l) = 1 - 2*jo
                             sub_step <= 6'd11;
-                            call_fpu(FP32_MUL, F32_TWO, proj_param, ST_VP_PROJ);
+                            call_fpu(FP32_MUL, F32_TWO, vp_cv, ST_VP_PROJ);
                         end
-                        6'd11: begin p00 <= fpu_res; sub_step <= 6'd12; call_fpu(FP32_MUL, F32_TWO, proj_param, ST_VP_PROJ); end
-                        6'd12: begin p11 <= fpu_res; sub_step <= 6'd13; call_fpu(FP32_MUL, F32_TWO, proj_param, ST_VP_PROJ); end
+                        6'd11: begin p00 <= fpu_res; sub_step <= 6'd12; call_fpu(FP32_MUL, F32_TWO, vp_cw, ST_VP_PROJ); end
+                        6'd12: begin p11 <= fpu_res; sub_step <= 6'd13; call_fpu(FP32_MUL, F32_TWO, vp_jo, ST_VP_PROJ); end
                         6'd13: begin sub_step <= 6'd14; call_fpu(FP32_SUB, F32_ONE, fpu_res, ST_VP_PROJ); end
-                        6'd14: begin p02 <= fpu_res; sub_step <= 6'd15; call_fpu(FP32_MUL, F32_TWO, proj_param, ST_VP_PROJ); end
+                        6'd14: begin p02 <= fpu_res; sub_step <= 6'd15; call_fpu(FP32_MUL, F32_TWO, vp_io, ST_VP_PROJ); end
                         6'd15: begin sub_step <= 6'd16; call_fpu(FP32_SUB, fpu_res, F32_ONE, ST_VP_PROJ); end
                         6'd16: begin
                             p12 <= fpu_res;

@@ -340,8 +340,9 @@ module m3_de25_loader #(
     end
 
     // Twelve independent event totals. One shared incrementer commits
-    // the upper 20 bits of a counter every 16 clocks. Even a sustained
-    // delta of 15 adds only 240 per sweep, so one pending carry suffices.
+    // the upper 24 bits of a counter every 16 clocks. Even a sustained
+    // delta of 15 adds only 240 per sweep, so an eight-bit low part
+    // and one pending carry suffice.
     // Index the two register groups by offset bit 6 and word number.
     wire [3:0] perf_rd = {roff[6], roff[4:2]};
     logic [3:0] slot;
@@ -352,18 +353,18 @@ module m3_de25_loader #(
         4'd0, 3'd0, dbg_render_busy, 3'd0, dbg_dbus, 3'd0, dbg_ibus,
         dbg_dc_miss, dbg_dc_hit, dbg_ic_miss, dbg_ic_hit
     };
-    logic [15:0][11:0] lo;
+    logic [15:0][7:0] lo;
     logic [15:0] carry;
     for (genvar n = 0; n < 16; ++n) begin : gen_events
-        wire [12:0] sum = {1'b0, lo[n]} + {9'd0, delta[n]};
+        wire [8:0] sum = {1'b0, lo[n]} + {5'd0, delta[n]};
         always_ff @(posedge clk) begin
             if (clear_perf) begin
                 lo[n] <= '0;
                 carry[n] <= 1'b0;
             end else begin
-                lo[n] <= sum[11:0];
+                lo[n] <= sum[7:0];
                 // A wrap on the service edge belongs to the next sweep.
-                carry[n] <= sum[12] || (carry[n] && slot != 4'(n));
+                carry[n] <= sum[8] || (carry[n] && slot != 4'(n));
             end
         end
     end
@@ -371,11 +372,11 @@ module m3_de25_loader #(
     // Prefetch the next row. Bypass the current row on a simultaneous
     // host read so the result never depends on a RAM collision. The first
     // sweep after clear replaces stale rows before any low part can wrap.
-    (* ramstyle = "MLAB, no_rw_check" *) logic [19:0] hi [0:15];
-    logic [19:0] prefetched;
+    (* ramstyle = "MLAB, no_rw_check" *) logic [23:0] hi [0:15];
+    logic [23:0] prefetched;
     always_ff @(posedge clk) begin
         prefetched <= hi[next_slot];
-        hi[slot] <= primed ? prefetched + 20'(carry[slot]) : 20'd0;
+        hi[slot] <= primed ? prefetched + 24'(carry[slot]) : 24'd0;
         if (clear_perf) begin
             slot <= 4'd0;
             primed <= 1'b0;
@@ -384,8 +385,8 @@ module m3_de25_loader #(
             if (&slot) primed <= 1'b1;
         end
     end
-    wire [19:0] high_row = slot == perf_rd ? prefetched : hi[perf_rd];
-    wire [19:0] high_total = primed ? high_row + 20'(carry[perf_rd]) : 20'd0;
+    wire [23:0] high_row = slot == perf_rd ? prefetched : hi[perf_rd];
+    wire [23:0] high_total = primed ? high_row + 24'(carry[perf_rd]) : 24'd0;
     wire [31:0] perf_total = {high_total, lo[perf_rd]};
 
     // The slot owner knows whether this scan consumes a completion.
