@@ -167,10 +167,54 @@ struct LoaderTB {
     }
 };
 
+// Read on every edge, including the edge of a low-part wrap and the
+// edge that commits it. Vary phase relative to the 16-slot service sweep.
+void test_event_totals(LoaderTB& tb) {
+    unsigned reads = 0;
+    tb.reset_dut();
+    tb.top.axi_idle = 1;
+    const unsigned offsets[] = {0x80, 0x84, 0x88, 0x8c, 0x90, 0x94, 0x98,
+                                0xe0, 0xe4, 0xe8, 0xec, 0xf0};
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        uint32_t expected[12] = {};
+        tb.write_reg(kRegCmd, kCmdRun);
+        for (unsigned i = 0; i < 65537 + pass; ++i) {
+            unsigned d[12];
+            for (unsigned j = 0; j < 12; ++j) {
+                unsigned mask = j >= 4 && j <= 6 ? 1 : 15;
+                d[j] = i < 8192 ? mask : ((i ^ (i >> 5) ^ (j * 7)) & mask);
+            }
+            auto& t = tb.top;
+            t.dbg_ic_hit = d[0]; t.dbg_ic_miss = d[1];
+            t.dbg_dc_hit = d[2]; t.dbg_dc_miss = d[3];
+            t.dbg_ibus = d[4]; t.dbg_dbus = d[5]; t.dbg_render_busy = d[6];
+            t.dbg_lsu_stall = d[7]; t.dbg_fpu_stall = d[8];
+            t.dbg_if_wait = d[9]; t.dbg_if_lsu = d[10]; t.dbg_if_kill = d[11];
+            unsigned sel = (i + i / 192) % 12;
+            t.host_address = kRegBase + offsets[sel];
+            t.host_read = 1;
+            tb.tick();
+            t.host_read = 0;
+            ++reads;
+            const auto v = t.host_readdata;
+            if (!t.host_readdatavalid || t.host_waitrequest || v != expected[sel]) {
+                tb.check("event total on read edge", false, v, expected[sel]);
+                return;
+            }
+            for (unsigned j = 0; j < 12; ++j) expected[j] += d[j];
+        }
+        tb.write_reg(kRegCmd, kCmdStop);
+    }
+    tb.check("event_totals_carry_and_restart", reads == 196614, reads, 196614);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
+    LoaderTB event_tb;
+    test_event_totals(event_tb);
+    if (event_tb.failures) return 1;
     LoaderTB tb;
     tb.reset_dut();
 

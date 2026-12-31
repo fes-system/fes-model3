@@ -617,6 +617,9 @@ def _prepare(spec, vendor_archive, output, revision, model, *, package_build_id,
         "set_interface_property fes_m3_sidecar EXPORT_OF subsys_periph.fes_m3_sidecar\n"
         "add_connection subsys_periph.fes_win_mem subsys_hps.f2sdram_adapter_axi4_sub\n"
         "set_connection_parameter_value subsys_periph.fes_win_mem/subsys_hps.f2sdram_adapter_axi4_sub baseAddress 0x0\n"
+        # Store outstanding AXI responses in embedded memory instead of
+        # shifting every pending response on each completion.
+        "set_domain_assignment {$system} qsys_mm.responseFifoType EMBEDDED_MEMORY_BASED\n"
         f"set_domain_assignment {{$system}} qsys_mm.maxAdditionalLatency {WINDOW_MAX_ADDITIONAL_LATENCY}\n"
         "add_instance fes_scanout_machine_clock altera_clock_bridge 19.2.0\n"
         f"set_instance_parameter_value fes_scanout_machine_clock EXPLICIT_CLOCK_RATE {MACHINE_HZ}\n"
@@ -720,6 +723,11 @@ qsys_top soc_inst (
     extra_qsf += "set_global_assignment -name SEARCH_PATH model3/m68000\n"
     extra_qsf += 'set_instance_assignment -name AUTO_CLOCK_ENABLE_RECOGNITION OFF -to "u_model3|u_sound|u_m68k"\n'
     extra_qsf += 'set_instance_assignment -name ALLOW_SYNCH_CTRL_USAGE OFF -to "u_model3|u_sound|u_m68k"\n'
+    # Keep the 150 MHz CPU on the performance recipe. The 100 MHz
+    # clients can share more logic during synthesis.
+    for cell in ("u_bankb", "u_sound", "u_loader", "u_sys|u_r3d"):
+        extra_qsf += f'set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "u_model3|{cell}"\n'
+        extra_qsf += f'set_instance_assignment -name AGGRESSIVE_MUX_AREA_OPTIMIZATION ON -to "u_model3|{cell}"\n'
     extra_qsf += f'set_global_assignment -name OPTIMIZATION_MODE "{OPTIMIZATION_MODE}"\n'
     extra_qsf += 'set_global_assignment -name GLOBAL_PLACEMENT_EFFORT "MAXIMUM EFFORT"\n'
     extra_qsf += "set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 4.0\n"

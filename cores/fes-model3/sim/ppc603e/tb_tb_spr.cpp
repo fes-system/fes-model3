@@ -150,6 +150,11 @@ int main(int argc, char** argv) {
         sysv.li32(5, ((15 - sr) << 28) | 0x0a5236e9u);
         sysv.mfsrin(4, 5);
         sysv.stw(4, 0xc0 + 4 * sr, 10);
+        // Consume a segment read as the very next segment selector,
+        // with source and destination aliased, then use its result.
+        sysv.mfsr(4, sr);
+        sysv.mfsrin(4, 4);
+        sysv.stw(4, 0x2100 + 4 * sr, 10);
     }
     sysv.li32(3, 0xD04E1234u); sysv.stw(3, 0x1C, 10);
     sysv.b_self();
@@ -232,6 +237,8 @@ int main(int argc, char** argv) {
         chk(label, get_be32(ram, 0x80 + 4 * sr), pattern(sr));
         std::snprintf(label, sizeof label, "sr_%u_indexed", 15 - sr);
         chk(label, get_be32(ram, 0xc0 + 4 * sr), pattern(15 - sr));
+        std::snprintf(label, sizeof label, "sr_%u_dependent", sr);
+        chk(label, get_be32(ram, 0x2100 + 4 * sr), pattern(pattern(sr) >> 28));
     }
     chk("done_sentinel",        get_be32(ram, 0x1C), 0xD04E1234u);
     chk("sup_mtspr_268_tbl",    get_be32(ram, 0x00), 0x12345670u);

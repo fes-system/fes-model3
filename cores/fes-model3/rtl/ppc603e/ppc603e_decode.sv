@@ -95,7 +95,9 @@ module ppc603e_decode
         dec.crm     = inst[19:12];
         dec.spr     = spr_num;
         dec.sr      = inst[19:16];
-        dec.frc     = inst[10:6];
+        // FP arithmetic (opcodes 59 and 63) reads frC. FP stores
+        // (31 and 52..55) read frS through the same register port.
+        dec.frc     = (inst[31] && inst[29]) ? inst[10:6] : inst[25:21];
         dec.imm     = {{16{inst[15]}}, inst[15:0]};
 
         unique case (opcd)

@@ -336,10 +336,9 @@ module r3d_fp32
     import r3d_pkg::*;
     import r3d_float::*;
 #(
-    // The texture sampler computes its own LOD. Geometry and raster
-    // commands never issue scalar LOG2, so omit the interpolation LUTs
-    // and fixed-point converter from their shared unit.
-    parameter bit WITH_LOG2 = 1'b1
+    // The shared renderer uses only viewport integer conversions. The
+    // standalone unit retains full-width conversions and scalar LOG2.
+    parameter bit RENDER_ONLY = 1'b0
 ) (
     input  logic         clk,
     input  logic         rst,
@@ -420,6 +419,13 @@ module r3d_fp32
     always_comb begin
         add_in_a = a;
         add_in_b = (op == FP32_SUB) ? {~b[31], b[30:0]} : b;
+        // Viewport fields fit a signed 17-bit value. Binary32 numbers in
+        // [2^23, 2^24) are spaced one unit apart. Flip the sign bit to
+        // encode 2^23 + 65536 + a, then subtract that bias exactly.
+        if (RENDER_ONLY && op == FP32_ITOF) begin
+            add_in_a = {1'b0, 8'd150, 6'd0, ~a[16], a[15:0]};
+            add_in_b = 32'hcb01_0000;
+        end
         unique case (state)
             ST_RCP_2MAX: begin
                 add_in_a = 32'h4000_0000; // 2.0
@@ -569,9 +575,17 @@ module r3d_fp32
                             FP32_ADD,
                             FP32_SUB:  launch_add(DST_OUT);
                             FP32_MUL:  launch_mul(DST_OUT);
-                            FP32_ITOF: begin res <= fp32_itof(a); done <= 1'b1; end
-                            FP32_FTOI: begin res <= fp32_ftoi(a); done <= 1'b1; end
-                            FP32_PF16: begin res <= r3d_pf16_to_f32(a[15:0]); done <= 1'b1; end
+                            FP32_ITOF: if (RENDER_ONLY) begin
+`ifdef VERILATOR
+                                if (a[31:17] != {15{a[16]}})
+                                    $fatal(1, "Renderer integer outside signed 17-bit range");
+`endif
+                                launch_add(DST_OUT);
+                            end else begin
+                                res <= fp32_itof(a);
+                                done <= 1'b1;
+                            end
+
                             FP32_CMP:  begin cmp_flags <= fp32_cmp_func(a, b); res <= {28'd0, fp32_cmp_func(a, b)}; done <= 1'b1; end
 
                             FP32_RCP: begin
@@ -616,12 +630,18 @@ module r3d_fp32
                                 end
                             end
 
-                            FP32_LOG2: if (!WITH_LOG2) begin
+                            FP32_FTOI, FP32_PF16, FP32_LOG2: if (RENDER_ONLY) begin
                                 res <= 32'h7FC0_0000;
                                 done <= 1'b1;
-`ifndef SYNTHESIS
-                                $fatal(1, "Scalar LOG2 disabled on this pipeline");
+`ifdef VERILATOR
+                                $fatal(1, "Unsupported renderer conversion or LOG2");
 `endif
+                            end else if (op == FP32_FTOI) begin
+                                res <= fp32_ftoi(a);
+                                done <= 1'b1;
+                            end else if (op == FP32_PF16) begin
+                                res <= r3d_pf16_to_f32(a[15:0]);
+                                done <= 1'b1;
                             end else begin
                                 logic [31:0] xa;
                                 xa = fp32_ftz(a);

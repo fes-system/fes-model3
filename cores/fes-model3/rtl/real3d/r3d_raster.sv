@@ -43,6 +43,10 @@ module r3d_raster
     input  logic        cmd_clear_fb,
     input  logic        cmd_clear_white,
     input  logic        cmd_fog_rect,
+    input  logic [11:0] fog_rect_x,
+    input  logic [15:0] fog_rect_y,
+    input  logic [13:0] fog_rect_w,
+    input  logic [13:0] fog_rect_h,
     input  logic [7:0]  fog_rect_r,
     input  logic [7:0]  fog_rect_g,
     input  logic [7:0]  fog_rect_b,
@@ -50,6 +54,8 @@ module r3d_raster
     input  logic [7:0]  fog_rect_atten,
     input  logic [7:0]  fog_rect_amb,
     input  logic        cmd_los,
+    input  logic [11:0] cmd_los_x,
+    input  logic [11:0] cmd_los_y,
     input  logic [1:0]  cmd_los_pri,
     output logic        busy,
     output logic        cmd_done,
@@ -338,6 +344,15 @@ module r3d_raster
     logic signed [26:0] sm_a0, sm_b0, sm_a1, sm_b1;
     logic signed [53:0] sm_p0, sm_p1;
     logic signed [31:0] sm_dy;
+    // Use the same signed determinant for winding and for every edge.
+    // The full edge differences define top-left and the pixel steps.
+    // Only the two factors of each Q24 product narrow to signed Q12
+    // over a clipped viewport spanning at most 16383 pixels per axis.
+    wire prepare_area = prep_step == 6'd59;
+    wire signed [31:0] edge_dx = sx_q[1] - sx_q[0];
+    wire signed [31:0] edge_dy = sy_q[1] - sy_q[0];
+    wire [26:0] det_x = prepare_area ? sx_q[2][26:0] : {5'd0, prep_min_x, 12'h800};
+    wire [26:0] det_y = prepare_area ? sy_q[2][26:0] : {5'd0, prep_min_y, 12'h800};
     wire signed [53:0] edge_value = sm_p0 + ~sm_p1 + 54'(sm_tl);
     logic [31:0] z_bias_f, dz_scale_f;
     logic [2:0]  ps_idx;
@@ -445,27 +460,45 @@ module r3d_raster
     // Form the exclusive ends with the original 14-bit extents.
     // X is unsigned. The Y origin is 384 - (raw_y + height).
     // Only the clipped viewport can be narrowed to screen coordinates.
-    wire r3d_vp_t screen_vp = vp_load ? vp_in : vp;
-    wire [15:0] right_x = screen_vp.vp_x + screen_vp.vp_w;
-    wire [15:0] end_y = screen_vp.vp_y + screen_vp.vp_h;
-    wire [9:0] view_x0 = screen_vp.vp_x >= 496 ? 10'd496 : screen_vp.vp_x[9:0];
+    wire [15:0] rect_x = cmd_fog_rect ? {4'd0, fog_rect_x} : vp_in.vp_x;
+    wire [15:0] rect_y = cmd_fog_rect ? fog_rect_y : vp_in.vp_y;
+    wire [15:0] rect_w = cmd_fog_rect ? {2'd0, fog_rect_w} : vp_in.vp_w;
+    wire [15:0] rect_h = cmd_fog_rect ? {2'd0, fog_rect_h} : vp_in.vp_h;
+    wire [15:0] right_x = rect_x + rect_w;
+    wire [15:0] end_y = rect_y + rect_h;
+    wire [9:0] view_x0 = rect_x >= 496 ? 10'd496 : rect_x[9:0];
     wire [9:0] view_x1 = right_x >= 496 ? 10'd496 : right_x[9:0];
-    wire [9:0] view_y0 = screen_vp.vp_y[15] ? 10'd0 :
-                         screen_vp.vp_y >= 384 ? 10'd384 : screen_vp.vp_y[9:0];
+    wire [9:0] view_y0 = rect_y[15] ? 10'd0 : rect_y >= 384 ? 10'd384 : rect_y[9:0];
     wire [9:0] view_y1 = end_y[15] ? 10'd0 : end_y >= 384 ? 10'd384 : end_y[9:0];
+
+    // Fog consumes the clipped rectangle directly. A triangle arrives
+    // after its viewport, so only the clipped bounds need holding.
+    logic [9:0] clip_x0, clip_x1, clip_y0, clip_y1;
+    always_ff @(posedge clk) begin
+        if (vp_load) begin
+            clip_x0 <= view_x0;
+            clip_x1 <= view_x1;
+            clip_y0 <= view_y0;
+            clip_y1 <= view_y1;
+        end
+    end
+`ifdef VERILATOR
+    always_ff @(posedge clk) begin
+        if (!rst && vp_load && (busy || tri_valid || cmd_fog_rect || cmd_los))
+            $fatal(1, "Viewport loaded before raster drain");
+    end
+`endif
 
     // 1x shared fb_idx (was 10x)
     logic [9:0] fb_x_sel, fb_y_sel;
     always_comb begin
-        r3d_vp_t ve_fb;
-        ve_fb    = vp_load ? vp_in : vp;
         fb_x_sel = cur_x;
         fb_y_sel = cur_y;
         case (state)
             ST_IDLE: begin
-                fb_x_sel = (ve_fb.los_x >= 16'd496) ? 10'd495 : ve_fb.los_x[9:0];
-                fb_y_sel = (ve_fb.los_y == 16'd0)   ? 10'd383 :
-                           (ve_fb.los_y >= 16'd384) ? 10'd0   : (10'd384 - ve_fb.los_y[9:0]);
+                fb_x_sel = (cmd_los_x >= 12'd496) ? 10'd495 : cmd_los_x[9:0];
+                fb_y_sel = (cmd_los_y == 12'd0)   ? 10'd383 :
+                           (cmd_los_y >= 12'd384) ? 10'd0   : (10'd384 - cmd_los_y[9:0]);
             end
             default: ;
         endcase
@@ -477,9 +510,7 @@ module r3d_raster
     // zero during setup. Keep the sum at 17 bits until the division.
     logic [16:0] d255_in0, d255_in1, d255_in2, d255_in3;
     always_comb begin
-        r3d_vp_t ve_d;
         logic [7:0] r, g, b, fg, bg;
-        ve_d = vp_load ? vp_in : vp;
         bg = 8'd0;
         case (state)
             ST_FOG_CALC: {r, g, b, fg} = {fog_rect_r, fog_rect_g, fog_rect_b, fog_rect_amb};
@@ -487,7 +518,7 @@ module r3d_raster
                 {r, g, b, fg} = {fog_amb_r, fog_amb_g, fog_amb_b, fog_a_r};
                 bg = fog_inva;
             end
-            default: {r, g, b, fg} = {ve_d.fog_r, ve_d.fog_g, ve_d.fog_b, ve_d.fog_ambient};
+            default: {r, g, b, fg} = {vp.fog_r, vp.fog_g, vp.fog_b, vp.fog_ambient};
         endcase
         d255_in0 = 17'(r) * 17'(fg) + 17'(fog_dst[31:24]) * 17'(bg);
         d255_in1 = 17'(g) * 17'(fg) + 17'(fog_dst[23:16]) * 17'(bg);
@@ -1166,7 +1197,8 @@ module r3d_raster
                     (put_dx || put_dy || store_long) && plane_to_write == 3'(bk);
                 wire [39:0] word = final_step ? long_delta << 2 :
                                    store_long ? long_delta : prep_blk_in_res;
-                r3d_sdpram #(.WIDTH(40), .DEPTH(4), .RAM_STYLE("M20K, no_rw_check")) u_step (
+                // Each plane holds only four step choices. Keep its independent read port.
+                r3d_sdpram #(.WIDTH(40), .DEPTH(4), .RAM_STYLE("MLAB, no_rw_check")) u_step (
                     .clk, .we(!rst && wr),
                     .waddr(final_step ? 2'd3 : delta_index), .wdata(word),
                     .re(advance && !rst), .raddr(pixel_step), .rdata(delta));
@@ -1284,8 +1316,15 @@ module r3d_raster
 
             // Shared signed products first determine winding, then
             // stream the three edge determinants with a two-cycle delay.
+            if (prepare_area || prep_step == 6'd63 || prep_step <= 6'd1) begin
+                sm_a0 <= edge_dx[26:0];
+                sm_b0 <= det_y - sy_q[0][26:0];
+                sm_a1 <= edge_dy[26:0];
+                sm_b1 <= det_x - sx_q[0][26:0];
+            end
             if (prep_step == 6'd60 || prep_step <= 6'd2) begin
-                sm_tl <= edge_tl;
+                // Winding uses the unbiased determinant.
+                sm_tl <= prep_step == 6'd60 || edge_tl;
                 sm_p0 <= $signed(sm_a0) * $signed(sm_b0);
                 sm_p1 <= $signed(sm_a1) * $signed(sm_b1);
             end
@@ -1309,11 +1348,9 @@ module r3d_raster
                         // Entire triangle is backfacing; drop immediately
                         prep_step <= PREP_SKIP;
                     end else begin
-                        r3d_vp_t ve;
                         logic f_en, s_en;
-                        ve   = vp_load ? vp_in : vp;
-                        f_en = (ve.fog_density[30:23] != 8'd0) || (ve.fog_start[30:23] != 8'd0);
-                        s_en = (ve.spot_extent[30:23] != 8'd0) && (ve.spot_col != 3'b000);
+                        f_en = (vp.fog_density[30:23] != 8'd0) || (vp.fog_start[30:23] != 8'd0);
+                        s_en = (vp.spot_extent[30:23] != 8'd0) && (vp.spot_col != 3'b000);
                         prep_need_fd <= fd0_pos || fd1_pos || fd2_pos;
                         prep_need_vz <= f_en || s_en;
                         prep_conv_f_r <= tri_in.v0.sx;
@@ -1326,15 +1363,10 @@ module r3d_raster
                 // six colour and light constants. Once the winding has
                 // settled, use one pair of differences per clock.
                 6'd59: begin
-                    logic signed [31:0] dx1, dy1, dx2, dy2;
                     prep_constant <= tri_in.v0.shade == tri_in.v1.shade &&
                                      tri_in.v0.shade == tri_in.v2.shade;
                     prep_ca_q <= prep_q12_conv_res;
                     prep_conv_f_r <= vp.sun_int;
-                    dx1 = sx_q[1] - sx_q[0]; dy1 = sy_q[1] - sy_q[0];
-                    dx2 = sx_q[2] - sx_q[0]; dy2 = sy_q[2] - sy_q[0];
-                    sm_a0 <= dx1[26:0]; sm_b0 <= dy2[26:0];
-                    sm_a1 <= dx2[26:0]; sm_b1 <= dy1[26:0];
                     prep_step  <= 6'd60;
                 end
                 6'd60: begin
@@ -1346,13 +1378,18 @@ module r3d_raster
                     logic signed [53:0] area_q24;
                     prep_amb_int_q <= prep_q12_conv_res;
                     prep_conv_f_r <= vp.fog_start;
-                    area_q24 = sm_p0 - sm_p1;
+                    area_q24 = edge_value;
                     if (area_q24 == 54'sd0 || (bounded && (narrow_x || narrow_y))) begin
                         prep_step <= PREP_SKIP;
                     end else begin
+                        // Rotate once here so the first two slots hold
+                        // the first oriented edge, (1,2) or (2,1).
+                        sx_q[2] <= sx_q[0]; sy_q[2] <= sy_q[0];
                         if (area_q24 < 54'sd0) begin
-                            sx_q[1] <= sx_q[2]; sx_q[2] <= sx_q[1];
-                            sy_q[1] <= sy_q[2]; sy_q[2] <= sy_q[1];
+                            sx_q[0] <= sx_q[2]; sy_q[0] <= sy_q[2];
+                        end else begin
+                            sx_q[0] <= sx_q[1]; sy_q[0] <= sy_q[1];
+                            sx_q[1] <= sx_q[2]; sy_q[1] <= sy_q[2];
                         end
                         prep_step <= 6'd62;
                     end
@@ -1368,10 +1405,10 @@ module r3d_raster
                     bmxx = (fx0 > fx1) ? ((fx0 > fx2) ? fx0 : fx2) : ((fx1 > fx2) ? fx1 : fx2);
                     bmny = (fy0 < fy1) ? ((fy0 < fy2) ? fy0 : fy2) : ((fy1 < fy2) ? fy1 : fy2);
                     bmxy = (fy0 > fy1) ? ((fy0 > fy2) ? fy0 : fy2) : ((fy1 > fy2) ? fy1 : fy2);
-                    vmnx = $signed(view_x0);
-                    vmxx = $signed(view_x1) - 10'sd1;
-                    vmny = $signed(view_y0);
-                    vmxy = $signed(view_y1) - 10'sd1;
+                    vmnx = $signed(clip_x0);
+                    vmxx = $signed(clip_x1) - 10'sd1;
+                    vmny = $signed(clip_y0);
+                    vmxy = $signed(clip_y1) - 10'sd1;
                     if (bmnx < vmnx) bmnx = vmnx;
                     if (bmxx > vmxx) bmxx = vmxx;
                     if (bmny < vmny) bmny = vmny;
@@ -1385,32 +1422,21 @@ module r3d_raster
                     end
                 end
                 6'd63, 6'd0, 6'd1: begin
-                    logic signed [31:0] dx, dy, rx, ry;
                     if (prep_step == 6'd63) begin
                         prep_flat_spec_q <= prep_q12_conv_res;
                         prep_conv_f_r <= tri_in.smooth_shading ? a2 : a1;
                     end
                     if (prep_step == 6'd0)
                         prep_gain_q <= tri_in.lighting && tri_in.specular ? prep_q12_conv_res : 20'sd0;
-                    // Rotate the coordinates through (1,2), (2,0), (0,1).
-                    // The full differences define top-left and pixel steps.
-                    // A clipped viewport spans at most 16383 pixels on
-                    // each axis. A signed 27-bit difference retains Q12.
-                    dx = sx_q[2] - sx_q[1];
-                    dy = sy_q[2] - sy_q[1];
-                    rx = {10'd0, prep_min_x, 12'h800} - sx_q[1];
-                    ry = {10'd0, prep_min_y, 12'h800} - sy_q[1];
                     for (int e = 0; e < 3; e++) begin
                         sx_q[e] <= sx_q[(e+1)%3];
                         sy_q[e] <= sy_q[(e+1)%3];
                     end
-                    edge_tl <= dy < 0 || (dy == 0 && dx > 0);
+                    edge_tl <= edge_dy < 0 || (edge_dy == 0 && edge_dx > 0);
                     prep_e_dy[0] <= prep_e_dy[1];
                     prep_e_dy[1] <= prep_e_dy[2];
-                    prep_e_dy[2] <= 42'(dx);
-                    sm_dy <= dy;
-                    sm_a0 <= dx[26:0]; sm_b0 <= ry[26:0];
-                    sm_a1 <= dy[26:0]; sm_b1 <= rx[26:0];
+                    prep_e_dy[2] <= 42'(edge_dx);
+                    sm_dy <= edge_dy;
                     prep_step <= prep_step + 6'd1;
                 end
                 6'd2: prep_step <= 6'd3;
@@ -1512,10 +1538,8 @@ module r3d_raster
                         else
                             state <= ST_FOG_CALC;
                     end else if (cmd_los) begin
-                        r3d_vp_t ve;
-                        ve = vp_load ? vp_in : vp;
                         los_pri_r <= cmd_los_pri;
-                        if (ve.los_x != 16'd0 || ve.los_y != 16'd0) begin
+                        if (cmd_los_x != 12'd0 || cmd_los_y != 12'd0) begin
                             call_fb_rd(fb_idx_w, ST_LOS_RD, 1'b0);
                         end else begin
                             cmd_done <= 1'b1;

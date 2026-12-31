@@ -877,7 +877,9 @@ module ppc603e_lsu
                         b = get_byte_be(d_rdata, cur_ea[2:0]);
                         // Zero remaining bytes on first byte of a register word.
                         next_w = (byte_idx[1:0] == 2'b00) ? 32'd0 : accum;
-                        next_w[8*(3 - int'(byte_idx[1:0])) +: 8] = b;
+                        for (int i = 0; i < 4; ++i)
+                            if (byte_idx[1:0] == 2'(i))
+                                next_w[31 - 8*i -: 8] = b;
 
                         if (byte_idx[1:0] == 2'b11 || (byte_idx + 7'd1) == byte_total) begin
                             // Skip overwriting rA if lswi/lswx targets it (except last-check).

@@ -324,10 +324,6 @@ module m3_de25_loader #(
 
     // The guest counters share the reset boundary of RENDER and FRESH.
     // Count bus request clocks including the cycle of acknowledgement.
-    logic [31:0] ic_hit_count, ic_miss_count, dc_hit_count, dc_miss_count;
-    logic [31:0] ibus_count, dbus_count, render_busy_count;
-    logic [31:0] lsu_wait_count, fpu_wait_count;
-    logic [31:0] if_wait_count, if_lsu_count, if_kill_count;
     logic [15:0] draws, vblanks;
     logic was_blank;
     wire clear_perf = rst || !running || guest_hold || memory_reset || !memory_ready ||
@@ -337,35 +333,61 @@ module m3_de25_loader #(
         if (clear_perf) begin
             draws <= 16'd0;
             vblanks <= 16'd0;
-            ic_hit_count      <= 32'd0;
-            ic_miss_count     <= 32'd0;
-            dc_hit_count      <= 32'd0;
-            dc_miss_count     <= 32'd0;
-            ibus_count        <= 32'd0;
-            dbus_count        <= 32'd0;
-            render_busy_count <= 32'd0;
-            lsu_wait_count    <= 32'd0;
-            fpu_wait_count    <= 32'd0;
-            if_wait_count    <= 32'd0;
-            if_lsu_count    <= 32'd0;
-            if_kill_count    <= 32'd0;
         end else begin
             if (dbg_draw) draws <= draws + 16'd1;
             if (dbg_vblank && !was_blank) vblanks <= vblanks + 16'd1;
-            ic_hit_count      <= ic_hit_count   + {28'd0, dbg_ic_hit};
-            ic_miss_count     <= ic_miss_count  + {28'd0, dbg_ic_miss};
-            dc_hit_count      <= dc_hit_count   + {28'd0, dbg_dc_hit};
-            dc_miss_count     <= dc_miss_count  + {28'd0, dbg_dc_miss};
-            if (dbg_ibus)        ibus_count <= ibus_count + 32'd1;
-            if (dbg_dbus)        dbus_count <= dbus_count + 32'd1;
-            lsu_wait_count    <= lsu_wait_count + {28'd0, dbg_lsu_stall};
-            fpu_wait_count    <= fpu_wait_count + {28'd0, dbg_fpu_stall};
-            if_wait_count    <= if_wait_count + {28'd0, dbg_if_wait};
-            if_lsu_count    <= if_lsu_count + {28'd0, dbg_if_lsu};
-            if_kill_count    <= if_kill_count + {28'd0, dbg_if_kill};
-            if (dbg_render_busy) render_busy_count <= render_busy_count + 32'd1;
         end
     end
+
+    // Twelve independent event totals. One shared incrementer commits
+    // the upper 24 bits of a counter every 16 clocks. Even a sustained
+    // delta of 15 adds only 240 per sweep, so an eight-bit low part
+    // and one pending carry suffice.
+    // Index the two register groups by offset bit 6 and word number.
+    wire [3:0] perf_rd = {roff[6], roff[4:2]};
+    logic [3:0] slot;
+    wire [3:0] next_slot = slot + 4'd1;
+    logic primed;
+    wire [15:0][3:0] delta = {
+        12'd0, dbg_if_kill, dbg_if_lsu, dbg_if_wait, dbg_fpu_stall, dbg_lsu_stall,
+        4'd0, 3'd0, dbg_render_busy, 3'd0, dbg_dbus, 3'd0, dbg_ibus,
+        dbg_dc_miss, dbg_dc_hit, dbg_ic_miss, dbg_ic_hit
+    };
+    logic [15:0][7:0] lo;
+    logic [15:0] carry;
+    for (genvar n = 0; n < 16; ++n) begin : gen_events
+        wire [8:0] sum = {1'b0, lo[n]} + {5'd0, delta[n]};
+        always_ff @(posedge clk) begin
+            if (clear_perf) begin
+                lo[n] <= '0;
+                carry[n] <= 1'b0;
+            end else begin
+                lo[n] <= sum[7:0];
+                // A wrap on the service edge belongs to the next sweep.
+                carry[n] <= sum[8] || (carry[n] && slot != 4'(n));
+            end
+        end
+    end
+
+    // Prefetch the next row. Bypass the current row on a simultaneous
+    // host read so the result never depends on a RAM collision. The first
+    // sweep after clear replaces stale rows before any low part can wrap.
+    (* ramstyle = "MLAB, no_rw_check" *) logic [23:0] hi [0:15];
+    logic [23:0] prefetched;
+    always_ff @(posedge clk) begin
+        prefetched <= hi[next_slot];
+        hi[slot] <= primed ? prefetched + 24'(carry[slot]) : 24'd0;
+        if (clear_perf) begin
+            slot <= 4'd0;
+            primed <= 1'b0;
+        end else begin
+            slot <= next_slot;
+            if (&slot) primed <= 1'b1;
+        end
+    end
+    wire [23:0] high_row = slot == perf_rd ? prefetched : hi[perf_rd];
+    wire [23:0] high_total = primed ? high_row + 24'(carry[perf_rd]) : 24'd0;
+    wire [31:0] perf_total = {high_total, lo[perf_rd]};
 
     // The slot owner knows whether this scan consumes a completion.
     // Repeats and superseded frames do not increment the scan count.
@@ -517,23 +539,13 @@ module m3_de25_loader #(
                         8'h74: host_readdata <= {scanned, rendered};
                         8'h78: host_readdata <= {10'd0, raster_frame};
                         8'h7C: host_readdata <= {draws, vblanks};
-                        8'h80: host_readdata <= ic_hit_count;
-                        8'h84: host_readdata <= ic_miss_count;
-                        8'h88: host_readdata <= dc_hit_count;
-                        8'h8C: host_readdata <= dc_miss_count;
-                        8'h90: host_readdata <= ibus_count;
-                        8'h94: host_readdata <= dbus_count;
-                        8'h98: host_readdata <= render_busy_count;
+                        8'h80, 8'h84, 8'h88, 8'h8C, 8'h90, 8'h94, 8'h98,
+                        8'hE0, 8'hE4, 8'hE8, 8'hEC, 8'hF0: host_readdata <= perf_total;
                         8'h9C: host_readdata <= in_adc[31:0];
                         8'hA0: host_readdata <= in_adc[63:32];
                         8'hA4: host_readdata <= {16'd0, dbg_snd_overruns};
                         8'hA8: host_readdata <= {27'd0, cfg_ski_reg, cfg_vrom64_reg, cfg_step21_reg, cfg_step20_reg, cfg_step15_reg};
                         8'hAC: host_readdata <= cfg_sec_key_reg;
-                        8'hE0: host_readdata <= lsu_wait_count;
-                        8'hE4: host_readdata <= fpu_wait_count;
-                        8'hE8: host_readdata <= if_wait_count;
-                        8'hEC: host_readdata <= if_lsu_count;
-                        8'hF0: host_readdata <= if_kill_count;
                         default: host_readdata <= 32'h0000_0000;
                     endcase
                 end else if (mem_blocked_wr) begin

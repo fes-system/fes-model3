@@ -30,7 +30,7 @@ struct UnpackedTri {
     int tex_x, tex_y, tex_page;
 };
 static UnpackedTri unpack_tri(const uint32_t* w) {
-    // Packed LSB-first from end of r3d_tri_t
+    // Geometry sends a header (material and LODs) before the three vertices.
     UnpackedTri t{};
     // 1,020 bits. The near plane is constant and each texture
     // origin is in 32-texel units. Restore texels before comparison.
@@ -48,8 +48,8 @@ static UnpackedTri unpack_tri(const uint32_t* w) {
     t.high_pri = get_bits(w, 147, 1) != 0;
     t.textured = get_bits(w, 155, 1) != 0;
     for (int i = 0; i < 3; i++) {
-        int base = 156 + (2 - i) * 288;
-        t.v[i].lod_base = get_f32(w, base + 0);
+        int base = 256 * (i + 1) - 32;
+        t.v[i].lod_base = get_f32(w, 224 - 32 * i);
         t.v[i].face_dot = get_f32(w, base + 32);
         t.v[i].view_z   = get_f32(w, base + 64);
         t.v[i].shade    = get_f32(w, base + 96);
@@ -72,6 +72,8 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
     top->pass_overlay = overlay ? 1 : 0;
     top->sun_clamp = 0;
     top->tri_ready = 1;
+    top->tri_word = 0;
+    uint32_t record[32]{};
     top->vp_hold = 0;
     top->mem_ack = 0;
     top->start = 1;
@@ -127,19 +129,27 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
             std::fprintf(stderr, "Geometry output changed under backpressure\n");
             std::exit(2);
         }
-        top->tri_ready = !top->tri_valid || held == (out_tris.size() % 2 ? 3u : 9u);
+        // Keep the 10/4-cycle acceptance schedule, including one
+        // triangle at full rate. Rotate the stalled word on each pair.
+        const unsigned stalled_word = (out_tris.size() / 2) % 4;
+        top->tri_ready = !top->tri_valid || out_tris.size() % 2 ||
+                         top->tri_word != stalled_word || held == 6;
         if (top->tri_valid && !top->tri_ready) {
             saved = top->tri_out;
             ++held;
         }
-        if (top->tri_valid && top->tri_ready) {
+        const bool take = top->tri_valid && top->tri_ready;
+        if (take) {
+            std::memcpy(record + 8 * top->tri_word, top->tri_out.data(), 32);
+            held = 0;
+        }
+        if (take && top->tri_word == 3) {
             if (first) {
                 saved_vp = top->vp_cfg;
                 hold_vp = 512;
                 first = false;
             }
-            held = 0;
-            UnpackedTri t = unpack_tri(reinterpret_cast<const uint32_t*>(top->tri_out.data()));
+            UnpackedTri t = unpack_tri(record);
             out_tris.push_back(t);
             if (std::getenv("TRACE_GEOM")) {
                 std::printf("    [tri pri=%d ov=%d lay=%d] v0=(%.2f,%.2f,iw=%.3f,u=%.2f,v=%.2f,sh=%.2f) rgb=(%u,%u,%u)\n",
@@ -150,8 +160,14 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
         }
         top->clk = 0; top->eval();
         top->clk = 1; top->eval();
+        if (take) {
+            top->tri_word = (top->tri_word + 1) & 3;
+            top->eval();
+            if (top->tri_word && !top->tri_valid) std::exit(2);
+        }
         cycles++;
         if (top->done) {
+            if (top->tri_word) std::exit(2);
             nodes_vis = top->dbg_nodes_visited;
             nodes_cull = top->dbg_nodes_culled;
             found_ov = top->found_overlay;
@@ -162,9 +178,54 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
     std::exit(2);
 }
 
+// Check each address, including stalled cycles, on the two culling
+// memories and across the full 24-bit pointer wrap. The matrix starts
+// six words before the boundary after applying its 12-word stride.
+static bool test_matrix_stream(Vr3d_geom* top, uint32_t boundary, uint32_t index) {
+    auto tick = [&]() {
+        top->clk = 0; top->eval();
+        top->clk = 1; top->eval();
+    };
+    top->rst = 1; top->start = 0; top->mem_ack = 0; top->tri_ready = 1;
+    top->vp_hold = 0; top->pass_pri = 0; top->pass_overlay = 0;
+    top->step15 = index != 0; top->sun_clamp = 0;
+    tick();
+    top->rst = 0; top->start = 1;
+    tick();
+    top->start = 0;
+
+    constexpr unsigned vp_words = 0x26;
+    unsigned count = 0;
+    for (unsigned cycles = 0; cycles < 4096; ++cycles) {
+        top->mem_ack = 0;
+        if (top->mem_req) {
+            uint32_t ptr = count < vp_words ? 0x800000 + count :
+                (boundary - 6 + count - vp_words) & 0xffffff;
+            uint32_t region = ptr >> 23;
+            uint32_t addr = ptr & (region ? 0x3ffff : 0xfffff);
+            if (top->mem_region != region || top->mem_addr != addr) {
+                std::fprintf(stderr, "matrix stream %06x[%u] expected %u/%x got %u/%x\n",
+                             boundary, count, region, addr, top->mem_region, top->mem_addr);
+                return false;
+            }
+            top->mem_rdata = count == 0x15 ? index :
+                             count == 0x16 ? boundary - 6 - index * 12 : 0;
+            top->mem_ack = cycles % 3 == 2;
+            if (top->mem_ack) ++count;
+        }
+        tick();
+        if (count == vp_words + 12) return true;
+    }
+    std::fprintf(stderr, "matrix stream %06x timed out at word %u\n", boundary, count);
+    return false;
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     auto* top = new Vr3d_geom;
+    for (uint32_t boundary : {0x100000u, 0x800000u, 0x840000u, 0x1000000u})
+        for (uint32_t index : {0u, 4095u})
+            if (!test_matrix_stream(top, boundary, index)) return 1;
     top->rst = 1; top->start = 0; top->mem_ack = 0; top->tri_ready = 1;
     for (int i = 0; i < 3; i++) { top->clk = 0; top->eval(); top->clk = 1; top->eval(); }
     top->rst = 0;

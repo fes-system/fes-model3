@@ -36,6 +36,34 @@ class Model3De25ContractTest(unittest.TestCase):
         cls.build_mod = _load(MODEL3_DIR / "build.py", "test_m3_build")
         cls.bases_mod = _load(MODEL3_DIR / "signoff_bases.py", "test_m3_bases")
 
+    def test_response_queue_review(self):
+        from boards.de25nano.scanout import machine_findings as findings
+
+        def row(direction, bits, percent):
+            return (
+                f"; M20K ; {bits} ; {percent} ; soc_inst|mm_interconnect_0|"
+                f"subsys_hps_f2sdram_adapter_axi4_sub_agent|{direction}_rsp_fifo|"
+                "my_altera_avalon_sc_fifo_wr|gen_blk9.gen_blk10_else.altera_syncram_component|"
+                "auto_generated|altera_syncram_impl1|ALTERA_SYNCRAM ; ;"
+            )
+
+        def review(rows):
+            text = "\n".join([
+                f"; FLP-10000 - RAM ; Medium ; {len(rows)} ;",
+                "Status: Failed", "; FLP-10000 - RAM ;",
+                "; Location ; Bits ; Percent ; Node ; Waived ;", *rows,
+            ])
+            return findings.review(text, "", self.bases_mod.BASES)
+
+        rows = [row("read", 144, "0.7"), row("write", 288, "1.4"),
+                row("write", 640, "3.1"), row("write", 640, "3.1")]
+        self.assertEqual(review(rows)[0]["violations"], 4)
+        for bad in (rows[:-1], rows + rows[-1:], [row("write", 144, "0.7"), *rows[1:]],
+                    [row("read", 145, "0.7"), *rows[1:]], [row("read", 144, "0.8"), *rows[1:]],
+                    [rows[0].replace("agent", "other"), *rows[1:]]):
+            with self.subTest(rows=bad), self.assertRaises(findings.BuildError):
+                review(bad)
+
     def test_sources_closure_exists(self):
         repo_root = ROOT.parents[1]
         missing = [p for p in sorted(self.build_mod.SOURCES) if not (repo_root / p).is_file()]

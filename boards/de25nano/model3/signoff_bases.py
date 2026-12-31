@@ -100,7 +100,28 @@ MIN_SCANOUT_FRAME_STATUS = (
     "Pixel to sys frame status flag in fes_de25_min_scanout.v bounded by clocks_min.sdc."
 )
 
+# The AXI adapter accepts 16 outstanding requests. Its response queues
+# need one read and one write per clock regardless of depth. Bind the
+# four physical slices by payload, utilization and generated hierarchy.
+def response_slice(direction, bits, percent, count):
+    node = (
+        "soc_inst|mm_interconnect_0|subsys_hps_f2sdram_adapter_axi4_sub_agent|"
+        f"{direction}_rsp_fifo|my_altera_avalon_sc_fifo_wr|"
+        "gen_blk9.gen_blk10_else.altera_syncram_component|auto_generated|"
+        "altera_syncram_impl1|ALTERA_SYNCRAM"
+    )
+    return {
+        "rule": "FLP-10000", "name": f"axi-{direction}-response-{bits}",
+        "count": count, "sdc": (),
+        "qualifier": "Shallow Platform Designer response FIFO sized for the AXI acceptance limit.",
+        "match": {1: str(bits), 2: re.escape(percent), 3: re.escape(node)},
+    }
+
+
 BASES = (
+    response_slice("read", 144, "0.7", 1),
+    response_slice("write", 288, "1.4", 1),
+    response_slice("write", 640, "3.1", 2),
     {
         "rule": "CDC-50001", "name": "window-base", "count": None, "sdc": WINDOW_BASE_SDC,
         "qualifier": WINDOW_BASE,

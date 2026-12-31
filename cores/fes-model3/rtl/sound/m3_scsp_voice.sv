@@ -158,8 +158,11 @@ module m3_scsp_voice
     logic [3:0]  ef_loop_idx;
     logic [15:0] ef_sr11;
     logic signed [15:0] ef_val_lat;
-    logic signed [31:0] out_l [0:1];
-    logic signed [31:0] out_r [0:1];
+    // Per chip and channel, 32 slots and 16 effect returns each add
+    // (signed 16-bit sample * unsigned 13-bit gain) >>> 10. Magnitude
+    // is bounded by 48 * 2^18 < 2^24, including all negative samples.
+    logic signed [24:0] out_l [0:1];
+    logic signed [24:0] out_r [0:1];
     logic signed [15:0] final_l [0:1];
     logic signed [15:0] final_r [0:1];
     logic [6:0]  active_cnt;
@@ -223,7 +226,7 @@ module m3_scsp_voice
     logic        mon_we;
     logic [5:0]  mon_waddr;
     logic [10:0] mon_wd;
-    m3_scsp_sdpram #(.ADDR_W(6), .DATA_W(11)) u_mon (.clk(clk), .we(mon_we), .waddr(mon_waddr), .wdata(mon_wd), .raddr({mon_chip, mon_slot}), .rdata(mon_data));
+    m3_scsp_sdpram #(.ADDR_W(6), .DATA_W(11), .RAM_STYLE("MLAB, no_rw_check")) u_mon (.clk(clk), .we(mon_we), .waddr(mon_waddr), .wdata(mon_wd), .raddr({mon_chip, mon_slot}), .rdata(mon_data));
 
     // Twin mirror FM ring buffers (128 x 16-bit each -> simultaneous MDXSL & MDYSL read!)
     logic        ring_we;
@@ -324,41 +327,52 @@ module m3_scsp_voice
         decode_pcm = $signed(raw ^ xval);
     endfunction
 
-    task automatic apply_loop(
-        input  logic [1:0]  lpctl,
-        input  logic [15:0] lsa,
-        input  logic [15:0] lea,
-        inout  logic [31:0] a,
-        inout  logic        bk,
-        inout  logic        act
-    );
-        logic [17:0] ap;
-        logic [31:0] lsa32, lea32;
-        ap    = a[31:14];
-        lsa32 = {2'b00, lsa, 14'd0};
-        lea32 = {2'b00, lea, 14'd0};
-        unique case (lpctl)
-            2'd0: if ((ap >= {2'b00, lsa}) && (ap >= {2'b00, lea})) act = 1'b0;
-            2'd1: if (ap >= {2'b00, lea}) a = lsa32 + (a - lea32);
+    // Current and interpolation neighbour share the loop arithmetic.
+    // The final envelope clock adjusts the current address. The stack
+    // clock adjusts the original neighbour using the updated direction.
+    // SR0 is prefetched between these clocks, so hold the loop mode.
+    logic [1:0]  loop_mode;
+    wire [31:0] loop_addr = state == ST_SL_STACK ? nxt_addr_r : cur_addr_r;
+    wire [17:0] loop_first = {2'd0, s_lsa};
+    wire [17:0] loop_end = {2'd0, s_lea};
+    wire past_start = loop_addr[31:14] >= loop_first;
+    wire past_end = loop_addr[31:14] >= loop_end;
+    wire before_start = !past_start || loop_addr[31];
+    logic [17:0] loop_offset;
+    logic reflect, loop_back, loop_active;
+    always_comb begin
+        loop_offset = 18'd0;
+        reflect     = 1'b0;
+        loop_back   = back_r;
+        loop_active = active_r;
+        unique case (loop_mode)
+            2'd0: if (past_start && past_end) loop_active = 1'b0;
+            2'd1: if (past_end) loop_offset = loop_first - loop_end;
             2'd2: begin
-                if ((ap >= {2'b00, lsa}) && !bk) begin
-                    a  = lea32 - (a - lsa32);
-                    bk = 1'b1;
-                end else if (((ap < {2'b00, lsa}) || a[31]) && bk) begin
-                    a  = lea32 - (lsa32 - a);
+                if (past_start && !back_r) begin
+                    loop_offset = loop_end + loop_first;
+                    reflect = 1'b1;
+                    loop_back = 1'b1;
+                end else if (before_start && back_r) begin
+                    loop_offset = loop_end - loop_first;
                 end
             end
             default: begin
-                if (ap >= {2'b00, lea}) begin
-                    a  = lea32 - (a - lea32);
-                    bk = 1'b1;
-                end else if (((ap < {2'b00, lsa}) || a[31]) && bk) begin
-                    a  = lsa32 + (lsa32 - a);
-                    bk = 1'b0;
+                if (past_end) begin
+                    loop_offset = loop_end << 1;
+                    reflect = 1'b1;
+                    loop_back = 1'b1;
+                end else if (before_start && back_r) begin
+                    loop_offset = loop_first << 1;
+                    reflect = 1'b1;
+                    loop_back = 1'b0;
                 end
             end
         endcase
-    endtask
+    end
+    // Translate or reflect the full Q18.14 value, including any borrow
+    // from the fraction on a direction change. Arithmetic wraps at 32 bits.
+    wire [31:0] loop_result = {loop_offset, 14'd0} + (loop_addr ^ {32{reflect}}) + 32'(reflect);
 
     // Hoisted temporaries
     logic [2:0]         sreg_pair_ld;
@@ -370,15 +384,14 @@ module m3_scsp_voice
     logic [31:0]        step_c;
     logic [10:0]        fns_plfo_c;
     logic signed [16:0] fm_sum_c;
-    logic signed [31:0] fm_shf_c;
     logic signed [31:0] interp_num_c;
+    logic signed [24:0] att_lhs, channel_l, channel_r, channel_sum;
+    logic signed [38:0] att_product, mvol_product_r;
     logic signed [31:0] att_mul_c;
-    logic signed [15:0] att_lhs_c;
-    logic               att_en_c;
-    logic signed [31:0] mvol_in_l_c;
-    logic signed [31:0] mvol_in_r_c;
-    logic signed [45:0] mvol_sl_c;
-    logic signed [45:0] mvol_sr_c;
+    wire effect = state == ST_EF_L || state == ST_EF_R;
+    wire master = state == ST_MVOL_0 || state == ST_MVOL_1;
+    wire channel_chip = master ? state == ST_MVOL_1 : effect ? ef_loop_chip : cur_chip;
+    wire channel_right = state == ST_SL_DIR_R || state == ST_EF_R;
     logic signed [15:0] mvol_clamp_l_c;
     logic signed [15:0] mvol_clamp_r_c;
 
@@ -404,30 +417,25 @@ module m3_scsp_voice
         fns_plfo_c   = 11'({1'b0, 1'b1, s_fns}) + plfo_r[10:0];
         step_c       = ({21'd0, fns_plfo_c} << (s_oct ^ 4'd8)) >> 4;
         fm_sum_c     = $signed({ring_x_q[15], ring_x_q}) + $signed({ring_y_q[15], ring_y_q});
-        fm_shf_c     = $signed({{16{fm_sum_c[16]}}, fm_sum_c[16:1]}) <<< 10;
         interp_num_c = 32'($signed(pcm_p1) * $signed({1'b0, 15'd16384 - {1'b0, cur_addr_r[13:0]}})
                          + $signed(pcm_p2) * $signed({2'b00, cur_addr_r[13:0]}));
-        att_lhs_c = 16'sd0;
-        att_en_c  = 1'b0;
-        if (state == ST_SL_ATT_EG) begin
-            att_lhs_c = smp_raw_r;
-            att_en_c  = 1'b1;
-        end else if (state == ST_SL_STACK || state == ST_SL_MIXS ||
-                     state == ST_SL_DIR_L || state == ST_SL_DIR_R) begin
-            att_lhs_c = smp_eg_r;
-            att_en_c  = 1'b1;
-        end else if (state == ST_EF_L || state == ST_EF_R) begin
-            att_lhs_c = ef_val_lat;
-            att_en_c  = 1'b1;
-        end
-        att_mul_c = att_en_c ? ($signed(att_lhs_c) * $signed({1'b0, att_rq})) : 32'sd0;
 
-        mvol_in_l_c    = (state == ST_MVOL_1) ? out_l[1] : out_l[0];
-        mvol_in_r_c    = (state == ST_MVOL_1) ? out_r[1] : out_r[0];
-        mvol_sl_c      = $signed({{14{mvol_in_l_c[31]}}, mvol_in_l_c}) * $signed({33'd0, att_rq});
-        mvol_sr_c      = $signed({{14{mvol_in_r_c[31]}}, mvol_in_r_c}) * $signed({33'd0, att_rq});
-        mvol_clamp_l_c = scsp_clamp16(mvol_sl_c[45:14]);
-        mvol_clamp_r_c = scsp_clamp16(mvol_sr_c[45:14]);
+        // A slot or effect contributes to one channel per clock. Both
+        // channels still sample the same master gain on the same edge.
+        // The left master product reuses the idle attenuation multiplier.
+        channel_l = out_l[channel_chip];
+        channel_r = out_r[channel_chip];
+        if (master) att_lhs = channel_l;
+        else if (effect) att_lhs = 25'(ef_val_lat);
+        else if (state == ST_SL_ATT_EG) att_lhs = 25'(smp_raw_r);
+        else att_lhs = 25'(smp_eg_r);
+        att_product = att_lhs * $signed({1'b0, att_rq});
+        att_mul_c = att_product[31:0];
+        channel_sum = (channel_right ? channel_r : channel_l) + $signed(att_product[34:10]);
+
+        mvol_product_r = channel_r * $signed({1'b0, att_rq});
+        mvol_clamp_l_c = scsp_clamp16(32'($signed(att_product[38:14])));
+        mvol_clamp_r_c = scsp_clamp16(32'($signed(mvol_product_r[38:14])));
     end
 
     // Fetch the next slot a pair at a time. Latch each pair on or
@@ -654,8 +662,8 @@ module m3_scsp_voice
             kex_r8           <= 16'd0;
             kex_misc         <= 40'd0;
             for (int c = 0; c < 2; c++) begin
-                out_l[c]    <= 32'sd0;
-                out_r[c]    <= 32'sd0;
+                out_l[c]    <= 25'sd0;
+                out_r[c]    <= 25'sd0;
                 final_l[c]  <= 16'sd0;
                 final_r[c]  <= 16'sd0;
                 delayptr[c] <= 3'd0;
@@ -708,10 +716,10 @@ module m3_scsp_voice
                         // Keep the envelope clock fixed while both chips
                         // process this sample, even if a later tick arrives.
                         cur_sc      <= oldest_tick;
-                        out_l[0]    <= 32'sd0;
-                        out_r[0]    <= 32'sd0;
-                        out_l[1]    <= 32'sd0;
-                        out_r[1]    <= 32'sd0;
+                        out_l[0]    <= 25'sd0;
+                        out_r[0]    <= 25'sd0;
+                        out_l[1]    <= 25'sd0;
+                        out_r[1]    <= 25'sd0;
                         active_cnt  <= 7'd0;
                         cur_slot    <= 6'd0;
                         cur_chip    <= 1'b0;
@@ -887,24 +895,18 @@ module m3_scsp_voice
 
                 ST_SL_FM_RD: begin
                     logic signed [10:0] fms;
-                    logic [19:0] start_b, b1, b2;
-                    if (s_mdl >= 4'd5) begin
-                        logic signed [31:0] s2;
-                        s2  = fm_shf_c >>> (5'd25 - {1'b0, s_mdl});
-                        fms = $signed(s2[10:0]);
-                    end else begin
-                        fms = 11'sd0;
-                    end
-                    start_b = s_pcm8b ? s_sa : {s_sa[19:1], 1'b0};
-                    if (s_pcm8b) begin
-                        b1 = start_b + {2'b00, cur_addr_r[31:14]} + {{9{fms[10]}}, fms};
-                        b2 = start_b + {2'b00, nxt_addr_r[31:14]} + {{9{fms[10]}}, fms};
-                    end else begin
-                        b1 = start_b + {1'b0, cur_addr_r[31:14], 1'b0} + {{8{fms[10]}}, fms, 1'b0};
-                        b2 = start_b + {1'b0, nxt_addr_r[31:14], 1'b0} + {{8{fms[10]}}, fms, 1'b0};
-                        b1[0] = 1'b0;
-                        b2[0] = 1'b0;
-                    end
+                    logic [19:0] start_s, sample1, sample2, b1, b2;
+                    // The original left shift by 10 cancels ten places
+                    // of the arithmetic right shift (25 - MDL).
+                    fms = s_mdl < 4'd5 ? 11'sd0 :
+                          11'($signed(fm_sum_c[16:1]) >>> (4'd15 - s_mdl));
+                    // Apply modulation once in samples. Convert both
+                    // addresses back to bytes after the wrapping adds.
+                    start_s = (s_pcm8b ? s_sa : {1'b0, s_sa[19:1]}) + {{9{fms[10]}}, fms};
+                    sample1 = start_s + {2'b00, cur_addr_r[31:14]};
+                    sample2 = start_s + {2'b00, nxt_addr_r[31:14]};
+                    b1 = s_pcm8b ? sample1 : {sample1[18:0], 1'b0};
+                    b2 = s_pcm8b ? sample2 : {sample2[18:0], 1'b0};
                     mem_baddr1 <= b1;
                     mem_baddr2 <= b2;
                     if (s_ssctl == 2'd0) begin
@@ -947,24 +949,17 @@ module m3_scsp_voice
                 end
 
                 ST_SL_INTERP: begin
-                    logic [31:0] ca, na;
-                    logic        bk, act;
+                    logic [31:0] ca;
                     sr[8] <= sreg_e_q;
                     sr[9] <= sreg_o_q;
                     if (s_ssctl == 2'd0)
                         smp_raw_r <= $signed(interp_num_c[29:14]);
-                    ca  = back_r ? (cur_addr_r - step_c) : (cur_addr_r + step_c);
-                    na  = ca + 32'h0000_4000;
-                    bk  = back_r;
-                    act = active_r;
-                    if (ca[31:14] >= {2'b00, s_lsa} && !bk && s_lpslnk && eg_state_r == EG_ATTACK)
+                    ca  = cur_addr_r + (back_r ? ~step_c : step_c) + {31'd0, back_r};
+                    if (ca[31:14] >= {2'b00, s_lsa} && !back_r && s_lpslnk && eg_state_r == EG_ATTACK)
                         eg_state_r <= EG_DECAY1;
-                    apply_loop(s_lpctl, s_lsa, s_lea, ca, bk, act);
-                    apply_loop(s_lpctl, s_lsa, s_lea, na, bk, act);
                     cur_addr_r <= ca;
-                    nxt_addr_r <= na;
-                    back_r     <= bk;
-                    active_r   <= act;
+                    nxt_addr_r <= ca + 32'h0000_4000;
+                    loop_mode  <= s_lpctl;
                     // SDIR bypasses EG. Issue the stack gain immediately.
                     att_wait   <= s_sdir;
                     state      <= ST_SL_ATT_EG;
@@ -975,6 +970,9 @@ module m3_scsp_voice
                         att_wait <= 1'b1;
                     end else begin
                         att_wait <= 1'b0;
+                        cur_addr_r <= loop_result;
+                        back_r     <= loop_back;
+                        active_r   <= loop_active;
                         sr[0] <= sreg_e_q;
                         sr[1] <= sreg_o_q;
                         smp_eg_r <= s_sdir ? smp_raw_r : $signed(att_mul_c[27:12]);
@@ -983,6 +981,9 @@ module m3_scsp_voice
                 end
 
                 ST_SL_STACK: begin
+                    nxt_addr_r <= loop_result;
+                    back_r     <= loop_back;
+                    active_r   <= loop_active;
                     sr[2] <= sreg_e_q;
                     sr[3] <= sreg_o_q;
                     prefetched <= 1'b1;
@@ -1003,13 +1004,13 @@ module m3_scsp_voice
 
                 ST_SL_DIR_L: begin
                     if (s_disdl != 3'd0)
-                        out_l[cur_chip] <= out_l[cur_chip] + (att_mul_c >>> 10);
+                        out_l[cur_chip] <= channel_sum;
                     state <= ST_SL_DIR_R;
                 end
 
                 ST_SL_DIR_R: begin
                     if (s_disdl != 3'd0)
-                        out_r[cur_chip] <= out_r[cur_chip] + (att_mul_c >>> 10);
+                        out_r[cur_chip] <= channel_sum;
                     state <= ST_SL_STORE;
                 end
 
@@ -1081,12 +1082,12 @@ module m3_scsp_voice
                 end
 
                 ST_EF_L: begin
-                    out_l[ef_loop_chip] <= out_l[ef_loop_chip] + (att_mul_c >>> 10);
+                    out_l[ef_loop_chip] <= channel_sum;
                     state <= ST_EF_R;
                 end
 
                 ST_EF_R: begin
-                    out_r[ef_loop_chip] <= out_r[ef_loop_chip] + (att_mul_c >>> 10);
+                    out_r[ef_loop_chip] <= channel_sum;
                     if (ef_loop_idx == 4'd15) begin
                         if (ef_loop_chip == 1'b0) begin
                             ef_loop_chip <= 1'b1;

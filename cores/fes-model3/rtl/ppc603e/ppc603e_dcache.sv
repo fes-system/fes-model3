@@ -277,6 +277,10 @@ module ppc603e_dcache #(
     logic bypass_write;
     logic [1:0] prior_way;
     logic [63:0] prior_word;
+    // The store merge and the load response use the same way. Select
+    // it once, then forward the posted word only on a matching hit.
+    wire [63:0] hit_data = data_q[hit_way];
+    wire forward_prior = bypass_write && hit_way == prior_way;
     wire following_post = state == ST_TAG && store_pending && cpu_req && post &&
                           !op_aborted && !flash_inv && !snoop_due && !cpu_i_eff && dce &&
                           (!older || mem_ack);
@@ -372,8 +376,8 @@ module ppc603e_dcache #(
                         if (req_we) begin
                             data_we[hit_way] = 1'b1;
                             data_waddr       = {req_set, req_beat};
-                            data_wdata       = merge_be(bypass_write && hit_way == prior_way ?
-                                                        prior_word : data_q[hit_way], req_wdata, req_be);
+                            data_wdata       = merge_be(forward_prior ? prior_word : hit_data,
+                                                        req_wdata, req_be);
                         end
                     end else if ((req_cmo == CMO_DCBF && any_hit && !dirty_q[hit_way]) ||
                                  (req_cmo == CMO_DCBI && any_hit)) begin
@@ -505,16 +509,7 @@ module ppc603e_dcache #(
                        cpu_wdata;
     wire read_bus = state == ST_BYPASS || bypass_now || (COHERENT_WT && state == ST_FILL);
     wire use_hit_way = COHERENT_WT || state == ST_TAG || state == ST_IDLE;
-    logic [63:0] way_rdata [0:3];
-    always_comb begin
-        for (int i = 0; i < 4; i++) begin
-            way_rdata[i] = (state == ST_IDLE && bypass_write && (2'(i) == prior_way))
-                         ? prior_word : data_q[i];
-        end
-    end
-    wire [63:0] hit_rdata = hit_vec[0] ? way_rdata[0] :
-                            hit_vec[1] ? way_rdata[1] :
-                            hit_vec[2] ? way_rdata[2] : way_rdata[3];
+    wire [63:0] hit_rdata = state == ST_IDLE && forward_prior ? prior_word : hit_data;
     assign cpu_rdata = read_bus ? mem_rdata : (use_hit_way ? hit_rdata : resp_data);
 
     always_ff @(posedge clk) begin

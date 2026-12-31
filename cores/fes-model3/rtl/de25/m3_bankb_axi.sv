@@ -230,10 +230,6 @@ module m3_bankb_axi (
         ext_w32 = beat[lane * 32 +: 32];
     endfunction
 
-    function automatic logic [15:0] ext_w16(input logic [255:0] beat, input logic [3:0] lane);
-        ext_w16 = beat[lane * 16 +: 16];
-    endfunction
-
     // A passing z is non-negative or signed zero. The multiplier
     // flushes subnormals, leaving payload 1 available for minus zero.
     // The rasterizer only writes the line-of-sight bit of the stencil.
@@ -482,7 +478,7 @@ module m3_bankb_axi (
     // -------------------------------------------------------------------------
     // Sixty-four direct-mapped depth tiles with eight independently
     // writable lanes per beat for single-pixel write-through updates.
-    (* ramstyle = "M20K, no_rw_check" *) logic [20:0] fbds_tag [0:63];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [20:0] fbds_tag [0:63];
     logic [63:0] fbds_valid;
 
     logic [255:0] fbds_q;
@@ -632,7 +628,11 @@ module m3_bankb_axi (
     logic [3:0] wf_push_cls_c;
 
     logic [28:5] rd_beat;
+    // R replies are ordered. Every narrow return path can share one
+    // word selector, including scanout and the requested depth pixel.
+    // Sound puts its halfword select above the common three word bits.
     logic [3:0]  rd_sub;
+    wire [31:0] return_word = ext_w32(axi_rdata, rd_sub[2:0]);
     logic [3:0]  rd_fill_cnt;
     logic [17:0] rd_fb_addr_r, rd_ds_addr_r;
     logic        rd_fb_need_rgba_r;
@@ -779,18 +779,19 @@ module m3_bankb_axi (
     wire map_request = tg_vram_req && !tg_vram_we && !tg_vram_ack && map_read;
     wire [27:0] map_burst_byte = {12'h14F, map_block, 9'd0};
 
-    (* ramstyle = "M20K, no_rw_check" *) logic [255:0] map_names [0:1023];
-    (* ramstyle = "M20K, no_rw_check" *) logic [255:0] map_rows [0:255];
-    logic [255:0] names_q, rows_q;
+    // Fill an entire AXI beat but address a pair of words on the RAM
+    // read port. Tilegen holds the word address through acknowledgement.
+    (* ramstyle = "M20K, no_rw_check" *) logic [3:0][63:0] map_rows [0:255];
+    logic [63:0] names_q, rows_q;
+    m3_tile_pairs u_names (
+        .clk, .we(map_return && map_block[6]), .waddr({map_block[5:0], rd_fill_cnt}), .wdata(axi_rdata),
+        .re(map_request), .raddr(tg_vram_addr[12:1]), .rdata(names_q)
+    );
     always_ff @(posedge clk) begin
-        if (map_return && map_block[6])
-            map_names[{map_block[5:0], rd_fill_cnt}] <= axi_rdata;
         if (map_return && !map_block[6])
             map_rows[{map_block[3:0], rd_fill_cnt}] <= axi_rdata;
-        if (map_request) begin
-            names_q <= map_names[tg_vram_addr[12:3]];
-            rows_q  <= map_rows[tg_vram_addr[10:3]];
-        end
+        if (map_request)
+            rows_q <= map_rows[tg_vram_addr[10:3]][tg_vram_addr[2:1]];
     end
 
     // There is no need to reset the contents. A partial capture can
@@ -887,10 +888,10 @@ module m3_bankb_axi (
     // Updates in the private log are aligned {value, metadata} pairs.
     // All other regions retain the indexed 32-bit lane in the low word.
     wire [2:0] geo_selected = geo_forward ? r3d_byte_addr[4:2] : geo_lane;
-    assign r3d_mem_rdata = {ext_w32(geo_q, {geo_selected[2:1], 1'b1}), ext_w32(geo_q, geo_selected)};
-    wire [31:0] geo_mask = log_entry ? (32'hFF << {r3d_byte_addr[4:3], 3'b000}) :
-                           ({28'd0, r3d_mem_be} << {r3d_byte_addr[4:2], 2'b00});
-    wire [31:0] geo_high = log_entry ? r3d_mem_wdata[63:32] : r3d_mem_wdata[31:0];
+    wire [63:0] geo_pair = geo_q[geo_selected[2:1] * 64 +: 64];
+    assign r3d_mem_rdata = {geo_pair[63:32], geo_selected[0] ? geo_pair[63:32] : geo_pair[31:0]};
+    wire [7:0] geo_mask = log_entry ? 8'hFF :
+                          ({4'd0, r3d_mem_be} << {r3d_byte_addr[2], 2'b00});
     // Equal offsets in different 32 KiB pattern pages are common
     // across layers. Mix the page into both halves of the set index.
     // The full page stays in the tag, so the original offset is unique.
@@ -904,9 +905,8 @@ module m3_bankb_axi (
     // request (including address) through ack, so a lookup cannot race a
     // CPU write. Invalidate the affected line as soon as the write posts.
     // Misses still wait for outstanding TGV writes before going to DDR.
-    (* ramstyle = "M20K, no_rw_check" *) logic [255:0] tgv_lines [0:1023];
     (* ramstyle = "M20K, no_rw_check" *) logic [5:0] tgv_tags [0:1023];
-    logic [255:0] tgv_q;
+    logic [63:0] tgv_q;
     logic [5:0] tgv_tag_q;
     logic [10:0] tgv_init;
     logic tgv_checked;
@@ -924,6 +924,11 @@ module m3_bankb_axi (
         end
     end
 
+    m3_tile_pairs u_patterns (
+        .clk, .we(tgv_fill && tgv_init[10]), .waddr(tgv_fill_set), .wdata(axi_rdata),
+        .re(tgv_lookup), .raddr({tgv_set, tg_vram_addr[2:1]}), .rdata(tgv_q)
+    );
+
     // A valid bit in the tag RAM avoids a wide resettable register array.
     // The scrub starts on guest release, before the first active scanline.
     always_ff @(posedge clk) begin
@@ -931,14 +936,10 @@ module m3_bankb_axi (
             tgv_tags[tgv_init[9:0]] <= 6'd0;
         end else if (tgv_fill) begin
             tgv_tags[tgv_fill_set] <= {axi_rresp == 2'b00 && axi_rlast, rd_beat[19:15]};
-            tgv_lines[tgv_fill_set] <= axi_rdata;
         end else if (req_tgv_wr) begin
             tgv_tags[tgv_set] <= 6'd0;
         end
-        if (tgv_lookup) begin
-            tgv_q     <= tgv_lines[tgv_set];
-            tgv_tag_q <= tgv_tags[tgv_set];
-        end
+        if (tgv_lookup) tgv_tag_q <= tgv_tags[tgv_set];
     end
 
     // The two SCSPs walk multiple independent delay lines. Interleave
@@ -964,17 +965,13 @@ module m3_bankb_axi (
     logic [7:0] snd_set_q;
     logic [1:0] snd_be_q;
     logic [15:0] snd_wdata_q;
-    logic [63:0] snd_q [0:1];
+    logic [127:0] snd_q [0:1];
     logic snd_checked, snd_patch, snd_cold_q;
-    logic [255:0] snd_fill_buf;
-    logic [1:0] snd_fill_cnt;
-    logic snd_fill_busy, snd_fill_way;
+    logic snd_fill_tail, snd_fill_way;
     wire snd_cold = !(|tgv_init[10:8]);
     wire snd_ready = !tgv_reset && !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
     wire snd_store = wf_push_c && wf_push_cls_c == CLS_SND;
-    wire snd_buf_hit = req_snd_rd && snd_ready && snd_fill_busy &&
-                       snd_byte_addr[27:5] == snd_addr_q[27:5];
-    wire snd_lookup = req_snd_rd && snd_ready && !snd_checked && !snd_fill_busy;
+    wire snd_lookup = req_snd_rd && snd_ready && !snd_checked && !snd_fill_tail;
     wire [1:0] snd_hits = {snd_tags_q[31:16] == {1'b1, snd_addr_q[27:13]},
                            snd_tags_q[15:0]  == {1'b1, snd_addr_q[27:13]}};
     wire snd_rd_hit = req_snd_rd && snd_ready && snd_checked && !snd_cold_q && |snd_hits;
@@ -1004,51 +1001,40 @@ module m3_bankb_axi (
             snd_wdata_q <= snd_mem_wdata;
         end
         snd_patch <= snd_store && !tgv_reset && !snd_cold;
-        if (!snd_ready || !req_snd_rd || snd_buf_hit || snd_rd_hit || snd_fill)
+        if (!snd_ready || !req_snd_rd || snd_rd_hit || snd_fill)
             snd_checked <= 1'b0;
         else if (snd_lookup)
             snd_checked <= 1'b1;
 
-        // Forward immediately, but reserve the RAM ports until all four
-        // words have landed. A reset discards the entire directory.
-        if (tgv_reset) begin
-            snd_fill_busy <= 1'b0;
-        end else if (snd_fill) begin
-            snd_fill_busy <= 1'b1;
-            snd_fill_buf  <= axi_rdata;
-            snd_fill_way  <= snd_victim;
-            snd_fill_cnt  <= 2'd0;
-        end else if (snd_fill_busy) begin
-            snd_fill_cnt  <= snd_fill_cnt + 2'd1;
-            snd_fill_busy <= !(&snd_fill_cnt);
-        end
+        // Write the lower half on the AXI response and the upper half
+        // during the registered ack. No requester can start a lookup in
+        // either cycle. The next request sees the complete line in RAM.
+        snd_fill_tail <= !tgv_reset && snd_fill;
+        if (snd_fill) snd_fill_way <= snd_victim;
     end
 
-    // A posted RAM write still goes through the normal AXI write fence.
-    // On a cache hit, update just the enabled bytes in the ack cycle.
-    // A write miss leaves both resident lines alone.
+    // Write four 32-bit banks together. Each uses one 512-deep
+    // M20K with byte enables, so a refill takes two clocks per line.
+    // Patch a hit in the posted write's ack cycle without reading and
+    // merging the old word. The normal AXI write fence still covers misses.
+    wire snd_refill = snd_fill || snd_fill_tail;
+    wire [8:0] snd_dest = {snd_set_q, snd_refill ? snd_fill_tail : snd_addr_q[4]};
+    wire [127:0] snd_line_data = snd_fill ? axi_rdata[127:0] :
+                                 snd_fill_tail ? tc_mem_rdata[255:128] : {8{snd_wdata_q}};
+    wire [15:0] snd_mask = snd_refill ? 16'hffff : {14'd0, snd_be_q} << {snd_addr_q[3:1], 1'b0};
     for (genvar w = 0; w < 2; w++) begin : gen_sound_way
-        (* ramstyle = "M20K, no_rw_check" *) logic [63:0] words [0:1023];
+        wire refill = snd_refill && (snd_fill ? snd_victim : snd_fill_way) == (w != 0);
         wire patch = snd_patch && snd_hits[w];
-        wire refill = snd_fill_busy && snd_fill_way == (w != 0);
-        wire [9:0] dest = {snd_set_q, snd_fill_busy ? snd_fill_cnt : snd_addr_q[4:3]};
-        // A byte write enable per lane costs eight separate M20Ks
-        // per way. Fetch the old word alongside the tags, then merge
-        // and write a full word during ack. The next request cannot
-        // read this port until the registered ack is gone.
-        wire [7:0] enables = {6'd0, snd_be_q} << {snd_addr_q[2:1], 1'b0};
-        wire [63:0] patched;
-        for (genvar i = 0; i < 8; i++) begin : gen_byte
-            assign patched[i*8 +: 8] = enables[i] ? snd_wdata_q[(i%2)*8 +: 8] : snd_q[w][i*8 +: 8];
-        end
-        always_ff @(posedge clk) begin
-            if (refill || patch)
-                words[dest] <= refill ? snd_fill_buf[snd_fill_cnt * 64 +: 64] : patched;
-            if (snd_lookup || snd_store)
-                snd_q[w] <= words[{snd_set, snd_byte_addr[4:3]}];
+        for (genvar n = 0; n < 4; ++n) begin : gen_word
+            m3_sound_cache_word u_word (
+                .clk, .we(refill || patch), .waddr(snd_dest),
+                .be(snd_mask[n*4 +: 4]), .wdata(snd_line_data[n*32 +: 32]),
+                .re(snd_lookup), .raddr({snd_set, snd_byte_addr[4]}),
+                .rdata(snd_q[w][n*32 +: 32])
+            );
         end
     end
-    wire [63:0] snd_hit_word = snd_hits[1] ? snd_q[1] : snd_q[0];
+    wire [127:0] snd_hit_word = snd_hits[1] ? snd_q[1] : snd_q[0];
     wire fbs_rd_hit   = fbs_valid && (fbs_tag == {scan_slot, fb_scan_addr[17:7]});
 
     // A 32-byte critical line is returned immediately. For aligned
@@ -1083,6 +1069,22 @@ module m3_bankb_axi (
                        !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
     wire pf_lookup = pf_can_read && !pf_checked && !fbs_re;
     wire pf_hit = pf_checked && pf_q == {1'b1, sys_byte_addr[27:14]};
+    wire pf_reply = pf_can_read && pf_hit;
+    wire sys_reply = rd_state == RD_R && rd_client == RCL_SYS && axi_rvalid &&
+                     sys_first && !sys_aborted && memory_ready && !guest_rst;
+
+    // The CPU's response line stays put through every prefetch tail.
+    // Use a single write enable for its tag and all four doublewords.
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            sys_buf_tag  <= '0;
+            sys_buf_data <= '0;
+        end else if (sys_reply || pf_reply) begin
+            sys_buf_tag  <= sys_reply ? rd_beat[27:5] : sys_byte_addr[27:5];
+            sys_buf_data <= sys_reply ? axi_rdata : fbs_buf_q;
+        end
+    end
+
     wire pf_fill = rd_state == RD_R && rd_client == RCL_SYS && axi_rready && axi_rvalid &&
                    !sys_aborted && !pf_reset && tgv_init[10] && rd_beat[13:9] != 0 &&
                    sys_safe[line_group(rd_beat[27:5])] && axi_rresp == 0 && axi_rlast == (sys_left == 0);
@@ -1194,8 +1196,8 @@ module m3_bankb_axi (
     wire tgv_rd_elig  = req_tgv_rd && tgv_checked && !tgv_rd_hit && (wr_cls_cnt[CLS_TGV] == 6'd0);
     wire tgp_rd_elig  = req_tgp_rd && (wr_cls_cnt[CLS_TGP] == 6'd0);
     wire snd_outstanding = snd_follow || queued == NEXT_SND || (rd_state != RD_IDLE && rd_client == RCL_SND);
-    wire snd_rd_elig     = req_snd_rd && snd_checked && !snd_rd_hit && !snd_buf_hit &&
-                           !snd_outstanding && !snd_fill_busy &&
+    wire snd_rd_elig     = req_snd_rd && snd_checked && !snd_rd_hit &&
+                           !snd_outstanding && !snd_fill_tail &&
                            (snd_ro || (snd_wr_cnt[snd_group] == 6'd0));
 
     // Texture and geometry each hold their request through service.
@@ -1251,7 +1253,7 @@ module m3_bankb_axi (
     wire clearing = wr_state == WR_CLR_BURST || interleaved;
     wire [7:0] wr_reqv = {
         tri_wr_req && !axi_fault,
-        req_snd_wr && !snd_fill_busy, req_tgp_wr, req_tgv_wr, req_fb_wr && (!clearing || background), req_tex, req_r3d_wr, req_sys_wr && sys_port_free
+        req_snd_wr && !snd_fill_tail, req_tgp_wr, req_tgv_wr, req_fb_wr && (!clearing || background), req_tex, req_r3d_wr, req_sys_wr && sys_port_free
     };
 
     // Prefer clients above the last winner. If none are waiting,
@@ -1278,12 +1280,14 @@ module m3_bankb_axi (
 
     // Combinational drive for wf_push / wf_re / fbds_* / fbs_* RAM ports
     logic [1:0] wf_push_slot_c;
-    // Select the ordinary 64-bit lane pair once. Only a triangle
-    // spill supplies a different payload to all eight lanes.
+    // Most clients broadcast one 32-bit word. Only system writes
+    // and replay log entries need a different word in odd lanes.
+    wire [63:0] sys_swapped = swap64(sys_mem_wdata);
     struct packed {
         logic [28:0] header;
-        logic [31:0] mask;
-        logic [63:0] pair_data;
+        logic [1:0]  pair_idx;
+        logic [7:0]  pair_be;
+        logic [31:0] word_data;
     } wf_push_data_c;
     wire [27:0] wf_dsa  = {8'h18, fb_ds_pend_addr, 2'b00};
     wire [31:0] wf_dsd  = pack_ds(fb_wr_depth, fb_wr_stencil[7]);
@@ -1300,8 +1304,8 @@ module m3_bankb_axi (
             wf_push_cls_c  = CLS_FB_DS;
             wf_push_slot_c = fb_ds_pend_addr[8:7];
             wf_push_data_c = {wf_push_slot_c, CLS_FB_DS, wf_dsa[27:5],
-                              (32'h0000_000F << {wf_dsa[4:2], 2'b00}),
-                              {2{fb_ds_pend_data}}};
+                              wf_dsa[4:3], (wf_dsa[2] ? 8'hF0 : 8'h0F),
+                              fb_ds_pend_data};
         end else if (can_push_wr && wr_found && (wf_cnt < 5'd16)) begin
             unique case (wr_pick)
                 3'd0: begin // sys_wr
@@ -1310,8 +1314,8 @@ module m3_bankb_axi (
                         wf_push_cls_c  = CLS_SYS;
                         wf_push_slot_c = sys_group;
                         wf_push_data_c = {sys_group, CLS_SYS, sys_byte_addr[27:5],
-                                          ({24'd0, swap8(sys_mem_be)} << {sys_byte_addr[4:3], 3'b000}),
-                                          swap64(sys_mem_wdata)};
+                                          sys_byte_addr[4:3], swap8(sys_mem_be),
+                                          sys_swapped[31:0]};
                     end
                 end
                 3'd1: begin // r3d_wr
@@ -1319,15 +1323,15 @@ module m3_bankb_axi (
                         wf_push_c      = 1'b1;
                         wf_push_cls_c  = log_entry ? CLS_LOG : CLS_R3D;
                         wf_push_data_c = {2'd0, wf_push_cls_c, r3d_byte_addr[27:5],
-                                          geo_mask, geo_high, r3d_mem_wdata[31:0]};
+                                          r3d_byte_addr[4:3], geo_mask, r3d_mem_wdata[31:0]};
                     end
                 end
                 3'd2: begin // tex_wr
                     wf_push_c      = 1'b1;
                     wf_push_cls_c  = CLS_TEX;
                     wf_push_data_c = {2'd0, CLS_TEX, tex_byte_addr[27:5],
-                                      ({30'd0, tex_be} << {tex_byte_addr[4:1], 1'b0}),
-                                      {4{tex_wdata}}};
+                                      tex_byte_addr[4:3], ({6'd0, tex_be} << {tex_byte_addr[2:1], 1'b0}),
+                                      {2{tex_wdata}}};
                 end
                 3'd3: begin // fb_wr
                     if (fb_wr_rgba_we) begin
@@ -1336,31 +1340,31 @@ module m3_bankb_axi (
                             wf_push_cls_c  = CLS_FB_COL;
                             wf_push_slot_c = work_slot;
                             wf_push_data_c = {work_slot, CLS_FB_COL, fb_wr_col_byte[27:5],
-                                              (32'h0000_000F << {fb_wr_col_byte[4:2], 2'b00}),
-                                              {2{fb_wr_rgba}}};
+                                              fb_wr_col_byte[4:3], (fb_wr_col_byte[2] ? 8'hF0 : 8'h0F),
+                                              fb_wr_rgba};
                         end
                     end else if (fb_wr_ds_we) begin
                         wf_push_c      = 1'b1;
                         wf_push_cls_c  = CLS_FB_DS;
                         wf_push_slot_c = ds_write[8:7];
                         wf_push_data_c = {wf_push_slot_c, CLS_FB_DS, fb_wr_ds_byte[27:5],
-                                          (32'h0000_000F << {fb_wr_ds_byte[4:2], 2'b00}),
-                                          {2{wf_dsd}}};
+                                          fb_wr_ds_byte[4:3], (fb_wr_ds_byte[2] ? 8'hF0 : 8'h0F),
+                                          wf_dsd};
                     end
                 end
                 3'd4: begin // tgv_wr
                     wf_push_c      = 1'b1;
                     wf_push_cls_c  = CLS_TGV;
                     wf_push_data_c = {2'd0, CLS_TGV, tgv_byte_addr[27:5],
-                                      ({28'd0, tg_vram_be} << {tgv_byte_addr[4:2], 2'b00}),
-                                      {2{tg_vram_wdata}}};
+                                      tgv_byte_addr[4:3], ({4'd0, tg_vram_be} << {tgv_byte_addr[2], 2'b00}),
+                                      tg_vram_wdata};
                 end
                 3'd5: begin // tgp_wr
                     wf_push_c      = 1'b1;
                     wf_push_cls_c  = CLS_TGP;
                     wf_push_data_c = {2'd0, CLS_TGP, tgp_byte_addr[27:5],
-                                      ({28'd0, tg_pal_be} << {tgp_byte_addr[4:2], 2'b00}),
-                                      {2{tg_pal_wdata}}};
+                                      tgp_byte_addr[4:3], ({4'd0, tg_pal_be} << {tgp_byte_addr[2], 2'b00}),
+                                      tg_pal_wdata};
                 end
                 3'd6: begin // snd_wr
                     if (!snd_ro) begin
@@ -1368,14 +1372,14 @@ module m3_bankb_axi (
                         wf_push_cls_c  = CLS_SND;
                         wf_push_slot_c = snd_group;
                         wf_push_data_c = {snd_group, CLS_SND, snd_byte_addr[27:5],
-                                          ({30'd0, snd_mem_be} << {snd_byte_addr[4:1], 1'b0}),
-                                          {4{snd_mem_wdata}}};
+                                          snd_byte_addr[4:3], ({6'd0, snd_mem_be} << {snd_byte_addr[2:1], 1'b0}),
+                                          {2{snd_mem_wdata}}};
                     end
                 end
                 3'd7: begin
                     wf_push_c      = 1'b1;
                     wf_push_cls_c  = CLS_TRI;
-                    wf_push_data_c = {2'd0, CLS_TRI, TRI_BASE, tri_wr_addr, 32'hffff_ffff, 64'd0};
+                    wf_push_data_c = {2'd0, CLS_TRI, TRI_BASE, tri_wr_addr, 2'd0, 8'd0, 32'd0};
                 end
             endcase
         end
@@ -1413,7 +1417,10 @@ module m3_bankb_axi (
     // depth address multiplier out of the arbiter-to-FIFO address path.
     wire [22:0] col_beat = fb_wr_col_byte[27:5];
     wire [22:0] ds_beat = fb_ds_pend ? wf_dsa[27:5] : fb_wr_ds_byte[27:5];
-    wire [31:0] next_mask = wf_push_data_c.mask;
+    // All clients except a triangle spill write within one 64-bit pair.
+    // Select the pair and eight strobes first. Expand once before grouping.
+    wire [31:0] next_mask = wf_push_cls_c == CLS_TRI ? 32'hffff_ffff :
+        ({24'd0, wf_push_data_c.pair_be} << {wf_push_data_c.pair_idx, 3'b000});
     wire add_col = wf_push_c && wf_push_cls_c == CLS_FB_COL;
     wire add_ds = wf_push_c && wf_push_cls_c == CLS_FB_DS;
     wire add_geo = wf_push_c && wf_push_cls_c == CLS_R3D;
@@ -1435,7 +1442,7 @@ module m3_bankb_axi (
     // Updating the mask separately permits arbitrary byte writes from
     // other clients. Only full 32-bit lanes can merge. A partial
     // update must seal the prior group before later lanes can combine.
-    (* ramstyle = "M20K, no_rw_check" *) logic [60:0] headers [0:15];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [60:0] headers [0:15];
     wire [31:0] accumulated;
     always_ff @(posedge clk) begin
         if (wf_push_c) headers[insert_at] <= {wf_push_data_c.header, accumulated};
@@ -1532,15 +1539,18 @@ module m3_bankb_axi (
         if (rst || !req_ldr || !ldr_we || !memory_ready) loader_staged <= 1'b0;
         else if (stage_loader) loader_staged <= 1'b1;
     end
-    wire [63:0] shared_data = rst ? 64'd0 : stage_clear ? {2{clr_color}} :
-                              stage_loader ? (ldr_clear_beat ? 64'd0 : {2{ldr_wdata}}) :
-                              wf_push_data_c.pair_data;
+    wire [31:0] word_data = rst ? 32'd0 : stage_clear ? clr_color :
+                            stage_loader ? (ldr_clear_beat ? 32'd0 : ldr_wdata) :
+                            wf_push_data_c.word_data;
+    wire normal_push = !rst && !stage_loader && !stage_clear;
+    wire [31:0] odd_data = normal_push && sys_post ? sys_swapped[63:32] :
+                           normal_push && geo_post && log_entry ? r3d_mem_wdata[63:32] : word_data;
     for (genvar n = 0; n < 8; n++) begin : gen_wf_lane
         (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] data [0:18];
         assign lanes[n] = |next_mask[4*n +: 4];
         assign accumulated[4*n +: 4] = next_mask[4*n +: 4] | {4{prior_lanes[n]}};
         wire [31:0] value = !rst && tri_wr_grant ? tri_wr_data[32*n +: 32] :
-                            shared_data[32*(n%2) +: 32];
+                            (n%2 != 0 ? odd_data : word_data);
         always_ff @(posedge clk) begin
             if (rst || stage_loader || stage_clear || (wf_push_c && lanes[n]))
                 data[data_slot] <= value;
@@ -1594,7 +1604,8 @@ module m3_bankb_axi (
         fbds_rd_en     = 1'b0;
         fbds_rd_set    = '0;
         fbds_wr_en     = '0;
-        fbds_wr_data   = '0;
+        for (int i = 0; i < 8; ++i)
+            fbds_wr_data[i*32 +: 32] = ds_upd_lane == 3'(i) ? ds_upd_data : 32'd0;
         fbds_wr_tag_en = 1'b0;
         fbds_wr_set    = '0;
         fbds_wr_tag_d  = '0;
@@ -1619,10 +1630,8 @@ module m3_bankb_axi (
             fbds_wr_tag_d[{1'b0, ds_upd_set[3:0]}] = 1'b1;
             // A first store also materializes the seven untouched
             // zero lanes. Later stores update just one lane.
-            for (int i = 0; i < 8; ++i) begin
+            for (int i = 0; i < 8; ++i)
                 fbds_wr_en[i] = ds_start_beat || ds_upd_lane == 3'(i);
-                fbds_wr_data[i*32 +: 32] = ds_upd_lane == 3'(i) ? ds_upd_data : 32'd0;
-            end
         end
 
         fbds_update_index = fb_ds_pend ? depth_index(fb_ds_pend_addr) : depth_index(ds_write);
@@ -1812,9 +1821,7 @@ module m3_bankb_axi (
             sys_buf_v         <= 1'b0;
             geo_valid         <= 32'd0;
             fbc_buf_v         <= 1'b0;
-            sys_buf_tag       <= 23'd0;
             fbc_buf_tag       <= 23'd0;
-            sys_buf_data      <= 256'd0;
             fbc_buf_data      <= 256'd0;
             fbds_valid        <= 64'd0;
             fbs_valid         <= 1'b0;
@@ -1862,6 +1869,12 @@ module m3_bankb_axi (
             tg_pal_snoop_be   <= 2'b00;
             tg_pal_snoop_wdata <= 16'd0;
         end else begin
+            // The one AXI read channel returns either a texture row
+            // (RD_TC_FILL) or a sound line (RD_R). Share the response
+            // register for the second half of a sound refill. Texture
+            // RAM only consumes rows qualified by tc_mem_ack.
+            if (snd_fill || (rd_state == RD_TC_FILL && axi_rvalid))
+                tc_mem_rdata <= axi_rdata;
             // A LOS query uses the stencil and depth on different
             // clocks after ack. Retain the last response on both paths.
             if (fast_depth) begin
@@ -1874,18 +1887,13 @@ module m3_bankb_axi (
                 !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight) begin
                 sys_ack_q   <= 1'b1;
             end
-            if (pf_can_read && pf_hit) begin
+            if (pf_reply) begin
                 sys_buf_v     <= 1'b1;
-                sys_buf_tag   <= sys_byte_addr[27:5];
-                sys_buf_data  <= fbs_buf_q;
                 sys_ack_q   <= 1'b1;
             end
             if (geo_re) geo_ack_q <= 1'b1;
-            if (snd_buf_hit) begin
-                snd_mem_rdata <= ext_w16(snd_fill_buf, snd_byte_addr[4:1]);
-                snd_mem_ack   <= 1'b1;
-            end else if (snd_rd_hit) begin
-                snd_mem_rdata <= snd_hit_word[snd_addr_q[2:1] * 16 +: 16];
+            if (snd_rd_hit) begin
+                snd_mem_rdata <= snd_hit_word[snd_addr_q[3:1] * 16 +: 16];
                 snd_mem_ack   <= 1'b1;
             end
             fbs_hit_pending <= fbs_re;
@@ -1894,11 +1902,12 @@ module m3_bankb_axi (
                 fb_scan_ack  <= 1'b1;
             end
             if (map_pending && map_request && !tgv_reset) begin
-                tg_vram_rdata <= ext_w32(tg_vram_addr[13] ? names_q : rows_q, tg_vram_addr[2:0]);
+                tg_vram_rdata <= tg_vram_addr[13] ? names_q[tg_vram_addr[0]*32 +: 32] :
+                                                  rows_q[tg_vram_addr[0]*32 +: 32];
                 tg_vram_ack   <= 1'b1;
             end else if (req_tgv_rd && tgv_rd_hit && !tgv_reset && !req_ldr &&
                 !ldr_wr_inflight && !ldr_rd_inflight) begin
-                tg_vram_rdata <= ext_w32(tgv_q, tg_vram_addr[2:0]);
+                tg_vram_rdata <= tgv_q[tg_vram_addr[0]*32 +: 32];
                 tg_vram_ack   <= 1'b1;
             end
 
@@ -2389,14 +2398,13 @@ module m3_bankb_axi (
             // retains its reservation through any earlier replies.
             if (follow_slot && (stream_active || ordinary_read) && snd_rd_elig) begin
                 queued      <= NEXT_SND;
-                follow_lane <= snd_byte_addr[4:1];
+                follow_lane <= {snd_byte_addr[1], snd_byte_addr[4:2]};
                 snd_aborted <= 1'b0;
                 axi_araddr  <= {1'b0, snd_byte_addr[27:5], 5'b0};
                 axi_arlen   <= 8'd0;
                 axi_arvalid <= 1'b1;
             end else if (allow_system && follow_slot && sys_rd_elig) begin
                 queued      <= NEXT_SYS;
-                follow_lane <= {2'b0, sys_byte_addr[4:3]};
                 sys_aborted <= 1'b0;
                 axi_araddr  <= {1'b0, sys_byte_addr[27:5], 5'b00000};
                 axi_arlen   <= 8'(read_ahead);
@@ -2406,6 +2414,7 @@ module m3_bankb_axi (
                 axi_arvalid <= 1'b1;
             end else if (follow_slot && allow_depth && follow_depth) begin
                 queued <= NEXT_DS;
+                follow_lane <= {1'b0, ds_read[2:0]};
                 rd_ds_addr_r <= ds_read;
                 rd_fb_need_rgba_r <= 1'b0;
                 ds_fill_error <= 1'b0;
@@ -2503,7 +2512,7 @@ module m3_bankb_axi (
                                 rd_client   <= RCL_SND;
                                 snd_aborted <= 1'b0;
                                 rd_beat     <= {1'b0, snd_byte_addr[27:5]};
-                                rd_sub      <= snd_byte_addr[4:1];
+                                rd_sub      <= {snd_byte_addr[1], snd_byte_addr[4:2]};
                                 axi_araddr  <= {1'b0, snd_byte_addr[27:5], 5'b00000};
                                 axi_arlen   <= 8'd0;
                                 axi_arvalid <= 1'b1;
@@ -2515,7 +2524,6 @@ module m3_bankb_axi (
                                     rd_client <= RCL_SYS;
                                     sys_aborted <= 1'b0;
                                     rd_beat   <= {1'b0, sys_byte_addr[27:5]};
-                                    rd_sub    <= {2'b00, sys_byte_addr[4:3]};
                                     axi_araddr  <= {1'b0, sys_byte_addr[27:5], 5'b00000};
                                     axi_arlen   <= 8'(read_ahead);
                                     sys_left    <= read_ahead;
@@ -2548,12 +2556,14 @@ module m3_bankb_axi (
                                     rd_client         <= RCL_FB_RD;
                                     rd_fb_addr_r      <= fb_rd_addr;
                                     rd_ds_addr_r      <= ds_read;
+                                    rd_sub            <= {1'b0, ds_read[2:0]};
                                     rd_fb_need_rgba_r <= fb_rd_need_rgba;
                                     rd_state          <= RD_FBDS_TAG;
                                 end
                                 3'd4: begin // fb_scan
                                     rd_client      <= map_busy ? RCL_MAP : RCL_FB_SCN;
                                     rd_fb_addr_r   <= fb_scan_addr;
+                                    rd_sub         <= {1'b0, fb_scan_addr[2:0]};
                                     rd_scan_slot_r <= scan_slot;
                                     rd_scan_tag_r  <= {scan_slot, fb_scan_addr[17:7]};
                                     rd_fill_cnt <= 4'd0;
@@ -2659,26 +2669,24 @@ module m3_bankb_axi (
                             axi_fault <= 1'b1;
                         axi_rready <= 1'b0;
                         unique case (rd_client)
-                            RCL_SYS: if (sys_first && !sys_aborted && memory_ready && !guest_rst) begin
+                            RCL_SYS: if (sys_reply) begin
                                 sys_buf_v     <= axi_rresp == 2'b00 && axi_rlast == (sys_left == 0);
-                                sys_buf_tag   <= rd_beat[27:5];
-                                sys_buf_data  <= axi_rdata;
                                 sys_ack_q   <= 1'b1;
                             end
                             RCL_TGV: begin
-                                tg_vram_rdata <= ext_w32(axi_rdata, rd_sub[2:0]);
+                                tg_vram_rdata <= return_word;
                                 tg_vram_ack   <= 1'b1;
                             end
                             RCL_TGP: begin
-                                tg_pal_rdata <= ext_w32(axi_rdata, rd_sub[2:0]);
+                                tg_pal_rdata <= return_word;
                                 tg_pal_ack   <= 1'b1;
                             end
                             RCL_SND: if (!snd_aborted && !guest_rst && memory_ready) begin
-                                snd_mem_rdata <= ext_w16(axi_rdata, rd_sub);
+                                snd_mem_rdata <= rd_sub[3] ? return_word[31:16] : return_word[15:0];
                                 snd_mem_ack   <= 1'b1;
                             end
                             RCL_LDR: begin
-                                ldr_rdata       <= ext_w32(axi_rdata, rd_sub[2:0]);
+                                ldr_rdata       <= return_word;
                                 ldr_ack         <= 1'b1;
                                 ldr_rd_inflight <= 1'b0;
                             end
@@ -2746,7 +2754,6 @@ module m3_bankb_axi (
                         end else if (!tc_error && !guest_rst && memory_ready) begin
                             tc_mem_ack   <= 1'b1;
                             tc_mem_row   <= rd_fill_cnt;
-                            tc_mem_rdata <= axi_rdata;
                         end
                         if (axi_rlast) begin
                             axi_rready <= 1'b0;
@@ -2769,7 +2776,7 @@ module m3_bankb_axi (
                         if (axi_rlast != (!pair_depth && rd_fill_cnt == 4'd15)) axi_fault <= 1'b1;
                         if (!ds_replied && rd_fill_cnt == rd_ds_addr_r[6:3]) begin
                             logic [39:0] dw;
-                            dw             = ext_ds(axi_rdata, rd_ds_addr_r[2:0]);
+                            dw             = unpack_ds(return_word);
                             fbrd_depth_r   <= dw[31:0];
                             fbrd_stencil_r <= dw[39:32];
                             if (!rd_fb_need_rgba_r && !axi_rlast && (pair_depth || rd_fill_cnt != 4'd15) &&
@@ -2792,7 +2799,7 @@ module m3_bankb_axi (
                                 rd_state <= RD_IDLE;
                             end else if (!rd_fb_need_rgba_r) begin
                                 {held_stencil, held_depth} <= rd_fill_cnt == rd_ds_addr_r[6:3] ?
-                                    ext_ds(axi_rdata, rd_ds_addr_r[2:0]) : {fbrd_stencil_r, fbrd_depth_r};
+                                    unpack_ds(return_word) : {fbrd_stencil_r, fbrd_depth_r};
                                 slow_ack     <= 1'b1;
                                 rd_state      <= RD_IDLE;
                             end else begin
@@ -2849,7 +2856,7 @@ module m3_bankb_axi (
                 RD_FBS_FILL: begin
                     if (axi_rvalid) begin
                         if (rd_client == RCL_FB_SCN && rd_fill_cnt == rd_fb_addr_r[6:3]) begin
-                            fb_scan_rgba <= ext_w32(axi_rdata, rd_fb_addr_r[2:0]);
+                            fb_scan_rgba <= return_word;
                         end
                         if (axi_rresp != 2'b00) axi_fault <= 1'b1;
                         if (axi_rlast || rd_fill_cnt == 4'd15) begin
@@ -2872,4 +2879,58 @@ module m3_bankb_axi (
         end
     end
 
+endmodule
+
+// Keep the memory declaration at module scope. Quartus infers separate
+// 8-bit RAMs when the byte writes are nested in the cache way generate.
+// A refill or a posted write occupies the port through its ack.
+module m3_sound_cache_word (
+    input  logic        clk, we, re,
+    input  logic [8:0]  waddr, raddr,
+    input  logic [3:0]  be,
+    input  logic [31:0] wdata,
+    output logic [31:0] rdata
+);
+    (* ramstyle = "M20K, no_rw_check" *) logic [3:0][7:0] words [0:511];
+    always_ff @(posedge clk) begin
+        if (we)
+            for (int i = 0; i < 4; ++i)
+                if (be[i]) words[waddr][i] <= wdata[i*8 +: 8];
+        if (re) rdata <= words[raddr];
+    end
+endmodule
+
+// A 4096-deep read port is five bits wide per M20K. Keep 60 bits
+// of each pair in twelve blocks and the remaining four nibbles per
+// line together in a thirteenth block. Only those nibbles need a mux.
+module m3_tile_pairs (
+    input  logic         clk, we, re,
+    input  logic [9:0]   waddr,
+    input  logic [255:0] wdata,
+    input  logic [11:0]  raddr,
+    output logic [63:0]  rdata
+);
+    (* ramstyle = "M20K, no_rw_check" *) logic [3:0][59:0] pairs [0:1023];
+    (* ramstyle = "M20K, no_rw_check" *) logic [15:0] high [0:1023];
+    wire [239:0] wpairs;
+    wire [15:0] whigh;
+    for (genvar n = 0; n < 4; ++n) begin : gen_split
+        assign wpairs[60*n +: 60] = wdata[64*n +: 60];
+        assign whigh[4*n +: 4] = wdata[64*n+60 +: 4];
+    end
+    logic [15:0] high_q;
+    logic [59:0] pair_q;
+    logic [1:0] index_q;
+    always_ff @(posedge clk) begin
+        if (we) begin
+            pairs[waddr] <= wpairs;
+            high[waddr] <= whigh;
+        end
+        if (re) begin
+            pair_q <= pairs[raddr[11:2]][raddr[1:0]];
+            high_q <= high[raddr[11:2]];
+            index_q <= raddr[1:0];
+        end
+    end
+    assign rdata = {high_q[index_q*4 +: 4], pair_q};
 endmodule

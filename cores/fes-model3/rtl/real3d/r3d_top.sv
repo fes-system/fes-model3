@@ -186,7 +186,7 @@ module r3d_top
         end
     end
 
-    r3d_fp32 #(.WITH_LOG2(1'b0)) u_fpu (
+    r3d_fp32 #(.RENDER_ONLY(1'b1)) u_fpu (
         .clk       (clk),
         .rst       (rst),
         .start     (fpu_start),
@@ -211,7 +211,8 @@ module r3d_top
     logic [23:0] g_mem_addr;
     r3d_vp_t     g_vp_cfg;
     logic        g_tri_valid, g_tri_ready, g_vp_valid, vp_hold;
-    r3d_tri_t    g_tri_out;
+    logic [255:0] g_tri_out;
+    logic [1:0]   g_tri_word;
 
     r3d_geom #(.EXT_FPU(1'b1)) u_geom (
         .clk               (clk),
@@ -245,6 +246,7 @@ module r3d_top
         .tri_valid         (g_tri_valid),
         .tri_ready         (g_tri_ready),
         .tri_out           (g_tri_out),
+        .tri_word          (g_tri_word),
         .dbg_nodes_visited (dbg_nodes_visited),
         .dbg_nodes_culled  (dbg_nodes_culled),
         /* verilator lint_off PINCONNECTEMPTY */
@@ -356,7 +358,9 @@ module r3d_top
     // Rasteriser / fog / LOS
     // -------------------------------------------------------------------------
     logic        r_vp_load, r_tri_valid, r_tri_ready, r_busy, r_done;
-    r3d_vp_t     r_vp_in;
+    logic [11:0] los_x, los_y, fog_x;
+    logic [15:0] fog_y;
+    logic [13:0] fog_w, fog_h;
     r3d_tri_t    r_tri_in;
     logic        r_clear_ds, r_clear_fb, r_fog_rect, r_los;
     logic        blocked;
@@ -380,7 +384,7 @@ module r3d_top
         .ext_fpu_res      (fpu_res),
         .ext_fpu_cmp      (fpu_cmp),
         .vp_load          (r_vp_load),
-        .vp_in            (r_vp_in),
+        .vp_in            (g_vp_cfg),
         .tri_valid        (r_tri_valid),
         .tri_ready        (r_tri_ready),
         .tri_in           (r_tri_in),
@@ -388,6 +392,10 @@ module r3d_top
         .cmd_clear_fb     (r_clear_fb),
         .cmd_clear_white  (blocked),
         .cmd_fog_rect     (r_fog_rect),
+        .fog_rect_x       (fog_x),
+        .fog_rect_y       (fog_y),
+        .fog_rect_w       (fog_w),
+        .fog_rect_h       (fog_h),
         .fog_rect_r       (r_fr),
         .fog_rect_g       (r_fg),
         .fog_rect_b       (r_fb),
@@ -395,6 +403,8 @@ module r3d_top
         .fog_rect_atten   (r_fatt),
         .fog_rect_amb     (r_famb),
         .cmd_los          (r_los),
+        .cmd_los_x        (los_x),
+        .cmd_los_y        (los_y),
         .cmd_los_pri      (r_los_pri),
         .busy             (r_busy),
         .cmd_done         (r_done),
@@ -519,14 +529,14 @@ module r3d_top
     wire tri_drained = no_triangles && !r_busy && !clearing;
     wire change_vp = vp_hold && tri_rd == vp_first;
     assign g_tri_ready = state == ST_RUN_GEOM && queue_ready;
-    wire tri_push = g_tri_valid && g_tri_ready;
+    wire tri_push = g_tri_valid && g_tri_ready && &g_tri_word;
     wire tri_fetch = !clearing && front_available && (!r_tri_valid || r_tri_ready) &&
                      (!change_vp || (!r_tri_valid && !r_busy));
 
     r3d_tri_queue tri_fifo (
         .clk, .rst,
         .push_valid(g_tri_valid && state == ST_RUN_GEOM), .push_ready(queue_ready),
-        .data_in(g_tri_out), .tail(tri_wr), .head(tri_rd),
+        .data_in(g_tri_out), .push_word(g_tri_word), .tail(tri_wr), .head(tri_rd),
         .available(front_available), .fetch(tri_fetch), .data_out(r_tri_in),
         .tri_wr_req, .tri_wr_addr, .tri_wr_data, .tri_wr_grant, .tri_wr_pending,
         .tri_rd_req, .tri_rd_addr, .tri_rd_four, .tri_rd_valid, .tri_rd_data, .tri_rd_last
@@ -554,7 +564,7 @@ module r3d_top
     // Sequencer state
     logic [1:0]  seq_pri;
     logic        seq_ov;
-    logic [15:0] los_x_tbl [0:3], los_y_tbl [0:3];
+    logic [3:0]  los_valid;
 
     // Pre-scan scratch for ambient/scroll fog and LOS
     logic [23:0] pv_addr, pv_next;
@@ -562,36 +572,16 @@ module r3d_top
     logic [6:0]  pv_cnt;
     logic        pv_end, pv_fdens_pos;
     logic [1:0]  pv_pri;
-    logic [7:0]  pv_sfog, pv_fog_r, pv_fog_g, pv_fog_b, pv_famb, pv_fatt;
-    logic [15:0] pv_w, pv_h, pv_x, pv_y, pv_losx, pv_losy;
-    logic [3:0]  pri_seen, afog_found;
-    logic [7:0]  afog_amb [0:3];
-    logic [15:0] afog_x [0:3], afog_y [0:3], afog_w [0:3], afog_h [0:3];
-    logic        fog_is_amb;
-    logic [1:0]  afog_sel_pri;
+    logic [7:0]  pv_sfog, pv_fog_r, pv_fog_g, pv_fog_b, pv_fatt;
+    logic [15:0] pv_w, pv_h, pv_x, pv_y;
+    logic [3:0]  pri_seen;
+    logic [7:0]  afog_amb;
     logic        sfog_found;
     logic [1:0]  sfog_pri;
     logic [7:0]  sfog_a, sfog_r, sfog_g, sfog_b, sfog_amb, sfog_att;
-    logic [15:0] sfog_x, sfog_y, sfog_w, sfog_h;
-
-    always_comb begin
-        r_vp_load = 1'b0;
-        r_vp_in   = '0;
-        if (r_fog_rect) begin
-            r_vp_load    = 1'b1;
-            r_vp_in.vp_x = fog_is_amb ? afog_x[afog_sel_pri] : sfog_x;
-            r_vp_in.vp_y = fog_is_amb ? afog_y[afog_sel_pri] : sfog_y;
-            r_vp_in.vp_w = fog_is_amb ? afog_w[afog_sel_pri] : sfog_w;
-            r_vp_in.vp_h = fog_is_amb ? afog_h[afog_sel_pri] : sfog_h;
-        end else if (r_los) begin
-            r_vp_load     = 1'b1;
-            r_vp_in.los_x = los_x_tbl[r_los_pri];
-            r_vp_in.los_y = los_y_tbl[r_los_pri];
-        end else if (tri_fetch && change_vp) begin
-            r_vp_load = 1'b1;
-            r_vp_in   = g_vp_cfg;
-        end
-    end
+    // A viewport marker drains the rasterizer before it fetches the
+    // first triangle. Fog rectangles and LOS reads have their own bounds.
+    assign r_vp_load = tri_fetch && change_vp;
 
     function automatic logic [1:0] first_pri(input logic [3:0] seen);
         if (seen[0])      first_pri = 2'd0;
@@ -614,6 +604,38 @@ module r3d_top
             default: pick_next_pri = 2'd3;
         endcase
     endfunction
+
+    // Ambient fog is chosen only at the lowest numbered priority seen,
+    // even if no viewport there has fog. That priority can only decrease.
+    // Replace its candidate on a decrease and keep the first equal minimum.
+    // Scroll fog independently keeps the largest alpha at its own priority.
+    wire new_first = pri_seen == 0 || pv_pri < first_pri(pri_seen);
+    wire [7:0] ambient = geom_mem_rdata[23:16];
+    wire fog_start_pos = !geom_mem_rdata[15] && |geom_mem_rdata[14:0];
+    wire take_ambient = pv_sfog == 0 && (pv_fdens_pos || fog_start_pos) &&
+                        (new_first || pv_pri == first_pri(pri_seen)) &&
+                        ambient < (new_first ? 8'hff : afog_amb);
+    wire take_scroll = pv_sfog != 0 && (!sfog_found || pv_pri < sfog_pri ||
+                                        (pv_pri == sfog_pri && pv_sfog > sfog_a));
+    wire pre_ack = state == ST_PRE_VP_WT && geom_mem_ack;
+    // Read alongside the registered command. Keep signed Y in full.
+    r3d_sdpram #(.WIDTH(56), .DEPTH(2), .RAM_STYLE("MLAB, no_rw_check")) fog_bounds (
+        .clk, .we(pre_ack && pv_step == 6'h25 && (take_ambient || take_scroll)),
+        .waddr(take_scroll), .wdata({pv_x[11:0], pv_y, pv_w[13:0], pv_h[13:0]}),
+        .re(state == ST_PRE_VP_RD || (state == ST_AMB_FOG && r_done)),
+        .raddr(state == ST_AMB_FOG || afog_amb == 8'hff), .rdata({fog_x, fog_y, fog_w, fog_h})
+    );
+
+    // A zero coordinate pair leaves the previous request at that priority
+    // intact. The four valid bits, not the RAM, are cleared between frames.
+    wire [15:0] rounded_x = geom_mem_rdata[15:0] + 16'd8;
+    wire [15:0] rounded_y = geom_mem_rdata[31:16] + 16'd8;
+    wire [23:0] los_pair = {rounded_x[15:4], rounded_y[15:4]};
+    wire put_los = pre_ack && pv_step == 6'h1c && |los_pair;
+    r3d_sdpram #(.WIDTH(24), .DEPTH(4), .RAM_STYLE("MLAB, no_rw_check")) los_coords (
+        .clk, .we(put_los), .waddr(pv_pri), .wdata(los_pair),
+        .re(state == ST_WAIT_RAST), .raddr(seq_pri), .rdata({los_x, los_y})
+    );
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -643,23 +665,15 @@ module r3d_top
             pv_pri      <= 2'd0;
             pv_sfog     <= 8'd0;
             pv_fog_r    <= 8'd0; pv_fog_g <= 8'd0; pv_fog_b <= 8'd0;
-            pv_famb     <= 8'd0; pv_fatt  <= 8'd0;
+            pv_fatt     <= 8'd0;
             pv_w <= 16'd0; pv_h <= 16'd0; pv_x <= 16'd0; pv_y <= 16'd0;
-            pv_losx <= 16'd0; pv_losy <= 16'd0;
             pri_seen    <= 4'd0;
-            afog_found  <= 4'd0;
-            fog_is_amb  <= 1'b0;
-            afog_sel_pri<= 2'd0;
+            los_valid   <= 4'd0;
+            afog_amb    <= 8'hff;
             sfog_found  <= 1'b0;
             sfog_pri    <= 2'd3;
             sfog_a <= 8'd0; sfog_r <= 8'd0; sfog_g <= 8'd0; sfog_b <= 8'd0;
             sfog_amb <= 8'd0; sfog_att <= 8'd0;
-            sfog_x <= 16'd0; sfog_y <= 16'd0; sfog_w <= 16'd0; sfog_h <= 16'd0;
-            for (int i = 0; i < 4; i++) begin
-                los_x_tbl[i] <= 16'd0; los_y_tbl[i] <= 16'd0;
-                afog_amb[i]  <= 8'hFF;
-                afog_x[i]    <= 16'd0; afog_y[i] <= 16'd0; afog_w[i] <= 16'd0; afog_h[i] <= 16'd0;
-            end
         end else begin
             frame_done <= 1'b0;
             g_start    <= 1'b0;
@@ -673,16 +687,12 @@ module r3d_top
                     pre_mem_req <= 1'b0;
                     if (frame_start) begin
                         pri_seen     <= 4'd0;
-                        afog_found   <= 4'd0;
-                        fog_is_amb   <= 1'b0;
+                        los_valid    <= 4'd0;
+                        afog_amb     <= 8'hff;
                         pv_fdens_pos <= 1'b0;
                         sfog_found   <= 1'b0;
                         sfog_pri     <= 2'd3;
                         sfog_a       <= 8'd0;
-                        for (int i = 0; i < 4; i++) begin
-                            los_x_tbl[i] <= 16'd0; los_y_tbl[i] <= 16'd0;
-                            afog_amb[i]  <= 8'hFF;
-                        end
                         // A blocked draw publishes an opaque white frame
                         // through the normal completion and scan queue.
                         blocked    <= block_culling;
@@ -702,21 +712,16 @@ module r3d_top
 
                 ST_PRE_VP_RD: begin
                     if (pv_cnt >= 7'd64 || !pre_cull_addr_ok(pv_addr)) begin
-                        logic [1:0] ap;
-                        ap = pri_seen[0] ? 2'd0 : pri_seen[1] ? 2'd1 : pri_seen[2] ? 2'd2 : 2'd3;
-                        if ((pri_seen != 4'd0) && afog_found[ap]) begin
-                            afog_sel_pri <= ap;
-                            fog_is_amb   <= 1'b1;
+                        if (afog_amb != 8'hff) begin
                             r_fr         <= 8'd0;
                             r_fg         <= 8'd0;
                             r_fb         <= 8'd0;
-                            r_fa         <= 8'd255 - afog_amb[ap];
+                            r_fa         <= 8'd255 - afog_amb;
                             r_fatt       <= 8'd0;
                             r_famb       <= 8'd255;
                             r_fog_rect   <= 1'b1;
                             state        <= ST_AMB_FOG;
                         end else if (sfog_found) begin
-                            fog_is_amb   <= 1'b0;
                             r_fr         <= sfog_r;
                             r_fg         <= sfog_g;
                             r_fb         <= sfog_b;
@@ -749,33 +754,18 @@ module r3d_top
                             6'h01: begin pv_next <= geom_mem_rdata[23:0]; pv_end <= (geom_mem_rdata == 32'h0100_0000); end
                             6'h14: begin pv_w <= {2'd0, geom_mem_rdata[15:2]}; pv_h <= {2'd0, geom_mem_rdata[31:18]}; end
                             6'h1A: begin pv_x <= {4'd0, geom_mem_rdata[15:4]}; pv_y <= 16'd384 - ({4'd0, geom_mem_rdata[31:20]} + pv_h); end
-                            6'h1C: begin pv_losx <= (geom_mem_rdata[15:0] + 16'd8) >> 4; pv_losy <= (geom_mem_rdata[31:16] + 16'd8) >> 4; end
                             6'h20: pv_sfog <= geom_mem_rdata[7:0];
                             6'h22: begin pv_fog_r <= geom_mem_rdata[23:16]; pv_fog_g <= geom_mem_rdata[15:8]; pv_fog_b <= geom_mem_rdata[7:0]; end
                             6'h23: pv_fdens_pos <= (geom_mem_rdata[30:23] != 8'd0) && ({1'b0, geom_mem_rdata[30:0]} < 32'h47C3_4F80);
                             6'h24: pv_fatt <= geom_mem_rdata[23:16];
-                            6'h25: pv_famb <= geom_mem_rdata[23:16];
                             default: ;
                         endcase
+                        if (put_los) los_valid[pv_pri] <= 1'b1;
                         if (pv_step == 6'h25) begin
-                            logic       fstart_pos;
-                            logic [7:0] famb_u8;
-                            fstart_pos = !geom_mem_rdata[15] && (geom_mem_rdata[14:0] != 15'd0);
-                            famb_u8    = geom_mem_rdata[23:16];
                             pri_seen[pv_pri] <= 1'b1;
-                            if (pv_losx != 16'd0 || pv_losy != 16'd0) begin
-                                los_x_tbl[pv_pri] <= pv_losx;
-                                los_y_tbl[pv_pri] <= pv_losy;
-                            end
-                            if (pv_sfog == 8'd0 && (pv_fdens_pos || fstart_pos) && (famb_u8 < afog_amb[pv_pri])) begin
-                                afog_found[pv_pri] <= 1'b1;
-                                afog_amb[pv_pri]   <= famb_u8;
-                                afog_x[pv_pri]     <= pv_x;
-                                afog_y[pv_pri]     <= pv_y;
-                                afog_w[pv_pri]     <= pv_w;
-                                afog_h[pv_pri]     <= pv_h;
-                            end
-                            if (pv_sfog != 8'd0 && (!sfog_found || pv_pri < sfog_pri || (pv_pri == sfog_pri && pv_sfog > sfog_a))) begin
+                            if (take_ambient) afog_amb <= ambient;
+                            else if (new_first) afog_amb <= 8'hff;
+                            if (take_scroll) begin
                                 sfog_found <= 1'b1;
                                 sfog_pri   <= pv_pri;
                                 sfog_a     <= pv_sfog;
@@ -783,11 +773,7 @@ module r3d_top
                                 sfog_g     <= pv_fog_g;
                                 sfog_b     <= pv_fog_b;
                                 sfog_att   <= pv_fatt;
-                                sfog_amb   <= famb_u8;
-                                sfog_x     <= pv_x;
-                                sfog_y     <= pv_y;
-                                sfog_w     <= pv_w;
-                                sfog_h     <= pv_h;
+                                sfog_amb   <= ambient;
                             end
                             pv_cnt  <= pv_cnt + 7'd1;
                             pv_step <= 6'd0;
@@ -802,7 +788,6 @@ module r3d_top
                 ST_AMB_FOG: begin
                     if (r_done) begin
                         if (sfog_found) begin
-                            fog_is_amb <= 1'b0;
                             r_fr       <= sfog_r;
                             r_fg       <= sfog_g;
                             r_fb       <= sfog_b;
@@ -850,7 +835,7 @@ module r3d_top
 
                 ST_WAIT_RAST: begin
                     if (tri_drained) begin
-                        if (!seq_ov && (los_x_tbl[seq_pri] != 16'd0 || los_y_tbl[seq_pri] != 16'd0)) begin
+                        if (!seq_ov && los_valid[seq_pri]) begin
                             r_los_pri     <= seq_pri;
                             r_los         <= 1'b1;
                             state         <= ST_RUN_LOS;
@@ -908,7 +893,8 @@ module r3d_tri_queue
     input  logic clk, rst,
     input  logic push_valid,
     output logic push_ready,
-    input  r3d_tri_t data_in,
+    output logic [1:0] push_word,
+    input  logic [255:0] data_in,
     output logic [13:0] tail, head,
     output logic available,
     input  logic fetch,
@@ -934,19 +920,23 @@ module r3d_tri_queue
     wire [13:0] backlog = tail - resident;
     wire [9:0] used = resident[9:0] - head[9:0];
     wire direct = !used[9] && backlog == 0 && word_out == 0;
-    wire [1023:0] record_in = {4'd0, data_in};
+    // Beat zero contains three LOD bases, four unused bits and the
+    // material. Append one base to each following vertex on readout.
     wire [1023:0] record_out;
-    assign data_out = r3d_tri_t'(record_out);
+    assign data_out = {record_out[511:256],  record_out[255:224],
+                       record_out[767:512],  record_out[223:192],
+                       record_out[1023:768], record_out[191:160],
+                       record_out[155:0]};
     assign available = head != resident;
 
     // Before the first grant the producer may use a newly freed local
     // slot. After it, stay on the same record until the final grant.
     assign tri_wr_req  = push_valid && !direct && !backlog[13];
     assign tri_wr_addr = {tail[12:0], word_out};
-    wire [1:0] beat = direct ? word_in : word_out;
-    assign tri_wr_data = record_in[{beat, 8'd0} +: 256];
+    assign push_word = direct ? word_in : word_out;
+    assign tri_wr_data = data_in;
     wire send = tri_wr_req && tri_wr_grant;
-    assign push_ready = direct ? &word_in : (send && &word_out);
+    assign push_ready = direct || send;
     wire local_word = push_valid && direct;
     wire write_front = local_word || tri_rd_valid;
 
@@ -970,7 +960,7 @@ module r3d_tri_queue
             tri_rd_four <= 1'b0;
         end else begin
             if (fetch) head <= head + 1'b1;
-            if (push_valid && push_ready) tail <= tail + 1'b1;
+            if (push_valid && push_ready && &push_word) tail <= tail + 1'b1;
             if (send) word_out <= word_out + 1'b1;
             if (write_front && &word_in)
                 resident <= resident + 1'b1;
@@ -985,7 +975,7 @@ module r3d_tri_queue
             if (tri_rd_valid && tri_rd_last) tri_rd_req <= 1'b0;
         end
     end
-    // The local path uses the same serializer as the ring. Store
+    // Geometry supplies the same four beats for both paths. Store
     // 240 bits of each word in six 40-bit RAMs. Commit the remaining
     // 16 bits from each word together in two more RAMs on word four.
     wire [255:0] front_data = tri_rd_valid ? tri_rd_data : tri_wr_data;

@@ -186,6 +186,29 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 4; i++) tick(t);
     t->rst = 0;
 
+    // Exercise every word, including locations with no display tap.
+    // Check an immediate read after write and a reset with a write held.
+    for (unsigned i = 0; i < 32; ++i) {
+        reg_wr(t, 4 * i, 0xbadc0000u + i);
+        t->eval();
+        if (t->reg_rdata != 0xbadc0000u + i) return 1;
+    }
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        if (pass) {
+            t->rst = 1;
+            reg_wr(t, 0x60, 0xffffffffu);
+            t->rst = 0;
+        }
+        for (unsigned i = 0; i < 32; ++i) {
+            t->reg_addr = i;
+            t->eval();
+            if (t->reg_rdata != (pass ? 0u : 0xbadc0000u + i)) {
+                std::fprintf(stderr, "FAIL: readback word %u after reset=%u\n", i, pass);
+                return 1;
+            }
+        }
+    }
+
     std::vector<uint32_t> vram(262144, 0);
     std::vector<uint16_t> pal(32768, 0x8000); // all transparent by default
     std::array<uint32_t, 32> regs{};

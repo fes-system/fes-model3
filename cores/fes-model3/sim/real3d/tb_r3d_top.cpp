@@ -114,6 +114,24 @@ static void fog_pair(r3d_ref::RefRenderer& r, unsigned x, unsigned y) {
     r.cull_hi[0x25] = 0x800000;
 }
 
+// Ambient selection can be displaced by a later viewport even when
+// the newly first priority has no fog. Ties keep the earlier bounds.
+static void fog_priorities(r3d_ref::RefRenderer& r, bool clear) {
+    fog_window(r, 10, 52, 64, 32);
+    r.cull_hi[0x20] = 0;
+    for (unsigned i = 0; i < 6; ++i) {
+        const unsigned pri[] = {3, 1, 1, 2, 1, 0};
+        const unsigned amb[] = {8, 128, 64, 32, 64, 255};
+        const unsigned offset = i * 0x40;
+        if (i) std::copy_n(r.cull_hi.begin(), 0x26, r.cull_hi.begin() + offset);
+        r.cull_hi[offset] = pri[i] << 3;
+        r.cull_hi[offset + 1] = i == (clear ? 5u : 4u) ? 0x01000000u : 0x800040u + offset;
+        r.cull_hi[offset + 0x1a] = (52u << 20) | ((10u + i * 72u) << 4);
+        r.cull_hi[offset + 0x1c] = i < 2 ? 0x0c000f80 : 0;
+        r.cull_hi[offset + 0x25] = amb[i] << 16;
+    }
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     auto* top = new Vr3d_top;
@@ -207,6 +225,12 @@ int main(int argc, char** argv) {
     }, nullptr});
     scenes.push_back({"fog_overlap", false, false, [](r3d_ref::RefRenderer& r) {
         fog_pair(r, 7, 51); // crosses the left and bottom boundaries
+    }, nullptr});
+    scenes.push_back({"fog_first", false, false, [](r3d_ref::RefRenderer& r) {
+        fog_priorities(r, false);
+    }, nullptr});
+    scenes.push_back({"fog_displaced", false, false, [](r3d_ref::RefRenderer& r) {
+        fog_priorities(r, true);
     }, nullptr});
     // Tilt the near red quad so adjacent pixels require different fog
     // products, including when write backpressure holds a previous colour.
@@ -577,6 +601,11 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "gloss_fog exceeded its cycle budget\n");
                 ok = false;
             }
+        }
+        if (sc.name == "fog_first" || sc.name == "fog_displaced") {
+            if (max_diff > 1 || fog_fills != (bulk && sc.name == "fog_first" ? 1u : 0u)) ok = false;
+            for (int k = 0; k < 4; ++k)
+                if (top->los_val[k] != (k == 1 || k == 3 ? 1u : 0u)) ok = false;
         }
         if (sc.name == "gloss_window") {
             if (max_diff > 1 || fog_fills != (bulk ? 1u : 0u)) ok = false;

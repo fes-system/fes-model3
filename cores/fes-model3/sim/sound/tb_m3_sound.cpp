@@ -308,6 +308,127 @@ void test_midi_timers_irq(Harness& h) {
                 h.mem.ram1[0x314 / 2], h.dut.dbg_midi_rx_cnt);
 }
 
+// Trace the actual two PCM reads across loop boundaries. Alternate
+// loop modes between slots so prefetching SR0 cannot hide a stale mode.
+void test_fractional_loops(Harness& h) {
+    h.mem.clear();
+    M68kAsm a;
+    a.move_sr(0x2700);
+    for (int i = 7; i >= 0; --i) {
+        const unsigned base = 0x100000 + 32 * i;
+        a.move_w_imm_abs(i * 0x2000, base + 2);  // 16-bit samples at 0x20000 + i * 0x2000
+        a.move_w_imm_abs(3, base + 4);
+        a.move_w_imm_abs(10, base + 6);
+        a.move_w_imm_abs(31, base + 8);
+        a.move_w_imm_abs(i >= 4 ? 0x0100 : 0, base + 12); // SDIR skips one envelope clock
+        a.move_w_imm_abs(0x0140, base + 16); // advance 21/16 samples
+        a.move_w_imm_abs(0xe000, base + 22);
+        a.move_w_imm_abs(0x0802 | ((i % 4) << 5) | (i == 0 ? 0x1000 : 0), base);
+    }
+    a.bra_self();
+    a.load_into(h.mem);
+    h.reset();
+    std::vector<unsigned> reads[8];
+    for (int i = 0; i < 500000 && h.audio_samples < 80; ++i) {
+        h.tick();
+        unsigned word = h.dut.snd_mem_addr;
+        if (h.dut.snd_mem_ack && h.dut.snd_mem_region == 0 && word >= 0x10000 && word < 0x18000)
+            reads[(word - 0x10000) / 0x1000].push_back(word & 0xfff);
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        const unsigned mode = i % 4;
+        constexpr int start = 3 * 16, end = 10 * 16;
+        int pos = 0, neighbour = 16;
+        bool backwards = false, active = true;
+        std::vector<unsigned> want;
+        for (int n = 0; n < 48 && active; ++n) {
+            want.push_back(pos / 16);
+            if (pos % 16 && pos / 16 != neighbour / 16) want.push_back(neighbour / 16);
+            pos += backwards ? -21 : 21;
+            neighbour = pos + 16;
+            for (int* point : {&pos, &neighbour}) {
+                int& x = *point;
+                if (mode == 0) {
+                    if (x >= end) active = false;
+                } else if (mode == 1) {
+                    if (x >= end) x = start + (x - end);
+                } else if (mode == 2) {
+                    if (x >= start && !backwards) {
+                        x = end - (x - start);
+                        backwards = true;
+                    } else if (x < start && backwards) x = end - (start - x);
+                } else if (x >= end) {
+                    x = end - (x - end);
+                    backwards = true;
+                } else if (x < start && backwards) {
+                    x = start + (start - x);
+                    backwards = false;
+                }
+            }
+        }
+        check(reads[i].size() >= want.size() && (mode || reads[i].size() == want.size()) &&
+              std::equal(want.begin(), want.end(), reads[i].begin()), "PCM loop read sequence");
+    }
+    std::printf("PASS: test_fractional_loops (all four modes with and without SDIR)\n");
+}
+
+// Hold the sound stack at a negative value so all MDL shifts can be
+// checked against the actual PCM reads. Each slot owns a disjoint 8 KiB
+// interval. The odd start address also checks 16-bit sample alignment.
+void test_modulated_addresses(Harness& h) {
+    h.mem.clear();
+    M68kAsm a;
+    a.move_sr(0x2700);
+    for (unsigned i = 0; i < 32; ++i)
+        a.move_w_imm_abs(0x0300, 0x10000c + 32 * i); // STWINH, SDIR
+    constexpr int ring = -27867;
+    for (unsigned i = 0; i < 64; ++i)
+        a.move_w_imm_abs(uint16_t(ring), 0x100600 + 2 * i);
+    for (int i = 31; i >= 0; --i) {
+        unsigned base = 0x100000 + 32 * i;
+        unsigned addr = 0x21001 + 0x2000 * i;
+        a.move_w_imm_abs(addr & 0xffff, base + 2);
+        a.move_w_imm_abs(512, base + 6);
+        a.move_w_imm_abs(31, base + 8);
+        a.move_w_imm_abs((i / 2) << 12, base + 14);
+        a.move_w_imm_abs(0x0140, base + 16); // advance 21/16 samples
+        a.move_w_imm_abs(0x0820 | (addr >> 16) | ((i & 1) << 4) |
+                         (i == 0 ? 0x1000 : 0), base);
+    }
+    a.bra_self();
+    a.load_into(h.mem);
+    h.reset();
+    std::vector<unsigned> reads[32];
+    for (int t = 0; t < 600000 && h.audio_samples < 200; ++t) {
+        h.tick();
+        unsigned word = h.dut.snd_mem_addr;
+        if (h.dut.snd_mem_ack && h.dut.snd_mem_region == 0 && word >= 0x10000 && word < 0x30000)
+            reads[(word - 0x10000) / 0x1000].push_back(word & 0xfff);
+    }
+    for (int i = 0; i < 32; ++i) {
+        int mdl = i / 2;
+        int fm = mdl < 5 ? 0 : (ring >> (15 - mdl));
+        fm = ((fm & 2047) ^ 1024) - 1024;
+        auto word = [&](int pos) -> unsigned {
+            return (i & 1) ? (0x1001 + fm + pos) / 2 : 0x800 + fm + pos;
+        };
+        std::vector<unsigned> want;
+        for (int n = 0; n < 32; ++n) {
+            int pos = n * 21 / 16;
+            want.push_back(word(pos));
+            if ((n * 21) % 16 && word(pos) != word(pos + 1)) want.push_back(word(pos + 1));
+        }
+        for (size_t j = 0; j < want.size(); ++j) {
+            if (j >= reads[i].size() || reads[i][j] != want[j]) {
+                std::fprintf(stderr, "slot %d read %zu expected %03x got %d (%zu reads)\n",
+                             i, j, want[j], j < reads[i].size() ? int(reads[i][j]) : -1, reads[i].size());
+                check(false, "SCSP modulated sample pair addresses");
+            }
+        }
+    }
+    std::printf("PASS: test_modulated_addresses (all 16 modulation depths, both PCM widths)\n");
+}
+
 void test_voices_loops_fm_stereo(Harness& h) {
     h.mem.clear();
     // Fill a 64-sample 16-bit sine wave in ram1 @ 0x10000 and ram2 @ 0x10000
@@ -372,6 +493,33 @@ void test_voices_loops_fm_stereo(Harness& h) {
                 h.dut.dbg_active_slots, h.peak_l, h.peak_r, (unsigned long long)h.audio_samples);
 }
 
+void test_program_bytes() {
+    Harness h;
+    h.mem.clear();
+    M68kAsm a;
+    a.move_sr(0x2700);
+    // Two neighbouring instructions per chip, with distinct bytes in every
+    // word. Complete all writes before reading so aliased rows are visible.
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned addr = (i < 8 ? 0x100820 : 0x300820) + 2 * (i % 8);
+        a.move_w_imm_abs(0x4120 + 0x101 * i, addr);
+        a.move_b_imm_abs(0xd0 + i, addr + ((i >> 2) & 1));
+    }
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned addr = (i < 8 ? 0x100820 : 0x300820) + 2 * (i % 8);
+        a.move_w_abs_abs(addr, 0x1800 + 2 * i);
+    }
+    a.bra_self();
+    a.load_into(h.mem);
+    h.reset();
+    h.wait_samples(20);
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned expected = (((i >> 2) & 1) ? 0x41d0 : 0xd020) + 0x101 * i;
+        check(h.mem.ram1[0xc00 + i] == expected, "MPRO byte write preserves adjacent bytes and words");
+    }
+    std::printf("PASS: test_program_bytes\n");
+}
+
 void test_dma_and_dsp(Harness& h) {
     h.mem.clear();
     // Place COEF[0]=0x2000 (0.5 in 13-bit Q12) in ram1 @ 0x0400
@@ -423,6 +571,49 @@ void test_dma_and_dsp(Harness& h) {
     check(h.mem.ram1[0x412 / 2] == 0x2000, "SCSP DMA copied COEF[0]=0x2000");
     check(h.peak_l > 500 && h.peak_r > 500, "DSP wet EFREG output non-zero");
     std::printf("PASS: test_dma_and_dsp (peak_l=%d peak_r=%d)\n", h.peak_l, h.peak_r);
+}
+
+// Fill both chips with signed extremes. Low master gains leave the
+// accumulated sample visible. Full gain must clip each chip separately.
+void test_dual_channel_range() {
+    for (bool clip : {false, true}) {
+        // A board reset clears runtime state but preserves the slot RAM.
+        Harness h;
+        h.mem.clear();
+        M68kAsm a;
+        a.move_sr(0x2700);
+        for (unsigned c = 0; c < 2; ++c) {
+            uint32_t chip = c ? 0x300000 : 0x100000;
+            a.move_w_imm_abs(clip ? 15 : (c ? 3 : 2), chip + 0x400);
+            for (unsigned s = 0; s < 32; ++s) {
+                uint32_t base = chip + s * 32;
+                a.move_w_imm_abs(512, base + 6);
+                a.move_w_imm_abs(31, base + 8);
+                a.move_w_imm_abs(0x0100, base + 12); // direct, no envelope
+                a.move_w_imm_abs(c && !clip ? 0xFF00 : 0xE000, base + 22);
+                a.move_w_imm_abs(c ? 0x0B20 : 0x0D20, base); // +32767 or -32768
+            }
+        }
+        a.move_w_imm_abs(0x1D20, 0x100000);
+        a.move_w_imm_abs(0x1B20, 0x300000);
+        a.move_w_imm_abs(0x1234, 0x018000);
+        a.bra_self();
+        a.load_into(h.mem);
+        h.reset();
+        for (int i = 0; i < 500000 && h.mem.ram1[0xC000] != 0x1234; ++i) h.tick();
+        check(h.mem.ram1[0xC000] == 0x1234, "dual range setup timed out");
+        // Drain the 64 tick queue of samples mixed during the 68K setup.
+        h.wait_samples(80);
+        check(h.audio_samples >= 80 && h.dut.dbg_active_slots == 64, "dual range active slots");
+        // Direct gain is 4. Master gains at 2 and 3 are 46 and 65 in Q14.
+        constexpr int negative = 32 * -32768 * 4 * 46 / 16384;
+        constexpr int positive = 32 * 32767 * 4 * 65 / 16384;
+        check(!h.cap_l.empty() && h.cap_l.back() == (clip ? -1 : negative + positive),
+              "dual range left sample");
+        check(!h.cap_r.empty() && h.cap_r.back() == (clip ? -1 : negative),
+              "dual range right sample");
+        std::printf("PASS: dual range (clip=%d last=%d/%d)\n", clip, h.cap_l.back(), h.cap_r.back());
+    }
 }
 
 void test_mvol_sat_and_bf0_race(Harness& h) {
@@ -793,8 +984,12 @@ int main(int argc, char** argv) {
     Harness h;
     test_boot_and_memmap(h);
     test_midi_timers_irq(h);
+    test_fractional_loops(h);
+    test_modulated_addresses(h);
     test_voices_loops_fm_stereo(h);
+    test_program_bytes();
     test_dma_and_dsp(h);
+    test_dual_channel_range();
     test_mvol_sat_and_bf0_race(h);
     test_efreg_cpu_isolation(h);
     test_cycle_budget_and_overruns(h);

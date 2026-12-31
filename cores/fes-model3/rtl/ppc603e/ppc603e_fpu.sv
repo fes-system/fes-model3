@@ -95,6 +95,7 @@ module ppc603e_fpu
     // Finish staging (single apply_fpscr / FPRF classifier)
     logic [63:0] fin_res;
     logic [31:0] fin_flags;
+    logic [31:0] control_result;
     logic        fin_fr, fin_fi, fin_upd_frfi, fin_upd_fprf;
     logic        fin_wr_fpr, fin_wr_crf, fin_is_cmp, fin_vz_trap;
     logic [3:0]  fin_crf_val;
@@ -461,7 +462,7 @@ module ppc603e_fpu
         wr_crf    = done && fin_wr_crf;
         crf_out   = fin_crf_val;
         wr_fpscr  = done && !fin_move;
-        fpscr_out = fin_control ? fin_flags :
+        fpscr_out = fin_control ? control_result :
             apply_fpscr(cur_fpscr, fin_flags, fin_fr, fin_fi, fin_res, fin_upd_fprf, fin_upd_frfi);
         if (fin_is_cmp) begin
             if (fin_vz_trap) begin
@@ -472,40 +473,16 @@ module ppc603e_fpu
             end
         end
         fp_trap = wr_fpscr && cur_can_trap &&
-                  (fin_control ? fin_flags[FPSCR_FEX] : calc_fex(cur_fpscr, fin_flags));
+                  (fin_control ? control_result[FPSCR_FEX] : calc_fex(cur_fpscr, fin_flags));
     end
 
     // Main sequential FSM
     always_ff @(posedge clk) begin
-        if (rst) begin
-            state        <= ST_IDLE;
-            sh_ret       <= ST_ADD;
-            fin_move     <= 1'b0;
-            fin_control  <= 1'b0;
-            cur_can_trap <= 1'b0;
-            div_start    <= 1'b0;
-            cur_op       <= FP_NONE;
-            cur_fpscr    <= 32'd0;
-            cur_fe       <= 2'b00;
-            cur_fm       <= 8'd0;
-            cur_imm4     <= 4'd0;
-            cur_crb_d    <= 5'd0;
-            cur_crf_s    <= 3'd0;
-            cur_single   <= 1'b0;
-            sh_rem       <= 14'd0;
-            acc_sticky   <= 1'b0;
-            fin_res      <= 64'd0;
-            fin_flags    <= 32'd0;
-            fin_fr       <= 1'b0;
-            fin_fi       <= 1'b0;
-            fin_upd_frfi <= 1'b0;
-            fin_upd_fprf <= 1'b0;
-            fin_wr_fpr   <= 1'b0;
-            fin_wr_crf   <= 1'b0;
-            fin_is_cmp   <= 1'b0;
-            fin_vz_trap  <= 1'b0;
-            fin_crf_val  <= 4'd0;
-        end else begin
+        // The intermediate operands, shifts and rounding bits are
+        // unobservable until their operation finishes. Each operation
+        // initializes its own scratch before use. Let those registers
+        // update even on reset, without using reset as a clock enable.
+        begin : datapath
             // One short leading-digit selector and rounder for all
             // in-range single results. Keep full precision everywhere
             // until the operation has decided to use this exit.
@@ -594,7 +571,7 @@ module ppc603e_fpu
                     logic [63:0] fra_q, frb_q, frc_q;
                     logic        az, bz, cz, ai, bi, ci, an, bn, cn, asn, bsn, csn;
                     logic        any_nan, any_snan;
-                    logic [31:0] ef, nf;
+                    logic [31:0] ef;
                     logic [63:0] qn;
 
                     fra_q = {sa, raw_ea, ma[51:0]};
@@ -652,66 +629,40 @@ module ppc603e_fpu
                             endcase
                             state <= ST_FINISH;
                         end
-                        FP_MTFSF: begin
+                        FP_MTFSF, FP_MTFSFI, FP_MTFSB0, FP_MTFSB1, FP_MCRFS: begin
+                            // All five operations use the same summary-bit logic.
+                            // Keep their full status word off the arithmetic
+                            // exception path, which only produces sticky flags.
+                            logic [31:0] nf, mask;
                             nf = cur_fpscr;
-                            for (int k = 0; k < 8; k = k + 1) begin
-                                if (cur_fm[7 - k])
-                                    nf[31 - 4*k -: 4] = frb_q[31 - 4*k -: 4];
-                            end
-                            nf = fpscr_recompute(nf);
-                            fin_control <= 1'b1;
-                            fin_flags   <= nf;
-                            state       <= ST_FINISH;
-                        end
-                        FP_MTFSFI: begin
-                            nf = cur_fpscr;
-                            nf[31 - 4*int'(cur_crb_d[4:2]) -: 4] = cur_imm4;
-                            nf = fpscr_recompute(nf);
-                            fin_control <= 1'b1;
-                            fin_flags   <= nf;
-                            state       <= ST_FINISH;
-                        end
-                        FP_MTFSB0: begin
-                            nf = cur_fpscr;
-                            if (cur_crb_d != 5'd1 && cur_crb_d != 5'd2 && cur_crb_d != 5'd20)
-                                nf[31 - int'(cur_crb_d)] = 1'b0;
-                            nf = fpscr_recompute(nf);
-                            fin_control <= 1'b1;
-                            fin_flags   <= nf;
-                            state       <= ST_FINISH;
-                        end
-                        FP_MTFSB1: begin
-                            nf = cur_fpscr;
-                            if (cur_crb_d != 5'd1 && cur_crb_d != 5'd2 && cur_crb_d != 5'd20) begin
-                                nf[31 - int'(cur_crb_d)] = 1'b1;
-                                // MPCFPE32B §8-135: setting an exception bit sets FX if 0->1.
-                                if (((32'd1 << (31 - int'(cur_crb_d))) & FPSCR_STICKY_EXC) != 32'd0 &&
-                                    !cur_fpscr[31 - int'(cur_crb_d)])
-                                    nf[FPSCR_FX] = 1'b1;
-                            end
-                            nf = fpscr_recompute(nf);
-                            fin_control <= 1'b1;
-                            fin_flags   <= nf;
-                            state       <= ST_FINISH;
-                        end
-                        FP_MCRFS: begin
-                            logic [3:0] nib;
-                            nib = cur_fpscr[31 - 4*int'(cur_crf_s) -: 4];
-                            nf  = cur_fpscr;
-                            unique case (cur_crf_s)
-                                3'd0: nf[31:28] = nib & 4'b0110;
-                                3'd1: nf[27:24] = 4'b0000;
-                                3'd2: nf[23:20] = 4'b0000;
-                                3'd3: nf[19:16] = nib & 4'b0111;
-                                3'd4: nf[15:12] = nib;
-                                3'd5: nf[11:8]  = 4'b0000;
-                                default: ;
+                            unique case (cur_op)
+                                FP_MTFSF, FP_MTFSFI: begin
+                                    logic immediate;
+                                    immediate = cur_op == FP_MTFSFI;
+                                    for (int k = 0; k < 8; k++)
+                                        if (immediate ? cur_crb_d[4:2] == 3'(7-k) : cur_fm[k])
+                                            nf[4*k +: 4] = immediate ? cur_imm4 : frb_q[4*k +: 4];
+                                end
+                                FP_MTFSB0, FP_MTFSB1: begin
+                                    // VX, FEX and the reserved bit are overwritten
+                                    // by fpscr_recompute and cannot raise FX.
+                                    mask = 32'd1 << (31 - int'(cur_crb_d));
+                                    if (cur_op == FP_MTFSB0) nf = cur_fpscr & ~mask;
+                                    else begin
+                                        nf = cur_fpscr | mask;
+                                        if (|(mask & FPSCR_STICKY_EXC & ~cur_fpscr))
+                                            nf[FPSCR_FX] = 1'b1;
+                                    end
+                                end
+                                default: begin // MCRFS copies before clearing
+                                    mask = 32'hf000_0000 >> {cur_crf_s, 2'b00};
+                                    nf = cur_fpscr & ~(mask & (FPSCR_STICKY_EXC | 32'h8000_0000));
+                                    fin_wr_crf  <= 1'b1;
+                                    fin_crf_val <= cur_fpscr[31 - 4*int'(cur_crf_s) -: 4];
+                                end
                             endcase
-                            nf = fpscr_recompute(nf);
-                            fin_wr_crf  <= 1'b1;
-                            fin_crf_val <= nib;
+                            control_result <= fpscr_recompute(nf);
                             fin_control <= 1'b1;
-                            fin_flags   <= nf;
                             state       <= ST_FINISH;
                         end
                         FP_CMPU, FP_CMPO: begin
@@ -1100,7 +1051,9 @@ module ppc603e_fpu
                         normalized = add_sum[110] ? add_sum[111:1] : add_sum[110:0];
                         if (add_sum[110]) begin
                             exp_a <= exp_b + 14'sd1;
-                            acc_a <= {1'b0, normalized};
+                            // ST_ROUND only consumes the top 53 bits.
+                            // The low digits feed guard/round/sticky here.
+                            acc_a[109:57] <= normalized[109:57];
                         end
                         rnd_is_zero     <= 1'b0;
                         rnd_tiny_before <= 1'b0;
@@ -1125,7 +1078,10 @@ module ppc603e_fpu
                     end
                 end
 
-                ST_NORM: begin
+                // Pack a rounded single subnormal with the same leading
+                // bit and left shifts used for normalizing an exact sum.
+                // Its exponent is already biased for the double result.
+                ST_NORM, ST_PACK_SN: begin
                     if (acc_a == 112'd0 && !acc_sticky) begin
                         rnd_is_zero     <= 1'b1;
                         rnd_zero_sign   <= sign_a;
@@ -1136,7 +1092,7 @@ module ppc603e_fpu
                         acc_sticky <= acc_sticky | acc_a[0];
                         acc_a      <= {1'b0, acc_a[111:1]};
                         exp_a      <= exp_a + 14'sd1;
-                    end else if (cur_single && exp_a >= -14'sd111 && exp_a < 14'sd127 &&
+                    end else if (state == ST_NORM && cur_single && exp_a >= -14'sd111 && exp_a < 14'sd127 &&
                                  (|acc_a[109:94])) begin
                         logic [27:0] bits;
                         logic sticky;
@@ -1166,6 +1122,9 @@ module ppc603e_fpu
                     end else if (!acc_a[109]) begin
                         acc_a <= {acc_a[110:0], 1'd0};
                         exp_a <= exp_a - 14'sd1;
+                    end else if (state == ST_PACK_SN) begin
+                        fin_res <= {sign_a, exp_a[10:0], acc_a[108:86], 29'd0};
+                        state   <= ST_FINISH;
                     end else begin
                         logic tiny;
                         tiny = (exp_a < norm_emin);
@@ -1218,25 +1177,9 @@ module ppc603e_fpu
                     fin_wr_fpr   <= 1'b1;
                     fin_wr_crf   <= 1'b0;
                     fin_is_cmp   <= 1'b0;
-                    acc_a <= {pack_sn_frac, 60'd0};
+                    acc_a <= {2'b0, pack_sn_frac, 58'd0};
                     exp_a <= 14'sd1022 - 14'sd126;
                     state <= pack_need_sn ? ST_PACK_SN : ST_FINISH;
-                end
-
-                ST_PACK_SN: begin
-                    if (acc_a[111:96] == 16'd0) begin
-                        acc_a <= {acc_a[95:0], 16'd0};
-                        exp_a <= exp_a - 14'sd16;
-                    end else if (acc_a[111:108] == 4'd0) begin
-                        acc_a <= {acc_a[107:0], 4'd0};
-                        exp_a <= exp_a - 14'sd4;
-                    end else if (!acc_a[111]) begin
-                        acc_a <= {acc_a[110:0], 1'd0};
-                        exp_a <= exp_a - 14'sd1;
-                    end else begin
-                        fin_res <= {sign_a, exp_a[10:0], acc_a[110:88], 29'd0};
-                        state   <= ST_FINISH;
-                    end
                 end
 
                 ST_CTIW_DONE: begin
@@ -1306,6 +1249,38 @@ module ppc603e_fpu
             endcase
             if (fast)
                 finish_sum(fast_sign, fast_exp, fast_mag, fast_sticky);
+        end
+
+        // Cancel in-flight and held operations, including divide. These
+        // assignments take priority over all state and result updates.
+        if (rst) begin
+            state        <= ST_IDLE;
+            sh_ret       <= ST_ADD;
+            fin_move     <= 1'b0;
+            fin_control  <= 1'b0;
+            cur_can_trap <= 1'b0;
+            div_start    <= 1'b0;
+            cur_op       <= FP_NONE;
+            cur_fpscr    <= 32'd0;
+            cur_fe       <= 2'b00;
+            cur_fm       <= 8'd0;
+            cur_imm4     <= 4'd0;
+            cur_crb_d    <= 5'd0;
+            cur_crf_s    <= 3'd0;
+            cur_single   <= 1'b0;
+            sh_rem       <= 14'd0;
+            acc_sticky   <= 1'b0;
+            fin_res      <= 64'd0;
+            fin_flags    <= 32'd0;
+            fin_fr       <= 1'b0;
+            fin_fi       <= 1'b0;
+            fin_upd_frfi <= 1'b0;
+            fin_upd_fprf <= 1'b0;
+            fin_wr_fpr   <= 1'b0;
+            fin_wr_crf   <= 1'b0;
+            fin_is_cmp   <= 1'b0;
+            fin_vz_trap  <= 1'b0;
+            fin_crf_val  <= 4'd0;
         end
     end
 

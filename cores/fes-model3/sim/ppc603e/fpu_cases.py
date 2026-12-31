@@ -70,6 +70,17 @@ def main():
         for _ in range(1024):
             case(rand.choice(tuple(SINGLE)), operand(rand), operand(rand), operand(rand), rn | FPSCR_XE)
 
+    # Append these cases to preserve the original trap and stall schedule.
+    for rn in range(4):
+        for sign in (0, SIGN):
+            # Every possible leading bit of a single subnormal, plus
+            # half-ULP ties and carry to the smallest normal single.
+            for exponent in range(-149, -126):
+                base = (1023 + exponent) << 52
+                ulp = 1 << (52 - 149 - exponent)
+                for delta in (0, ulp // 2, (1 << 52) - ulp // 2):
+                    case("frsp", 0, sign | (base + delta), 0, rn)
+
 
 if __name__ == "__main__":
     main()

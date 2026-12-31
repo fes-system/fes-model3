@@ -80,7 +80,9 @@ module ppc603e
     assign dbg_lr    = lr;
     logic [31:0] hid0, iabr, ear, rpa, sdr1, dcmp, icmp;
     logic [3:0][31:0]  ibat_u, ibat_l, dbat_u, dbat_l;
-    logic [31:0] d_cur_sr, d_lsu_sr;
+    logic [31:0] sr_move_q, d_lsu_sr;
+    logic [23:0] sr_fault_vsid;
+    logic mem_sr_move;
     logic [3:0] d_sr_idx;
     logic [15:0] sr_direct;
     logic        dec_pending;
@@ -359,10 +361,6 @@ module ppc603e
     assign fpr_waddr = lsu_fp_rf_we ? lsu_fp_rf_waddr : fp_dest;
     assign fpr_wdata = lsu_fp_rf_we ? lsu_fp_rf_wdata : fpu_fpr_res;
 
-    // FP ops reading frC are primary opcodes 59 (111011) and 63 (111111), both
-    // having inst[31] && inst[29]; FP stores (31 = 011111, 52..55 = 1101xx)
-    // have !(inst[31] && inst[29]) and encode frS in inst[25:21].
-    wire [4:0] id_frc = (if_id_inst[31] && if_id_inst[29]) ? if_id_inst[10:6] : if_id_inst[25:21];
     logic fpr_re;
     assign fpr_re = !ex_redirect && if_id_valid && !id_stall;
 
@@ -373,7 +371,7 @@ module ppc603e
         .ra_data (fpr_ra_data),
         .rb_addr (id_dec.rb),
         .rb_data (fpr_rb_data),
-        .rc_addr (id_frc),
+        .rc_addr (id_dec.frc),
         .rc_data (fpr_rc_data),
         .we      (fpr_we),
         .waddr   (fpr_waddr),
@@ -408,6 +406,9 @@ module ppc603e
         else if (fp_bypass && fp_dest == reg_num)       fp_operand = fpu_fpr_res;
         else                                           fp_operand = value;
     endfunction
+    // The third FPR port serves either frC or an FP store. Use its
+    // decoded address for both bypass comparisons, including on stalls.
+    wire [63:0] fp_c_or_store = fp_operand(id_ex_dec.frc, fpr_rc_data);
     ppc603e_fpu #(.FOLD_SINGLE(FOLD_SINGLE)) u_fpu (
         .clk       (clk),
         .rst       (rst),
@@ -416,7 +417,7 @@ module ppc603e
         .op        (id_ex_dec.fp_op),
         .fra       (fp_operand(id_ex_dec.ra, fpr_ra_data)),
         .frb       (fp_operand(id_ex_dec.rb, fpr_rb_data)),
-        .frc       (fp_operand(id_ex_dec.frc, fpr_rc_data)),
+        .frc       (fp_c_or_store),
         .fpscr_in  (fpu_finish && fpu_wr_fpscr ? fpu_fpscr_out : fpscr),
         .fm        (id_ex_dec.crm),
         .imm4      (id_ex_dec.rb[4:1]),
@@ -674,7 +675,7 @@ module ppc603e
         .nb_field    (id_ex_dec.sh),
         .xer_cnt     (xer_fwd[6:0]),
         .store_val    (ex_rs_fwd),
-        .fp_store_val (fp_operand(id_ex_dec.rs, fpr_rc_data)),
+        .fp_store_val (fp_c_or_store),
         .rf_raddr     (lsu_rf_raddr),
         .rf_rdata     (rf_rs_data),
         .rf_we        (lsu_rf_we),
@@ -997,20 +998,19 @@ module ppc603e
     // -------------------------------------------------------------------------
     // SPR bank
     // -------------------------------------------------------------------------
-    // Segment moves serialize and fetch faults do not issue behind
-    // an outstanding transfer. The LSU no longer needs translation
-    // once it reports a DTLB miss. Share the data segment read port
-    // for mfsr, mfsrin and the VSID of either kind of miss.
-    logic [3:0] sr_data_index;
-    always_comb begin
-        if (lsu_dtlb_miss_exc)
-            sr_data_index = lsu_tlb_miss_ea[31:28];
-        else if (id_ex_fault)
-            sr_data_index = id_ex_pc[31:28];
-        else
-            sr_data_index = (id_ex_dec.sys_op == SYS_MFSRIN) ? ex_rb_fwd[31:28] : id_ex_dec.sr;
+    // A data miss holds cur_ea at the faulting transfer, including
+    // the second part of a spanning access. An instruction miss uses
+    // the faulting PC in EX, which may be different from fetch_pc.
+    assign exc_tlb_vsid = exc_is_dtlb ? d_lsu_sr[23:0] : sr_fault_vsid;
+    wire [3:0] sr_move_addr = id_ex_dec.sys_op == SYS_MFSRIN ? ex_rb_fwd[31:28] : id_ex_dec.sr;
+`ifdef VERILATOR
+    always_ff @(posedge clk) begin
+        if (!rst && exc_set_tlb_spr && exc_is_dtlb && d_sr_idx != lsu_tlb_miss_ea[31:28])
+            $fatal(1, "DTLB miss changed segment before exception entry");
+        if (!rst && mem_sr_move && (id_ex_valid || wait_mem))
+            $fatal(1, "Segment read overlapped another EX consumer");
     end
-    assign exc_tlb_vsid = d_cur_sr[23:0];
+`endif
 
     ppc603e_spr #(
         .PVR_VAL        (PVR_VAL),
@@ -1046,8 +1046,10 @@ module ppc603e
         .dbat_l_o          (dbat_l),
         .sr_instr_addr     (fetch_pc[31:28]),
         .sr_instr          (i_cur_sr),
-        .sr_data_addr      (sr_data_index),
-        .sr_data           (d_cur_sr),
+        .sr_fault_addr     (id_ex_pc[31:28]),
+        .sr_fault_vsid     (sr_fault_vsid),
+        .sr_move_addr      (sr_move_addr),
+        .sr_move_q         (sr_move_q),
         .sr_lsu_addr       (d_sr_idx),
         .sr_lsu            (d_lsu_sr),
         .sr_direct         (sr_direct),
@@ -1428,6 +1430,8 @@ module ppc603e
     always_comb begin
         logic [31:0] xer_next;
         logic [31:0] cr_next;
+        logic [3:0]  cr_field;
+        logic        wr_cr_field;
         logic [31:0] res_val;
         logic        wr_xer_n, wr_cr_n;
 
@@ -1436,6 +1440,8 @@ module ppc603e
         ex_out.inst = id_ex_inst;
         xer_next    = xer_fwd;
         cr_next     = cr_fwd;
+        cr_field    = 4'd0;
+        wr_cr_field = 1'b0;
         res_val     = 32'd0;
         wr_xer_n    = 1'b0;
         wr_cr_n     = 1'b0;
@@ -1463,8 +1469,8 @@ module ppc603e
                         ex_out.rd_val = res_val;
                     end
                     if (id_ex_dec.wr_cr_fld) begin
-                        cr_next[31 - 4*int'(id_ex_dec.crf_d) -: 4] = alu_cmp_cr;
-                        wr_cr_n = 1'b1;
+                        cr_field    = alu_cmp_cr;
+                        wr_cr_field = 1'b1;
                     end else if (id_ex_dec.rc) begin
                         cr_next[31:28] = calc_cr0(res_val, xer_next[31]);
                         wr_cr_n = 1'b1;
@@ -1528,14 +1534,13 @@ module ppc603e
                             wr_cr_n = 1'b1;
                         end
                         CR_MCRF: begin
-                            cr_next[31 - 4*int'(id_ex_dec.crf_d) -: 4] =
-                                cr_fwd[31 - 4*int'(id_ex_dec.crf_s) -: 4];
-                            wr_cr_n = 1'b1;
+                            cr_field    = cr_fwd[31 - 4*int'(id_ex_dec.crf_s) -: 4];
+                            wr_cr_field = 1'b1;
                         end
                         CR_MCRXR: begin
-                            cr_next[31 - 4*int'(id_ex_dec.crf_d) -: 4] = xer_fwd[31:28];
+                            cr_field    = xer_fwd[31:28];
+                            wr_cr_field = 1'b1;
                             xer_next[31:28] = 4'b0000;
-                            wr_cr_n  = 1'b1;
                             wr_xer_n = 1'b1;
                         end
                         default: begin
@@ -1601,7 +1606,7 @@ module ppc603e
                         SYS_MFSR, SYS_MFSRIN: begin
                             ex_out.wr_rd  = 1'b1;
                             ex_out.rd     = id_ex_dec.rd;
-                            ex_out.rd_val = d_cur_sr;
+                            // Registered segment result joins the write in MEM.
                         end
                         SYS_MTSR: begin
                             ex_out.wr_sr   = 1'b1;
@@ -1635,8 +1640,8 @@ module ppc603e
                     logic [31:0] eff_fpscr;
                     eff_fpscr = fpu_wr_fpscr ? fpu_fpscr_out : fpscr;
                     if (fpu_wr_crf) begin
-                        cr_next[31 - 4*int'(id_ex_dec.crf_d) -: 4] = fpu_crf_out;
-                        wr_cr_n = 1'b1;
+                        cr_field    = fpu_crf_out;
+                        wr_cr_field = 1'b1;
                     end else if (id_ex_dec.rc) begin
                         // CR1 = FPSCR[0:3] = {FX, FEX, VX, OX}
                         cr_next[27:24] = eff_fpscr[31:28];
@@ -1650,6 +1655,15 @@ module ppc603e
             if (wr_xer_n) begin
                 ex_out.wr_xer  = 1'b1;
                 ex_out.xer_val = xer_next;
+            end
+            // Compare, move and FP instructions select a four-bit result
+            // before a single destination decode. Other CR writes still
+            // use their fixed field, bit or field mask.
+            if (wr_cr_field) begin
+                for (int f = 0; f < 8; ++f)
+                    if (id_ex_dec.crf_d == 3'(f))
+                        cr_next[31 - 4*f -: 4] = cr_field;
+                wr_cr_n = 1'b1;
             end
             if (wr_cr_n) begin
                 ex_out.wr_cr  = 1'b1;
@@ -1721,6 +1735,7 @@ module ppc603e
             fpscr         <= 32'd0;
             ex_mem        <= '0;
             mem_wb        <= '0;
+            mem_sr_move   <= 1'b0;
             md_started    <= 1'b0;
             lsu_started   <= 1'b0;
             fpu_started   <= 1'b0;
@@ -1782,6 +1797,11 @@ module ppc603e
 
             // Advance MEM -> WB and EX -> MEM.
             mem_wb <= ex_mem;
+            // Both segment moves serialize. No younger EX instruction
+            // needs MEM forwarding, and WB forwards the result as usual.
+            if (mem_sr_move) mem_wb.rd_val <= sr_move_q;
+            mem_sr_move <= ex_out.valid && id_ex_dec.unit == UNIT_SYS &&
+                           (id_ex_dec.sys_op == SYS_MFSR || id_ex_dec.sys_op == SYS_MFSRIN);
             ex_mem <= ex_out;
             if (wait_mem) begin
                 mem_wb.valid <= 1'b0;

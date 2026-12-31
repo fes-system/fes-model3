@@ -12,7 +12,9 @@ struct Tap {
 };
 
 static uint16_t texel(unsigned tile, unsigned x, unsigned y) {
-    return uint16_t(tile * 859u + (x & 15u) * 239u + (y & 15u) * 521u + 17u);
+    // Vary bit 15 independently from the low bits and between neighbours.
+    const auto value = tile * 859u + (x & 15u) * 239u + (y & 15u) * 521u + 17u;
+    return uint16_t(value ^ (((x ^ y) & 1u) << 15));
 }
 
 struct Cache {
@@ -137,6 +139,27 @@ int main(int argc, char** argv) {
         d.send({next, 13, 15});
         d.gap();
         d.check(d.responses == 4 && d.dut.dbg_hits == 2, "committed tags");
+        d.dut.final();
+    }
+
+    // Exercise every column pair on both row parities, including wrap
+    // at 15. Once resident the cache must sustain one request per clock.
+    {
+        Cache d;
+        d.reset(false);
+        d.send({0x1357, 0, 0});
+        while (!d.dut.mem_req) d.tick();
+        for (int r = 0; r < 16; ++r) d.tick(nullptr, r);
+        d.gap();
+        for (unsigned y = 0; y < 16; ++y) {
+            for (unsigned x = 0; x < 16; ++x) {
+                Tap tap{0x1357, x, y};
+                d.check(d.tick(&tap), "stall on resident pair");
+            }
+        }
+        d.gap();
+        d.check(d.responses == 257 && d.dut.dbg_hits == 256 && d.dut.dbg_misses == 1,
+                "resident tile sweep");
         d.dut.final();
     }
 
