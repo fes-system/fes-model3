@@ -418,8 +418,13 @@ void test_modulated_addresses(Harness& h) {
             want.push_back(word(pos));
             if ((n * 21) % 16 && word(pos) != word(pos + 1)) want.push_back(word(pos + 1));
         }
-        check(reads[i].size() >= want.size() && std::equal(want.begin(), want.end(), reads[i].begin()),
-              "SCSP modulated sample pair addresses");
+        for (size_t j = 0; j < want.size(); ++j) {
+            if (j >= reads[i].size() || reads[i][j] != want[j]) {
+                std::fprintf(stderr, "slot %d read %zu expected %03x got %d (%zu reads)\n",
+                             i, j, want[j], j < reads[i].size() ? int(reads[i][j]) : -1, reads[i].size());
+                check(false, "SCSP modulated sample pair addresses");
+            }
+        }
     }
     std::printf("PASS: test_modulated_addresses (all 16 modulation depths, both PCM widths)\n");
 }

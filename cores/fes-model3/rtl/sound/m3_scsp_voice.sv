@@ -895,7 +895,7 @@ module m3_scsp_voice
 
                 ST_SL_FM_RD: begin
                     logic signed [10:0] fms;
-                    logic [19:0] start_s, b1, b2;
+                    logic [19:0] start_s, sample1, sample2, b1, b2;
                     // The original left shift by 10 cancels ten places
                     // of the arithmetic right shift (25 - MDL).
                     fms = s_mdl < 4'd5 ? 11'sd0 :
@@ -903,10 +903,12 @@ module m3_scsp_voice
                     // Apply modulation once in samples. Convert both
                     // addresses back to bytes after the wrapping adds.
                     start_s = (s_pcm8b ? s_sa : {1'b0, s_sa[19:1]}) + {{9{fms[10]}}, fms};
-                    b1 = start_s + {2'b00, cur_addr_r[31:14]};
-                    b2 = start_s + {2'b00, nxt_addr_r[31:14]};
-                    mem_baddr1 <= s_pcm8b ? b1 : {b1[18:0], 1'b0};
-                    mem_baddr2 <= s_pcm8b ? b2 : {b2[18:0], 1'b0};
+                    sample1 = start_s + {2'b00, cur_addr_r[31:14]};
+                    sample2 = start_s + {2'b00, nxt_addr_r[31:14]};
+                    b1 = s_pcm8b ? sample1 : {sample1[18:0], 1'b0};
+                    b2 = s_pcm8b ? sample2 : {sample2[18:0], 1'b0};
+                    mem_baddr1 <= b1;
+                    mem_baddr2 <= b2;
                     if (s_ssctl == 2'd0) begin
                         mem_req  <= 1'b1;
                         mem_chip <= cur_chip;
