@@ -2445,7 +2445,9 @@ int main(int argc, char** argv) {
                     if (check_no_ar) sc_ok = false;
                     top->axi_rvalid = top->axi_rlast = 1;
                     for (int j = 0; j < 8; ++j) top->axi_rdata[j] = beat0 + j * stride;
-                    sc_ok &= (araddr & ~31u) == (araddr);
+                    constexpr uint32_t bases[] = {0x06000000, 0x06100000, 0x06200000, 0x07000000,
+                                                  0x06280000, 0x062a0000, 0x12000000, 0x13000000};
+                    sc_ok &= araddr == bases[region] + ((waddr * 2) & ~31u);
                     tick();
                     top->axi_rvalid = top->axi_rlast = 0;
                 }
@@ -2483,9 +2485,9 @@ int main(int argc, char** argv) {
         // Post stores separately from their B responses so reads see the
         // new bytes while the matching AXI group is still fenced.
         b_delay = 100;
-        auto post_sound = [&](uint32_t addr, uint16_t data, unsigned be) {
+        auto post_sound = [&](uint32_t addr, uint16_t data, unsigned be, unsigned region = 0) {
             top->snd_mem_req = top->snd_mem_we = 1;
-            top->snd_mem_region = 0;
+            top->snd_mem_region = region;
             top->snd_mem_addr = addr;
             top->snd_mem_be = be;
             top->snd_mem_wdata = data;
@@ -2495,7 +2497,7 @@ int main(int argc, char** argv) {
             top->snd_mem_be = top->snd_mem_wdata = 0;
             for (int i = 0; i < 24 && !(top->axi_awvalid && top->axi_wvalid); ++i) tick();
             sc_ok &= top->axi_awvalid && top->axi_wvalid &&
-                     top->axi_awaddr == (0x06000000u | ((addr * 2) & ~31u)) &&
+                     top->axi_awaddr == ((region == 5 ? 0x062a0000u : 0x06000000u) | ((addr * 2) & ~31u)) &&
                      top->axi_wstrb == (be << ((addr & 15) * 2));
             tick();
         };
@@ -2507,6 +2509,28 @@ int main(int argc, char** argv) {
             top->axi_bvalid = 0;
             tick();
         };
+
+        // Program, RAM and both MPEG banks. Use identical low addresses,
+        // then patch only one byte in RAM. Writes to ROM must not escape.
+        for (unsigned region : {4u, 6u, 7u, 5u}) {
+            unsigned data = 0x5500 + region;
+            sc_ok &= snd_read(region, 0xfff0, data, data) == 1;
+            sc_ok &= snd_read(region, 0xfff0, 0, data, true) == 0;
+            if (region == 5) continue;
+            top->snd_mem_req = top->snd_mem_we = 1;
+            top->snd_mem_be = 3;
+            top->snd_mem_wdata = 0;
+            for (int i = 0; i < 32 && !top->snd_mem_ack; ++i) tick();
+            sc_ok &= top->snd_mem_ack;
+            top->snd_mem_req = top->snd_mem_we = 0;
+            for (int i = 0; i < 10; ++i) tick();
+            sc_ok &= b_q.empty() && snd_read(region, 0xfff0, 0, data, true) == 0;
+        }
+        post_sound(0xfff0, 0x9900, 2, 5);
+        sc_ok &= snd_read(5, 0xfff0, 0, 0x9905, true) == 0;
+        return_b();
+        sc_ok &= snd_read(7, 0x7ffff0, 0x2356, 0x2356) == 1;
+        chk("snd_dsb2_regions_and_protection", sc_ok && !top->axi_fault, sc_ok);
 
         // A write immediately after refill must survive the next read.
         sc_ok &= snd_read(0, 0x0030, 0xEEEE6666u, 0x6666u) == 1;

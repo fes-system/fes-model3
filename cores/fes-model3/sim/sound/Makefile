@@ -26,7 +26,7 @@ ALL_SRCS   := $(M68K_SRCS) $(SOUND_SRCS)
 INC_FLAGS  := -I$(M68K_DIR) -I$(SOUND_DIR)
 LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM $(INC_FLAGS) verilator.vlt
 
-.PHONY: all fetch-m68k lint test test-sound test-resampler clean
+.PHONY: all fetch-m68k lint test test-sound test-resampler test-mp2 test-dsb2 clean
 
 all: test
 
@@ -64,7 +64,24 @@ test-resampler:
 		|| { tail -40 $(BUILD)/resampler.log; exit 1; }
 	./$(BUILD)/resampler/Vm3_audio_resampler
 
-test: lint test-sound test-resampler
+test-mp2:
+	@mkdir -p $(BUILD)/mp2
+	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 \
+		$(LINT_FLAGS) --top-module cdi_fmv_mp2 -CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/mp2 $(SOUND_DIR)/cdi_fmv_mp2.sv $(CURDIR)/fmv_mp2_tb.cpp > $(BUILD)/mp2.log \
+		|| { tail -40 $(BUILD)/mp2.log; exit 1; }
+	./$(BUILD)/mp2/Vcdi_fmv_mp2 $(SOUND_DIR)/cdi_fmv_mp2.sv
+
+test-dsb2: fetch-m68k
+	@mkdir -p $(BUILD)/dsb2
+	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 \
+		$(LINT_FLAGS) --top-module m3_dsb2 -CFLAGS "-O2 -std=c++17" \
+		--Mdir $(BUILD)/dsb2 $(M68K_SRCS) $(SOUND_DIR)/cdi_fmv_mp2.sv \
+		$(SOUND_DIR)/m3_dsb2.sv $(CURDIR)/tb_m3_dsb2.cpp > $(BUILD)/dsb2.log \
+		|| { tail -40 $(BUILD)/dsb2.log; exit 1; }
+	./$(BUILD)/dsb2/Vm3_dsb2 $(SOUND_DIR)/cdi_fmv_mp2.sv
+
+test: lint test-sound test-resampler test-dsb2 test-mp2
 
 clean:
 	rm -rf $(BUILD)
