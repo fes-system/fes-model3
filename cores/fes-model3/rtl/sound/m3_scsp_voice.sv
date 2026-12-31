@@ -223,7 +223,7 @@ module m3_scsp_voice
     logic        mon_we;
     logic [5:0]  mon_waddr;
     logic [10:0] mon_wd;
-    m3_scsp_sdpram #(.ADDR_W(6), .DATA_W(11)) u_mon (.clk(clk), .we(mon_we), .waddr(mon_waddr), .wdata(mon_wd), .raddr({mon_chip, mon_slot}), .rdata(mon_data));
+    m3_scsp_sdpram #(.ADDR_W(6), .DATA_W(11), .RAM_STYLE("MLAB, no_rw_check")) u_mon (.clk(clk), .we(mon_we), .waddr(mon_waddr), .wdata(mon_wd), .raddr({mon_chip, mon_slot}), .rdata(mon_data));
 
     // Twin mirror FM ring buffers (128 x 16-bit each -> simultaneous MDXSL & MDYSL read!)
     logic        ring_we;

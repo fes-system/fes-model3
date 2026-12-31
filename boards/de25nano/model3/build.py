@@ -46,7 +46,7 @@ PLL_PARAMETERS = {
 COMPUTER_OFFSET = 0x10300
 LOADER_OFFSET = 0x10440
 DEVICE = "A5EB013BB23BE4SCS"
-OPTIMIZATION_MODE = "AGGRESSIVE AREA"
+OPTIMIZATION_MODE = "HIGH PERFORMANCE EFFORT"
 RECORD = "standard_zx81"
 
 CALIBRATION_RTL = BOARD + "mister_shell/fes_mister_lpddr_calibration.v"
@@ -648,6 +648,9 @@ def _prepare(spec, vendor_archive, output, revision, model, *, package_build_id,
         "set_interface_property fes_m3_sidecar EXPORT_OF subsys_periph.fes_m3_sidecar\n"
         "add_connection subsys_periph.fes_win_mem subsys_hps.f2sdram_adapter_axi4_sub\n"
         "set_connection_parameter_value subsys_periph.fes_win_mem/subsys_hps.f2sdram_adapter_axi4_sub baseAddress 0x0\n"
+        # Store outstanding AXI responses in embedded memory instead of
+        # shifting every pending response on each completion.
+        "set_domain_assignment {$system} qsys_mm.responseFifoType EMBEDDED_MEMORY_BASED\n"
         f"set_domain_assignment {{$system}} qsys_mm.maxAdditionalLatency {WINDOW_MAX_ADDITIONAL_LATENCY}\n"
         "add_instance fes_scanout_machine_clock altera_clock_bridge 19.2.0\n"
         f"set_instance_parameter_value fes_scanout_machine_clock EXPLICIT_CLOCK_RATE {MACHINE_HZ}\n"

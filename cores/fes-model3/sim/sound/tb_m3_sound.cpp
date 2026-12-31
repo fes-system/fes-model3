@@ -372,6 +372,33 @@ void test_voices_loops_fm_stereo(Harness& h) {
                 h.dut.dbg_active_slots, h.peak_l, h.peak_r, (unsigned long long)h.audio_samples);
 }
 
+void test_program_bytes() {
+    Harness h;
+    h.mem.clear();
+    M68kAsm a;
+    a.move_sr(0x2700);
+    // Two neighbouring instructions per chip, with distinct bytes in every
+    // word. Complete all writes before reading so aliased rows are visible.
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned addr = (i < 8 ? 0x100820 : 0x300820) + 2 * (i % 8);
+        a.move_w_imm_abs(0x4120 + 0x101 * i, addr);
+        a.move_b_imm_abs(0xd0 + i, addr + ((i >> 2) & 1));
+    }
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned addr = (i < 8 ? 0x100820 : 0x300820) + 2 * (i % 8);
+        a.move_w_abs_abs(addr, 0x1800 + 2 * i);
+    }
+    a.bra_self();
+    a.load_into(h.mem);
+    h.reset();
+    h.wait_samples(20);
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned expected = (((i >> 2) & 1) ? 0x41d0 : 0xd020) + 0x101 * i;
+        check(h.mem.ram1[0xc00 + i] == expected, "MPRO byte write preserves adjacent bytes and words");
+    }
+    std::printf("PASS: test_program_bytes\n");
+}
+
 void test_dma_and_dsp(Harness& h) {
     h.mem.clear();
     // Place COEF[0]=0x2000 (0.5 in 13-bit Q12) in ram1 @ 0x0400
@@ -794,6 +821,7 @@ int main(int argc, char** argv) {
     test_boot_and_memmap(h);
     test_midi_timers_irq(h);
     test_voices_loops_fm_stereo(h);
+    test_program_bytes();
     test_dma_and_dsp(h);
     test_mvol_sat_and_bf0_race(h);
     test_efreg_cpu_isolation(h);

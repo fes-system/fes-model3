@@ -166,7 +166,7 @@ module m3_scsp_dsp
     // -------------------------------------------------------------------------
     // M20K RAM instances (single write port + single read port each)
     // -------------------------------------------------------------------------
-    logic        coef_we, madrs_we, mpro0_we, mpro1_we, mpro2_we, mpro3_we;
+    logic        coef_we, madrs_we, mpro_we;
     logic        temp_we, mems_we, mixs_ram_we, efreg_we;
     logic [6:0]  coef_waddr, coef_raddr;
     logic [5:0]  madrs_waddr, madrs_raddr;
@@ -176,17 +176,27 @@ module m3_scsp_dsp
     logic [4:0]  mixs_waddr, mixs_raddr;
     logic [4:0]  efreg_waddr, efreg_raddr;
     logic [15:0] coef_wd, coef_rq, madrs_wd, madrs_rq;
-    logic [15:0] mpro_wd, mpro_rq0, mpro_rq1, mpro_rq2, mpro_rq3;
+    logic [63:0] mpro_q;
     logic [23:0] temp_wd, temp_rq, mems_wd, mems_rq;
     logic [19:0] mixs_wd, mixs_rq;
     logic [15:0] efreg_wd, efreg_rq, efreg_mix_rq;
 
     m3_scsp_sdpram #(.ADDR_W(7), .DATA_W(16)) u_coef  (.clk(clk), .we(coef_we),     .waddr(coef_waddr),  .wdata(coef_wd),  .raddr(coef_raddr),  .rdata(coef_rq));
-    m3_scsp_sdpram #(.ADDR_W(6), .DATA_W(16)) u_madrs (.clk(clk), .we(madrs_we),    .waddr(madrs_waddr), .wdata(madrs_wd), .raddr(madrs_raddr), .rdata(madrs_rq));
-    m3_scsp_sdpram #(.ADDR_W(8), .DATA_W(16)) u_mpro0 (.clk(clk), .we(mpro0_we),    .waddr(mpro_waddr),  .wdata(mpro_wd),  .raddr(mpro_raddr),  .rdata(mpro_rq0));
-    m3_scsp_sdpram #(.ADDR_W(8), .DATA_W(16)) u_mpro1 (.clk(clk), .we(mpro1_we),    .waddr(mpro_waddr),  .wdata(mpro_wd),  .raddr(mpro_raddr),  .rdata(mpro_rq1));
-    m3_scsp_sdpram #(.ADDR_W(8), .DATA_W(16)) u_mpro2 (.clk(clk), .we(mpro2_we),    .waddr(mpro_waddr),  .wdata(mpro_wd),  .raddr(mpro_raddr),  .rdata(mpro_rq2));
-    m3_scsp_sdpram #(.ADDR_W(8), .DATA_W(16)) u_mpro3 (.clk(clk), .we(mpro3_we),    .waddr(mpro_waddr),  .wdata(mpro_wd),  .raddr(mpro_raddr),  .rdata(mpro_rq3));
+    m3_scsp_sdpram #(.ADDR_W(6), .DATA_W(16), .RAM_STYLE("MLAB, no_rw_check")) u_madrs (.clk(clk), .we(madrs_we),    .waddr(madrs_waddr), .wdata(madrs_wd), .raddr(madrs_raddr), .rdata(madrs_rq));
+    // Fetch all four words together. The CPU writes a big-endian byte
+    // or word during ST_CPU_RMW, when no DSP fetch consumes the read port.
+    // Native byte enables preserve neighbouring words without replicating RAM.
+    (* ramstyle = "M20K, no_rw_check" *) logic [7:0][7:0] program_ram [0:255];
+    always_ff @(posedge clk) begin
+        for (int w = 0; w < 4; ++w) begin
+            if (mpro_we && cpu_addr_l[2:1] == 2'(w)) begin
+                if (cpu_be_l[1]) program_ram[mpro_waddr][7-2*w] <= cpu_wdata_l[15:8];
+                if (cpu_be_l[0]) program_ram[mpro_waddr][6-2*w] <= cpu_wdata_l[7:0];
+            end
+        end
+        mpro_q <= program_ram[mpro_raddr];
+    end
+
     m3_scsp_sdpram #(.ADDR_W(8), .DATA_W(24)) u_temp  (.clk(clk), .we(temp_we),     .waddr(temp_waddr),  .wdata(temp_wd),  .raddr(temp_raddr),  .rdata(temp_rq));
     m3_scsp_sdpram #(.ADDR_W(6), .DATA_W(24)) u_mems  (.clk(clk), .we(mems_we),     .waddr(mems_waddr),  .wdata(mems_wd),  .raddr(mems_raddr),  .rdata(mems_rq));
     // Each 32-entry table fits one local memory block. Keep both EFREG read ports.
@@ -235,13 +245,13 @@ module m3_scsp_dsp
         can_launch_dsp      = (state == ST_IDLE) && !mixs_acc_pend && (pending_launch_chip != 2'd0);
 
         fetch_nop = (state == ST_FETCH) ? (step_idx >= last_step[cur_chip]) : next_nop;
-        fetch_mpro_c = fetch_nop ? 64'd0 : {mpro_rq0, mpro_rq1, mpro_rq2, mpro_rq3};
+        fetch_mpro_c = fetch_nop ? 64'd0 : mpro_q;
 
         unique case (cpu_addr_l[2:1])
-            2'd0:    mpro_sel_q = mpro_rq0;
-            2'd1:    mpro_sel_q = mpro_rq1;
-            2'd2:    mpro_sel_q = mpro_rq2;
-            default: mpro_sel_q = mpro_rq3;
+            2'd0:    mpro_sel_q = mpro_q[63:48];
+            2'd1:    mpro_sel_q = mpro_q[47:32];
+            2'd2:    mpro_sel_q = mpro_q[31:16];
+            default: mpro_sel_q = mpro_q[15:0];
         endcase
 
         cpu_old_w = 16'd0;
@@ -323,8 +333,8 @@ module m3_scsp_dsp
     always_comb begin
         coef_we     = 1'b0; coef_waddr  = {cpu_chip_l, cpu_addr_l[6:1]}; coef_wd  = cpu_merged_w;
         madrs_we    = 1'b0; madrs_waddr = {cpu_chip_l, cpu_addr_l[5:1]}; madrs_wd = cpu_merged_w;
-        mpro0_we    = 1'b0; mpro1_we    = 1'b0; mpro2_we = 1'b0; mpro3_we = 1'b0;
-        mpro_waddr  = {cpu_chip_l, cpu_addr_l[9:3]}; mpro_wd = cpu_merged_w;
+        mpro_we     = 1'b0;
+        mpro_waddr  = {cpu_chip_l, cpu_addr_l[9:3]};
         temp_we     = 1'b0; temp_waddr  = {cpu_chip_l, cpu_addr_l[8:2]}; temp_wd  = 24'd0;
         mems_we     = 1'b0; mems_waddr  = {cpu_chip_l, cpu_addr_l[6:2]}; mems_wd  = 24'd0;
         mixs_ram_we = 1'b0; mixs_waddr  = {cpu_chip_l, cpu_addr_l[5:2]}; mixs_wd  = 20'd0;
@@ -361,12 +371,7 @@ module m3_scsp_dsp
             end else if (is_madrs_l) begin
                 madrs_we = 1'b1;
             end else if (is_mpro_l) begin
-                unique case (cpu_addr_l[2:1])
-                    2'd0:    mpro0_we = 1'b1;
-                    2'd1:    mpro1_we = 1'b1;
-                    2'd2:    mpro2_we = 1'b1;
-                    default: mpro3_we = 1'b1;
-                endcase
+                mpro_we = 1'b1;
             end else if (is_temp_l) begin
                 temp_we = 1'b1;
                 temp_wd = cpu_addr_l[1] ? {cpu_merged_w, temp_rq[7:0]} : {temp_rq[23:8], cpu_merged_w[7:0]};
@@ -513,10 +518,10 @@ module m3_scsp_dsp
                 end
 
                 ST_SCAN_RD: begin
-                    if ({mpro_rq0, mpro_rq1, mpro_rq2, mpro_rq3} != 64'd0)
+                    if (mpro_q != 64'd0)
                         scan_last <= scan_step + 8'd1;
                     if (scan_step == 8'd127) begin
-                        last_step[scan_chip] <= ({mpro_rq0, mpro_rq1, mpro_rq2, mpro_rq3} != 64'd0)
+                        last_step[scan_chip] <= (mpro_q != 64'd0)
                                                 ? 8'd128 : scan_last;
                         state <= ST_IDLE;
                     end else begin
@@ -526,7 +531,7 @@ module m3_scsp_dsp
                 end
 
                 ST_FETCH: begin
-                    // mpro_rq0..3 valid now; combinational mux drives TEMP/COEF/MADRS/MEMS/MIXS raddr
+                    // Full instruction valid now; combinational mux drives TEMP/COEF/MADRS/MEMS/MIXS raddr
                     cur_mpro    <= fetch_mpro_c;
                     exec_is_nop <= fetch_nop;
                     state       <= ST_EXEC1;
