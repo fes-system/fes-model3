@@ -111,36 +111,26 @@ module r3d_tex_sample (
 
     // Decode all 12 Step 1.0 texel formats -> RGBA8
     function automatic logic [31:0] decode_texel(input logic [3:0] fmt, input logic [15:0] v);
-        logic [7:0] r, g, b, a;
-        logic [7:0] l8;
+        logic [7:0] pair, lum, alpha;
         logic [3:0] ln, an;
-        r = 8'd0; g = 8'd0; b = 8'd0; a = 8'd0;
+        logic upper, swap_la;
+        // The ten luminance formats differ only in which byte is read,
+        // nibble order, and whether white acts as the transparency key.
+        upper = fmt == 3 || fmt == 4 || fmt == 6 || fmt == 10 || fmt == 11;
+        swap_la = fmt == 2 || fmt == 4 || fmt == 9 || fmt == 11;
+        pair = upper ? v[15:8] : v[7:0];
+        ln = swap_la ? pair[7:4] : pair[3:0];
+        an = swap_la ? pair[3:0] : pair[7:4];
+        lum = (fmt == 5 || fmt == 6) ? pair : {ln, ln};
+        alpha = (fmt <= 4) ? {an, an} : {8{!(&lum)}};
         case (fmt)
-            4'd0: begin // T1RGB5
-                r = expand5(v[14:10]);
-                g = expand5(v[9:5]);
-                b = expand5(v[4:0]);
-                a = v[15] ? 8'd0 : 8'd255;
-            end
-            4'd1: begin ln = v[3:0];   an = v[7:4];   r = {ln, ln}; g = {ln, ln}; b = {ln, ln}; a = {an, an}; end
-            4'd2: begin ln = v[7:4];   an = v[3:0];   r = {ln, ln}; g = {ln, ln}; b = {ln, ln}; a = {an, an}; end
-            4'd3: begin ln = v[11:8];  an = v[15:12]; r = {ln, ln}; g = {ln, ln}; b = {ln, ln}; a = {an, an}; end
-            4'd4: begin ln = v[15:12]; an = v[11:8];  r = {ln, ln}; g = {ln, ln}; b = {ln, ln}; a = {an, an}; end
-            4'd5: begin l8 = v[7:0];   r = l8; g = l8; b = l8; a = (l8 == 8'hFF) ? 8'd0 : 8'd255; end
-            4'd6: begin l8 = v[15:8];  r = l8; g = l8; b = l8; a = (l8 == 8'hFF) ? 8'd0 : 8'd255; end
-            4'd7: begin // RGBA4
-                r = {v[15:12], v[15:12]};
-                g = {v[11:8],  v[11:8]};
-                b = {v[7:4],   v[7:4]};
-                a = {v[3:0],   v[3:0]};
-            end
-            4'd8:  begin ln = v[3:0];   r = {ln, ln}; g = {ln, ln}; b = {ln, ln}; a = (ln == 4'hF) ? 8'd0 : 8'd255; end
-            4'd9:  begin ln = v[7:4];   r = {ln, ln}; g = {ln, ln}; b = {ln, ln}; a = (ln == 4'hF) ? 8'd0 : 8'd255; end
-            4'd10: begin ln = v[11:8];  r = {ln, ln}; g = {ln, ln}; b = {ln, ln}; a = (ln == 4'hF) ? 8'd0 : 8'd255; end
-            4'd11: begin ln = v[15:12]; r = {ln, ln}; g = {ln, ln}; b = {ln, ln}; a = (ln == 4'hF) ? 8'd0 : 8'd255; end
-            default: ;
+            4'd0: decode_texel = {expand5(v[14:10]), expand5(v[9:5]), expand5(v[4:0]),
+                                   {8{!v[15]}}}; // T1RGB5
+            4'd7: decode_texel = {{2{v[15:12]}}, {2{v[11:8]}}, {2{v[7:4]}},
+                                   {2{v[3:0]}}}; // RGBA4
+            4'd12, 4'd13, 4'd14, 4'd15: decode_texel = 32'd0;
+            default: decode_texel = {lum, lum, lum, alpha};
         endcase
-        decode_texel = {r, g, b, a};
     endfunction
 
     // Wrap coordinates modulo two. Repeat only consumes the
