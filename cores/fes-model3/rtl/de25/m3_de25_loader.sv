@@ -3,7 +3,7 @@
 //
 // 30-bit word-aligned byte address map (host_address[29:0], 32-bit words):
 //   host_address[29:28] == 2'b00: 256 MiB LPDDR4 Bank B low aperture (0x0000_0000..0x0FFF_FFFF)
-//   host_address[29:28] == 2'b10: Upper 32 MiB VROM aperture mapped to Bank B 0x1000_0000..0x11FF_FFFF
+//   host_address[29:28] == 2'b10: VROM high then DSB2 ROM, 32 MiB each at 0x1000_0000 and 0x1200_0000
 //                                 (R/W when !running && !clear_active; R/O when running)
 //   host_address[29:28] == 2'b01: Control/status/telemetry register page
 //     0x00 (R)  : ID           = 32'h4D334C31 ("M3L1")

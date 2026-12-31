@@ -110,7 +110,7 @@ system control bit 3 and is latched at play on a two-bank board.
 
 The [CD-i Layer II decoder and test model](https://github.com/fes-system/fes-cdi/tree/626f3f080672b8403b3f517f768b2e041e139f41/cores/fes-cdi)
 are GPL-3.0-or-later. The Model 3 copy maps the small tables into separate
-memories. Both CPUs use the shared `m68000` selected by `fes/core.toml`.
+memories and uses serial field extraction, degrouping and rounding. Both CPUs use the shared `m68000` selected by `fes/core.toml`.
 The chip runs both the decoder and the stereo mixer. HDMI and the PCM2 ring
 sample the same output.
 
