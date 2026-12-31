@@ -478,35 +478,11 @@ module ppc603e_fpu
 
     // Main sequential FSM
     always_ff @(posedge clk) begin
-        if (rst) begin
-            state        <= ST_IDLE;
-            sh_ret       <= ST_ADD;
-            fin_move     <= 1'b0;
-            fin_control  <= 1'b0;
-            cur_can_trap <= 1'b0;
-            div_start    <= 1'b0;
-            cur_op       <= FP_NONE;
-            cur_fpscr    <= 32'd0;
-            cur_fe       <= 2'b00;
-            cur_fm       <= 8'd0;
-            cur_imm4     <= 4'd0;
-            cur_crb_d    <= 5'd0;
-            cur_crf_s    <= 3'd0;
-            cur_single   <= 1'b0;
-            sh_rem       <= 14'd0;
-            acc_sticky   <= 1'b0;
-            fin_res      <= 64'd0;
-            fin_flags    <= 32'd0;
-            fin_fr       <= 1'b0;
-            fin_fi       <= 1'b0;
-            fin_upd_frfi <= 1'b0;
-            fin_upd_fprf <= 1'b0;
-            fin_wr_fpr   <= 1'b0;
-            fin_wr_crf   <= 1'b0;
-            fin_is_cmp   <= 1'b0;
-            fin_vz_trap  <= 1'b0;
-            fin_crf_val  <= 4'd0;
-        end else begin
+        // The intermediate operands, shifts and rounding bits are
+        // unobservable until their operation finishes. Each operation
+        // initializes its own scratch before use. Let those registers
+        // update even on reset, without using reset as a clock enable.
+        begin : datapath
             // One short leading-digit selector and rounder for all
             // in-range single results. Keep full precision everywhere
             // until the operation has decided to use this exit.
@@ -1273,6 +1249,38 @@ module ppc603e_fpu
             endcase
             if (fast)
                 finish_sum(fast_sign, fast_exp, fast_mag, fast_sticky);
+        end
+
+        // Cancel in-flight and held operations, including divide. These
+        // assignments take priority over all state and result updates.
+        if (rst) begin
+            state        <= ST_IDLE;
+            sh_ret       <= ST_ADD;
+            fin_move     <= 1'b0;
+            fin_control  <= 1'b0;
+            cur_can_trap <= 1'b0;
+            div_start    <= 1'b0;
+            cur_op       <= FP_NONE;
+            cur_fpscr    <= 32'd0;
+            cur_fe       <= 2'b00;
+            cur_fm       <= 8'd0;
+            cur_imm4     <= 4'd0;
+            cur_crb_d    <= 5'd0;
+            cur_crf_s    <= 3'd0;
+            cur_single   <= 1'b0;
+            sh_rem       <= 14'd0;
+            acc_sticky   <= 1'b0;
+            fin_res      <= 64'd0;
+            fin_flags    <= 32'd0;
+            fin_fr       <= 1'b0;
+            fin_fi       <= 1'b0;
+            fin_upd_frfi <= 1'b0;
+            fin_upd_fprf <= 1'b0;
+            fin_wr_fpr   <= 1'b0;
+            fin_wr_crf   <= 1'b0;
+            fin_is_cmp   <= 1'b0;
+            fin_vz_trap  <= 1'b0;
+            fin_crf_val  <= 4'd0;
         end
     end
 

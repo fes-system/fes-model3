@@ -18,6 +18,47 @@ int main(int argc, char **argv) {
     d.rst = 1;
     edge();
     d.rst = 0;
+    // Abort a divide, a folded multiply, subnormal repacking or a
+    // pending FPSCR write on every possible cycle, including a held
+    // result. Start a fresh operation immediately on release.
+    for (unsigned kind = 0; kind < 4; ++kind) {
+        for (unsigned age = 0; age < 96; ++age) {
+            const unsigned ops[] = {7, 10, 20, 33};  // fdiv, fmadds, frsp, mtfsb1
+            d.op = ops[kind];
+            d.fra = 0x3ff0000000000000ULL;
+            d.frb = kind == 2 ? 0x36a0000000000000ULL : 0x4008000000000000ULL;
+            d.frc = 0x4000000000000000ULL;
+            d.fpscr_in = 0xf8;
+            d.crb_d = 6;
+            d.fe_mode = 3;
+            d.start = 1;
+            edge();
+            d.start = 0;
+            d.hold_result = 1;
+            for (unsigned i = 0; i < age; ++i) edge();
+            d.rst = d.start = 1;
+            d.hold_result = age & 1;
+            edge();
+            d.rst = d.hold_result = 0;
+            d.eval();
+            if (d.busy || d.done || d.wr_fpr || d.wr_crf || d.wr_fpscr || d.fp_trap)
+                return 1;
+            d.op = (age & 1) ? 7 : 10;
+            d.frb = 0x4008000000000000ULL;
+            d.fpscr_in = d.fe_mode = 0;
+            edge();
+            d.start = 0;
+            for (unsigned i = 0; !d.done && i < 96; ++i) edge();
+            const uint64_t want = (age & 1) ? 0x3fd5555555555555ULL : 0x4014000000000000ULL;
+            const uint32_t status = (age & 1) ? 0x82024000u : 0x4000u;
+            if (!d.done || d.busy || !d.wr_fpr || !d.wr_fpscr || d.wr_crf ||
+                d.fp_trap || d.fpr_res != want || d.fpscr_out != status) {
+                std::fprintf(stderr, "reset after op %u age %u\n", ops[kind], age);
+                return 1;
+            }
+        }
+    }
+    std::puts("PASS: 384 FPU abort and restart cases");
     // Sweep all field masks, bit indices, immediate values and source
     // fields. Back-to-back control instructions must also survive a stall.
     for (unsigned i = 0; i < 2048; ++i) {
