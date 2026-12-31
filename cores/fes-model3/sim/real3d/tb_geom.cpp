@@ -25,7 +25,7 @@ struct UnpackedTri {
     struct V { float sx, sy, inv_w, u, v, shade, view_z, face_dot, lod_base; } v[3];
     uint8_t r, g, b, orig_a;
     float col_a;
-    bool high_pri, layered, textured;
+    bool high_pri, layered, textured, translator_map;
     uint32_t tex_fmt;
     int tex_x, tex_y, tex_page;
 };
@@ -43,6 +43,7 @@ static UnpackedTri unpack_tri(const uint32_t* w) {
     t.tex_x    = get_bits(w, 125, 6) << 5;
     t.tex_y    = get_bits(w, 120, 5) << 5;
     t.tex_page = get_bits(w, 113, 1);
+    t.translator_map = get_bits(w, 144, 1) != 0;
     t.layered  = get_bits(w, 146, 1) != 0;
     t.high_pri = get_bits(w, 147, 1) != 0;
     t.textured = get_bits(w, 155, 1) != 0;
@@ -205,7 +206,8 @@ int main(int argc, char** argv) {
                 const auto& e = ref.captured_tris[i];
                 if (g.r != e.r || g.g != e.g || g.b != e.b ||
                     g.tex_x != e.tex_x || g.tex_y != e.tex_y || g.tex_page != e.tex_page ||
-                    g.high_pri != e.high_pri || g.layered != e.layered || g.textured != e.textured) {
+                    g.high_pri != e.high_pri || g.layered != e.layered || g.textured != e.textured ||
+                    g.translator_map != e.translator_map) {
                     ok = false;
                     reason = "tri[" + std::to_string(i) + "] attr/rgb mismatch";
                     break;
