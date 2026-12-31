@@ -727,6 +727,7 @@ qsys_top soc_inst (
     # clients can share more logic during synthesis.
     for cell in ("u_bankb", "u_sound", "u_loader", "u_sys|u_r3d"):
         extra_qsf += f'set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "u_model3|{cell}"\n'
+        extra_qsf += f'set_instance_assignment -name AGGRESSIVE_MUX_AREA_OPTIMIZATION ON -to "u_model3|{cell}"\n'
     extra_qsf += f'set_global_assignment -name OPTIMIZATION_MODE "{OPTIMIZATION_MODE}"\n'
     extra_qsf += 'set_global_assignment -name GLOBAL_PLACEMENT_EFFORT "MAXIMUM EFFORT"\n'
     extra_qsf += "set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 4.0\n"
