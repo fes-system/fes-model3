@@ -212,9 +212,9 @@ void test_event_totals(LoaderTB& tb) {
 
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
-    LoaderTB events;
-    test_event_totals(events);
-    if (events.failures) return 1;
+    LoaderTB event_tb;
+    test_event_totals(event_tb);
+    if (event_tb.failures) return 1;
     LoaderTB tb;
     tb.reset_dut();
 
