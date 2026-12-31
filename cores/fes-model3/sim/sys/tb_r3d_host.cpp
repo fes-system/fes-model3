@@ -615,6 +615,94 @@ int main(int argc, char** argv) {
             mem.fifo[65] == 0xC700003Fu,
         ua2, 0u);
 
+    // 14. Async 0x9000_0000 VROM texture port queue without cmd_flush_pulse:
+    //     (14a) 160 3-word Step 1.5 descriptors (480 writes, exceeding old 64-entry
+    //           depth) drain in exact FIFO order on tg_vbl alone.
+    t->rst = 1; t->step15 = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 0;
+    t->txup_busy = 0;
+    t->txup_done = 0;
+    bool ok_14a = true;
+    for (uint32_t i = 0; i < 160; ++i) {
+        if (t->tex_port_full) ok_14a = false;
+        t->tex_port_we = 1; t->tex_port_wdata = 0x00100000u + i; tick(t, &mem);
+        if (t->tex_port_full) ok_14a = false;
+        t->tex_port_we = 1; t->tex_port_wdata = 0x01000000u + i; tick(t, &mem);
+        if (t->tex_port_full) ok_14a = false;
+        t->tex_port_we = 1; t->tex_port_wdata = i; tick(t, &mem);
+    }
+    t->tex_port_we = 0;
+    t->tg_vbl = 1; tick(t, &mem); t->tg_vbl = 0;
+    uint32_t got_14a = 0;
+    bool order_14a = true;
+    pend_done = false;
+    for (int i = 0; i < 1600 && got_14a < 160; ++i) {
+        t->txup_done = pend_done ? 1 : 0;
+        pend_done = false;
+        tick(t, &mem);
+        if (t->txup_start) {
+            if (!t->txup_direct_en || t->txup_src_fifo ||
+                t->txup_vrom_addr != (0x00100000u + got_14a) ||
+                t->txup_direct_hdr != (0x01000000u + got_14a)) {
+                order_14a = false;
+            }
+            got_14a++;
+            pend_done = true;
+        }
+    }
+    t->txup_done = 0;
+    chk("vbl_autodrain_160_step15_desc", ok_14a && order_14a && got_14a == 160, got_14a, 160);
+
+    //     (14b) 600 3-word Step 1.5 descriptors (> 512 capacity) streamed with
+    //           cmd_flush_pulse=0 and tg_vbl=0 auto-drain when full without deadlock,
+    //           then drain the remaining tail on a single tg_vbl pulse.
+    t->rst = 1; t->step15 = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 0;
+    t->txup_busy = 0;
+    t->txup_done = 0;
+    uint32_t got_14b = 0;
+    bool order_14b = true;
+    bool saw_full_14b = false;
+    bool ok_14b = true;
+    pend_done = false;
+    auto step_14b = [&](bool we, uint32_t wdata) {
+        t->tex_port_we = we ? 1 : 0;
+        t->tex_port_wdata = wdata;
+        t->txup_done = pend_done ? 1 : 0;
+        pend_done = false;
+        tick(t, &mem);
+        if (t->txup_start) {
+            if (!t->txup_direct_en || t->txup_src_fifo ||
+                t->txup_vrom_addr != (0x00200000u + got_14b) ||
+                t->txup_direct_hdr != (0x02000000u + got_14b)) {
+                order_14b = false;
+            }
+            got_14b++;
+            pend_done = true;
+        }
+    };
+    for (uint32_t i = 0; i < 600 && ok_14b; ++i) {
+        const uint32_t words[3] = {0x00200000u + i, 0x02000000u + i, i};
+        for (int w = 0; w < 3; ++w) {
+            int wait = 0;
+            while (t->tex_port_full) {
+                saw_full_14b = true;
+                step_14b(false, 0);
+                if (++wait > 64) { ok_14b = false; break; }
+            }
+            if (!ok_14b) break;
+            step_14b(true, words[w]);
+        }
+    }
+    t->tex_port_we = 0;
+    t->tg_vbl = 1; step_14b(false, 0); t->tg_vbl = 0;
+    for (int i = 0; i < 6000 && got_14b < 600; ++i) {
+        step_14b(false, 0);
+    }
+    t->txup_done = 0;
+    chk("full_autodrain_600_step15_desc", ok_14b && saw_full_14b && order_14b && got_14b == 600,
+        got_14b, 600);
+
     delete t;
     std::printf("%s: tb_r3d_host (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;

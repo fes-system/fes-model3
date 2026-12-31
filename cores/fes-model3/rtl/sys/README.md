@@ -11,7 +11,8 @@ Clean-room full mainboard integration (Milestone M3b) combining:
   `sec_key == 0`), `315-5649` I/O + `93C46` EEPROM, RTC-72421, i8251 MIDI
   USART, and system/IRQ registers
 - `m3_r3d_host.sv`: Real3D status/LOS registers (`0x8400_0000`), command port
-  flush (`0x8800_0000`), 64-entry M20K VROM/Poly-RAM texture upload queue (`0x9000_0000`;
+  flush (`0x8800_0000`), 512-entry M20K VROM/Poly-RAM texture upload queue (`0x9000_0000`,
+  auto-drained on VBlank or when full;
   2-word packet mode on Step 1.0, 3-word direct headerless mode on Step 1.5 routing
   addresses `< 0x10_0000` to `poly_ram` and `>= 0x10_0000` to `vrom`),
   CPU Texture FIFO writer & packet drainer (`0x9400_0000` -> `r3d_mem` region 4

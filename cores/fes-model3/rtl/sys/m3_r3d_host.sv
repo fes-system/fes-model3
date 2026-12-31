@@ -2,7 +2,7 @@
 // Clean-room Sega Model 3 Step 1.0 Real3D Host Interface & Coordinator.
 //   - Status / LOS registers (0x8400_0000..0x8400_003F, LE32)
 //   - Command port flush trigger (0x8800_0000)
-//   - Single-word VROM texture upload queue (0x9000_0000, 64x24 M20K)
+//   - VROM/poly_ram texture upload queue (0x9000_0000, 512x57 M20K)
 //   - CPU Texture FIFO writer & packet drainer (0x9400_0000 -> r3d_mem region 4)
 //   - Configuration registers (0x9C00_0000..0x9C00_000F)
 //   - Ordered culling and polygon updates (r3d_mem region 5)
@@ -110,26 +110,26 @@ module m3_r3d_host (
     end
 
     // -------------------------------------------------------------------------
-    // 64-entry x 57-bit VROM / poly_ram Texture Port upload queue
+    // 512-entry x 57-bit VROM / poly_ram Texture Port upload queue
     //   Entry format: {direct_hdr_en, direct_hdr[31:0], word_addr[23:0]}
     //   Step 1.0: 1 write pushes {0, 32'd0, {1'b0, wdata[22:0]}}
     //   Step 1.5: 3 writes (addr, hdr, third) push {1, hdr, addr[23:0]}
     //             (raw addr < 24'h10_0000 selects poly_ram, else VROM)
     // -------------------------------------------------------------------------
-    logic [5:0]  q_rd, q_wr;
-    logic [6:0]  q_cnt;
+    logic [8:0]  q_rd, q_wr;
+    logic [9:0]  q_cnt;
     logic        q_re;
     logic [56:0] q_rdata;
     logic [1:0]  vrom_port_idx;
     logic [23:0] vrom_port_w0;
     logic [31:0] vrom_port_w1;
 
-    wire q_push = tex_port_we && (q_cnt < 7'd64) && (!step15 || vrom_port_idx == 2'd2);
+    wire q_push = tex_port_we && (q_cnt < 10'd512) && (!step15 || vrom_port_idx == 2'd2);
     wire [56:0] q_wdata = step15 ? {1'b1, vrom_port_w1, vrom_port_w0}
                                  : {1'b0, 32'd0, 1'b0, tex_port_wdata[22:0]};
-    assign tex_port_full = (q_cnt == 7'd64);
+    assign tex_port_full = (q_cnt == 10'd512);
 
-    m3_sdpram #(.WIDTH(57), .DEPTH(64)) u_tx_q (
+    m3_sdpram #(.WIDTH(57), .DEPTH(512)) u_tx_q (
         .clk   (clk),
         .we    (q_push),
         .waddr (q_wr),
@@ -187,7 +187,9 @@ module m3_r3d_host (
     wire cmd_now = cmd_flush_seen || cmd_flush_pulse;
     wire draw_now = tg_draw_frame_seen || tg_draw_frame_pulse;
     wire submit = !tg_ping_pong_flip && (tg_vbl || !pp_flipped) && cmd_now && draw_now;
-    wire rearm_flush = !pp_flipped && cmd_flush_pulse;
+    wire rearm_flush = (!pp_flipped && cmd_flush_pulse) ||
+                       (q_cnt != 10'd0) || q_push ||
+                       (tg_vbl && cmd_now);
 
     assign fb_pending = render_pend || submit;
 
@@ -205,9 +207,9 @@ module m3_r3d_host (
             render_pend        <= 1'b0;
             tot_clks           <= 23'h7F_FFFF;
             tot_div            <= 1'b0;
-            q_rd               <= 6'd0;
-            q_wr               <= 6'd0;
-            q_cnt              <= 7'd0;
+            q_rd               <= 9'd0;
+            q_wr               <= 9'd0;
+            q_cnt              <= 10'd0;
             q_re               <= 1'b0;
             vrom_port_idx      <= 2'd0;
             vrom_port_w0       <= 24'd0;
@@ -283,11 +285,11 @@ module m3_r3d_host (
                     vrom_port_idx <= 2'd0;
                 end
             end
-            if (q_push) q_wr <= q_wr + 6'd1;
-            if (q_pop)  q_rd <= q_rd + 6'd1;
+            if (q_push) q_wr <= q_wr + 9'd1;
+            if (q_pop)  q_rd <= q_rd + 9'd1;
             case ({q_push, q_pop})
-                2'b10:   q_cnt <= q_cnt + 7'd1;
-                2'b01:   q_cnt <= q_cnt - 7'd1;
+                2'b10:   q_cnt <= q_cnt + 10'd1;
+                2'b01:   q_cnt <= q_cnt - 10'd1;
                 default: ;
             endcase
 
@@ -305,7 +307,7 @@ module m3_r3d_host (
             end else if (tg_vbl) begin
                 pp_flipped <= 1'b0;
                 if (upd_logging || !upd_empty) upd_drain_force <= 1'b1;
-                if (cmd_now) flush_pend <= 1'b1;
+                if (cmd_now || q_cnt != 10'd0 || q_push) flush_pend <= 1'b1;
             end else if (!pp_flipped && cmd_flush_pulse) begin
                 flush_pend <= 1'b1;
             end
@@ -396,8 +398,8 @@ module m3_r3d_host (
                         end
                         // else: read-after-write while busy -> stall until idle drain
                     // 4. Flush texture upload queue / CPU FIFO when updates are drained
-                    end else if (flush_pend && !txup_busy && !r3d_frame_busy && upd_replayed) begin
-                        if (q_cnt != 7'd0) begin
+                    end else if ((flush_pend || tex_port_full) && !txup_busy && !r3d_frame_busy && upd_replayed) begin
+                        if (q_cnt != 10'd0) begin
                             q_re  <= 1'b1;
                             state <= ST_Q_WAIT_RAM;
                         end else if (fifo_rd_ptr == fifo_wr_ptr) begin
