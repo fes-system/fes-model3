@@ -1660,7 +1660,9 @@ module ppc603e
             // before a single destination decode. Other CR writes still
             // use their fixed field, bit or field mask.
             if (wr_cr_field) begin
-                cr_next[31 - 4*int'(id_ex_dec.crf_d) -: 4] = cr_field;
+                for (int f = 0; f < 8; ++f)
+                    if (id_ex_dec.crf_d == 3'(f))
+                        cr_next[31 - 4*f -: 4] = cr_field;
                 wr_cr_n = 1'b1;
             end
             if (wr_cr_n) begin

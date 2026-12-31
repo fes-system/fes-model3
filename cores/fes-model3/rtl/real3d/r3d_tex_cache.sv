@@ -43,8 +43,7 @@ module r3d_tex_cache (
     logic [7:0] offset_q;
     logic [6:0] fill_index;
     logic [17:0] fill_tags, tags_q;
-    logic [255:0] even_q, odd_q;
-    logic [3:0] x_q, row_q;
+    logic [3:0] row_q;
     wire [8:0] tag = {1'b1, tile_q[13:10], tile_q[6:3]};
     // Forward the reservation to younger lookups. The tags in RAM
     // change only when every row has arrived. Keep forwarding the
@@ -92,18 +91,16 @@ module r3d_tex_cache (
     // Interleave even and odd rows to read both without duplicating
     // storage. An odd starting row needs the next even row.
     wire [2:0] even_row = rd_row[3:1] + {2'd0, rd_row[0]};
-    r3d_sdpram #(.WIDTH(256), .DEPTH(1024), .RAM_STYLE("M20K, no_rw_check")) u_even (
+    wire [3:0] rd_x = taps[get][3:0];
+    wire [15:0] e0, e1, o0, o1;
+    r3d_tex_rows u_even (
         .clk, .we(refill && !mem_row[0]), .waddr({fill_index, mem_row[3:1]}), .wdata(mem_rdata),
-        .re(issue), .raddr({rd_index, even_row}), .rdata(even_q)
+        .re(issue), .raddr({rd_index, even_row}), .x(rd_x), .first(e0), .second(e1)
     );
-    r3d_sdpram #(.WIDTH(256), .DEPTH(1024), .RAM_STYLE("M20K, no_rw_check")) u_odd (
+    r3d_tex_rows u_odd (
         .clk, .we(refill && mem_row[0]), .waddr({fill_index, mem_row[3:1]}), .wdata(mem_rdata),
-        .re(issue), .raddr({rd_index, rd_row[3:1]}), .rdata(odd_q)
+        .re(issue), .raddr({rd_index, rd_row[3:1]}), .x(rd_x), .first(o0), .second(o1)
     );
-    wire [15:0] e0 = even_q[{x_q, 4'd0} +: 16];
-    wire [15:0] e1 = even_q[{(x_q + 4'd1), 4'd0} +: 16];
-    wire [15:0] o0 = odd_q[{x_q, 4'd0} +: 16];
-    wire [15:0] o1 = odd_q[{(x_q + 4'd1), 4'd0} +: 16];
     r3d_sdpram #(.WIDTH(18), .DEPTH(64), .RAM_STYLE("M20K, no_rw_check")) u_tags (
         .clk(clk),
         .we(scrubbing || last), .waddr(scrubbing ? flush_idx : fill_index[5:0]),
@@ -160,7 +157,6 @@ module r3d_tex_cache (
             read_q <= issue;
             if (issue) begin
                 row_q <= rd_row;
-                x_q <= taps[get][3:0];
                 get <= get + 1'b1;
             end
             resp_valid <= read_q;
@@ -172,4 +168,51 @@ module r3d_tex_cache (
             end
         end
     end
+endmodule
+
+// Each tap needs adjacent columns of one 16-texel row. For an odd x,
+// the second texel is in the next even column. Read two 15-bit values
+// per parity from mixed-width RAM and keep bit 15 of all 16 texels
+// together. This keeps both ports within the original 13 M20Ks per row
+// bank and removes the two full-row selectors from each read port.
+module r3d_tex_rows (
+    input  logic         clk, we, re,
+    input  logic [9:0]   waddr, raddr,
+    input  logic [255:0] wdata,
+    input  logic [3:0]   x,
+    output logic [15:0]  first, second
+);
+    (* ramstyle = "M20K, no_rw_check" *) logic [3:0][29:0] even [0:1023], odd [0:1023];
+    (* ramstyle = "M20K, no_rw_check" *) logic [15:0] msb [0:1023];
+    wire [119:0] weven, wodd;
+    wire [15:0] wmsb;
+    for (genvar n = 0; n < 8; ++n) begin : gen_columns
+        assign weven[n*15 +: 15] = wdata[n*32 +: 15];
+        assign wodd[n*15 +: 15] = wdata[n*32+16 +: 15];
+        assign wmsb[2*n +: 2] = {wdata[n*32+31], wdata[n*32+15]};
+    end
+
+    wire [2:0] ex = x[3:1] + {2'd0, x[0]};
+    logic [29:0] even_q, odd_q;
+    logic [15:0] msb_q;
+    logic [3:0] x_q;
+    logic upper_q;
+    always_ff @(posedge clk) begin
+        if (we) begin
+            even[waddr] <= weven;
+            odd[waddr] <= wodd;
+            msb[waddr] <= wmsb;
+        end
+        if (re) begin
+            even_q <= even[raddr][ex[2:1]];
+            odd_q <= odd[raddr][x[3:2]];
+            msb_q <= msb[raddr];
+            x_q <= x;
+            upper_q <= ex[0];
+        end
+    end
+    wire [14:0] e = upper_q ? even_q[29:15] : even_q[14:0];
+    wire [14:0] o = x_q[1] ? odd_q[29:15] : odd_q[14:0];
+    assign first  = {msb_q[x_q], x_q[0] ? o : e};
+    assign second = {msb_q[x_q + 4'd1], x_q[0] ? e : o};
 endmodule
