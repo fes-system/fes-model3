@@ -542,6 +542,167 @@ int main(int argc, char** argv) {
     chk("cull_lo_frame_b_applied", cl_b_start && mem.cull_lo[0x30014u] == 0x99990000u,
         mem.cull_lo[0x30014u], 0x99990000u);
 
+    // 13. Premature flush_pend mid-tex_fifo DMA must preserve fifo_wr_ptr / fifo_rd_ptr
+    //     for both (13a) 2-word header-only arrivals and (13b) partial packet arrivals.
+    auto fifo_push = [&](uint32_t w) -> bool {
+        t->tex_fifo_req = 1;
+        t->tex_fifo_wdata = w;
+        for (int i = 0; i < 16; ++i) {
+            tick(t, &mem);
+            if (t->tex_fifo_ack) {
+                t->tex_fifo_req = 0;
+                return true;
+            }
+        }
+        t->tex_fifo_req = 0;
+        return false;
+    };
+    auto wait_txup_start = [&](int cyc, uint32_t& addr, bool& src_fifo, bool& direct_en) -> bool {
+        for (int i = 0; i < cyc; ++i) {
+            tick(t, &mem);
+            if (t->txup_start) {
+                addr = t->txup_vrom_addr;
+                src_fifo = t->txup_src_fifo;
+                direct_en = t->txup_direct_en;
+                return true;
+            }
+        }
+        return false;
+    };
+    // (13a) Header only (2 words: [0x0000020C, 0x01E6F450], pkt_words = (2 + 0x106) / 4 = 66).
+    t->rst = 1; t->step15 = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 0;
+    bool ok_a = fifo_push(0x0000020Cu) && fifo_push(0x01E6F450u);
+    t->cmd_flush_pulse = 1; tick(t, &mem); t->cmd_flush_pulse = 0;
+    uint32_t ua = 0; bool usf = false, ude = false;
+    bool early_a = wait_txup_start(16, ua, usf, ude);
+    // Push remaining 64 payload words and flush again.
+    for (int i = 0; i < 64; ++i) ok_a = ok_a && fifo_push(0xA5000000u | uint32_t(i));
+    t->cmd_flush_pulse = 1; tick(t, &mem); t->cmd_flush_pulse = 0;
+    bool launch_a = wait_txup_start(32, ua, usf, ude);
+    t->txup_done = 1; tick(t, &mem); t->txup_done = 0;
+    for (int i = 0; i < 12; ++i) tick(t, &mem);
+    chk("fifo_preserve_2word_hdr_early_flush",
+        ok_a && !early_a && launch_a && usf && !ude && ua == 0u &&
+            mem.fifo[0] == 0x0000020Cu && mem.fifo[1] == 0x01E6F450u && mem.fifo[65] == 0xA500003Fu,
+        ua, 0u);
+
+    // (13b) Early flush_pend latched while r3d_frame_busy==1; 10 words arrive, then busy drops
+    //       mid-DMA so ST_FIFO_PARSE sees fifo_wr_ptr==10 < pkt_words==66. Must preserve pointers.
+    t->rst = 1; t->step15 = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 1;
+    t->cmd_flush_pulse = 1; tick(t, &mem); t->cmd_flush_pulse = 0;
+    bool ok_b = fifo_push(0x0000020Cu) && fifo_push(0x01E6F450u);
+    for (int i = 0; i < 8; ++i) ok_b = ok_b && fifo_push(0xB6000000u | uint32_t(i));
+    t->r3d_frame_busy = 0;
+    bool early_b = wait_txup_start(24, ua, usf, ude);
+    // Push remaining 56 payload words and flush again.
+    for (int i = 8; i < 64; ++i) ok_b = ok_b && fifo_push(0xB6000000u | uint32_t(i));
+    t->cmd_flush_pulse = 1; tick(t, &mem); t->cmd_flush_pulse = 0;
+    bool launch_b = wait_txup_start(32, ua, usf, ude);
+    t->txup_done = 1; tick(t, &mem); t->txup_done = 0;
+    for (int i = 0; i < 12; ++i) tick(t, &mem);
+    // Verify clean FIFO reset after completion: push a fresh 66-word packet at offset 0.
+    bool ok_b2 = fifo_push(0x0000020Cu) && fifo_push(0x01E6F450u);
+    for (int i = 0; i < 64; ++i) ok_b2 = ok_b2 && fifo_push(0xC7000000u | uint32_t(i));
+    t->cmd_flush_pulse = 1; tick(t, &mem); t->cmd_flush_pulse = 0;
+    uint32_t ua2 = 99; bool usf2 = false, ude2 = false;
+    bool launch_b2 = wait_txup_start(32, ua2, usf2, ude2);
+    t->txup_done = 1; tick(t, &mem); t->txup_done = 0;
+    chk("fifo_preserve_partial_pkt_mid_dma",
+        ok_b && !early_b && launch_b && usf && !ude && ua == 0u &&
+            ok_b2 && launch_b2 && usf2 && !ude2 && ua2 == 0u &&
+            mem.fifo[65] == 0xC700003Fu,
+        ua2, 0u);
+
+    // 14. Async 0x9000_0000 VROM texture port queue without cmd_flush_pulse:
+    //     (14a) 160 3-word Step 1.5 descriptors (480 writes, exceeding old 64-entry
+    //           depth) drain in exact FIFO order on tg_vbl alone.
+    t->rst = 1; t->step15 = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 0;
+    t->txup_busy = 0;
+    t->txup_done = 0;
+    bool ok_14a = true;
+    for (uint32_t i = 0; i < 160; ++i) {
+        if (t->tex_port_full) ok_14a = false;
+        t->tex_port_we = 1; t->tex_port_wdata = 0x00100000u + i; tick(t, &mem);
+        if (t->tex_port_full) ok_14a = false;
+        t->tex_port_we = 1; t->tex_port_wdata = 0x01000000u + i; tick(t, &mem);
+        if (t->tex_port_full) ok_14a = false;
+        t->tex_port_we = 1; t->tex_port_wdata = i; tick(t, &mem);
+    }
+    t->tex_port_we = 0;
+    t->tg_vbl = 1; tick(t, &mem); t->tg_vbl = 0;
+    uint32_t got_14a = 0;
+    bool order_14a = true;
+    pend_done = false;
+    for (int i = 0; i < 1600 && got_14a < 160; ++i) {
+        t->txup_done = pend_done ? 1 : 0;
+        pend_done = false;
+        tick(t, &mem);
+        if (t->txup_start) {
+            if (!t->txup_direct_en || t->txup_src_fifo ||
+                t->txup_vrom_addr != (0x00100000u + got_14a) ||
+                t->txup_direct_hdr != (0x01000000u + got_14a)) {
+                order_14a = false;
+            }
+            got_14a++;
+            pend_done = true;
+        }
+    }
+    t->txup_done = 0;
+    chk("vbl_autodrain_160_step15_desc", ok_14a && order_14a && got_14a == 160, got_14a, 160);
+
+    //     (14b) 600 3-word Step 1.5 descriptors (> 512 capacity) streamed with
+    //           cmd_flush_pulse=0 and tg_vbl=0 auto-drain when full without deadlock,
+    //           then drain the remaining tail on a single tg_vbl pulse.
+    t->rst = 1; t->step15 = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 0;
+    t->txup_busy = 0;
+    t->txup_done = 0;
+    uint32_t got_14b = 0;
+    bool order_14b = true;
+    bool saw_full_14b = false;
+    bool ok_14b = true;
+    pend_done = false;
+    auto step_14b = [&](bool we, uint32_t wdata) {
+        t->tex_port_we = we ? 1 : 0;
+        t->tex_port_wdata = wdata;
+        t->txup_done = pend_done ? 1 : 0;
+        pend_done = false;
+        tick(t, &mem);
+        if (t->txup_start) {
+            if (!t->txup_direct_en || t->txup_src_fifo ||
+                t->txup_vrom_addr != (0x00200000u + got_14b) ||
+                t->txup_direct_hdr != (0x02000000u + got_14b)) {
+                order_14b = false;
+            }
+            got_14b++;
+            pend_done = true;
+        }
+    };
+    for (uint32_t i = 0; i < 600 && ok_14b; ++i) {
+        const uint32_t words[3] = {0x00200000u + i, 0x02000000u + i, i};
+        for (int w = 0; w < 3; ++w) {
+            int wait = 0;
+            while (t->tex_port_full) {
+                saw_full_14b = true;
+                step_14b(false, 0);
+                if (++wait > 64) { ok_14b = false; break; }
+            }
+            if (!ok_14b) break;
+            step_14b(true, words[w]);
+        }
+    }
+    t->tex_port_we = 0;
+    t->tg_vbl = 1; step_14b(false, 0); t->tg_vbl = 0;
+    for (int i = 0; i < 6000 && got_14b < 600; ++i) {
+        step_14b(false, 0);
+    }
+    t->txup_done = 0;
+    chk("full_autodrain_600_step15_desc", ok_14b && saw_full_14b && order_14b && got_14b == 600,
+        got_14b, 600);
+
     delete t;
     std::printf("%s: tb_r3d_host (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;

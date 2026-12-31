@@ -37,7 +37,7 @@ module r3d_top
     // 32-bit read-only geometry port (0=cull_lo, 1=cull_hi, 2=poly_ram, 3=vrom)
     output logic         geom_mem_req,
     output logic [1:0]   geom_mem_region,
-    output logic [22:0]  geom_mem_addr,
+    output logic [23:0]  geom_mem_addr,
     input  logic         geom_mem_ack,
     input  logic [31:0]  geom_mem_rdata,
 
@@ -208,7 +208,7 @@ module r3d_top
     logic        g_ov;
     logic        g_mem_req, g_mem_ack;
     logic [1:0]  g_mem_region;
-    logic [22:0] g_mem_addr;
+    logic [23:0] g_mem_addr;
     r3d_vp_t     g_vp_cfg;
     logic        g_tri_valid, g_tri_ready, g_vp_valid, vp_hold;
     r3d_tri_t    g_tri_out;
@@ -481,14 +481,14 @@ module r3d_top
     function automatic logic [1:0] pre_cull_region(input logic [23:0] a);
         pre_cull_region = (a >= 24'h80_0000) ? 2'd1 : 2'd0;
     endfunction
-    function automatic logic [22:0] pre_cull_offset(input logic [23:0] a);
-        pre_cull_offset = (a >= 24'h80_0000) ? {5'd0, a[17:0]} : {3'd0, a[19:0]};
+    function automatic logic [23:0] pre_cull_offset(input logic [23:0] a);
+        pre_cull_offset = (a >= 24'h80_0000) ? {6'd0, a[17:0]} : {4'd0, a[19:0]};
     endfunction
 
     // Geometry memory mux: pre-scan uses geom_mem_* when active, else r3d_geom
     logic        pre_mem_req;
     logic [1:0]  pre_mem_region;
-    logic [22:0] pre_mem_addr;
+    logic [23:0] pre_mem_addr;
     logic        pre_active;
     assign pre_active      = (state == ST_PRE_VP_RD) || (state == ST_PRE_VP_WT);
     assign geom_mem_req    = pre_active ? pre_mem_req    : g_mem_req;
@@ -631,7 +631,7 @@ module r3d_top
             r_fr <= 8'd0; r_fg <= 8'd0; r_fb <= 8'd0; r_fa <= 8'd0; r_fatt <= 8'd0; r_famb <= 8'd0;
             pre_mem_req   <= 1'b0;
             pre_mem_region<= 2'd1;
-            pre_mem_addr  <= 23'd0;
+            pre_mem_addr  <= 24'd0;
             seq_pri     <= 2'd0;
             seq_ov      <= 1'b0;
             pv_addr     <= 24'd0;
@@ -736,7 +736,7 @@ module r3d_top
                     end else begin
                         pre_mem_req    <= 1'b1;
                         pre_mem_region <= pre_cull_region(pv_addr);
-                        pre_mem_addr   <= pre_cull_offset(pv_addr) + {17'd0, pv_step};
+                        pre_mem_addr   <= pre_cull_offset(pv_addr) + {18'd0, pv_step};
                         state          <= ST_PRE_VP_WT;
                     end
                 end

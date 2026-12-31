@@ -28,7 +28,7 @@ module m3_de25_system #(
     input  logic         memory_reset,
 
     // Avalon-MM host loader interface (JTAG-to-Avalon or HPS bridge)
-    input  logic [28:0]  host_address,
+    input  logic [29:0]  host_address,
     input  logic [3:0]   host_byteenable,
     input  logic         host_read,
     input  logic         host_write,
@@ -37,8 +37,8 @@ module m3_de25_system #(
     output logic         host_readdatavalid,
     output logic [31:0]  host_readdata,
 
-    // 256-bit AXI4 master interface to LPDDR4 Bank B (256 MiB window)
-    output logic [27:0]  axi_awaddr,
+    // 256-bit AXI4 master interface to LPDDR4 Bank B (288 MiB active window)
+    output logic [28:0]  axi_awaddr,
     output logic [7:0]   axi_awlen,
     output logic         axi_awvalid,
     input  logic         axi_awready,
@@ -51,7 +51,7 @@ module m3_de25_system #(
     input  logic [1:0]   axi_bresp,
     output logic         axi_bready,
 
-    output logic [27:0]  axi_araddr,
+    output logic [28:0]  axi_araddr,
     output logic [7:0]   axi_arlen,
     output logic         axi_arvalid,
     input  logic         axi_arready,
@@ -111,6 +111,8 @@ module m3_de25_system #(
     wire        cfg_step15;
     wire        cfg_step20;
     wire        cfg_step21;
+    wire        cfg_vrom64;
+    wire        cfg_ski;
     wire [31:0] cfg_sec_key;
     wire [7:0]  out_port_e, out_port_f;
     wire        eep_host_en, eep_host_we;
@@ -127,7 +129,7 @@ module m3_de25_system #(
 
     wire        r3d_mem_req, r3d_mem_we, r3d_mem_ack;
     wire [2:0]  r3d_mem_region;
-    wire [22:0] r3d_mem_addr;
+    wire [23:0] r3d_mem_addr;
     wire [3:0]  r3d_mem_be;
     wire [63:0] r3d_mem_wdata, r3d_mem_rdata;
 
@@ -226,7 +228,7 @@ module m3_de25_system #(
 
     // Loader memory port wires
     wire        ldr_req, ldr_we, ldr_clear_beat, ldr_started, ldr_ack;
-    wire [27:2] ldr_addr;
+    wire [28:2] ldr_addr;
     wire [3:0]  ldr_be;
     wire [31:0] ldr_wdata, ldr_rdata;
 
@@ -287,6 +289,7 @@ module m3_de25_system #(
         .step15            (cfg_step15),
         .step20            (cfg_step20),
         .step21            (cfg_step21),
+        .cfg_ski           (cfg_ski),
         .sec_key           (cfg_sec_key),
         .scanout_tick,
         .in_sys_b0         (in_sys_b0 & ext_sys_b0),
@@ -472,6 +475,7 @@ module m3_de25_system #(
         .rst            (rst || memory_reset),
         .guest_rst      (guest_rst),
         .memory_ready   (memory_ready),
+        .cfg_vrom64     (cfg_vrom64),
         .axi_fault      (axi_fault),
         .axi_idle       (axi_idle),
         .sys_mem_req    (sys_mem_req),
@@ -676,6 +680,8 @@ module m3_de25_system #(
         .cfg_step15        (cfg_step15),
         .cfg_step20        (cfg_step20),
         .cfg_step21        (cfg_step21),
+        .cfg_vrom64        (cfg_vrom64),
+        .cfg_ski           (cfg_ski),
         .cfg_sec_key       (cfg_sec_key),
         .out_port_e        (out_port_e),
         .out_port_f        (out_port_f),

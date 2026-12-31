@@ -4,6 +4,7 @@
 
 module m3_periph_top #(
     parameter int USART_TX_CYCLES = 21120,
+    parameter int SKI_FRAME_CLKS  = 1_666_667,
     parameter bit STREAM_PALETTE = 1'b0,
     parameter bit LATCH_DISPLAY = 1'b0
 ) (
@@ -12,6 +13,7 @@ module m3_periph_top #(
     input  logic        step15 = 1'b0,
     input  logic        step20 = 1'b0,
     input  logic        step21 = 1'b0,
+    input  logic        cfg_ski = 1'b0,
     input  logic [31:0] sec_key = 32'd0,
 
     // Tilegen
@@ -320,9 +322,12 @@ module m3_periph_top #(
         .upd_mem_cfg   (upd_mem_cfg)
     );
 
-    m3_io_5649 u_io (
+    m3_io_5649 #(
+        .SKI_FRAME_CLKS (SKI_FRAME_CLKS)
+    ) u_io (
         .clk            (clk),
         .rst            (rst),
+        .cfg_ski        (cfg_ski),
         .reg_req        (io_reg_req),
         .reg_we         (io_reg_we),
         .reg_addr       (io_reg_addr),

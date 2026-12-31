@@ -21,7 +21,7 @@ constexpr float LAYER_DEPTH_BIAS = 1.0f + 1.0f / 512.0f;
 constexpr uint32_t CULL_LO_WORDS = 0x100000;   // 4 MiB
 constexpr uint32_t CULL_HI_WORDS = 0x040000;   // 1 MiB
 constexpr uint32_t POLY_RAM_WORDS = 0x100000;  // 4 MiB
-constexpr uint32_t VROM_WORDS = 0x800000;      // 32 MiB (Step 1.0)
+constexpr uint32_t VROM_WORDS = 0x1000000;     // 64 MiB (Step 2.0/2.1; mirrors lower 32 MiB when cfg_vrom64=0)
 constexpr uint32_t TEX_SHEET_W = 2048;
 constexpr uint32_t TEX_SHEET_H = 1024;
 constexpr uint32_t TEX_PAGES = 2;

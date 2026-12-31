@@ -280,7 +280,7 @@ def _build_sidecar_sv(lpddr_map: dict[str, str]) -> str:
         "    assign m3_cal_reset_n    = m3_cal_reset_n_r;",
         "",
         "    wire [29:0] m3_axi_awaddr, m3_axi_araddr;",
-        "    wire [27:0] m3_awaddr28, m3_araddr28;",
+        "    wire [28:0] m3_awaddr29, m3_araddr29;",
         "    wire [7:0]  m3_axi_awlen, m3_axi_arlen;",
         "    wire        m3_axi_awvalid, m3_axi_awready, m3_axi_wlast, m3_axi_wvalid, m3_axi_wready;",
         "    wire [255:0] m3_axi_wdata, m3_axi_rdata;",
@@ -288,13 +288,13 @@ def _build_sidecar_sv(lpddr_map: dict[str, str]) -> str:
         "    wire        m3_axi_bvalid, m3_axi_bready;",
         "    wire [1:0]  m3_axi_bresp, m3_axi_rresp;",
         "    wire        m3_axi_arvalid, m3_axi_arready, m3_axi_rlast, m3_axi_rvalid, m3_axi_rready;",
-        "    assign m3_axi_awaddr = {2'b00, m3_awaddr28};",
-        "    assign m3_axi_araddr = {2'b00, m3_araddr28};",
+        "    assign m3_axi_awaddr = {1'b0, m3_awaddr29};",
+        "    assign m3_axi_araddr = {1'b0, m3_araddr29};",
         "",
         "    wire [31:0] m3_lite_rdata;",
         "    wire        m3_lite_arvalid, m3_lite_arready, m3_lite_rvalid, m3_lite_rready;",
         "",
-        "    wire [28:0] m3_host_address;",
+        "    wire [29:0] m3_host_address;",
         "    wire [3:0]  m3_host_byteenable;",
         "    wire        m3_host_read, m3_host_write, m3_host_waitrequest, m3_host_readdatavalid;",
         "    wire [31:0] m3_host_writedata, m3_host_readdata;",
@@ -421,7 +421,7 @@ def _build_sidecar_sv(lpddr_map: dict[str, str]) -> str:
         "        .host_waitrequest   (m3_host_waitrequest),",
         "        .host_readdatavalid (m3_host_readdatavalid),",
         "        .host_readdata      (m3_host_readdata),",
-        "        .axi_awaddr         (m3_awaddr28),",
+        "        .axi_awaddr         (m3_awaddr29),",
         "        .axi_awlen          (m3_axi_awlen),",
         "        .axi_awvalid        (m3_axi_awvalid),",
         "        .axi_awready        (m3_axi_awready),",
@@ -433,7 +433,7 @@ def _build_sidecar_sv(lpddr_map: dict[str, str]) -> str:
         "        .axi_bvalid         (m3_axi_bvalid),",
         "        .axi_bresp          (m3_axi_bresp),",
         "        .axi_bready         (m3_axi_bready),",
-        "        .axi_araddr         (m3_araddr28),",
+        "        .axi_araddr         (m3_araddr29),",
         "        .axi_arlen          (m3_axi_arlen),",
         "        .axi_arvalid        (m3_axi_arvalid),",
         "        .axi_arready        (m3_axi_arready),",
@@ -741,6 +741,7 @@ qsys_top soc_inst (
     extra_qsf += "set_global_assignment -name IP_FILE model3/ip/EMIF_Qsys/EMIF_Qsys_emif_ddr4a_0.ip\n"
     extra_qsf += "set_instance_assignment -name AUTO_CLOCK_ENABLE_RECOGNITION OFF -to u_model3|u_sys|u_cpu|u_lsu\n"
     extra_qsf += 'set_instance_assignment -name AUTO_CLOCK_ENABLE_RECOGNITION OFF -to "u_model3|u_sys|u_cpu|fetch_pc[*]"\n'
+    extra_qsf += 'set_instance_assignment -name AUTO_CLOCK_ENABLE_RECOGNITION OFF -to "u_model3|u_sys|u_cpu|u_icache|meta_bypass[*]"\n'
     extra_qsf += "set_global_assignment -name IP_FILE model3/ip/EMIF_Qsys/EMIF_Qsys_reset_in.ip\n"
     extra_qsf += "set_global_assignment -name VERILOG_FILE model3/fes_mister_lpddr_calibration.v\n"
     extra_qsf += "set_global_assignment -name VERILOG_FILE model3/fes_de25_pcm_capture.v\n"

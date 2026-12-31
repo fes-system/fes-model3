@@ -171,6 +171,19 @@ int main(int argc, char** argv) {
     check("burst_rd_1", avs_read(0x08) == 0x55667788u, mem[0x00800004u], 0x55667788u);
     check("burst_rd_2", avs_read(0x08) == 0x99AABBCCu, mem[0x00800008u], 0x99AABBCCu);
 
+    // Upper 32 MiB VROM space (bit 29 = 1, bit 28 = 0): DATA MUST auto-increment
+    const uint32_t hi_addr = (1u << 29) | 0x00100000u;
+    avs_write(0x04, hi_addr);
+    check("hi_addr_readback", avs_read(0x04) == hi_addr, avs_read(0x04), hi_addr);
+    avs_write(0x08, 0xA1B2C3D4u);
+    avs_write(0x08, 0xE5F60718u);
+    check("hi_auto_inc_addr", avs_read(0x04) == hi_addr + 8u, avs_read(0x04), hi_addr + 8u);
+    check("hi_wr_data_0", mem[hi_addr] == 0xA1B2C3D4u, mem[hi_addr], 0xA1B2C3D4u);
+    check("hi_wr_data_1", mem[hi_addr + 4u] == 0xE5F60718u, mem[hi_addr + 4u], 0xE5F60718u);
+    avs_write(0x04, hi_addr);
+    check("hi_rd_data_0", avs_read(0x08) == 0xA1B2C3D4u, mem[hi_addr], 0xA1B2C3D4u);
+    check("hi_rd_data_1", avs_read(0x08) == 0xE5F60718u, mem[hi_addr + 4u], 0xE5F60718u);
+
     // Register space (bit 28 = 1): DATA and DATA_NOINC must NOT auto-increment
     const uint32_t reg_addr = (1u << 28) | 0x08u;
     avs_write(0x04, reg_addr);

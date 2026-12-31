@@ -465,7 +465,7 @@ struct Sim {
     }
 
     void host_write(uint32_t addr, uint32_t data, uint8_t be = 0xF) {
-        top->host_address    = addr & 0x1FFFFFFFu;
+        top->host_address    = addr & 0x3FFFFFFFu;
         top->host_writedata  = data;
         top->host_byteenable = be;
         top->host_write      = 1;
@@ -477,7 +477,7 @@ struct Sim {
     }
 
     uint32_t host_read(uint32_t addr) {
-        top->host_address    = addr & 0x1FFFFFFFu;
+        top->host_address    = addr & 0x3FFFFFFFu;
         top->host_byteenable = 0xF;
         top->host_read       = 1;
         top->host_write      = 0;

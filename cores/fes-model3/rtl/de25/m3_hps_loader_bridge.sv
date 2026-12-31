@@ -4,7 +4,7 @@
 //
 // Register map (byte offset, 32-bit word accesses):
 //   0x00 (R)  : ID            = 32'h4D33_4831 ("M3H1")
-//   0x04 (RW) : ADDR          = {3'b0, cursor[28:0]} (bit 28: 0=Bank B, 1=M3L1 regs)
+//   0x04 (RW) : ADDR          = {2'b0, cursor[29:0]} (29:28: 00=Bank B low, 01=M3L1 regs, 10=Bank B hi VROM)
 //   0x08 (RW) : DATA          = 32-bit R/W at cursor; auto-increments cursor+=4 when !cursor[28]
 //   0x0C (RW) : DATA_NOINC    = 32-bit R/W at cursor without auto-increment
 //   0x10 (R)  : BRIDGE_STATUS = {26'd0, timed_out, exec_hold, busy, grant_valid_mon, memory_ready_mon, running_mon}
@@ -33,8 +33,8 @@ module m3_hps_loader_bridge #(
     input  logic        memory_ready_mon,
     input  logic        running_mon,
 
-    // 29-bit Avalon-MM master to m3_de25_system host_* port
-    output logic [28:0] host_address,
+    // 30-bit Avalon-MM master to m3_de25_system host_* port
+    output logic [29:0] host_address,
     output logic [3:0]  host_byteenable,
     output logic        host_read,
     output logic        host_write,
@@ -55,7 +55,7 @@ module m3_hps_loader_bridge #(
     } state_t;
 
     state_t      state;
-    logic [28:0] cursor;
+    logic [29:0] cursor;
     logic        auto_inc;
     logic [31:0] wr_data_lat;
     logic [3:0]  wr_be_lat;
@@ -82,7 +82,7 @@ module m3_hps_loader_bridge #(
 
         if (rst) begin
             state        <= ST_IDLE;
-            cursor       <= 29'd0;
+            cursor       <= 30'd0;
             auto_inc     <= 1'b0;
             wr_data_lat  <= 32'd0;
             wr_be_lat    <= 4'hF;
@@ -101,7 +101,7 @@ module m3_hps_loader_bridge #(
                             state       <= ST_WR_WAIT;
                         end else begin
                             if (reg_idx == 4'h1) begin
-                                cursor    <= {avs_writedata[28:2], 2'b00};
+                                cursor    <= {avs_writedata[29:2], 2'b00};
                                 timed_out <= 1'b0;
                             end
                             avs_writeresponsevalid <= 1'b1;
@@ -113,7 +113,7 @@ module m3_hps_loader_bridge #(
                         end else begin
                             unique case (reg_idx)
                                 4'h0:    avs_readdata <= BRIDGE_ID;
-                                4'h1:    avs_readdata <= {3'd0, cursor};
+                                4'h1:    avs_readdata <= {2'd0, cursor};
                                 4'h4:    avs_readdata <= {26'd0, timed_out, exec_hold, busy, grant_valid_mon, memory_ready_mon, running_mon};
                                 default: avs_readdata <= 32'd0;
                             endcase
@@ -124,7 +124,7 @@ module m3_hps_loader_bridge #(
 
                 ST_WR_WAIT: begin
                     if (!host_waitrequest) begin
-                        if (auto_inc) cursor <= cursor + 29'd4;
+                        if (auto_inc) cursor <= cursor + 30'd4;
                         to_cnt                 <= 16'd0;
                         avs_writeresponsevalid <= 1'b1;
                         state                  <= ST_IDLE;
@@ -157,7 +157,7 @@ module m3_hps_loader_bridge #(
                 ST_RD_WAIT: begin
                     if (host_readdatavalid) begin
                         avs_readdata      <= host_readdata;
-                        if (auto_inc) cursor <= cursor + 29'd4;
+                        if (auto_inc) cursor <= cursor + 30'd4;
                         to_cnt            <= 16'd0;
                         avs_readdatavalid <= 1'b1;
                         state             <= ST_IDLE;

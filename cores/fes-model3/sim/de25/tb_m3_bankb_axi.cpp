@@ -3118,6 +3118,145 @@ int main(int argc, char** argv) {
         chk("reg3_security_rd_addr", ok_rd_sec && ar_sec == 0x01020000u && !top->axi_fault, ar_sec);
     }
 
+    // -------------------------------------------------------------------------
+    // 64 MiB VROM window (bit 28 = 0x1000_0000) & palette-snoop exclusion test
+    // -------------------------------------------------------------------------
+    {
+        // Reset cleanly
+        top->rst = 1;
+        top->guest_rst = 1;
+        top->memory_ready = 1;
+        top->cfg_vrom64 = 0;
+        top->ldr_req = 0;
+        top->r3d_mem_req = 0;
+        aw_q.clear(); w_q.clear(); b_q.clear();
+        snoops.clear();
+        w_beats_in_burst = 0;
+        b_fast = true;
+        tick();
+        top->rst = 0;
+        tick();
+
+        // Loader write to upper VROM at 0x1014_0010 (aliases lower Tilegen palette offset if bit 28 ignored)
+        uint32_t hi_aw = 0;
+        bool hi_wr_ok = false;
+        top->ldr_req = 1;
+        top->ldr_we = 1;
+        top->ldr_clear_beat = 0;
+        top->ldr_addr = 0x10140010u >> 2;
+        top->ldr_be = 0xF;
+        top->ldr_wdata = 0xCAFE1234u;
+        for (int c = 0; c < 64; ++c) {
+            top->eval();
+            if (top->axi_awvalid && top->axi_awready) hi_aw = top->axi_awaddr;
+            if (top->ldr_ack) { hi_wr_ok = true; break; }
+            tick();
+        }
+        top->ldr_req = 0;
+        tick();
+        chk("hi_vrom_ldr_aw_and_no_pal_snoop",
+            hi_wr_ok && hi_aw == 0x10140000u && snoops.empty() && !top->axi_fault,
+            hi_aw);
+
+        // Helper: issue one VROM read via r3d_mem region 3 and serve distinct data per AXI address
+        auto vrom_read = [&](uint32_t word_addr, uint32_t* got_ar, uint32_t* got_data) -> bool {
+            *got_ar = 0;
+            *got_data = 0;
+            bool saw_ar = false;
+            int beats_left = 0;
+            uint32_t burst_base = 0;
+            top->r3d_mem_req = 1;
+            top->r3d_mem_we = 0;
+            top->r3d_mem_region = 3;
+            top->r3d_mem_addr = word_addr;
+            top->r3d_mem_be = 0xF;
+            for (int c = 0; c < 128; ++c) {
+                top->eval();
+                bool ar_hs = top->axi_arvalid && top->axi_arready;
+                bool r_hs  = top->axi_rvalid && top->axi_rready;
+                if (ar_hs && !saw_ar) {
+                    *got_ar = top->axi_araddr;
+                    burst_base = top->axi_araddr;
+                    beats_left = int(top->axi_arlen) + 1;
+                    saw_ar = true;
+                }
+                if (top->r3d_mem_ack) {
+                    *got_data = uint32_t(top->r3d_mem_rdata & 0xFFFFFFFFu);
+                    top->r3d_mem_req = 0;
+                    tick();
+                    while (top->axi_rvalid || beats_left > 0) {
+                        top->eval();
+                        if (top->axi_rvalid && top->axi_rready) {
+                            beats_left--;
+                            if (beats_left > 0) {
+                                uint32_t idx = 16u - uint32_t(beats_left);
+                                for (int i = 0; i < 8; ++i)
+                                    top->axi_rdata[i] = burst_base ^ (idx * 0x100u + uint32_t(i));
+                                top->axi_rlast = (beats_left == 1);
+                            } else {
+                                top->axi_rvalid = 0;
+                                top->axi_rlast = 0;
+                            }
+                        } else if (beats_left > 0 && !top->axi_rvalid) {
+                            top->axi_rvalid = 1;
+                            top->axi_rresp = 0;
+                            uint32_t idx = 16u - uint32_t(beats_left);
+                            for (int i = 0; i < 8; ++i)
+                                top->axi_rdata[i] = burst_base ^ (idx * 0x100u + uint32_t(i));
+                            top->axi_rlast = (beats_left == 1);
+                        }
+                        tick();
+                    }
+                    return true;
+                }
+                tick();
+                if (r_hs) {
+                    beats_left--;
+                    if (beats_left > 0) {
+                        uint32_t idx = 16u - uint32_t(beats_left);
+                        for (int i = 0; i < 8; ++i)
+                            top->axi_rdata[i] = burst_base ^ (idx * 0x100u + uint32_t(i));
+                        top->axi_rlast = (beats_left == 1);
+                    } else {
+                        top->axi_rvalid = 0;
+                        top->axi_rlast = 0;
+                    }
+                } else if (beats_left > 0 && !top->axi_rvalid) {
+                    top->axi_rvalid = 1;
+                    top->axi_rresp = 0;
+                    uint32_t idx = 16u - uint32_t(beats_left);
+                    for (int i = 0; i < 8; ++i)
+                        top->axi_rdata[i] = burst_base ^ (idx * 0x100u + uint32_t(i));
+                    top->axi_rlast = (beats_left == 1);
+                }
+            }
+            top->r3d_mem_req = 0;
+            top->axi_rvalid = 0;
+            top->axi_rlast = 0;
+            return false;
+        };
+
+        // cfg_vrom64 = 0: word 0x80_0000 wraps to 0x0400_0000
+        top->guest_rst = 1; tick();
+        top->cfg_vrom64 = 0;
+        top->guest_rst = 0; tick();
+        uint32_t ar_wrap = 0, d_wrap = 0;
+        bool ok_wrap = vrom_read(0x800000u, &ar_wrap, &d_wrap);
+        chk("vrom64_off_wraps_to_low", ok_wrap && ar_wrap == 0x04000000u && d_wrap == 0x04000000u, ar_wrap);
+
+        // cfg_vrom64 = 1: word 0x00_0000 -> 0x0400_0000, word 0x80_0000 -> 0x1000_0000 (same geo_set=0!)
+        top->guest_rst = 1; tick();
+        top->cfg_vrom64 = 1;
+        top->guest_rst = 0; tick();
+        uint32_t ar_lo = 0, d_lo = 0, ar_hi = 0, d_hi = 0, ar_lo2 = 0, d_lo2 = 0;
+        bool ok_lo  = vrom_read(0x000000u, &ar_lo,  &d_lo);
+        bool ok_hi  = vrom_read(0x800000u, &ar_hi,  &d_hi);
+        bool ok_lo2 = vrom_read(0x000000u, &ar_lo2, &d_lo2);
+        chk("vrom64_on_low_ar",  ok_lo  && ar_lo == 0x04000000u && d_lo == 0x04000000u, ar_lo);
+        chk("vrom64_on_high_ar", ok_hi  && ar_hi == 0x10000000u && d_hi == 0x10000000u, ar_hi);
+        chk("vrom64_on_tag_no_alias", ok_lo2 && ar_lo2 == 0x04000000u && d_lo2 == 0x04000000u && !top->axi_fault, d_lo2);
+    }
+
     std::printf("%s: m3_bankb_axi (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     delete top;
     return fails ? 1 : 0;

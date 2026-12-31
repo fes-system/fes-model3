@@ -18,7 +18,7 @@ data is copied or included.
 | `m3_mpc105.sv` | Motorola MPC105/MPC106 PCI bridge (Address Map B, Dev 0 MPC105 `0x00011057` / MPC106 `0x00021057` in 1 M20K, Dev 13 Real3D Mercury/Pro-1000, Dev 14 NCR 53C810A `0x00011000`, Dev 16 Step 2.0, direct `0xF8FFF000` writes for Step 1.x). |
 | `m3_jtag.sv` | IEEE 1149.1 TAP FSM and 10-device Step 1.x / 17-device Step 2.x daisy chain (`Jupiter`, `Mercury`, `Venus`, `Earth0..1`, `3D-RAM 0..7`, `Mars00..01`, `Mars10..11`), Step 2.1 Jupiter `0x516C_7057` / Earth `0x516C_5057` IDCODEs, modewords (`block_culling`, `sun_clamp_en`), and Mercury 57-bit `IR=0x09` config register. |
 | `m3_sec_5881.sv` | Sega `315-5881` counter-mode stream cipher and VLC line decompressor (`0xF01A_0000..0xF01A_003F` / `0xFE1A_0000`, 2 M20Ks, 0 DSPs; disabled when `sec_key == 0`). |
-| `m3_io_5649.sv` | Sega `315-5649` I/O controller + built-in `93C46` 64×16 serial EEPROM (1 M20K + 64-bit written mask, host preload/readback port). |
+| `m3_io_5649.sv` | Sega `315-5649` I/O controller + built-in `93C46` 64×16 serial EEPROM (1 M20K + 64-bit written mask, host preload/readback port) + optional simulated `CSkiBoard` (`cfg_ski`, `CFG` bit 4) for *Ski Champ* (`0xCF..0xCC` init -> `0x80` -> `0xD0..0xDF` mode replies). |
 | `m3_rtc_72421.sv` | Epson RTC-72421 BCD clock with leap-year rollover and `0x03` battery-OK byte `+1`. |
 | `m3_usart_8251.sv` | NEC uPD71051 / Intel 8251 MIDI USART with `TxRDY` hold-clear timer (IRQ `0x40`) and 16-byte TX FIFO. |
 | `m3_sys_regs.sv` | Mainboard system registers (`0x08` active-low CROM bank, `0x0C`/`0x10` JTAG TAP, `0x14`/`0x18` IRQ mask/pending/W1C + Tilegen ack, `0x1C` status) and unmasked `scsi_irq -> ppc_int_n` OR. |
@@ -40,6 +40,6 @@ This preserves the last pixels when the next pair already selects another
 layer. The DE25 palette takes one request per clock. With an external
 palette, the emitter advances on acknowledgement.
 
-Targets: `lint` (all 12 modules, `-Wall`, 0 warnings), `test-tilegen`, `test-53c810`, `test-periph`.
+Targets: `lint` (all 12 modules, `-Wall`, 0 warnings), `test-tilegen`, `test-53c810`, `test-ski`, `test-periph`.
 Out-of-context Agilex 5 fit results live in
 [`cores/fes-model3/fit/periph/RESULTS.md`](../../fit/periph/RESULTS.md).
