@@ -779,17 +779,19 @@ module m3_bankb_axi (
     wire map_request = tg_vram_req && !tg_vram_we && !tg_vram_ack && map_read;
     wire [27:0] map_burst_byte = {12'h14F, map_block, 9'd0};
 
-    (* ramstyle = "M20K, no_rw_check" *) logic [255:0] map_names [0:1023];
-    (* ramstyle = "M20K, no_rw_check" *) logic [255:0] map_rows [0:255];
-    logic [255:0] names_q, rows_q;
+    // Fill an entire AXI beat but address a pair of words on the RAM
+    // read port. Tilegen holds the word address through acknowledgement.
+    (* ramstyle = "M20K, no_rw_check" *) logic [3:0][63:0] map_names [0:1023];
+    (* ramstyle = "M20K, no_rw_check" *) logic [3:0][63:0] map_rows [0:255];
+    logic [63:0] names_q, rows_q;
     always_ff @(posedge clk) begin
         if (map_return && map_block[6])
             map_names[{map_block[5:0], rd_fill_cnt}] <= axi_rdata;
         if (map_return && !map_block[6])
             map_rows[{map_block[3:0], rd_fill_cnt}] <= axi_rdata;
         if (map_request) begin
-            names_q <= map_names[tg_vram_addr[12:3]];
-            rows_q  <= map_rows[tg_vram_addr[10:3]];
+            names_q <= map_names[tg_vram_addr[12:3]][tg_vram_addr[2:1]];
+            rows_q  <= map_rows[tg_vram_addr[10:3]][tg_vram_addr[2:1]];
         end
     end
 
@@ -904,9 +906,9 @@ module m3_bankb_axi (
     // request (including address) through ack, so a lookup cannot race a
     // CPU write. Invalidate the affected line as soon as the write posts.
     // Misses still wait for outstanding TGV writes before going to DDR.
-    (* ramstyle = "M20K, no_rw_check" *) logic [255:0] tgv_lines [0:1023];
+    (* ramstyle = "M20K, no_rw_check" *) logic [3:0][63:0] tgv_lines [0:1023];
     (* ramstyle = "M20K, no_rw_check" *) logic [5:0] tgv_tags [0:1023];
-    logic [255:0] tgv_q;
+    logic [63:0] tgv_q;
     logic [5:0] tgv_tag_q;
     logic [10:0] tgv_init;
     logic tgv_checked;
@@ -936,7 +938,7 @@ module m3_bankb_axi (
             tgv_tags[tgv_set] <= 6'd0;
         end
         if (tgv_lookup) begin
-            tgv_q     <= tgv_lines[tgv_set];
+            tgv_q     <= tgv_lines[tgv_set][tg_vram_addr[2:1]];
             tgv_tag_q <= tgv_tags[tgv_set];
         end
     end
@@ -1894,11 +1896,12 @@ module m3_bankb_axi (
                 fb_scan_ack  <= 1'b1;
             end
             if (map_pending && map_request && !tgv_reset) begin
-                tg_vram_rdata <= ext_w32(tg_vram_addr[13] ? names_q : rows_q, tg_vram_addr[2:0]);
+                tg_vram_rdata <= tg_vram_addr[13] ? names_q[tg_vram_addr[0]*32 +: 32] :
+                                                  rows_q[tg_vram_addr[0]*32 +: 32];
                 tg_vram_ack   <= 1'b1;
             end else if (req_tgv_rd && tgv_rd_hit && !tgv_reset && !req_ldr &&
                 !ldr_wr_inflight && !ldr_rd_inflight) begin
-                tg_vram_rdata <= ext_w32(tgv_q, tg_vram_addr[2:0]);
+                tg_vram_rdata <= tgv_q[tg_vram_addr[0]*32 +: 32];
                 tg_vram_ack   <= 1'b1;
             end
 

@@ -754,12 +754,6 @@ qsys_top soc_inst (
     extra_qsf += "set_global_assignment -name SEARCH_PATH model3/m68000\n"
     extra_qsf += 'set_instance_assignment -name AUTO_CLOCK_ENABLE_RECOGNITION OFF -to "u_model3|u_sound|u_m68k"\n'
     extra_qsf += 'set_instance_assignment -name ALLOW_SYNCH_CTRL_USAGE OFF -to "u_model3|u_sound|u_m68k"\n'
-    # These 16-entry response queues would leave most of an M20K unused.
-    for direction in ("read", "write"):
-        ram = ("soc_inst|mm_interconnect_0|subsys_hps_f2sdram_adapter_axi4_sub_agent|"
-               f"{direction}_rsp_fifo|my_altera_avalon_sc_fifo_wr|"
-               "gen_blk9.gen_blk10_else.altera_syncram_component")
-        extra_qsf += f'set_instance_assignment -name RAMSTYLE_ATTRIBUTE MLAB -to "{ram}"\n'
     # Keep the 150 MHz CPU on the performance recipe. The 100 MHz
     # clients can share more logic during synthesis.
     for cell in ("u_bankb", "u_sound", "u_loader", "u_sys|u_r3d"):
