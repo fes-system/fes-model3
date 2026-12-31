@@ -119,7 +119,7 @@ module m3_sound_board
     wire        m68k_reset_out, m68k_halt_out, m68k_bus_oe;
     /* verilator lint_on UNUSEDSIGNAL */
 
-    m68000 #(.ADDR_REG(M68K_ADDR_REG)) u_m68k (
+    m68000 #(.ADDR_REG(M68K_ADDR_REG), .STEP_RAM(1)) u_m68k (
         .clk        (clk),
         .rst        (rst || !sound_boot_valid),
         .clk_en_p   (clk_en_p),

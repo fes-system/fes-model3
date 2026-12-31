@@ -2,7 +2,7 @@
 VERILATOR ?= verilator
 BUILD     ?= build
 FES_ROOT  ?= ../../../../../fes-system-main
-FES_REF   ?= b34aa73e79bfabdc3e18f10a900860e1ce4596f8
+FES_REF   ?= e27744c575eaf065b8b8e1f5d522851852b8de20
 
 SOUND_DIR := ../../rtl/sound
 M68K_DIR  := $(BUILD)/m68000
@@ -18,7 +18,9 @@ SOUND_SRCS := \
 	$(SOUND_DIR)/m3_scsp_dsp.sv \
 	$(SOUND_DIR)/m3_scsp_voice.sv \
 	$(SOUND_DIR)/m3_sound_board.sv \
-	$(SOUND_DIR)/m3_audio_resampler.sv
+	$(SOUND_DIR)/m3_audio_resampler.sv \
+	$(SOUND_DIR)/cdi_fmv_mp2.sv \
+	$(SOUND_DIR)/m3_dsb2.sv
 
 ALL_SRCS   := $(M68K_SRCS) $(SOUND_SRCS)
 INC_FLAGS  := -I$(M68K_DIR) -I$(SOUND_DIR)

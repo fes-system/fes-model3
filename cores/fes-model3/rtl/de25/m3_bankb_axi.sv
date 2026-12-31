@@ -33,6 +33,9 @@
 //   0x0600_0000 (  1 MiB): Sound Master SCSP RAM (snd_mem reg 0, BE16 <-> LE16)
 //   0x0610_0000 (  1 MiB): Sound Slave  SCSP RAM (snd_mem reg 1, BE16 <-> LE16)
 //   0x0620_0000 (512 KiB): Sound 68K Program ROM (snd_mem reg 2, guest R/O)
+//   0x0628_0000 (128 KiB): DSB2 68K Program ROM (snd_mem reg 4, guest R/O)
+//   0x062A_0000 (128 KiB): DSB2 Work RAM (snd_mem reg 5)
+//   0x1200_0000 ( 32 MiB): DSB2 Layer II ROM (snd_mem regs 6, 7, guest R/O)
 //   0x0700_0000 ( 16 MiB): Sound Sample ROM (snd_mem reg 3, guest R/O)
 //   0x0800_0000 (128 MiB): Banked CROM (sys_mem reg 2, guest R/O)
 
@@ -167,7 +170,7 @@ module m3_bankb_axi (
     // Sound board 16-bit memory port (Regions: 0=ram1, 1=ram2, 2=prg, 3=samples)
     input  logic         snd_mem_req,
     input  logic         snd_mem_we,
-    input  logic [1:0]   snd_mem_region,
+    input  logic [2:0]   snd_mem_region,
     input  logic [23:1]  snd_mem_addr,
     input  logic [1:0]   snd_mem_be,
     input  logic [15:0]  snd_mem_wdata,
@@ -447,16 +450,17 @@ module m3_bankb_axi (
     wire [27:0] tgv_byte_addr      = {8'b0001_0100, tg_vram_addr, 2'b00};
     wire [27:0] tgp_byte_addr      = {11'b0001_0101_000, tg_pal_addr, 2'b00};
 
-    logic [27:0] snd_byte_addr;
+    logic [28:0] snd_byte_addr;
     always_comb begin
         unique case (snd_mem_region)
-            2'd0:    snd_byte_addr = {8'h60, snd_mem_addr[19:1], 1'b0};
-            2'd1:    snd_byte_addr = {8'h61, snd_mem_addr[19:1], 1'b0};
-            2'd2:    snd_byte_addr = {9'b0110_0010_0, snd_mem_addr[18:1], 1'b0};
-            default: snd_byte_addr = {4'h7, snd_mem_addr[23:1], 1'b0};
+            3'd0, 3'd1: snd_byte_addr = {8'h30, snd_mem_region[0], snd_mem_addr[19:1], 1'b0};
+            3'd2:       snd_byte_addr = {10'h0c4, snd_mem_addr[18:1], 1'b0};
+            3'd3:       snd_byte_addr = {5'h07, snd_mem_addr[23:1], 1'b0};
+            3'd4, 3'd5: snd_byte_addr = {11'h18a, snd_mem_region[0], snd_mem_addr[16:1], 1'b0};
+            default:    snd_byte_addr = {4'h9, snd_mem_region[0], snd_mem_addr[23:1], 1'b0};
         endcase
     end
-    wire snd_ro = snd_mem_region[1];
+    wire snd_ro = snd_mem_region[1] || snd_mem_region == 3'd4;
 
     // -------------------------------------------------------------------------
     // 1-line (32-byte) coherent read-hit buffers
@@ -995,7 +999,9 @@ module m3_bankb_axi (
         if (snd_lookup || snd_store) begin
             snd_tags_q  <= snd_tags[snd_set];
             snd_set_q   <= snd_set;
-            snd_addr_q  <= snd_byte_addr[27:1];
+            // Bit 27 is zero in both physical sound windows. Include bit
+            // 28 instead so the high read-only ROM has distinct tags.
+            snd_addr_q  <= {snd_byte_addr[28], snd_byte_addr[26:1]};
             snd_cold_q  <= snd_cold;
             snd_be_q    <= snd_mem_be;
             snd_wdata_q <= snd_mem_wdata;
@@ -2400,7 +2406,7 @@ module m3_bankb_axi (
                 queued      <= NEXT_SND;
                 follow_lane <= {snd_byte_addr[1], snd_byte_addr[4:2]};
                 snd_aborted <= 1'b0;
-                axi_araddr  <= {1'b0, snd_byte_addr[27:5], 5'b0};
+                axi_araddr  <= {snd_byte_addr[28:5], 5'b0};
                 axi_arlen   <= 8'd0;
                 axi_arvalid <= 1'b1;
             end else if (allow_system && follow_slot && sys_rd_elig) begin
@@ -2511,9 +2517,9 @@ module m3_bankb_axi (
                             if (snd_rd_elig) begin
                                 rd_client   <= RCL_SND;
                                 snd_aborted <= 1'b0;
-                                rd_beat     <= {1'b0, snd_byte_addr[27:5]};
+                                rd_beat     <= snd_byte_addr[28:5];
                                 rd_sub      <= {snd_byte_addr[1], snd_byte_addr[4:2]};
-                                axi_araddr  <= {1'b0, snd_byte_addr[27:5], 5'b00000};
+                                axi_araddr  <= {snd_byte_addr[28:5], 5'b00000};
                                 axi_arlen   <= 8'd0;
                                 axi_arvalid <= 1'b1;
                                 rd_state    <= RD_AR;
