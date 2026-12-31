@@ -660,11 +660,13 @@ module ppc603e_fpu
                             logic [31:0] nf, mask;
                             nf = cur_fpscr;
                             unique case (cur_op)
-                                FP_MTFSF: begin
+                                FP_MTFSF, FP_MTFSFI: begin
+                                    logic immediate;
+                                    immediate = cur_op == FP_MTFSFI;
                                     for (int k = 0; k < 8; k++)
-                                        if (cur_fm[k]) nf[4*k +: 4] = frb_q[4*k +: 4];
+                                        if (immediate ? cur_crb_d[4:2] == 3'(7-k) : cur_fm[k])
+                                            nf[4*k +: 4] = immediate ? cur_imm4 : frb_q[4*k +: 4];
                                 end
-                                FP_MTFSFI: nf[31 - 4*int'(cur_crb_d[4:2]) -: 4] = cur_imm4;
                                 FP_MTFSB0, FP_MTFSB1: begin
                                     // VX, FEX and the reserved bit are overwritten
                                     // by fpscr_recompute and cannot raise FX.
@@ -1073,7 +1075,9 @@ module ppc603e_fpu
                         normalized = add_sum[110] ? add_sum[111:1] : add_sum[110:0];
                         if (add_sum[110]) begin
                             exp_a <= exp_b + 14'sd1;
-                            acc_a <= {1'b0, normalized};
+                            // ST_ROUND only consumes the top 53 bits.
+                            // The low digits feed guard/round/sticky here.
+                            acc_a[109:57] <= normalized[109:57];
                         end
                         rnd_is_zero     <= 1'b0;
                         rnd_tiny_before <= 1'b0;
@@ -1098,7 +1102,10 @@ module ppc603e_fpu
                     end
                 end
 
-                ST_NORM: begin
+                // Pack a rounded single subnormal with the same leading
+                // bit and left shifts used for normalizing an exact sum.
+                // Its exponent is already biased for the double result.
+                ST_NORM, ST_PACK_SN: begin
                     if (acc_a == 112'd0 && !acc_sticky) begin
                         rnd_is_zero     <= 1'b1;
                         rnd_zero_sign   <= sign_a;
@@ -1109,7 +1116,7 @@ module ppc603e_fpu
                         acc_sticky <= acc_sticky | acc_a[0];
                         acc_a      <= {1'b0, acc_a[111:1]};
                         exp_a      <= exp_a + 14'sd1;
-                    end else if (cur_single && exp_a >= -14'sd111 && exp_a < 14'sd127 &&
+                    end else if (state == ST_NORM && cur_single && exp_a >= -14'sd111 && exp_a < 14'sd127 &&
                                  (|acc_a[109:94])) begin
                         logic [27:0] bits;
                         logic sticky;
@@ -1139,6 +1146,9 @@ module ppc603e_fpu
                     end else if (!acc_a[109]) begin
                         acc_a <= {acc_a[110:0], 1'd0};
                         exp_a <= exp_a - 14'sd1;
+                    end else if (state == ST_PACK_SN) begin
+                        fin_res <= {sign_a, exp_a[10:0], acc_a[108:86], 29'd0};
+                        state   <= ST_FINISH;
                     end else begin
                         logic tiny;
                         tiny = (exp_a < norm_emin);
@@ -1191,25 +1201,9 @@ module ppc603e_fpu
                     fin_wr_fpr   <= 1'b1;
                     fin_wr_crf   <= 1'b0;
                     fin_is_cmp   <= 1'b0;
-                    acc_a <= {pack_sn_frac, 60'd0};
+                    acc_a <= {2'b0, pack_sn_frac, 58'd0};
                     exp_a <= 14'sd1022 - 14'sd126;
                     state <= pack_need_sn ? ST_PACK_SN : ST_FINISH;
-                end
-
-                ST_PACK_SN: begin
-                    if (acc_a[111:96] == 16'd0) begin
-                        acc_a <= {acc_a[95:0], 16'd0};
-                        exp_a <= exp_a - 14'sd16;
-                    end else if (acc_a[111:108] == 4'd0) begin
-                        acc_a <= {acc_a[107:0], 4'd0};
-                        exp_a <= exp_a - 14'sd4;
-                    end else if (!acc_a[111]) begin
-                        acc_a <= {acc_a[110:0], 1'd0};
-                        exp_a <= exp_a - 14'sd1;
-                    end else begin
-                        fin_res <= {sign_a, exp_a[10:0], acc_a[110:88], 29'd0};
-                        state   <= ST_FINISH;
-                    end
                 end
 
                 ST_CTIW_DONE: begin
