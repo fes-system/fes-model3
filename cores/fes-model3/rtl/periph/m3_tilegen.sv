@@ -75,7 +75,17 @@ module m3_tilegen #(
     // -------------------------------------------------------------------------
     logic [31:0] regs [0:31];
 
-    assign reg_rdata = regs[reg_addr];
+    // Only the parallel display and raster taps need flip-flops. Keep
+    // CPU readback for all 32 words in a single asynchronous MLAB bank.
+    // Invalidate on reset without clearing the memory itself.
+    (* ramstyle = "MLAB" *) logic [31:0] readback [0:31];
+    logic [31:0] written;
+    always_ff @(posedge clk) begin
+        if (rst) written <= '0;
+        else if (reg_req && reg_we) written[reg_addr] <= 1'b1;
+        if (!rst && reg_req && reg_we) readback[reg_addr] <= reg_wdata;
+    end
+    assign reg_rdata = written[reg_addr] ? readback[reg_addr] : 32'd0;
     assign tg_live_order = regs[5'h08][11:8];
 
     wire [8:0] pp_line = regs[5'h02][8:0]; // 0x08
