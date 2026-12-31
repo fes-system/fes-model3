@@ -533,7 +533,7 @@ module r3d_geom
     typedef struct packed {
         logic [31:0] cx, cy, cw, vz, u, v, sh, fd, lb;
     } cvert_t;
-    cvert_t cl_prv_v, cl_cur_v;
+    cvert_t cl_cur_v;
     logic        cl_ram_re;
     logic [4:0]  cl_ram_raddr;
     logic        cl_bank;
@@ -542,8 +542,7 @@ module r3d_geom
     logic [3:0]  cl_nin, cl_nout, cl_i, cl_f, cl_emitted;
     logic [31:0] cl_t;
 
-    // Keep the current vertex on the RAM outputs until the edge is
-    // finished. Forward inside vertices in one cycle. Intersections write
+    // Forward inside vertices in one cycle. Intersections write
     // one independently rounded attribute per cycle to the other bank.
     logic [31:0] cl_fields [0:8];
     assign cl_cur_v = {cl_fields[0], cl_fields[1], cl_fields[2], cl_fields[3], cl_fields[4],
@@ -850,9 +849,45 @@ module r3d_geom
     assign fcmp_gt = fpu_cmp[2];
 
 
+    // Carry only the inside bit and the two operands for the signed
+    // distance to this plane. The closing vertex seeds the first edge.
+    // On a crossing we launch the previous distance as we capture the
+    // current operands, preserving the operand order on all five planes.
+    logic cl_inside;
+    logic [31:0] plane_a, plane_b;
+    wire plane_inside = f32_in_plane(cl_cur_v, cl_plane);
+    wire crossing = state == ST_TRI_CLIP && sub_step == 20 &&
+                    plane_inside != cl_inside && cl_nout < 8;
+    wire [31:0] plane_axis = cl_plane >= 3 ? cl_cur_v.cy : cl_cur_v.cx;
+    always_ff @(posedge clk) begin
+        if (state == ST_TRI_CLIP && (sub_step == 1 || sub_step == 20)) begin
+            cl_inside <= plane_inside;
+            plane_a <= cl_plane[0] ? plane_axis : cl_cur_v.cw;
+            plane_b <= cl_plane == 0 ? R3D_NEAR_PLANE : cl_plane[0] ? cl_cur_v.cw : plane_axis;
+        end
+    end
+
+    // The three distance operations leave nine clocks to reread the
+    // previous vertex through the same field selector as the current
+    // vertex. Restore the current vertex and prefetch field zero on the
+    // last write. The two RAM addresses are always different on that edge.
+    logic [3:0] prior_field;
+    wire gathering = prior_field < 9;
+    wire last_field = prior_field == 8;
+    always_ff @(posedge clk) begin
+        if (rst) prior_field <= 4'd9;
+        else if (crossing) prior_field <= 4'd0;
+        else if (gathering) prior_field <= prior_field + 4'd1;
+    end
+    wire [31:0] cl_b_val = cvert_get(cl_cur_v, gathering ? prior_field : cl_f);
+    wire [31:0] cl_a_val;
+    r3d_sdpram #(.WIDTH(32), .DEPTH(16), .RAM_STYLE("MLAB, no_rw_check")) previous_edge (
+        .clk, .we(gathering), .waddr(prior_field), .wdata(cl_b_val),
+        .re(last_field || (lerping && !gathering && cl_f < 8)),
+        .raddr(last_field ? 4'd0 : cl_f + 4'd1), .rdata(cl_a_val)
+    );
+
     // Lerp A + (B-A)*t with the same three rounding points as the FPU.
-    wire [31:0] cl_a_val = cvert_get(cl_prv_v, cl_f);
-    wire [31:0] cl_b_val = cvert_get(cl_cur_v, cl_f);
     logic [31:0] cl_a_q, cl_a_qq, cl_diff;
     always_ff @(posedge clk) begin
         cl_a_q <= cl_a_val;
@@ -899,12 +934,14 @@ module r3d_geom
             rf = sub_step - {2'd0, poly_nverts, 1'b0} - 6'd3;
             cl_ram_re = rf < {3'd0, poly_nverts};
             cl_ram_raddr = {3'b100, rf[1:0]};
-        end else if (state == ST_TRI_CLIP) begin
+        end else if (state == ST_TRI_CLIP || last_field) begin
             // Start the chain with the closing edge. The first plane
             // reads the transformed vertices directly. Subsequent planes
             // consume the compacted list in the previous output bank.
-            cl_ram_re = sub_step <= 1 || (sub_step == 50 && cl_i + 4'd1 < cl_nin);
-            if (sub_step == 0) p_idx = cl_nin - 4'd1;
+            cl_ram_re = crossing || last_field || sub_step <= 1 || (sub_step == 50 && cl_i + 4'd1 < cl_nin);
+            if (last_field) p_idx = cl_i;
+            else if (crossing) p_idx = (cl_i == 0 ? cl_nin : cl_i) - 4'd1;
+            else if (sub_step == 0) p_idx = cl_nin - 4'd1;
             else if (sub_step == 50) p_idx = cl_i + 4'd1;
             cl_ram_raddr = cl_plane == 0 ? {3'b100, tri_vmap(tri_idx[0], p_idx[1:0])} :
                                            {1'b0, cl_bank, p_idx[2:0]};
@@ -1029,7 +1066,6 @@ module r3d_geom
             cl_i              <= 4'd0;
             cl_f              <= 4'd0;
             cl_emitted        <= 4'd0;
-            cl_prv_v          <= '0;
             tri_idx           <= 2'd0;
             mlod              <= 2'd0;
             tv_pos_w          <= 4'd0;
@@ -2360,22 +2396,12 @@ module r3d_geom
                     if (sub_step == 6'd0) begin
                         sub_step <= 6'd1;
                     end else if (sub_step == 6'd1) begin
-                        cl_prv_v <= cl_cur_v;
                         sub_step <= 6'd20;
                     end else if (sub_step == 6'd20) begin
-                        logic cur_in, prv_in;
-                        cur_in = f32_in_plane(cl_cur_v, cl_plane);
-                        prv_in = f32_in_plane(cl_prv_v, cl_plane);
-                        if ((cur_in != prv_in) && (cl_nout < 4'd8)) begin
+                        if (crossing) begin
                             sub_step <= 6'd21;
-                            case (cl_plane)
-                                3'd0:    call_fpu(FP32_SUB, cl_prv_v.cw, R3D_NEAR_PLANE, ST_TRI_CLIP);
-                                3'd1:    call_fpu(FP32_ADD, cl_prv_v.cx, cl_prv_v.cw,    ST_TRI_CLIP);
-                                3'd2:    call_fpu(FP32_SUB, cl_prv_v.cw, cl_prv_v.cx,    ST_TRI_CLIP);
-                                3'd3:    call_fpu(FP32_ADD, cl_prv_v.cy, cl_prv_v.cw,    ST_TRI_CLIP);
-                                default: call_fpu(FP32_SUB, cl_prv_v.cw, cl_prv_v.cy,    ST_TRI_CLIP);
-                            endcase
-                        end else if (cur_in && (cl_nout < 4'd8)) begin
+                            call_fpu(cl_plane[0] ? FP32_ADD : FP32_SUB, plane_a, plane_b, ST_TRI_CLIP);
+                        end else if (plane_inside && (cl_nout < 4'd8)) begin
                             cl_f     <= 4'd0;
                             sub_step <= 6'd40;
                         end else begin
@@ -2384,13 +2410,7 @@ module r3d_geom
                     end else if (sub_step == 6'd21) begin
                         reg_a    <= fpu_res; // d_prv
                         sub_step <= 6'd22;
-                        case (cl_plane)
-                            3'd0:    call_fpu(FP32_SUB, cl_cur_v.cw, R3D_NEAR_PLANE, ST_TRI_CLIP);
-                            3'd1:    call_fpu(FP32_ADD, cl_cur_v.cx, cl_cur_v.cw,    ST_TRI_CLIP);
-                            3'd2:    call_fpu(FP32_SUB, cl_cur_v.cw, cl_cur_v.cx,    ST_TRI_CLIP);
-                            3'd3:    call_fpu(FP32_ADD, cl_cur_v.cy, cl_cur_v.cw,    ST_TRI_CLIP);
-                            default: call_fpu(FP32_SUB, cl_cur_v.cw, cl_cur_v.cy,    ST_TRI_CLIP);
-                        endcase
+                        call_fpu(cl_plane[0] ? FP32_ADD : FP32_SUB, plane_a, plane_b, ST_TRI_CLIP);
                     end else if (sub_step == 6'd22) begin
                         reg_b    <= fpu_res; // d_cur
                         sub_step <= 6'd23;
@@ -2413,14 +2433,14 @@ module r3d_geom
                         else                                     cl_t <= fpu_res;
                         cl_f     <= 4'd0;
                         sub_step <= 6'd28;
-                    end else if (sub_step == 6'd28) begin
+                    end else if (sub_step == 6'd28 && !gathering) begin
                         // Launch fields 0..8, retire them in cycles 3..11.
                         if (cl_f == 4'd11) begin
                             cl_nout  <= cl_nout + 4'd1;
                             sub_step <= 6'd32;
                         end else cl_f <= cl_f + 4'd1;
                     end else if (sub_step == 6'd32) begin
-                        if (f32_in_plane(cl_cur_v, cl_plane) && (cl_nout < 4'd8)) begin
+                        if (cl_inside && (cl_nout < 4'd8)) begin
                             cl_f     <= 4'd0;
                             sub_step <= 6'd40;
                         end else begin
@@ -2430,7 +2450,6 @@ module r3d_geom
                         cl_nout  <= cl_nout + 4'd1;
                         sub_step <= 6'd50;
                     end else if (sub_step == 6'd50) begin
-                        cl_prv_v <= cl_cur_v;
                         if (cl_i + 4'd1 >= cl_nin) begin
                             if (cl_nout < 4'd3) begin
                                 if (poly_nverts == 3'd4 && tri_idx == 2'd0) begin
