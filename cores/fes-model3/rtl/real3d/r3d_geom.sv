@@ -374,7 +374,6 @@ module r3d_geom
     logic [1:0]  mlod;
     logic        no_lod_tbl, is_inv_mat, mat_is_env, mat_to_reset;
     logic        lod_is_model;
-    logic [23:0] lod_child_ptr;
 
     // Model / polygon / vertex state
     logic [23:0] model_addr;
@@ -825,6 +824,15 @@ module r3d_geom
         state <= ST_FPU_RD1;
     endtask
 
+    // All culling streams advance by one word on acknowledgement.
+    // Keep the entire pointer through the increment so crossing a region
+    // boundary still selects the correct RAM before masking the offset.
+    logic [23:0] mem_word;
+    wire [23:0] next_word = mem_word + 24'd1;
+    assign mem_addr = mem_region[1] ? mem_word : cull_offset(mem_word);
+    wire [11:0] matrix_index = state == ST_VP_MAT_INIT ? vp_env_idx : node_w[1][11:0];
+    wire [23:0] matrix_start = vp_mat_base + {12'd0, matrix_index} * 24'd12;
+
     task automatic call_mem(
         input logic [1:0]  reg_i,
         input logic [23:0] addr_i,
@@ -832,10 +840,14 @@ module r3d_geom
     );
         mem_req    <= 1'b1;
         mem_region <= reg_i;
-        mem_addr   <= addr_i;
+        mem_word   <= addr_i;
         // A read state consumes the word on the acknowledgement edge
         // and can issue its successor on the same edge.
         state      <= ret_i;
+    endtask
+
+    task automatic call_cull(input logic [23:0] ptr, input state_t ret_i);
+        call_mem(cull_region(ptr), ptr, ret_i);
     endtask
 
     // FP32 compare helpers (active right after ST_FPU_WAIT of FP32_CMP)
@@ -979,7 +991,7 @@ module r3d_geom
             reading_lod       <= 1'b0;
             mem_req           <= 1'b0;
             mem_region        <= 2'd0;
-            mem_addr          <= 24'd0;
+            mem_word          <= 24'd0;
             fpu_start         <= 1'b0;
             fpu_op            <= FP32_ADD;
             fpu_a             <= 32'd0;
@@ -1070,8 +1082,6 @@ module r3d_geom
             // root. A direct child uses only the last threshold and blend.
             // ST_LOD_RD joins the two paths regardless of which ends first.
             if (reading_lod && mem_ack) begin
-                logic [23:0] next_word;
-                next_word = lod_base + {18'd0, step + 6'd1};
                 mram_a_we    <= 1'b1;
                 mram_a_waddr <= scratch({3'b111, step[2:0]});
                 mram_a_wdata <= mem_rdata;
@@ -1081,7 +1091,7 @@ module r3d_geom
                 end else begin
                     step       <= step + 6'd1;
                     mem_region <= cull_region(next_word);
-                    mem_addr   <= cull_offset(next_word);
+                    mem_word   <= next_word;
                 end
             end
             // The final orientation consumes the face normal at
@@ -1093,7 +1103,7 @@ module r3d_geom
                  (state == ST_POLY_NEXT && (!poly_match_pass || poly_flip_pass)))) begin
                 mem_req <= 1'b1;
                 mem_region <= model_is_vrom ? 2'd3 : 2'd2;
-                mem_addr <= model_addr + poly_pos;
+                mem_word <= model_addr + poly_pos;
                 reading_header <= 1'b1;
                 step <= 0;
             end else if (hdr_word) begin
@@ -1103,7 +1113,7 @@ module r3d_geom
                     mem_req <= 1'b0;
                 end else begin
                     step <= step + 6'd1;
-                    mem_addr <= mem_addr + 24'd1;
+                    mem_word <= next_word;
                 end
             end
             if (!EXT_FPU || state != ST_FPU_WAIT || fpu_gnt) fpu_start <= 1'b0;
@@ -1159,7 +1169,7 @@ module r3d_geom
                         cur_tex_off_x    <= 6'd0;
                         cur_tex_off_y    <= 5'd0;
                         step <= 6'd0;
-                        call_mem(cull_region(cur_vp_addr), cull_offset(cur_vp_addr), ST_VP_RD);
+                        call_cull(cur_vp_addr, ST_VP_RD);
                     end
                 end
 
@@ -1240,7 +1250,7 @@ module r3d_geom
                     if (step == 6'h00 && mem_rdata[4:3] != pass_pri) begin
                         // Wrong priority: skip ahead to word 0x01 only!
                         step <= 6'h01;
-                        call_mem(cull_region(cur_vp_addr + 24'd1), cull_offset(cur_vp_addr + 24'd1), ST_VP_CHECK);
+                        call_cull(next_word, ST_VP_CHECK);
                     end else if (step == 6'h25) begin
                         vp_cfg.sun_clamp <= sun_clamp;
                         // Clamp sun_int to [0, 1]
@@ -1250,8 +1260,7 @@ module r3d_geom
                         state    <= ST_VP_PROJ;
                     end else begin
                         step <= step + 6'd1;
-                        call_mem(cull_region(cur_vp_addr + {18'd0, step + 6'd1}),
-                                 cull_offset(cur_vp_addr + {18'd0, step + 6'd1}), ST_VP_RD);
+                        call_cull(next_word, ST_VP_RD);
                     end
                 end
 
@@ -1356,7 +1365,7 @@ module r3d_geom
                             if (vp_env_idx == 12'd0) begin
                                 is_inv_mat <= 1'b0;
                                 mat_is_env <= 1'b1;
-                                call_mem(cull_region(vp_mat_base), cull_offset(vp_mat_base), ST_MAT_RD);
+                                call_cull(matrix_start, ST_MAT_RD);
                             end else begin
                                 sub_step <= 6'd1;
                             end
@@ -1377,8 +1386,7 @@ module r3d_geom
                             mat_is_env <= 1'b1;
                             step       <= 6'd0;
                             sub_step   <= 6'd0;
-                            call_mem(cull_region(vp_mat_base + {12'd0, vp_env_idx} * 24'd12),
-                                     cull_offset(vp_mat_base + {12'd0, vp_env_idx} * 24'd12), ST_MAT_RD);
+                            call_cull(matrix_start, ST_MAT_RD);
                         end else begin
                             step <= step + 6'd1;
                         end
@@ -1416,12 +1424,8 @@ module r3d_geom
                             state <= ST_MAT_INV_CALC;
                         end
                     end else begin
-                        logic [23:0] mbase;
-                        mbase = mat_is_env ? (vp_mat_base + {12'd0, vp_env_idx} * 24'd12)
-                                           : (vp_mat_base + {12'd0, node_w[1][11:0]} * 24'd12);
                         step <= step + 6'd1;
-                        call_mem(cull_region(mbase + {18'd0, step + 6'd1}),
-                                 cull_offset(mbase + {18'd0, step + 6'd1}), ST_MAT_RD);
+                        call_cull(next_word, ST_MAT_RD);
                     end
                 end
 
@@ -1548,8 +1552,7 @@ module r3d_geom
                     if (!cull_addr_ok(cur_plist_addr + {12'd0, cur_plist_idx}) || cur_plist_idx >= 12'd4095) begin
                         state <= ST_TRAV_POP;
                     end else begin
-                        call_mem(cull_region(cur_plist_addr + {12'd0, cur_plist_idx}),
-                                 cull_offset(cur_plist_addr + {12'd0, cur_plist_idx}), ST_NODE_ENTER);
+                        call_cull(cur_plist_addr + {12'd0, cur_plist_idx}, ST_NODE_ENTER);
                         node_body_resume <= 1'b0;
                         step <= 6'h3F; // sentinel: came from plist!
                     end
@@ -1575,7 +1578,7 @@ module r3d_geom
                         state <= ST_TRAV_POP;
                     end else begin
                         step <= 6'd0;
-                        call_mem(cull_region(cur_node_addr), cull_offset(cur_node_addr), ST_NODE_RD);
+                        call_cull(cur_node_addr, ST_NODE_RD);
                     end
                 end
 
@@ -1598,8 +1601,7 @@ module r3d_geom
                             state     <= ST_NODE_DISPATCH;
                         end else begin
                             step <= step + 6'd1;
-                            call_mem(cull_region(cur_node_addr + {18'd0, step + 6'd1}),
-                                     cull_offset(cur_node_addr + {18'd0, step + 6'd1}), ST_NODE_RD);
+                            call_cull(next_word, ST_NODE_RD);
                         end
                     end else begin
                         // Step 1.5 10-word culling node:
@@ -1615,8 +1617,7 @@ module r3d_geom
                             state <= ST_NODE_DISPATCH;
                         end else begin
                             step <= step + 6'd1;
-                            call_mem(cull_region(cur_node_addr + {18'd0, step + 6'd1}),
-                                     cull_offset(cur_node_addr + {18'd0, step + 6'd1}), ST_NODE_RD);
+                            call_cull(next_word, ST_NODE_RD);
                         end
                     end
                 end
@@ -1699,8 +1700,7 @@ module r3d_geom
                         mat_is_env <= 1'b0;
                         step       <= 6'd0;
                         sub_step   <= 6'd0;
-                        call_mem(cull_region(vp_mat_base + {12'd0, node_w[1][11:0]} * 24'd12),
-                                 cull_offset(vp_mat_base + {12'd0, node_w[1][11:0]} * 24'd12), ST_MAT_RD);
+                        call_cull(matrix_start, ST_MAT_RD);
                     end else if (mat_to_reset) begin
                         step     <= 6'd0;
                         sub_step <= 6'd0;
@@ -1837,7 +1837,7 @@ module r3d_geom
                             step        <= {3'd0, first_lod};
                             mem_req     <= 1'b1;
                             mem_region  <= cull_region(addr);
-                            mem_addr    <= cull_offset(addr);
+                            mem_word    <= addr;
                             if (acc[30:23] == 8'd0) begin
                                 lod_scale <= F32_BIG;
                                 state     <= ST_LOD_RD;
@@ -1865,9 +1865,8 @@ module r3d_geom
                     if (no_lod_tbl || (step15 && cur_disable_cull)) begin
                         if (node_w[0][3]) begin
                             step <= 6'd0;
-                            lod_child_ptr <= node_w[5][23:0];
                             lod_is_model  <= node_w[5][24];
-                            call_mem(cull_region(node_w[5][23:0]), cull_offset(node_w[5][23:0]), ST_LOD_TBL_RD);
+                            call_cull(node_w[5][23:0], ST_LOD_TBL_RD);
                         end else begin
                             cur_node_addr    <= node_w[5][23:0];
                             sub_step         <= {3'd0, node_w[5][26], 1'b0, node_w[5][24]};
@@ -1891,8 +1890,7 @@ module r3d_geom
                         state    <= ST_LOD_PICK;
                     end else begin
                         step <= step + 6'd1;
-                        call_mem(cull_region(lod_child_ptr + {21'd0, step[1:0] + 2'd1}),
-                                 cull_offset(lod_child_ptr + {21'd0, step[1:0] + 2'd1}), ST_LOD_TBL_RD);
+                        call_cull(next_word, ST_LOD_TBL_RD);
                     end
                 end
 
@@ -1904,9 +1902,8 @@ module r3d_geom
                                 state <= ST_TRAV_POP;
                             end else if (node_w[0][3]) begin
                                 step <= 6'd0;
-                                lod_child_ptr <= node_w[5][23:0];
                                 lod_is_model  <= node_w[5][24];
-                                call_mem(cull_region(node_w[5][23:0]), cull_offset(node_w[5][23:0]), ST_LOD_TBL_RD);
+                                call_cull(node_w[5][23:0], ST_LOD_TBL_RD);
                             end else begin
                                 sub_step <= 6'd1;
                                 call_fpu_m(FP32_SUB, LOD_MA, 6'd62, 5'd0, ST_LOD_PICK);
@@ -2129,7 +2126,7 @@ module r3d_geom
                     if (sub_step == 6'd4) begin
                         mem_req <= 1'b1;
                         mem_region <= model_is_vrom ? 2'd3 : 2'd2;
-                        mem_addr <= model_addr;
+                        mem_word <= model_addr;
                         reading_header <= 1'b1;
                         state <= ST_POLY_HDR_RD;
                     end
@@ -2217,7 +2214,7 @@ module r3d_geom
                 end
 
                 ST_POLY_VERT_CVT: if (mem_ack) begin
-                    mem_addr <= mem_addr + 24'd1;
+                    mem_word <= next_word;
                     if (step == 3) begin
                         poly_vidx <= poly_vidx + 3'd1;
                         step <= 0;

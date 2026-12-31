@@ -890,8 +890,8 @@ module m3_bankb_axi (
     // All other regions retain the indexed 32-bit lane in the low word.
     wire [2:0] geo_selected = geo_forward ? r3d_byte_addr[4:2] : geo_lane;
     assign r3d_mem_rdata = {ext_w32(geo_q, {geo_selected[2:1], 1'b1}), ext_w32(geo_q, geo_selected)};
-    wire [31:0] geo_mask = log_entry ? (32'hFF << {r3d_byte_addr[4:3], 3'b000}) :
-                           ({28'd0, r3d_mem_be} << {r3d_byte_addr[4:2], 2'b00});
+    wire [7:0] geo_mask = log_entry ? 8'hFF :
+                          ({4'd0, r3d_mem_be} << {r3d_byte_addr[2], 2'b00});
     // Equal offsets in different 32 KiB pattern pages are common
     // across layers. Mix the page into both halves of the set index.
     // The full page stays in the tag, so the original offset is unique.
@@ -1289,7 +1289,8 @@ module m3_bankb_axi (
     wire [63:0] sys_swapped = swap64(sys_mem_wdata);
     struct packed {
         logic [28:0] header;
-        logic [31:0] mask;
+        logic [1:0]  pair_idx;
+        logic [7:0]  pair_be;
         logic [31:0] word_data;
     } wf_push_data_c;
     wire [27:0] wf_dsa  = {8'h18, fb_ds_pend_addr, 2'b00};
@@ -1307,7 +1308,7 @@ module m3_bankb_axi (
             wf_push_cls_c  = CLS_FB_DS;
             wf_push_slot_c = fb_ds_pend_addr[8:7];
             wf_push_data_c = {wf_push_slot_c, CLS_FB_DS, wf_dsa[27:5],
-                              (32'h0000_000F << {wf_dsa[4:2], 2'b00}),
+                              wf_dsa[4:3], (wf_dsa[2] ? 8'hF0 : 8'h0F),
                               fb_ds_pend_data};
         end else if (can_push_wr && wr_found && (wf_cnt < 5'd16)) begin
             unique case (wr_pick)
@@ -1317,7 +1318,7 @@ module m3_bankb_axi (
                         wf_push_cls_c  = CLS_SYS;
                         wf_push_slot_c = sys_group;
                         wf_push_data_c = {sys_group, CLS_SYS, sys_byte_addr[27:5],
-                                          ({24'd0, swap8(sys_mem_be)} << {sys_byte_addr[4:3], 3'b000}),
+                                          sys_byte_addr[4:3], swap8(sys_mem_be),
                                           sys_swapped[31:0]};
                     end
                 end
@@ -1326,14 +1327,14 @@ module m3_bankb_axi (
                         wf_push_c      = 1'b1;
                         wf_push_cls_c  = log_entry ? CLS_LOG : CLS_R3D;
                         wf_push_data_c = {2'd0, wf_push_cls_c, r3d_byte_addr[27:5],
-                                          geo_mask, r3d_mem_wdata[31:0]};
+                                          r3d_byte_addr[4:3], geo_mask, r3d_mem_wdata[31:0]};
                     end
                 end
                 3'd2: begin // tex_wr
                     wf_push_c      = 1'b1;
                     wf_push_cls_c  = CLS_TEX;
                     wf_push_data_c = {2'd0, CLS_TEX, tex_byte_addr[27:5],
-                                      ({30'd0, tex_be} << {tex_byte_addr[4:1], 1'b0}),
+                                      tex_byte_addr[4:3], ({6'd0, tex_be} << {tex_byte_addr[2:1], 1'b0}),
                                       {2{tex_wdata}}};
                 end
                 3'd3: begin // fb_wr
@@ -1343,7 +1344,7 @@ module m3_bankb_axi (
                             wf_push_cls_c  = CLS_FB_COL;
                             wf_push_slot_c = work_slot;
                             wf_push_data_c = {work_slot, CLS_FB_COL, fb_wr_col_byte[27:5],
-                                              (32'h0000_000F << {fb_wr_col_byte[4:2], 2'b00}),
+                                              fb_wr_col_byte[4:3], (fb_wr_col_byte[2] ? 8'hF0 : 8'h0F),
                                               fb_wr_rgba};
                         end
                     end else if (fb_wr_ds_we) begin
@@ -1351,7 +1352,7 @@ module m3_bankb_axi (
                         wf_push_cls_c  = CLS_FB_DS;
                         wf_push_slot_c = ds_write[8:7];
                         wf_push_data_c = {wf_push_slot_c, CLS_FB_DS, fb_wr_ds_byte[27:5],
-                                          (32'h0000_000F << {fb_wr_ds_byte[4:2], 2'b00}),
+                                          fb_wr_ds_byte[4:3], (fb_wr_ds_byte[2] ? 8'hF0 : 8'h0F),
                                           wf_dsd};
                     end
                 end
@@ -1359,14 +1360,14 @@ module m3_bankb_axi (
                     wf_push_c      = 1'b1;
                     wf_push_cls_c  = CLS_TGV;
                     wf_push_data_c = {2'd0, CLS_TGV, tgv_byte_addr[27:5],
-                                      ({28'd0, tg_vram_be} << {tgv_byte_addr[4:2], 2'b00}),
+                                      tgv_byte_addr[4:3], ({4'd0, tg_vram_be} << {tgv_byte_addr[2], 2'b00}),
                                       tg_vram_wdata};
                 end
                 3'd5: begin // tgp_wr
                     wf_push_c      = 1'b1;
                     wf_push_cls_c  = CLS_TGP;
                     wf_push_data_c = {2'd0, CLS_TGP, tgp_byte_addr[27:5],
-                                      ({28'd0, tg_pal_be} << {tgp_byte_addr[4:2], 2'b00}),
+                                      tgp_byte_addr[4:3], ({4'd0, tg_pal_be} << {tgp_byte_addr[2], 2'b00}),
                                       tg_pal_wdata};
                 end
                 3'd6: begin // snd_wr
@@ -1375,14 +1376,14 @@ module m3_bankb_axi (
                         wf_push_cls_c  = CLS_SND;
                         wf_push_slot_c = snd_group;
                         wf_push_data_c = {snd_group, CLS_SND, snd_byte_addr[27:5],
-                                          ({30'd0, snd_mem_be} << {snd_byte_addr[4:1], 1'b0}),
+                                          snd_byte_addr[4:3], ({6'd0, snd_mem_be} << {snd_byte_addr[2:1], 1'b0}),
                                           {2{snd_mem_wdata}}};
                     end
                 end
                 3'd7: begin
                     wf_push_c      = 1'b1;
                     wf_push_cls_c  = CLS_TRI;
-                    wf_push_data_c = {2'd0, CLS_TRI, TRI_BASE, tri_wr_addr, 32'hffff_ffff, 32'd0};
+                    wf_push_data_c = {2'd0, CLS_TRI, TRI_BASE, tri_wr_addr, 2'd0, 8'd0, 32'd0};
                 end
             endcase
         end
@@ -1420,7 +1421,10 @@ module m3_bankb_axi (
     // depth address multiplier out of the arbiter-to-FIFO address path.
     wire [22:0] col_beat = fb_wr_col_byte[27:5];
     wire [22:0] ds_beat = fb_ds_pend ? wf_dsa[27:5] : fb_wr_ds_byte[27:5];
-    wire [31:0] next_mask = wf_push_data_c.mask;
+    // All clients except a triangle spill write within one 64-bit pair.
+    // Select the pair and eight strobes first. Expand once before grouping.
+    wire [31:0] next_mask = wf_push_cls_c == CLS_TRI ? 32'hffff_ffff :
+        ({24'd0, wf_push_data_c.pair_be} << {wf_push_data_c.pair_idx, 3'b000});
     wire add_col = wf_push_c && wf_push_cls_c == CLS_FB_COL;
     wire add_ds = wf_push_c && wf_push_cls_c == CLS_FB_DS;
     wire add_geo = wf_push_c && wf_push_cls_c == CLS_R3D;

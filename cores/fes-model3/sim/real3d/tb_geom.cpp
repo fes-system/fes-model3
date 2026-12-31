@@ -178,9 +178,54 @@ static uint64_t run_geom_pass(Vr3d_geom* top, const r3d_ref::RefRenderer& ref,
     std::exit(2);
 }
 
+// Check each address, including stalled cycles, on the two culling
+// memories and across the full 24-bit pointer wrap. The matrix starts
+// six words before the boundary after applying its 12-word stride.
+static bool test_matrix_stream(Vr3d_geom* top, uint32_t boundary, uint32_t index) {
+    auto tick = [&]() {
+        top->clk = 0; top->eval();
+        top->clk = 1; top->eval();
+    };
+    top->rst = 1; top->start = 0; top->mem_ack = 0; top->tri_ready = 1;
+    top->vp_hold = 0; top->pass_pri = 0; top->pass_overlay = 0;
+    top->step15 = index != 0; top->sun_clamp = 0;
+    tick();
+    top->rst = 0; top->start = 1;
+    tick();
+    top->start = 0;
+
+    constexpr unsigned vp_words = 0x26;
+    unsigned count = 0;
+    for (unsigned cycles = 0; cycles < 4096; ++cycles) {
+        top->mem_ack = 0;
+        if (top->mem_req) {
+            uint32_t ptr = count < vp_words ? 0x800000 + count :
+                (boundary - 6 + count - vp_words) & 0xffffff;
+            uint32_t region = ptr >> 23;
+            uint32_t addr = ptr & (region ? 0x3ffff : 0xfffff);
+            if (top->mem_region != region || top->mem_addr != addr) {
+                std::fprintf(stderr, "matrix stream %06x[%u] expected %u/%x got %u/%x\n",
+                             boundary, count, region, addr, top->mem_region, top->mem_addr);
+                return false;
+            }
+            top->mem_rdata = count == 0x15 ? index :
+                             count == 0x16 ? boundary - 6 - index * 12 : 0;
+            top->mem_ack = cycles % 3 == 2;
+            if (top->mem_ack) ++count;
+        }
+        tick();
+        if (count == vp_words + 12) return true;
+    }
+    std::fprintf(stderr, "matrix stream %06x timed out at word %u\n", boundary, count);
+    return false;
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     auto* top = new Vr3d_geom;
+    for (uint32_t boundary : {0x100000u, 0x800000u, 0x840000u, 0x1000000u})
+        for (uint32_t index : {0u, 4095u})
+            if (!test_matrix_stream(top, boundary, index)) return 1;
     top->rst = 1; top->start = 0; top->mem_ack = 0; top->tri_ready = 1;
     for (int i = 0; i < 3; i++) { top->clk = 0; top->eval(); top->clk = 1; top->eval(); }
     top->rst = 0;
