@@ -80,7 +80,9 @@ module ppc603e
     assign dbg_lr    = lr;
     logic [31:0] hid0, iabr, ear, rpa, sdr1, dcmp, icmp;
     logic [3:0][31:0]  ibat_u, ibat_l, dbat_u, dbat_l;
-    logic [31:0] d_cur_sr, d_lsu_sr;
+    logic [31:0] sr_move_q, d_lsu_sr;
+    logic [23:0] sr_fault_vsid;
+    logic mem_sr_move;
     logic [3:0] d_sr_idx;
     logic [15:0] sr_direct;
     logic        dec_pending;
@@ -997,20 +999,19 @@ module ppc603e
     // -------------------------------------------------------------------------
     // SPR bank
     // -------------------------------------------------------------------------
-    // Segment moves serialize and fetch faults do not issue behind
-    // an outstanding transfer. The LSU no longer needs translation
-    // once it reports a DTLB miss. Share the data segment read port
-    // for mfsr, mfsrin and the VSID of either kind of miss.
-    logic [3:0] sr_data_index;
-    always_comb begin
-        if (lsu_dtlb_miss_exc)
-            sr_data_index = lsu_tlb_miss_ea[31:28];
-        else if (id_ex_fault)
-            sr_data_index = id_ex_pc[31:28];
-        else
-            sr_data_index = (id_ex_dec.sys_op == SYS_MFSRIN) ? ex_rb_fwd[31:28] : id_ex_dec.sr;
+    // A data miss holds cur_ea at the faulting transfer, including
+    // the second part of a spanning access. An instruction miss uses
+    // the faulting PC in EX, which may be different from fetch_pc.
+    assign exc_tlb_vsid = exc_is_dtlb ? d_lsu_sr[23:0] : sr_fault_vsid;
+    wire [3:0] sr_move_addr = id_ex_dec.sys_op == SYS_MFSRIN ? ex_rb_fwd[31:28] : id_ex_dec.sr;
+`ifndef SYNTHESIS
+    always_ff @(posedge clk) begin
+        if (!rst && exc_set_tlb_spr && exc_is_dtlb && d_sr_idx != lsu_tlb_miss_ea[31:28])
+            $fatal(1, "DTLB miss changed segment before exception entry");
+        if (!rst && mem_sr_move && (id_ex_valid || wait_mem))
+            $fatal(1, "Segment read overlapped another EX consumer");
     end
-    assign exc_tlb_vsid = d_cur_sr[23:0];
+`endif
 
     ppc603e_spr #(
         .PVR_VAL        (PVR_VAL),
@@ -1046,8 +1047,10 @@ module ppc603e
         .dbat_l_o          (dbat_l),
         .sr_instr_addr     (fetch_pc[31:28]),
         .sr_instr          (i_cur_sr),
-        .sr_data_addr      (sr_data_index),
-        .sr_data           (d_cur_sr),
+        .sr_fault_addr     (id_ex_pc[31:28]),
+        .sr_fault_vsid     (sr_fault_vsid),
+        .sr_move_addr      (sr_move_addr),
+        .sr_move_q         (sr_move_q),
         .sr_lsu_addr       (d_sr_idx),
         .sr_lsu            (d_lsu_sr),
         .sr_direct         (sr_direct),
@@ -1601,7 +1604,7 @@ module ppc603e
                         SYS_MFSR, SYS_MFSRIN: begin
                             ex_out.wr_rd  = 1'b1;
                             ex_out.rd     = id_ex_dec.rd;
-                            ex_out.rd_val = d_cur_sr;
+                            // Registered segment result joins the write in MEM.
                         end
                         SYS_MTSR: begin
                             ex_out.wr_sr   = 1'b1;
@@ -1721,6 +1724,7 @@ module ppc603e
             fpscr         <= 32'd0;
             ex_mem        <= '0;
             mem_wb        <= '0;
+            mem_sr_move   <= 1'b0;
             md_started    <= 1'b0;
             lsu_started   <= 1'b0;
             fpu_started   <= 1'b0;
@@ -1782,6 +1786,11 @@ module ppc603e
 
             // Advance MEM -> WB and EX -> MEM.
             mem_wb <= ex_mem;
+            // Both segment moves serialize. No younger EX instruction
+            // needs MEM forwarding, and WB forwards the result as usual.
+            if (mem_sr_move) mem_wb.rd_val <= sr_move_q;
+            mem_sr_move <= ex_out.valid && id_ex_dec.unit == UNIT_SYS &&
+                           (id_ex_dec.sys_op == SYS_MFSR || id_ex_dec.sys_op == SYS_MFSRIN);
             ex_mem <= ex_out;
             if (wait_mem) begin
                 mem_wb.valid <= 1'b0;

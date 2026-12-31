@@ -41,8 +41,10 @@ module ppc603e_spr
     output logic [3:0][31:0] dbat_l_o,
     input  logic [3:0]  sr_instr_addr,
     output logic [31:0] sr_instr,
-    input  logic [3:0]  sr_data_addr,
-    output logic [31:0] sr_data,
+    input  logic [3:0]  sr_fault_addr,
+    output logic [23:0] sr_fault_vsid,
+    input  logic [3:0]  sr_move_addr,
+    output logic [31:0] sr_move_q,
     input  logic [3:0]  sr_lsu_addr,
     output logic [31:0] sr_lsu,
     output logic [15:0] sr_direct,
@@ -100,8 +102,7 @@ module ppc603e_spr
     logic [31:0] dbat_u [0:3], dbat_l [0:3];
     logic [31:0] hid0;
     logic [31:0] dmiss, dcmp, hash1, hash2, imiss, icmp, rpa, iabr, ear;
-    // Distribute the segment registers as two small memories instead
-    // of routing all 512 bits to every translator. Only the T bits are
+    // Give each translator its own segment memory. Only the T bits are
     // needed for checking a second segment during a spanning access.
     // Mask stale memory contents on reset, including a warm reset.
     // MLABs cannot provide old data on a same-address read/write.
@@ -118,7 +119,7 @@ module ppc603e_spr
         sr_value <= sr_wdata;
     end
 
-    wire [2:0][3:0] sr_number = {sr_lsu_addr, sr_data_addr, sr_instr_addr};
+    wire [2:0][3:0] sr_number = {sr_lsu_addr, sr_fault_addr, sr_instr_addr};
     wire [2:0][31:0] segment;
     for (genvar i = 0; i < 3; ++i) begin : gen_segment
         (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] sr [0:15];
@@ -129,9 +130,18 @@ module ppc603e_spr
         assign segment[i] = sr_commit && number == sr_index ? sr_value :
                             sr_valid[number] ? sr[number] : 32'd0;
     end
-    assign sr_instr = segment[0];
-    assign sr_data  = segment[1];
-    assign sr_lsu   = segment[2];
+    assign sr_instr      = segment[0];
+    assign sr_fault_vsid = segment[1][23:0];
+    assign sr_lsu        = segment[2];
+
+    // The full-width read for mfsr/mfsrin has a combinational address
+    // from EX. Register its result for MEM so this copy can use an MLAB.
+    (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] sr_moves [0:15];
+    always_ff @(posedge clk) begin
+        if (sr_commit) sr_moves[sr_index] <= sr_value;
+        if (sr_commit && sr_move_addr == sr_index) sr_move_q <= sr_value;
+        else sr_move_q <= sr_valid[sr_move_addr] ? sr_moves[sr_move_addr] : 32'd0;
+    end
 
     assign msr_o         = msr;
     assign cr_o          = cr;
