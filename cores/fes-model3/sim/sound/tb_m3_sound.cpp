@@ -518,8 +518,10 @@ void test_dma_and_dsp(Harness& h) {
 
 // Fill both chips with signed extremes. Low master gains leave the
 // accumulated sample visible. Full gain must clip each chip separately.
-void test_dual_channel_range(Harness& h) {
+void test_dual_channel_range() {
     for (bool clip : {false, true}) {
+        // A board reset clears runtime state but preserves the slot RAM.
+        Harness h;
         h.mem.clear();
         M68kAsm a;
         a.move_sr(0x2700);
@@ -543,8 +545,9 @@ void test_dual_channel_range(Harness& h) {
         h.reset();
         for (int i = 0; i < 500000 && h.mem.ram1[0xC000] != 0x1234; ++i) h.tick();
         check(h.mem.ram1[0xC000] == 0x1234, "dual range setup timed out");
-        h.wait_samples(16);
-        check(h.dut.dbg_active_slots == 64, "dual range active slots");
+        // Drain the 64 tick queue of samples mixed during the 68K setup.
+        h.wait_samples(80);
+        check(h.audio_samples >= 80 && h.dut.dbg_active_slots == 64, "dual range active slots");
         // Direct gain is 4. Master gains at 2 and 3 are 46 and 65 in Q14.
         constexpr int negative = 32 * -32768 * 4 * 46 / 16384;
         constexpr int positive = 32 * 32767 * 4 * 65 / 16384;
@@ -928,7 +931,7 @@ int main(int argc, char** argv) {
     test_voices_loops_fm_stereo(h);
     test_program_bytes();
     test_dma_and_dsp(h);
-    test_dual_channel_range(h);
+    test_dual_channel_range();
     test_mvol_sat_and_bf0_race(h);
     test_efreg_cpu_isolation(h);
     test_cycle_budget_and_overruns(h);
