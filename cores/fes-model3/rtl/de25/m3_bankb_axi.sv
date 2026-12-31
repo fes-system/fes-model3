@@ -888,7 +888,8 @@ module m3_bankb_axi (
     // Updates in the private log are aligned {value, metadata} pairs.
     // All other regions retain the indexed 32-bit lane in the low word.
     wire [2:0] geo_selected = geo_forward ? r3d_byte_addr[4:2] : geo_lane;
-    assign r3d_mem_rdata = {ext_w32(geo_q, {geo_selected[2:1], 1'b1}), ext_w32(geo_q, geo_selected)};
+    wire [63:0] geo_pair = geo_q[geo_selected[2:1] * 64 +: 64];
+    assign r3d_mem_rdata = {geo_pair[63:32], geo_selected[0] ? geo_pair[63:32] : geo_pair[31:0]};
     wire [7:0] geo_mask = log_entry ? 8'hFF :
                           ({4'd0, r3d_mem_be} << {r3d_byte_addr[2], 2'b00});
     // Equal offsets in different 32 KiB pattern pages are common
@@ -966,7 +967,6 @@ module m3_bankb_axi (
     logic [15:0] snd_wdata_q;
     logic [127:0] snd_q [0:1];
     logic snd_checked, snd_patch, snd_cold_q;
-    logic [127:0] snd_upper;
     logic snd_fill_tail, snd_fill_way;
     wire snd_cold = !(|tgv_init[10:8]);
     wire snd_ready = !tgv_reset && !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
@@ -1010,10 +1010,7 @@ module m3_bankb_axi (
         // during the registered ack. No requester can start a lookup in
         // either cycle. The next request sees the complete line in RAM.
         snd_fill_tail <= !tgv_reset && snd_fill;
-        if (snd_fill) begin
-            snd_upper    <= axi_rdata[255:128];
-            snd_fill_way <= snd_victim;
-        end
+        if (snd_fill) snd_fill_way <= snd_victim;
     end
 
     // Write four 32-bit banks together. Each uses one 512-deep
@@ -1023,7 +1020,7 @@ module m3_bankb_axi (
     wire snd_refill = snd_fill || snd_fill_tail;
     wire [8:0] snd_dest = {snd_set_q, snd_refill ? snd_fill_tail : snd_addr_q[4]};
     wire [127:0] snd_line_data = snd_fill ? axi_rdata[127:0] :
-                                 snd_fill_tail ? snd_upper : {8{snd_wdata_q}};
+                                 snd_fill_tail ? tc_mem_rdata[255:128] : {8{snd_wdata_q}};
     wire [15:0] snd_mask = snd_refill ? 16'hffff : {14'd0, snd_be_q} << {snd_addr_q[3:1], 1'b0};
     for (genvar w = 0; w < 2; w++) begin : gen_sound_way
         wire refill = snd_refill && (snd_fill ? snd_victim : snd_fill_way) == (w != 0);
@@ -1872,6 +1869,12 @@ module m3_bankb_axi (
             tg_pal_snoop_be   <= 2'b00;
             tg_pal_snoop_wdata <= 16'd0;
         end else begin
+            // The one AXI read channel returns either a texture row
+            // (RD_TC_FILL) or a sound line (RD_R). Share the response
+            // register for the second half of a sound refill. Texture
+            // RAM only consumes rows qualified by tc_mem_ack.
+            if (snd_fill || (rd_state == RD_TC_FILL && axi_rvalid))
+                tc_mem_rdata <= axi_rdata;
             // A LOS query uses the stencil and depth on different
             // clocks after ack. Retain the last response on both paths.
             if (fast_depth) begin
@@ -2751,7 +2754,6 @@ module m3_bankb_axi (
                         end else if (!tc_error && !guest_rst && memory_ready) begin
                             tc_mem_ack   <= 1'b1;
                             tc_mem_row   <= rd_fill_cnt;
-                            tc_mem_rdata <= axi_rdata;
                         end
                         if (axi_rlast) begin
                             axi_rready <= 1'b0;
