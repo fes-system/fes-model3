@@ -76,6 +76,17 @@ int main(int argc, char** argv) {
     int fails = 0;
     uint32_t cmp = 0;
 
+    // Exhaust both signed and unsigned 16-bit fields, including the
+    // enclosing 17-bit range, on the integrated renderer's add lane.
+    for (int i = -65536; i < 65536; ++i) {
+        uint32_t full = run_op(top, 6, uint32_t(i), 0, cmp);
+        top->clk = 0; top->eval(); top->clk = 1; top->eval();
+        if (!top->view_done || top->view_res != full || full != f2u(float(i))) {
+            if (++fails <= 10) std::fprintf(stderr, "viewport conversion failed at %d\n", i);
+        }
+    }
+    std::printf("  renderer ITOF: 131072 vectors, failures=%d\n", fails);
+
     // 0: ADD, 1: SUB, 2: MUL
     for (int op = 0; op <= 2; op++) {
         int max_ulp = 0;

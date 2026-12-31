@@ -186,7 +186,7 @@ module r3d_top
         end
     end
 
-    r3d_fp32 #(.WITH_LOG2(1'b0)) u_fpu (
+    r3d_fp32 #(.RENDER_ONLY(1'b1)) u_fpu (
         .clk       (clk),
         .rst       (rst),
         .start     (fpu_start),
