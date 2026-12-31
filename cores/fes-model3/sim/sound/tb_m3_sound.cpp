@@ -308,6 +308,70 @@ void test_midi_timers_irq(Harness& h) {
                 h.mem.ram1[0x314 / 2], h.dut.dbg_midi_rx_cnt);
 }
 
+// Trace the actual two PCM reads across loop boundaries. Alternate
+// loop modes between slots so prefetching SR0 cannot hide a stale mode.
+void test_fractional_loops(Harness& h) {
+    h.mem.clear();
+    M68kAsm a;
+    a.move_sr(0x2700);
+    for (int i = 7; i >= 0; --i) {
+        const unsigned base = 0x100000 + 32 * i;
+        a.move_w_imm_abs(i * 0x2000, base + 2);  // 16-bit samples at 0x20000 + i * 0x2000
+        a.move_w_imm_abs(3, base + 4);
+        a.move_w_imm_abs(10, base + 6);
+        a.move_w_imm_abs(31, base + 8);
+        a.move_w_imm_abs(i >= 4 ? 0x0100 : 0, base + 12); // SDIR skips one envelope clock
+        a.move_w_imm_abs(0x0140, base + 16); // advance 21/16 samples
+        a.move_w_imm_abs(0xe000, base + 22);
+        a.move_w_imm_abs(0x0802 | ((i % 4) << 5) | (i == 0 ? 0x1000 : 0), base);
+    }
+    a.bra_self();
+    a.load_into(h.mem);
+    h.reset();
+    std::vector<unsigned> reads[8];
+    for (int i = 0; i < 500000 && h.audio_samples < 80; ++i) {
+        h.tick();
+        unsigned word = h.dut.snd_mem_addr;
+        if (h.dut.snd_mem_ack && h.dut.snd_mem_region == 0 && word >= 0x10000 && word < 0x18000)
+            reads[(word - 0x10000) / 0x1000].push_back(word & 0xfff);
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        const unsigned mode = i % 4;
+        constexpr int start = 3 * 16, end = 10 * 16;
+        int pos = 0, neighbour = 16;
+        bool backwards = false, active = true;
+        std::vector<unsigned> want;
+        for (int n = 0; n < 48 && active; ++n) {
+            want.push_back(pos / 16);
+            if (pos % 16 && pos / 16 != neighbour / 16) want.push_back(neighbour / 16);
+            pos += backwards ? -21 : 21;
+            neighbour = pos + 16;
+            for (int* point : {&pos, &neighbour}) {
+                int& x = *point;
+                if (mode == 0) {
+                    if (x >= end) active = false;
+                } else if (mode == 1) {
+                    if (x >= end) x = start + (x - end);
+                } else if (mode == 2) {
+                    if (x >= start && !backwards) {
+                        x = end - (x - start);
+                        backwards = true;
+                    } else if (x < start && backwards) x = end - (start - x);
+                } else if (x >= end) {
+                    x = end - (x - end);
+                    backwards = true;
+                } else if (x < start && backwards) {
+                    x = start + (start - x);
+                    backwards = false;
+                }
+            }
+        }
+        check(reads[i].size() >= want.size() && (mode || reads[i].size() == want.size()) &&
+              std::equal(want.begin(), want.end(), reads[i].begin()), "PCM loop read sequence");
+    }
+    std::printf("PASS: test_fractional_loops (all four modes with and without SDIR)\n");
+}
+
 void test_voices_loops_fm_stereo(Harness& h) {
     h.mem.clear();
     // Fill a 64-sample 16-bit sine wave in ram1 @ 0x10000 and ram2 @ 0x10000
@@ -820,6 +884,7 @@ int main(int argc, char** argv) {
     Harness h;
     test_boot_and_memmap(h);
     test_midi_timers_irq(h);
+    test_fractional_loops(h);
     test_voices_loops_fm_stereo(h);
     test_program_bytes();
     test_dma_and_dsp(h);
