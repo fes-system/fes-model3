@@ -1166,7 +1166,8 @@ module r3d_raster
                     (put_dx || put_dy || store_long) && plane_to_write == 3'(bk);
                 wire [39:0] word = final_step ? long_delta << 2 :
                                    store_long ? long_delta : prep_blk_in_res;
-                r3d_sdpram #(.WIDTH(40), .DEPTH(4), .RAM_STYLE("M20K, no_rw_check")) u_step (
+                // Each plane holds only four step choices. Keep its independent read port.
+                r3d_sdpram #(.WIDTH(40), .DEPTH(4), .RAM_STYLE("MLAB, no_rw_check")) u_step (
                     .clk, .we(!rst && wr),
                     .waddr(final_step ? 2'd3 : delta_index), .wdata(word),
                     .re(advance && !rst), .raddr(pixel_step), .rdata(delta));

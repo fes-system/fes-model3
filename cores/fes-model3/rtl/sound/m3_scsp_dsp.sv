@@ -189,9 +189,10 @@ module m3_scsp_dsp
     m3_scsp_sdpram #(.ADDR_W(8), .DATA_W(16)) u_mpro3 (.clk(clk), .we(mpro3_we),    .waddr(mpro_waddr),  .wdata(mpro_wd),  .raddr(mpro_raddr),  .rdata(mpro_rq3));
     m3_scsp_sdpram #(.ADDR_W(8), .DATA_W(24)) u_temp  (.clk(clk), .we(temp_we),     .waddr(temp_waddr),  .wdata(temp_wd),  .raddr(temp_raddr),  .rdata(temp_rq));
     m3_scsp_sdpram #(.ADDR_W(6), .DATA_W(24)) u_mems  (.clk(clk), .we(mems_we),     .waddr(mems_waddr),  .wdata(mems_wd),  .raddr(mems_raddr),  .rdata(mems_rq));
-    m3_scsp_sdpram #(.ADDR_W(5), .DATA_W(20)) u_mixs  (.clk(clk), .we(mixs_ram_we), .waddr(mixs_waddr),  .wdata(mixs_wd),  .raddr(mixs_raddr),  .rdata(mixs_rq));
-    m3_scsp_sdpram #(.ADDR_W(5), .DATA_W(16)) u_efreg (.clk(clk), .we(efreg_we),    .waddr(efreg_waddr), .wdata(efreg_wd), .raddr(efreg_raddr), .rdata(efreg_rq));
-    m3_scsp_sdpram #(.ADDR_W(5), .DATA_W(16)) u_efreg_mix (.clk(clk), .we(efreg_we), .waddr(efreg_waddr), .wdata(efreg_wd), .raddr({ef_chip, ef_sel}), .rdata(efreg_mix_rq));
+    // Each 32-entry table fits one local memory block. Keep both EFREG read ports.
+    m3_scsp_sdpram #(.ADDR_W(5), .DATA_W(20), .RAM_STYLE("MLAB, no_rw_check")) u_mixs  (.clk(clk), .we(mixs_ram_we), .waddr(mixs_waddr),  .wdata(mixs_wd),  .raddr(mixs_raddr),  .rdata(mixs_rq));
+    m3_scsp_sdpram #(.ADDR_W(5), .DATA_W(16), .RAM_STYLE("MLAB, no_rw_check")) u_efreg (.clk(clk), .we(efreg_we),    .waddr(efreg_waddr), .wdata(efreg_wd), .raddr(efreg_raddr), .rdata(efreg_rq));
+    m3_scsp_sdpram #(.ADDR_W(5), .DATA_W(16), .RAM_STYLE("MLAB, no_rw_check")) u_efreg_mix (.clk(clk), .we(efreg_we), .waddr(efreg_waddr), .wdata(efreg_wd), .raddr({ef_chip, ef_sel}), .rdata(efreg_mix_rq));
 
     // Outputs
     assign dsp_busy  = (state != ST_IDLE) && (state != ST_CPU_RMW) && (state != ST_MIXS_ACC);

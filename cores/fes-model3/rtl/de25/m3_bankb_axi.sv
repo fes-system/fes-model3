@@ -1435,7 +1435,7 @@ module m3_bankb_axi (
     // Updating the mask separately permits arbitrary byte writes from
     // other clients. Only full 32-bit lanes can merge. A partial
     // update must seal the prior group before later lanes can combine.
-    (* ramstyle = "M20K, no_rw_check" *) logic [60:0] headers [0:15];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [60:0] headers [0:15];
     wire [31:0] accumulated;
     always_ff @(posedge clk) begin
         if (wf_push_c) headers[insert_at] <= {wf_push_data_c.header, accumulated};
