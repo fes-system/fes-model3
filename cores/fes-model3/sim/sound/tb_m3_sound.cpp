@@ -516,6 +516,46 @@ void test_dma_and_dsp(Harness& h) {
     std::printf("PASS: test_dma_and_dsp (peak_l=%d peak_r=%d)\n", h.peak_l, h.peak_r);
 }
 
+// Fill both chips with signed extremes. Low master gains leave the
+// accumulated sample visible. Full gain must clip each chip separately.
+void test_dual_channel_range(Harness& h) {
+    for (bool clip : {false, true}) {
+        h.mem.clear();
+        M68kAsm a;
+        a.move_sr(0x2700);
+        for (unsigned c = 0; c < 2; ++c) {
+            uint32_t chip = c ? 0x300000 : 0x100000;
+            a.move_w_imm_abs(clip ? 15 : (c ? 3 : 2), chip + 0x400);
+            for (unsigned s = 0; s < 32; ++s) {
+                uint32_t base = chip + s * 32;
+                a.move_w_imm_abs(512, base + 6);
+                a.move_w_imm_abs(31, base + 8);
+                a.move_w_imm_abs(0x0100, base + 12); // direct, no envelope
+                a.move_w_imm_abs(c && !clip ? 0xFF00 : 0xE000, base + 22);
+                a.move_w_imm_abs(c ? 0x0B20 : 0x0D20, base); // +32767 or -32768
+            }
+        }
+        a.move_w_imm_abs(0x1D20, 0x100000);
+        a.move_w_imm_abs(0x1B20, 0x300000);
+        a.move_w_imm_abs(0x1234, 0x018000);
+        a.bra_self();
+        a.load_into(h.mem);
+        h.reset();
+        for (int i = 0; i < 500000 && h.mem.ram1[0xC000] != 0x1234; ++i) h.tick();
+        check(h.mem.ram1[0xC000] == 0x1234, "dual range setup timed out");
+        h.wait_samples(16);
+        check(h.dut.dbg_active_slots == 64, "dual range active slots");
+        // Direct gain is 4. Master gains at 2 and 3 are 46 and 65 in Q14.
+        constexpr int negative = 32 * -32768 * 4 * 46 / 16384;
+        constexpr int positive = 32 * 32767 * 4 * 65 / 16384;
+        check(!h.cap_l.empty() && h.cap_l.back() == (clip ? -1 : negative + positive),
+              "dual range left sample");
+        check(!h.cap_r.empty() && h.cap_r.back() == (clip ? -1 : negative),
+              "dual range right sample");
+        std::printf("PASS: dual range (clip=%d last=%d/%d)\n", clip, h.cap_l.back(), h.cap_r.back());
+    }
+}
+
 void test_mvol_sat_and_bf0_race(Harness& h) {
     h.mem.clear();
     M68kAsm a;
@@ -888,6 +928,7 @@ int main(int argc, char** argv) {
     test_voices_loops_fm_stereo(h);
     test_program_bytes();
     test_dma_and_dsp(h);
+    test_dual_channel_range(h);
     test_mvol_sat_and_bf0_race(h);
     test_efreg_cpu_isolation(h);
     test_cycle_budget_and_overruns(h);

@@ -158,8 +158,11 @@ module m3_scsp_voice
     logic [3:0]  ef_loop_idx;
     logic [15:0] ef_sr11;
     logic signed [15:0] ef_val_lat;
-    logic signed [31:0] out_l [0:1];
-    logic signed [31:0] out_r [0:1];
+    // Per chip and channel, 32 slots and 16 effect returns each add
+    // (signed 16-bit sample * unsigned 13-bit gain) >>> 10. Magnitude
+    // is bounded by 48 * 2^18 < 2^24, including all negative samples.
+    logic signed [24:0] out_l [0:1];
+    logic signed [24:0] out_r [0:1];
     logic signed [15:0] final_l [0:1];
     logic signed [15:0] final_r [0:1];
     logic [6:0]  active_cnt;
@@ -383,13 +386,13 @@ module m3_scsp_voice
     logic signed [16:0] fm_sum_c;
     logic signed [31:0] fm_shf_c;
     logic signed [31:0] interp_num_c;
+    logic signed [24:0] att_lhs, channel_l, channel_r, channel_sum;
+    logic signed [38:0] att_product, mvol_product_r;
     logic signed [31:0] att_mul_c;
-    logic signed [15:0] att_lhs_c;
-    logic               att_en_c;
-    logic signed [31:0] mvol_in_l_c;
-    logic signed [31:0] mvol_in_r_c;
-    logic signed [45:0] mvol_sl_c;
-    logic signed [45:0] mvol_sr_c;
+    wire effect = state == ST_EF_L || state == ST_EF_R;
+    wire master = state == ST_MVOL_0 || state == ST_MVOL_1;
+    wire channel_chip = master ? state == ST_MVOL_1 : effect ? ef_loop_chip : cur_chip;
+    wire channel_right = state == ST_SL_DIR_R || state == ST_EF_R;
     logic signed [15:0] mvol_clamp_l_c;
     logic signed [15:0] mvol_clamp_r_c;
 
@@ -418,27 +421,23 @@ module m3_scsp_voice
         fm_shf_c     = $signed({{16{fm_sum_c[16]}}, fm_sum_c[16:1]}) <<< 10;
         interp_num_c = 32'($signed(pcm_p1) * $signed({1'b0, 15'd16384 - {1'b0, cur_addr_r[13:0]}})
                          + $signed(pcm_p2) * $signed({2'b00, cur_addr_r[13:0]}));
-        att_lhs_c = 16'sd0;
-        att_en_c  = 1'b0;
-        if (state == ST_SL_ATT_EG) begin
-            att_lhs_c = smp_raw_r;
-            att_en_c  = 1'b1;
-        end else if (state == ST_SL_STACK || state == ST_SL_MIXS ||
-                     state == ST_SL_DIR_L || state == ST_SL_DIR_R) begin
-            att_lhs_c = smp_eg_r;
-            att_en_c  = 1'b1;
-        end else if (state == ST_EF_L || state == ST_EF_R) begin
-            att_lhs_c = ef_val_lat;
-            att_en_c  = 1'b1;
-        end
-        att_mul_c = att_en_c ? ($signed(att_lhs_c) * $signed({1'b0, att_rq})) : 32'sd0;
 
-        mvol_in_l_c    = (state == ST_MVOL_1) ? out_l[1] : out_l[0];
-        mvol_in_r_c    = (state == ST_MVOL_1) ? out_r[1] : out_r[0];
-        mvol_sl_c      = $signed({{14{mvol_in_l_c[31]}}, mvol_in_l_c}) * $signed({33'd0, att_rq});
-        mvol_sr_c      = $signed({{14{mvol_in_r_c[31]}}, mvol_in_r_c}) * $signed({33'd0, att_rq});
-        mvol_clamp_l_c = scsp_clamp16(mvol_sl_c[45:14]);
-        mvol_clamp_r_c = scsp_clamp16(mvol_sr_c[45:14]);
+        // A slot or effect contributes to one channel per clock. Both
+        // channels still sample the same master gain on the same edge.
+        // The left master product reuses the idle attenuation multiplier.
+        channel_l = out_l[channel_chip];
+        channel_r = out_r[channel_chip];
+        if (master) att_lhs = channel_l;
+        else if (effect) att_lhs = 25'(ef_val_lat);
+        else if (state == ST_SL_ATT_EG) att_lhs = 25'(smp_raw_r);
+        else att_lhs = 25'(smp_eg_r);
+        att_product = att_lhs * $signed({1'b0, att_rq});
+        att_mul_c = att_product[31:0];
+        channel_sum = (channel_right ? channel_r : channel_l) + $signed(att_product[34:10]);
+
+        mvol_product_r = channel_r * $signed({1'b0, att_rq});
+        mvol_clamp_l_c = scsp_clamp16(32'($signed(att_product[38:14])));
+        mvol_clamp_r_c = scsp_clamp16(32'($signed(mvol_product_r[38:14])));
     end
 
     // Fetch the next slot a pair at a time. Latch each pair on or
@@ -665,8 +664,8 @@ module m3_scsp_voice
             kex_r8           <= 16'd0;
             kex_misc         <= 40'd0;
             for (int c = 0; c < 2; c++) begin
-                out_l[c]    <= 32'sd0;
-                out_r[c]    <= 32'sd0;
+                out_l[c]    <= 25'sd0;
+                out_r[c]    <= 25'sd0;
                 final_l[c]  <= 16'sd0;
                 final_r[c]  <= 16'sd0;
                 delayptr[c] <= 3'd0;
@@ -719,10 +718,10 @@ module m3_scsp_voice
                         // Keep the envelope clock fixed while both chips
                         // process this sample, even if a later tick arrives.
                         cur_sc      <= oldest_tick;
-                        out_l[0]    <= 32'sd0;
-                        out_r[0]    <= 32'sd0;
-                        out_l[1]    <= 32'sd0;
-                        out_r[1]    <= 32'sd0;
+                        out_l[0]    <= 25'sd0;
+                        out_r[0]    <= 25'sd0;
+                        out_l[1]    <= 25'sd0;
+                        out_r[1]    <= 25'sd0;
                         active_cnt  <= 7'd0;
                         cur_slot    <= 6'd0;
                         cur_chip    <= 1'b0;
@@ -1013,13 +1012,13 @@ module m3_scsp_voice
 
                 ST_SL_DIR_L: begin
                     if (s_disdl != 3'd0)
-                        out_l[cur_chip] <= out_l[cur_chip] + (att_mul_c >>> 10);
+                        out_l[cur_chip] <= channel_sum;
                     state <= ST_SL_DIR_R;
                 end
 
                 ST_SL_DIR_R: begin
                     if (s_disdl != 3'd0)
-                        out_r[cur_chip] <= out_r[cur_chip] + (att_mul_c >>> 10);
+                        out_r[cur_chip] <= channel_sum;
                     state <= ST_SL_STORE;
                 end
 
@@ -1091,12 +1090,12 @@ module m3_scsp_voice
                 end
 
                 ST_EF_L: begin
-                    out_l[ef_loop_chip] <= out_l[ef_loop_chip] + (att_mul_c >>> 10);
+                    out_l[ef_loop_chip] <= channel_sum;
                     state <= ST_EF_R;
                 end
 
                 ST_EF_R: begin
-                    out_r[ef_loop_chip] <= out_r[ef_loop_chip] + (att_mul_c >>> 10);
+                    out_r[ef_loop_chip] <= channel_sum;
                     if (ef_loop_idx == 4'd15) begin
                         if (ef_loop_chip == 1'b0) begin
                             ef_loop_chip <= 1'b1;
