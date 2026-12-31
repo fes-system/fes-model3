@@ -478,7 +478,7 @@ module m3_bankb_axi (
     // -------------------------------------------------------------------------
     // Sixty-four direct-mapped depth tiles with eight independently
     // writable lanes per beat for single-pixel write-through updates.
-    (* ramstyle = "MLAB, no_rw_check" *) logic [20:0] fbds_tag [0:63];
+    (* ramstyle = "M20K, no_rw_check" *) logic [20:0] fbds_tag [0:63];
     logic [63:0] fbds_valid;
 
     logic [255:0] fbds_q;
