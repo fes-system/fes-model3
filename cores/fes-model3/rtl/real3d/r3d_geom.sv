@@ -583,7 +583,7 @@ module r3d_geom
     r3d_tri_t material;
     logic quad_prepared, reuse_quad;
     logic [31:0] projected_x, projected_y;
-    logic [95:0] position;
+    logic [95:0] beat_position;
     logic [31:0] saved_lod [0:3];
     logic [3:0] positive_face;
     wire put_fourth = state == ST_TRI_EMIT && !tri_valid && quad_prepared;
@@ -595,7 +595,7 @@ module r3d_geom
     r3d_sdpram #(.WIDTH(96), .DEPTH(4), .RAM_STYLE("MLAB, no_rw_check")) screen_positions (
         .clk, .we(put_position), .waddr(put_index),
         .wdata({projected_x, projected_y, inv_q[3]}),
-        .re(read_vertex), .raddr(position_index), .rdata(position)
+        .re(read_vertex), .raddr(position_index), .rdata(beat_position)
     );
     always_ff @(posedge clk) begin
         if (put_position) begin
@@ -608,7 +608,7 @@ module r3d_geom
     wire [95:0] lods = reuse_quad ? {saved_lod[0], saved_lod[2], saved_lod[3]} :
                                     {saved_lod[0], saved_lod[1], saved_lod[2]};
     assign tri_out = tri_word == 0 ? {lods, 4'd0, material[155:0]} :
-                                     {position, cl_fields[4], cl_fields[5], cl_fields[6],
+                                     {beat_position, cl_fields[4], cl_fields[5], cl_fields[6],
                                       cl_fields[3], cl_fields[7]};
     r3d_rcp_pipe divide (.clk, .a(cl_fields[2]), .q(inv));
     always_ff @(posedge clk) begin
