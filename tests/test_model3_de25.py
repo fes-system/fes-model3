@@ -66,13 +66,17 @@ class Model3De25ContractTest(unittest.TestCase):
         self.assertNotIn("r_cal_done_rst_n", sdc)
         self.assertNotIn("m3_emif_ok_sync[0]|d", sdc)
 
-    def test_no_vendor_verilog_and_own_top_anchors(self):
+    def test_no_vendor_files_and_own_top_anchors(self):
+        self.assertFalse(hasattr(self.build_mod, "VENDOR_FILES"))
+        self.assertFalse((MODEL3_DIR / "emif-b-hps.tcl").exists())
+        for path in self.build_mod.LPDDR4B:
+            self.assertIn(path, self.build_mod.SOURCES)
+        lpddr4b = self.build_mod._lpddr4b()
         self.assertEqual(
-            [name for name in self.build_mod.VENDOR_FILES if name.endswith((".v", ".sv"))],
-            [],
+            [name for name in lpddr4b.ip_files(self.build_mod.MEMORY)],
+            ["ip/EMIF_Qsys/EMIF_Qsys_emif_ddr4a_0.ip", "ip/EMIF_Qsys/EMIF_Qsys_reset_in.ip",
+             "ip/model3_emif_b/model3_emif_b_fabric100.ip", "ip/model3_emif_b/model3_emif_b_control50.ip"],
         )
-        self.assertNotIn("golden_top.v", self.build_mod.VENDOR_FILES)
-        self.assertNotIn("axil_driver_calibration.sv", self.build_mod.VENDOR_FILES)
         self.assertIn(self.build_mod.CALIBRATION_RTL, self.build_mod.SOURCES)
         self.assertEqual(len(self.build_mod.LPDDR4B_PINS), 12)
 

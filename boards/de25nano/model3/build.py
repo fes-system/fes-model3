@@ -13,8 +13,6 @@ import shutil
 import subprocess
 import sys
 import types
-import xml.etree.ElementTree as ET
-from zipfile import ZipFile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]  # sources/misteross
@@ -52,17 +50,12 @@ RECORD = "standard_zx81"
 CALIBRATION_RTL = BOARD + "mister_shell/fes_mister_lpddr_calibration.v"
 CALIBRATION_STATUS = "27'h5000400"
 
-VENDOR_PREFIX = "Demonstration/FPGA/RTL_LPDDR4_AXI4_Test/"
-VENDOR_FILES = (
-    "EMIF_Qsys.qsys",
-    *(f"ip/EMIF_Qsys/{n}.ip" for n in (
-        "EMIF_Qsys_clock_bridge_0",
-        "EMIF_Qsys_emif_io96b_lpddr4_0",
-        "EMIF_Qsys_emif_ddr4a_0",
-        "EMIF_Qsys_iopll_0",
-        "EMIF_Qsys_reset_in",
-    )),
-)
+# Bank B: the board's FPGA-only LPDDR4, as a Platform Designer system that fes's
+# ip/lpddr4b.tcl makes from the installed Quartus (fes-system/fes#1692). It has
+# the 100 MHz data-port and 50 MHz control clock bridges this design needs, so
+# nothing comes from Terasic's reference design.
+LPDDR4B = (BOARD + "ip/lpddr4b.py", BOARD + "ip/lpddr4b.tcl")
+MEMORY = "model3_emif_b"
 EXPECTED_VENDOR_SHA256 = "f79f0eff3b0f9d042fdb61ddcf43efec77b0ebc13248eea100b94e47a1189b66"
 LPDDR4B_PINS = {
     "emif_lpddr4b_mem_mem_cs": "LPDDR4B_CS_n",
@@ -135,7 +128,8 @@ WINDOW_BRIDGE = {
 WINDOW_MAX_ADDITIONAL_LATENCY = 0
 
 SOURCES = (
-    {LOCAL + name for name in ("build.py", "emif-b-hps.tcl", "model3-clocks.sdc", "model_clocks.py", "signoff_bases.py")} |
+    {LOCAL + name for name in ("build.py", "model3-clocks.sdc", "model_clocks.py", "signoff_bases.py")} |
+    set(LPDDR4B) |
     {CORE_RTL + "ppc603e/" + n for n in PPC_SRCS} |
     {CORE_RTL + "real3d/" + n for n in R3D_SRCS} |
     {CORE_RTL + "periph/" + n for n in PERIPH_SRCS} |
@@ -192,25 +186,12 @@ def _read_source(path: str, revision: str | None) -> bytes:
     return subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=_repo_root())
 
 
-def _emif_b_ip(system_qsys: Path) -> Path:
-    ns = {
-        "a": "http://www.altera.com/XMLSchema/IPXact2014/extensions",
-        "i": "http://www.accellera.org/XMLSchema/IPXACT/1685-2014",
-    }
-    tree = ET.parse(system_qsys)
-    selected = [
-        n for n in tree.findall(".//a:module", ns)
-        if n.findtext("a:entity_info/i:library", namespaces=ns) == "emif_lpddr4b"
-    ]
-    if len(selected) != 1:
-        raise ValueError("Expected exactly one emif_lpddr4b module in EMIF_Qsys.qsys")
-    vals = selected[0].findall('.//i:parameter[@parameterId="logicalView"]/i:value', ns)
-    if len(vals) != 1:
-        raise ValueError("Unexpected logicalView in emif_lpddr4b module")
-    p = Path(vals[0].text)
-    if p.is_absolute() or ".." in p.parts:
-        raise ValueError(f"Unsafe emif_lpddr4b IP path: {p}")
-    return p
+def _lpddr4b(sources: dict[str, bytes] | None = None):
+    """fes's bank B memory system maker. With `sources`, it must be the captured copy."""
+    from boards.de25nano.ip import lpddr4b
+    if sources is not None and Path(lpddr4b.__file__).read_bytes() != sources[LPDDR4B[0]]:
+        raise ValueError("boards/de25nano/ip/lpddr4b.py differs from the captured source")
+    return lpddr4b
 
 
 def _parse_ports(text: str) -> dict[str, tuple[str, str]]:
@@ -566,25 +547,13 @@ def _prepare(spec, vendor_archive, output, revision, model, *, package_build_id,
     for hdr in RTL_HEADERS:
         (m3_proj / Path(hdr).name).write_bytes(sources[CORE_RTL + hdr])
 
-    with ZipFile(vendor_archive) as zf:
-        for rel in VENDOR_FILES:
-            data = zf.read(VENDOR_PREFIX + rel)
-            if rel.endswith((".ip", ".qsys")):
-                data = data.replace(b"A5EB013BB23BE4SR1", DEVICE.encode())
-                if rel == "ip/EMIF_Qsys/EMIF_Qsys_reset_in.ip":
-                    data = data.replace(b">310000000<", b">100000000<")
-                    data = data.replace(b"&gt;310000000&lt;", b"&gt;100000000&lt;")
-            dst = m3_proj / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(data)
-
+    # Bank B memory system: _generate runs fes's lpddr4b.tcl here to make
+    # model3/model3_emif_b.qsys and its four .ip files.
+    lpddr4b = _lpddr4b(sources)
+    if (m3_proj / lpddr4b.SCRIPT).exists() or (m3_proj / f"{MEMORY}.qsys").exists() or (m3_proj / "ip").exists():
+        raise ValueError("model3/ already holds a memory system")
+    (m3_proj / lpddr4b.SCRIPT).write_bytes(sources[LPDDR4B[1]])
     lpddr_map = LPDDR4B_PINS
-
-    _ = (m3_proj / _emif_b_ip(m3_proj / "EMIF_Qsys.qsys")).read_text()
-    emif_tcl = sources[LOCAL + "emif-b-hps.tcl"].decode()
-    emif_tcl = emif_tcl.replace("@EMIF_SOURCE@", hps.tcl_word(m3_proj / "EMIF_Qsys.qsys"))
-    emif_tcl = emif_tcl.replace("@EMIF_SYSTEM@", hps.tcl_word(m3_proj / "model3_emif_b.qsys"))
-    (m3_proj / "prepare-emif.tcl").write_text(emif_tcl)
 
     # Patch integrate-mailbox.tcl: swap fes_de25_min_scanout -> fes_de25_model3_standard,
     # connect window (0x10400), win->f2sdram, m3_sidecar, and loader (0x10440) directly.
@@ -737,12 +706,12 @@ qsys_top soc_inst (
     extra_qsf += "set_global_assignment -name VERILOG_FILE fes_mailbox/fes_de25_machine_audio.v\n"
     extra_qsf += "set_global_assignment -name VERILOG_FILE fes_mailbox/fes_audio_output.v\n"
     extra_qsf += "set_global_assignment -name VERILOG_FILE fes_mailbox/fes_audio_i2s.v\n"
-    extra_qsf += "set_global_assignment -name QSYS_FILE model3/model3_emif_b.qsys\n"
-    extra_qsf += "set_global_assignment -name IP_FILE model3/ip/EMIF_Qsys/EMIF_Qsys_emif_ddr4a_0.ip\n"
+    extra_qsf += f"set_global_assignment -name QSYS_FILE model3/{MEMORY}.qsys\n"
+    for name in lpddr4b.ip_files(MEMORY):
+        extra_qsf += f"set_global_assignment -name IP_FILE model3/{name}\n"
     extra_qsf += "set_instance_assignment -name AUTO_CLOCK_ENABLE_RECOGNITION OFF -to u_model3|u_sys|u_cpu|u_lsu\n"
     extra_qsf += 'set_instance_assignment -name AUTO_CLOCK_ENABLE_RECOGNITION OFF -to "u_model3|u_sys|u_cpu|fetch_pc[*]"\n'
     extra_qsf += 'set_instance_assignment -name AUTO_CLOCK_ENABLE_RECOGNITION OFF -to "u_model3|u_sys|u_cpu|u_icache|meta_bypass[*]"\n'
-    extra_qsf += "set_global_assignment -name IP_FILE model3/ip/EMIF_Qsys/EMIF_Qsys_reset_in.ip\n"
     extra_qsf += "set_global_assignment -name VERILOG_FILE model3/fes_mister_lpddr_calibration.v\n"
     extra_qsf += "set_global_assignment -name VERILOG_FILE model3/fes_de25_pcm_capture.v\n"
     for sv in m3_sv_files:
@@ -797,18 +766,20 @@ def _generate(_spec, selected, scanout, combined, hps, display, quartus, version
     qsys_script = qsys_dir / "qsys-script"
     qsys_gen = qsys_dir / "qsys-generate"
 
-    print("+ qsys-script model3/prepare-emif.tcl", flush=True)
+    lpddr4b = _lpddr4b()
+    print(f"+ qsys-script model3/{lpddr4b.SCRIPT} (system {MEMORY}, {MACHINE_HZ} Hz)", flush=True)
+    hps.run_logged(lpddr4b.command(str(qsys_script), m3_proj, MEMORY, MACHINE_HZ), project, directory / "emif-prepare.log")
+    lpddr4b.check(m3_proj, MEMORY)
+    print(f"+ qsys-generate model3/{MEMORY}.qsys --synthesis=VERILOG", flush=True)
     hps.run_logged(
-        [str(qsys_script), "--quartus-project=golden_top", f"--script={m3_proj / 'prepare-emif.tcl'}"],
-        project, directory / "emif-prepare.log",
-    )
-    print("+ qsys-generate model3/model3_emif_b.qsys --synthesis=VERILOG", flush=True)
-    hps.run_logged(
-        [str(qsys_gen), str(m3_proj / "model3_emif_b.qsys"),
-         "--synthesis=VERILOG", f"--output-directory={m3_proj / 'model3_emif_b'}"],
+        [str(qsys_gen), str(m3_proj / f"{MEMORY}.qsys"),
+         "--synthesis=VERILOG", f"--output-directory={m3_proj / MEMORY}"],
         project, directory / "emif-generate.log",
     )
-    _ = _parse_ports((m3_proj / "model3_emif_b/synth/model3_emif_b.v").read_text())
+    ports = _parse_ports((m3_proj / f"{MEMORY}/synth/{MEMORY}.v").read_text())
+    missing = sorted({"fabric100_clk", "control50_clk", "reset_reset_n", *LPDDR4B_PINS} - set(ports))
+    if missing:
+        raise ValueError(f"{MEMORY} lacks ports the sidecar connects: {missing}")
 
     print("+ scanout/combined Qsys generation", flush=True)
     combined.generate(selected / "combined", hps, display, quartus, version)
