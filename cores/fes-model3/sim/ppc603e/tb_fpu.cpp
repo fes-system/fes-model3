@@ -18,6 +18,68 @@ int main(int argc, char **argv) {
     d.rst = 1;
     edge();
     d.rst = 0;
+    // Sweep all field masks, bit indices, immediate values and source
+    // fields. Back-to-back control instructions must also survive a stall.
+    for (unsigned i = 0; i < 2048; ++i) {
+        for (unsigned op = 30; op <= 34; ++op) {
+            const uint32_t old = 0x9e3779b9u * i;
+            const uint32_t src = 0xdeadbeefu ^ (i * 0x85ebca6bu);
+            d.op = op;
+            d.fpscr_in = old;
+            d.frb = src;
+            d.fm = i & 255;
+            d.crb_d = i & 31;
+            d.imm4 = (i >> 5) & 15;
+            d.crf_s = i & 7;
+            d.fe_mode = (i >> 9) & 3;
+            const unsigned shift = 28 - 4 * d.crf_s;
+            const unsigned bit = 31 - d.crb_d;
+            const uint32_t nib = (old >> shift) & 15;
+            uint32_t f = old;
+            switch (op) {
+                case 30: // mtfsf
+                    for (int k = 0; k < 8; ++k)
+                        if (d.fm & (1u << k)) f ^= (old ^ src) & (15u << (4 * k));
+                    break;
+                case 31: // mtfsfi
+                    f = (old & ~(15u << (bit & ~3u))) | (uint32_t(d.imm4) << (bit & ~3u));
+                    break;
+                case 32: f &= ~(1u << bit); break;
+                case 33:
+                    f |= 1u << bit;
+                    if ((f ^ old) & 0x1ff80700u) f |= 0x80000000u;
+                    break;
+                case 34: { // mcrfs
+                    constexpr unsigned keep[] = {6, 0, 0, 7, 15, 0, 15, 15};
+                    f &= ~((nib & ~keep[d.crf_s]) << shift);
+                    break;
+                }
+            }
+            f &= ~0x60000800u;
+            if (f & 0x01f80700u) f |= 1u << 29;
+            const bool enabled = ((f >> 22) & f & 0xf8u) != 0;
+            if (enabled) f |= 1u << 30;
+            const bool trap = enabled && d.fe_mode && op != 34;
+            d.start = 1;
+            edge();
+            d.start = d.op = d.fe_mode = d.fpscr_in = 0;
+            d.fm = d.crb_d = d.imm4 = d.crf_s = d.frb = 0;
+            if (!d.busy || d.done) return 1;
+            edge();
+            d.hold_result = 1;
+            edge();
+            if (!d.busy || d.done || d.wr_fpscr || d.fp_trap) return 1;
+            d.hold_result = 0;
+            d.eval();
+            if (d.busy || !d.done || !d.wr_fpscr || d.wr_fpr || d.wr_crf != (op == 34) ||
+                (op == 34 && d.crf_out != nib) || d.fpscr_out != f || d.fp_trap != trap) {
+                std::fprintf(stderr, "control %u op %u got %08x/%u want %08x/%u\n",
+                             i, op, d.fpscr_out, d.fp_trap, f, unsigned(trap));
+                return 1;
+            }
+        }
+    }
+    std::puts("PASS: 10240 held FPSCR operations");
     unsigned op, status, folded, staged, count = 0, traps = 0;
     uint64_t expected;
     while (std::cin >> std::hex >> op) {

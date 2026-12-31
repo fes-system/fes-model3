@@ -23,6 +23,16 @@ int main(int argc, char **argv) {
     constexpr uint64_t one = uint64_t{1} << 52;
     constexpr uint64_t edge_cases[]{one, one + 1, one + 2, one * 3 / 2 - 1,
                                     one * 3 / 2, one * 3 / 2 + 1, 2 * one - 2, 2 * one - 1};
+    // Interrupt a dividend with bit 0 set, then accept the next one.
+    d.start = 1;
+    d.a = one + 1;
+    d.b = one;
+    edge();
+    if (!d.busy || !d.rem_nz) return 1;
+    d.rst = 1;
+    edge();
+    if (d.busy || d.done || d.rem_nz || d.quot) return 1;
+    d.rst = 0;
     for (unsigned i = 0; i < 200000; ++i) {
         uint64_t a = i < 128 ? edge_cases[i / 16] : one | (random() & (one - 1));
         uint64_t b = i < 128 ? edge_cases[(i / 2) % 8] : one | (random() & (one - 1));
@@ -41,6 +51,9 @@ int main(int argc, char **argv) {
         d.a = d.b = 0;
         d.single_prec ^= 1;
         for (unsigned step = 0; step < bits / 2; ++step) {
+            // A second request while busy must not corrupt the remainder.
+            d.start = step == 1;
+            d.a = one + 1;
             if (!d.busy || d.done) return 1;
             edge();
         }

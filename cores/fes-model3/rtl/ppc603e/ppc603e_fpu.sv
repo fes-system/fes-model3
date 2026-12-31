@@ -95,6 +95,7 @@ module ppc603e_fpu
     // Finish staging (single apply_fpscr / FPRF classifier)
     logic [63:0] fin_res;
     logic [31:0] fin_flags;
+    logic [31:0] control_result;
     logic        fin_fr, fin_fi, fin_upd_frfi, fin_upd_fprf;
     logic        fin_wr_fpr, fin_wr_crf, fin_is_cmp, fin_vz_trap;
     logic [3:0]  fin_crf_val;
@@ -461,7 +462,7 @@ module ppc603e_fpu
         wr_crf    = done && fin_wr_crf;
         crf_out   = fin_crf_val;
         wr_fpscr  = done && !fin_move;
-        fpscr_out = fin_control ? fin_flags :
+        fpscr_out = fin_control ? control_result :
             apply_fpscr(cur_fpscr, fin_flags, fin_fr, fin_fi, fin_res, fin_upd_fprf, fin_upd_frfi);
         if (fin_is_cmp) begin
             if (fin_vz_trap) begin
@@ -472,7 +473,7 @@ module ppc603e_fpu
             end
         end
         fp_trap = wr_fpscr && cur_can_trap &&
-                  (fin_control ? fin_flags[FPSCR_FEX] : calc_fex(cur_fpscr, fin_flags));
+                  (fin_control ? control_result[FPSCR_FEX] : calc_fex(cur_fpscr, fin_flags));
     end
 
     // Main sequential FSM
@@ -594,7 +595,7 @@ module ppc603e_fpu
                     logic [63:0] fra_q, frb_q, frc_q;
                     logic        az, bz, cz, ai, bi, ci, an, bn, cn, asn, bsn, csn;
                     logic        any_nan, any_snan;
-                    logic [31:0] ef, nf;
+                    logic [31:0] ef;
                     logic [63:0] qn;
 
                     fra_q = {sa, raw_ea, ma[51:0]};
@@ -652,66 +653,38 @@ module ppc603e_fpu
                             endcase
                             state <= ST_FINISH;
                         end
-                        FP_MTFSF: begin
+                        FP_MTFSF, FP_MTFSFI, FP_MTFSB0, FP_MTFSB1, FP_MCRFS: begin
+                            // All five operations use the same summary-bit logic.
+                            // Keep their full status word off the arithmetic
+                            // exception path, which only produces sticky flags.
+                            logic [31:0] nf, mask;
                             nf = cur_fpscr;
-                            for (int k = 0; k < 8; k = k + 1) begin
-                                if (cur_fm[7 - k])
-                                    nf[31 - 4*k -: 4] = frb_q[31 - 4*k -: 4];
-                            end
-                            nf = fpscr_recompute(nf);
-                            fin_control <= 1'b1;
-                            fin_flags   <= nf;
-                            state       <= ST_FINISH;
-                        end
-                        FP_MTFSFI: begin
-                            nf = cur_fpscr;
-                            nf[31 - 4*int'(cur_crb_d[4:2]) -: 4] = cur_imm4;
-                            nf = fpscr_recompute(nf);
-                            fin_control <= 1'b1;
-                            fin_flags   <= nf;
-                            state       <= ST_FINISH;
-                        end
-                        FP_MTFSB0: begin
-                            nf = cur_fpscr;
-                            if (cur_crb_d != 5'd1 && cur_crb_d != 5'd2 && cur_crb_d != 5'd20)
-                                nf[31 - int'(cur_crb_d)] = 1'b0;
-                            nf = fpscr_recompute(nf);
-                            fin_control <= 1'b1;
-                            fin_flags   <= nf;
-                            state       <= ST_FINISH;
-                        end
-                        FP_MTFSB1: begin
-                            nf = cur_fpscr;
-                            if (cur_crb_d != 5'd1 && cur_crb_d != 5'd2 && cur_crb_d != 5'd20) begin
-                                nf[31 - int'(cur_crb_d)] = 1'b1;
-                                // MPCFPE32B §8-135: setting an exception bit sets FX if 0->1.
-                                if (((32'd1 << (31 - int'(cur_crb_d))) & FPSCR_STICKY_EXC) != 32'd0 &&
-                                    !cur_fpscr[31 - int'(cur_crb_d)])
-                                    nf[FPSCR_FX] = 1'b1;
-                            end
-                            nf = fpscr_recompute(nf);
-                            fin_control <= 1'b1;
-                            fin_flags   <= nf;
-                            state       <= ST_FINISH;
-                        end
-                        FP_MCRFS: begin
-                            logic [3:0] nib;
-                            nib = cur_fpscr[31 - 4*int'(cur_crf_s) -: 4];
-                            nf  = cur_fpscr;
-                            unique case (cur_crf_s)
-                                3'd0: nf[31:28] = nib & 4'b0110;
-                                3'd1: nf[27:24] = 4'b0000;
-                                3'd2: nf[23:20] = 4'b0000;
-                                3'd3: nf[19:16] = nib & 4'b0111;
-                                3'd4: nf[15:12] = nib;
-                                3'd5: nf[11:8]  = 4'b0000;
-                                default: ;
+                            unique case (cur_op)
+                                FP_MTFSF: begin
+                                    for (int k = 0; k < 8; k++)
+                                        if (cur_fm[k]) nf[4*k +: 4] = frb_q[4*k +: 4];
+                                end
+                                FP_MTFSFI: nf[31 - 4*int'(cur_crb_d[4:2]) -: 4] = cur_imm4;
+                                FP_MTFSB0, FP_MTFSB1: begin
+                                    // VX, FEX and the reserved bit are overwritten
+                                    // by fpscr_recompute and cannot raise FX.
+                                    mask = 32'd1 << (31 - int'(cur_crb_d));
+                                    if (cur_op == FP_MTFSB0) nf = cur_fpscr & ~mask;
+                                    else begin
+                                        nf = cur_fpscr | mask;
+                                        if (|(mask & FPSCR_STICKY_EXC & ~cur_fpscr))
+                                            nf[FPSCR_FX] = 1'b1;
+                                    end
+                                end
+                                default: begin // MCRFS copies before clearing
+                                    mask = 32'hf000_0000 >> {cur_crf_s, 2'b00};
+                                    nf = cur_fpscr & ~(mask & (FPSCR_STICKY_EXC | 32'h8000_0000));
+                                    fin_wr_crf  <= 1'b1;
+                                    fin_crf_val <= cur_fpscr[31 - 4*int'(cur_crf_s) -: 4];
+                                end
                             endcase
-                            nf = fpscr_recompute(nf);
-                            fin_wr_crf  <= 1'b1;
-                            fin_crf_val <= nib;
+                            control_result <= fpscr_recompute(nf);
                             fin_control <= 1'b1;
-                            fin_flags   <= nf;
                             state       <= ST_FINISH;
                         end
                         FP_CMPU, FP_CMPO: begin
