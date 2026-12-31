@@ -46,7 +46,7 @@
 //     0x9C (RW) : INPUT_ADC_LO = in_adc[31:0]  (ch3..ch0, reset 0x8080_8080)
 //     0xA0 (RW) : INPUT_ADC_HI = in_adc[63:32] (ch7..ch4, reset 0x8080_8080)
 //     0xA4 (R)  : DBG_SND_OVERRUNS = {16'd0, dbg_snd_overruns}
-//     0xA8 (RW) : CFG              = {27'd0, ski, vrom64, step21, step20, step15} (writable while !running, reset 0)
+//     0xA8 (RW) : CFG              = {25'd0, dsb2_32m, dsb2, ski, vrom64, step21, step20, step15} (writable while !running, reset 0)
 //     0xAC (RW) : SEC_KEY          = 315-5881 32-bit encryption key (writable while !running, reset 0)
 //     0xE0 (R)  : LSU_WAIT     = clocks stalled in EX for memory operations
 //     0xE4 (R)  : FPU_WAIT     = clocks stalled in EX or ID waiting for FP
@@ -495,8 +495,10 @@ module m3_de25_loader #(
                             cfg_step21_reg <= host_writedata[2];
                             cfg_vrom64_reg <= host_writedata[3];
                             cfg_ski_reg    <= host_writedata[4];
-                            cfg_dsb2       <= host_writedata[5];
-                            cfg_dsb2_32m   <= host_writedata[6];
+                            if (!clear_active) begin
+                                cfg_dsb2       <= host_writedata[5];
+                                cfg_dsb2_32m   <= host_writedata[6];
+                            end
                         end
                     end
                     8'hAC: begin

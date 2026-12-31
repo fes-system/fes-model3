@@ -12,7 +12,7 @@
 //   - 16 KiB two-way sound cache with posted byte updates
 //   - 16-beat (128 px / 512 B) burst fb_scan read buffer (60 Hz scanout)
 //
-// Bank B 256 MiB address map (zero-extended to 30-bit EMIF address):
+// Bank B 29-bit address map (zero-extended to 30-bit EMIF address):
 //   0x0000_0000 (  8 MiB): Main RAM (sys_mem reg 0, BE64 <-> LE64 swapped)
 //   0x0080_0000 (  8 MiB): Fixed CROM (sys_mem reg 1, guest R/O)
 //   0x0100_0000 (128 KiB): Backup RAM (sys_mem reg 3, BE64 <-> LE64 swapped)
@@ -167,7 +167,8 @@ module m3_bankb_axi (
     output logic [1:0]   tg_pal_snoop_be,
     output logic [15:0]  tg_pal_snoop_wdata,
 
-    // Sound board 16-bit memory port (Regions: 0=ram1, 1=ram2, 2=prg, 3=samples)
+    // Sound board 16-bit memory port. Regions 0..3 serve the SCSP board.
+    // Regions 4..7 select the DSB2 program, work RAM and two ROM banks.
     input  logic         snd_mem_req,
     input  logic         snd_mem_we,
     input  logic [2:0]   snd_mem_region,

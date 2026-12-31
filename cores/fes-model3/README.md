@@ -12,6 +12,10 @@ Status: sealed DE25-Nano package (`150.0 MHz` `ppc_clk` / `100.0 MHz`
   `step15` selection (`PVR=0x00060103`, `HID1=0xC000_0000` default and
   Step 1.5 Real3D switches).
 
+The [optional DSB2 board](rtl/de25/README.md#optional-dsb2-audio) is
+disabled by default. Its second 68000 and MPEG Layer II decoder can be
+exercised with synthetic test programs. Game packaging is separate.
+
 Both steps use the same 150 MHz CPU clock and 100 MHz machine clock.
 Tilegen advances every 4,100 machine clocks, even during CPU stalls or
 power saving. Its 424 lines give a 17.384 ms frame (57.52 Hz). Display

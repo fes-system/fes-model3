@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // From fes-system/fes-cdi, cores/fes-cdi/rtl/cdi_fmv_mp2.sv
 // upstream blob 4bf7b64866fcd68339fdac764258a48e43d34889.
-// Model 3 changes the storage of the per-subband tables and output block.
+// Model 3 maps per-subband tables and the output block into small RAMs.
+// At 100 MHz we can also shift a bit at a time for parsing and rounding.
+// This keeps the variable-width operations off the multiplier paths.
 // An MPEG-1 audio Layer II decoder (ISO 11172-3, 2.4.1 syntax, 2.4.2
 // semantics, 2.4.3.3 the Layer II decoding, annex B's tables): the audio
 // elementary stream in, a byte at a time; out, stereo 16-bit samples at the
@@ -46,8 +48,8 @@
 // reads 0 here.
 //
 // One multiplier (27 x 27 bits) does it all, a product a clock, with the
-// subband samples, V (1024 a channel) and the window in block RAM: about
-// 210,000 clocks a frame against the 784,000 of a 44.1 kHz frame at 30 MHz.
+// subband samples, V (1024 a channel) and the window in block RAM. The
+// fastest stream (48 kHz) leaves 2.4 million clocks per frame at 100 MHz.
 //
 // `reset` (or the audio stopped and started again) forgets everything; V is
 // cleared then, a word a clock (2048 clocks) before a byte is taken.
@@ -239,16 +241,6 @@ module cdi_fmv_mp2 (
     logic [5:0]  bound;
     logic [10:0] fbytes, taken;
 
-    // The bits: nb of them at the top of bb.
-    logic [31:0] bb;
-    logic [5:0]  nb;
-    wire in_frame = st != CLEAR && st != SYNC && st != SKIP;
-    wire refill = in_frame && nb <= 6'd24 && (taken >= fbytes || in_valid);
-    assign in_ready = (st == SYNC && !header_ok) || (st == SKIP && taken < fbytes) || (in_frame && nb <= 6'd24 && taken < fbytes);
-    function automatic logic [15:0] top_bits(input logic [31:0] w, input logic [4:0] k);
-        return 16'(w >> (6'd32 - 6'(k)));
-    endfunction
-
     // Allocation, selection, scale factors.
     // Every referenced allocation is written anew in ALLOC. CODES
     // synthesizes zero above sbl and skips channel 1 for a mono frame.
@@ -280,21 +272,38 @@ module cdi_fmv_mp2 (
         cls = class_at(cd, sb, alloc);
         class_of(cls, q_lm1, q_cb, q_b, q_grp, q_r);
     end
-    // A digit out of a grouped code: w / L by a reciprocal (exact for w < 1024), and the remainder.
-    logic [9:0] w_div, w_rem;
+    // Fields are at most 16 bits. Consume one bit per clock and advance
+    // the byte count only on a handshake. Truncated frames are zero-padded
+    // until synthesis finishes, leaving the next header untouched.
+    logic [7:0] bits;
+    logic [3:0] available;
+    logic [4:0] used, need;
+    logic [14:0] field;
+    wire [15:0] value = {field, bits[7]};
     always_comb begin
-        logic [24:0] p;
-        logic [14:0] rg;
-        logic [3:0]  l;
-        unique case (q_lm1[3:0])
-            4'd2: begin rg = 15'd21846; l = 4'd3; end
-            4'd4: begin rg = 15'd13108; l = 4'd5; end
-            default: begin rg = 15'd7282; l = 4'd9; end
+        need = 0;
+        case (st)
+            CRC: need = 16;
+            ALLOC: need = 5'(nbal_at(cd, sb));
+            SCFSI: if (alloc != 0) need = 2;
+            SCF: if (alloc != 0) need = 6;
+            CODES: if (sb < sbl && alloc != 0 && (!c || (nch2 && 6'(sb) < bound)))
+                need = q_cb;
+            default: ;
         endcase
-        p = 25'(w) * 25'(rg);
-        w_div = 10'(p >> 16);
-        w_rem = w - 10'(w_div * 10'(l));
     end
+    wire read_bit = need != 0 && available != 0;
+    wire complete = read_bit && used + 1'b1 == need;
+    assign in_ready = (st == SYNC && !header_ok) ||
+                      ((st == SKIP || (need != 0 && available == 0)) && taken < fbytes);
+
+    // Divide a grouped code by 3, 5 or 9. Each cycle shifts a quotient
+    // bit into the bottom of w. After ten cycles the next digit is ready.
+    logic [3:0] remainder, bit_no;
+    wire [4:0] divisor = q_lm1[4:0] + 1'b1;
+    wire [4:0] dividend = {remainder, w[9]};
+    wire quotient_bit = dividend >= divisor;
+    wire [4:0] digit = quotient_bit ? dividend - divisor : dividend;
 
     // ---- The multiplier, a product a clock.
     logic signed [26:0] mul_a, mul_b;
@@ -303,7 +312,12 @@ module cdi_fmv_mp2 (
 
     // ---- Requantisation: n R, then v M.
     logic [2:0]         rq;                  // its step
-    logic signed [26:0] rq_v;
+    // (x + 2^(n-1)) >>> n = ((x >>> (n-1)) + 1) >>> 1, also
+    // for negative x. The first product fits in 44 signed bits. The
+    // second always drops at least 24 bits before rounding.
+    logic signed [43:0] norm;
+    logic [4:0] shifts;
+    wire signed [26:0] rq_v = $signed(norm[27:1] + 27'(norm[0]));
     logic [5:0]         rq_i;                // the scale factor index
     logic [4:0]         rq_q;
     logic [1:0]         rq_j;
@@ -374,11 +388,15 @@ module cdi_fmv_mp2 (
     always_ff @(posedge clk) begin
         logic signed [53:0] r;
         s_we <= 1'b0; v_we <= 1'b0; frame_start <= 1'b0;
-        // The bits.
-        if (refill) begin
-            bb <= bb | (32'(taken < fbytes ? in_data : 8'd0) << (6'd24 - nb));
-            nb <= nb + 6'd8;
-            if (taken < fbytes) taken <= taken + 11'd1;
+        if (need != 0 && available == 0 && (taken >= fbytes || in_valid)) begin
+            bits <= taken < fbytes ? in_data : 8'd0;
+            available <= 8;
+            if (taken < fbytes) taken <= taken + 1'b1;
+        end else if (read_bit) begin
+            bits <= {bits[6:0], 1'b0};
+            available <= available - 1'b1;
+            used <= complete ? 0 : used + 1'b1;
+            field <= complete ? 0 : value[14:0];
         end
 
         // The products: summed, and each sum's end written.
@@ -414,18 +432,17 @@ module cdi_fmv_mp2 (
                 bound <= hw[7:6] == 2'd1 ? {2'd0, hw[5:4], 2'd0} + 6'd4 : 6'd32;
                 fbytes <= bytes_of(hw[11:10], hw[15:12]) + 11'(hw[9]);
                 out_rate <= hw[11:10];
-                taken <= 11'd4; bb <= '0; nb <= '0;
+                taken <= 11'd4; field <= '0; used <= '0; available <= '0;
                 c <= 1'b0; sb <= '0;
                 st <= hw[16] ? ALLOC : CRC;
             end else if (in_valid) begin
                 hw <= {hw[23:0], in_data};
                 if (hcnt != 3'd4) hcnt <= hcnt + 3'd1;
             end
-            CRC: if (!refill && nb >= 6'd16) begin bb <= bb << 16; nb <= nb - 6'd16; st <= ALLOC; end
-            ALLOC: if (!refill && nb >= 6'(nbal_at(cd, sb))) begin
+            CRC: if (complete) st <= ALLOC;
+            ALLOC: if (complete) begin
                 logic [3:0] a;
-                a = 4'(top_bits(bb, 5'(nbal_at(cd, sb))));
-                bb <= bb << nbal_at(cd, sb); nb <= nb - 6'(nbal_at(cd, sb));
+                a = value[3:0];
                 if (!c) alloc_l[sb] <= a;
                 if (c || 6'(sb) >= bound) alloc_r[sb] <= a;
                 if (!c && nch2 && 6'(sb) < bound) c <= 1'b1;
@@ -434,21 +451,20 @@ module cdi_fmv_mp2 (
                     if (sb + 5'd1 == sbl) begin sb <= '0; st <= SCFSI; end
                 end
             end
-            SCFSI: if (alloc == 4'd0 || (!refill && nb >= 6'd2)) begin
-                if (alloc != 4'd0) begin scfsi[slot] <= bb[31:30]; bb <= bb << 2; nb <= nb - 6'd2; end
+            SCFSI: if (alloc == 0 || complete) begin
+                if (complete) scfsi[slot] <= value[1:0];
                 if (!c && nch2) c <= 1'b1;
                 else begin
                     c <= 1'b0; sb <= sb + 5'd1;
                     if (sb + 5'd1 == sbl) begin sb <= '0; ph <= '0; st <= SCF; end
                 end
             end
-            SCF: if (alloc == 4'd0 || (!refill && nb >= 6'd6)) begin
+            SCF: if (alloc == 0 || complete) begin
                 logic done;
                 logic [5:0] v6;
-                v6 = bb[31:26];
+                v6 = value[5:0];
                 done = 1'b1;
                 if (alloc != 4'd0) begin
-                    bb <= bb << 6; nb <= nb - 6'd6;
                     // Selection 0 sends all three. Selection 2 sends one.
                     // Selections 1 and 3 repeat the first and last respectively.
                     if (ph == 0) scf0[slot] <= v6;
@@ -481,31 +497,48 @@ module cdi_fmv_mp2 (
                     end
                 end else if (c && 6'(sb) >= bound) begin    // the second channel past the bound: the first's codes
                     k <= '0; rq <= '0; rq_i <= scale; st <= REQ;
-                end else if (!refill && nb >= 6'(q_cb)) begin
-                    bb <= bb << q_cb; nb <= nb - 6'(q_cb);
-                    if (q_grp) begin w <= 10'(top_bits(bb, q_cb)); ph <= '0; st <= DIGITS; end
-                    else begin
-                        code[ph] <= top_bits(bb, q_cb);
+                end else if (complete) begin
+                    if (q_grp) begin
+                        w <= value[9:0]; remainder <= '0; bit_no <= 9;
+                        ph <= '0; st <= DIGITS;
+                    end else begin
+                        code[ph] <= value;
                         ph <= ph + 2'd1;
                         if (ph == 2'd2) begin ph <= '0; k <= '0; rq <= '0; rq_i <= scale; st <= REQ; end
                     end
                 end
             end
             DIGITS: begin
-                code[ph] <= 16'(w_rem); w <= w_div;
-                ph <= ph + 2'd1;
-                if (ph == 2'd2) begin ph <= '0; k <= '0; rq <= '0; rq_i <= scale; st <= REQ; end
-            end
-            // A sample: n R (rq 0, the product in 1), v (2), v M (2, the product in 3), S (4).
-            REQ: begin
-                rq <= rq + 3'd1;
-                if (rq == 3'd1) begin
-                    r = (prod + (54'sd1 <<< (q_b - 5'd1))) >>> q_b;
-                    rq_v <= 27'(r);
+                w <= {w[8:0], quotient_bit};
+                if (bit_no != 0) begin
+                    remainder <= digit[3:0];
+                    bit_no <= bit_no - 1'b1;
+                end else begin
+                    code[ph] <= 16'(digit);
+                    remainder <= '0;
+                    bit_no <= 9;
+                    ph <= ph + 1'b1;
+                    if (ph == 2) begin ph <= '0; k <= '0; rq <= '0; rq_i <= scale; st <= REQ; end
                 end
-                if (rq == 3'd3) begin
-                    r = (prod + (54'sd1 <<< (6'd24 + 6'(rq_q)))) >>> (6'd25 + 6'(rq_q));
-                    s_we <= 1'b1; s_waddr <= {c, k, sb}; s_wdata <= 27'(r);
+            end
+            // Reuse a single serial rounder for both products. Even
+            // the longest pair takes at most 15 + 21 shift clocks.
+            REQ: begin
+                if (rq == 0) rq <= 1;
+                else if (rq == 1) begin
+                    norm <= prod[43:0];
+                    shifts <= q_b - 1'b1;
+                    rq <= 2;
+                end else if (rq == 3) begin
+                    norm <= 44'($signed(prod[53:24]));
+                    shifts <= rq_q;
+                    rq <= 4;
+                end else if (shifts != 0) begin
+                    norm <= norm >>> 1;
+                    shifts <= shifts - 1'b1;
+                end else if (rq == 2) rq <= 3;
+                else begin
+                    s_we <= 1'b1; s_waddr <= {c, k, sb}; s_wdata <= rq_v;
                     rq <= '0;
                     k <= k + 2'd1;
                     if (k == 2'd2) begin
@@ -561,7 +594,7 @@ module cdi_fmv_mp2 (
             default: st <= CLEAR;
         endcase
         if (reset) begin
-            st <= CLEAR; v_waddr <= 11'h7FF; v_we <= 1'b0; s_we <= 1'b0; base[0] <= '0; base[1] <= '0; hcnt <= '0; nb <= '0; bb <= '0;
+            st <= CLEAR; v_waddr <= 11'h7FF; v_we <= 1'b0; s_we <= 1'b0; base[0] <= '0; base[1] <= '0; hcnt <= '0; available <= '0; used <= '0; field <= '0;
             taken <= '0; fbytes <= '0; p1 <= 1'b0; p2 <= 1'b0; p3 <= 1'b0; mac_win <= 1'b0; frame_start <= 1'b0; out_rate <= '0;
             c <= 1'b0; sb <= '0; ph <= '0; k <= '0; gr <= '0;
         end

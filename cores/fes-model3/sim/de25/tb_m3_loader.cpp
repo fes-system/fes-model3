@@ -487,6 +487,8 @@ int main(int argc, char** argv) {
     uint32_t cfg_dsb = tb.read_reg(kRegBase + 0xA8u);
     tb.check("dsb_config", cfg_dsb == 0x64 && tb.top.cfg_dsb2 && tb.top.cfg_dsb2_32m, cfg_dsb, 0x64);
     tb.write_reg(kRegCmd, kCmdClr);
+    tb.write_reg(kRegBase + 0xA8u, 0x04u);
+    tb.check("dsb_locked_during_clear", tb.top.cfg_dsb2 && tb.top.cfg_dsb2_32m, tb.top.cfg_dsb2, 1);
     for (int i = 0; i < 20000; ++i) tb.tick();
     uint32_t dsb_done = tb.read_reg(kRegClrStatus);
     tb.check("dsb_ram_clear", dsb_done == 0x4D334302u && tb.dsb_clear_ok && tb.dsb_beats == 4096,

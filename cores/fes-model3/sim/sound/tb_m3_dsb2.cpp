@@ -198,6 +198,9 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 3800000; ++i) audible |= b.tick() != dry;
     require(audible && b.words == b.frame.size()/2 + 1, "one-shot window, unbanked");
     for (int i = 0; i < 40000; ++i) require(b.tick() == dry, "one-shot drain");
+    b.send({0x24, 0, 4, 0x63});
+    for (int i = 0; i < 40000; ++i) require(b.tick() == dry, "end address restarted playback");
+    require(b.words == b.frame.size()/2 + 1, "changed exhausted window");
     std::printf("PASS: DSB2 CPU, IRQ1/2, live MP2 loop, stereo mix and stop (%u clocks, %u SCSP accesses)\n",
                 b.clocks, b.scsp);
     return 0;

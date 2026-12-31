@@ -62,8 +62,8 @@ module m3_dsb2 #(
     wire ram = addr[23:17] == 7'h78;
     wire cpu_req = access && (ram || (rw && addr[23:17] == 0));
 
-    // The mainboard already clocks out the bytes at the MIDI baud rate.
-    // Buffer received data without adding backpressure to the SCSP.
+    // Keep reception independent of the SCSP. A mainboard TX FIFO
+    // burst can arrive before the first receive interrupt is serviced.
     (* ramstyle = "MLAB, no_rw_check" *) logic [7:0] midi [0:31];
     logic [5:0] rd, wr;
     wire pending = rd != wr;
@@ -132,7 +132,7 @@ module m3_dsb2 #(
     logic [7:0] opcode;
     logic [1:0] remaining;
     logic [15:0] argument;
-    logic [23:0] start_addr, end_addr, position;
+    logic [23:0] start_addr, end_addr, position, limit;
     logic [7:0] gain_l, gain_r;
     logic [1:0] mono;
     logic playing, looping, play_bank;
@@ -186,10 +186,10 @@ module m3_dsb2 #(
     logic word_valid, drop_read;
     logic [15:0] word_q;
     wire byte_ready;
-    wire byte_valid = word_valid && position < end_addr;
+    wire byte_valid = word_valid && position < limit;
     wire take = byte_valid && byte_ready;
     wire [23:0] next_byte = position + 1'b1;
-    wire fetch = !decoder_reset && !word_valid && position < end_addr;
+    wire fetch = !decoder_reset && !word_valid && position < limit;
     wire wrap = looping && start_addr < end_addr;
     always_ff @(posedge clk) begin
         if (reset) begin
@@ -213,9 +213,11 @@ module m3_dsb2 #(
     assign mem_we = owner == SCSP ? scsp_we : owner == CPU && !rw;
     assign mem_region = owner == SCSP ? {1'b0, scsp_region} : region_q;
     assign mem_addr = owner == SCSP ? scsp_addr : addr_q;
-    assign mem_be = owner == SCSP ? scsp_be : {!uds_n, !lds_n};
+    assign mem_be = owner == SCSP ? scsp_be : owner == CPU ? {!uds_n, !lds_n} : 2'b11;
     assign mem_wdata = owner == SCSP ? scsp_wdata : dout;
 
+    // A new end address applies on play or loop entry. It must not move
+    // the boundary under a pending read or extend an exhausted window.
     // A restart may race an outstanding ROM read. Drain that response
     // without forwarding it to the new stream. A word can supply two bytes
     // even if the decoder stalls between them. The end address is exclusive.
@@ -225,6 +227,7 @@ module m3_dsb2 #(
             looping <= 1'b0;
             play_bank <= bank;
             position <= start_addr;
+            limit <= end_addr;
             word_valid <= 1'b0;
             drop_read <= !reset && owner == MPEG && !mem_ack;
         end else begin
@@ -235,11 +238,12 @@ module m3_dsb2 #(
                 drop_read <= 1'b0;
             end
             if (take) begin
-                word_valid <= !position[0] && next_byte < end_addr;
+                word_valid <= !position[0] && next_byte < limit;
                 position <= next_byte;
             end
-            if (position >= end_addr && wrap) begin
+            if (position >= limit && wrap) begin
                 position <= start_addr;
+                limit <= end_addr;
                 word_valid <= 1'b0;
             end
         end
@@ -338,6 +342,7 @@ module m3_dsb2 #(
         scaled_l <= product_l[23:8];
         scaled_r <= product_r[23:8];
     end
-    assign audio_left = decoder_reset ? scsp_left : mix(scsp_left, mono[1] ? scaled_r : scaled_l);
-    assign audio_right = decoder_reset ? scsp_right : mix(scsp_right, mono[0] ? scaled_l : scaled_r);
+    wire mute = decoder_reset || !active;
+    assign audio_left = mute ? scsp_left : mix(scsp_left, mono[1] ? scaled_r : scaled_l);
+    assign audio_right = mute ? scsp_right : mix(scsp_right, mono[0] ? scaled_l : scaled_r);
 endmodule
