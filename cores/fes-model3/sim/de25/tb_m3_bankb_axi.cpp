@@ -2430,7 +2430,7 @@ int main(int argc, char** argv) {
         top->axi_rvalid = top->axi_bvalid = 0;
 
         auto snd_read = [&](uint32_t region, uint32_t waddr, uint32_t beat0, uint16_t exp, bool check_no_ar = false,
-                            uint32_t stride = 1) -> int {
+                            uint32_t stride = 1, bool reset_on_ack = false) -> int {
             top->snd_mem_req = 1;
             top->snd_mem_we = 0;
             top->snd_mem_region = region;
@@ -2452,29 +2452,32 @@ int main(int argc, char** argv) {
             }
             sc_ok &= top->snd_mem_ack && (top->snd_mem_rdata == exp);
             top->snd_mem_req = 0;
+            top->guest_rst = reset_on_ack;
             tick();
+            top->guest_rst = 0;
             return ar_seen;
         };
 
         // Each access is a new line. Distinguish both halves of all
-        // eight words on the first reply, before refill forwarding.
+        // eight words on the AXI reply, then read the opposite half from RAM.
         for (unsigned lane = 0; lane < 16; ++lane) {
             uint16_t half = ((lane & 1) ? 0x1a00 : 0x2b00) + lane / 2;
-            sc_ok &= snd_read(3, 0x4000 + 17 * lane, 0x1a002b00u, half, false, 0x10001u) == 1;
+            unsigned addr = 0x4000 + 17 * lane;
+            sc_ok &= snd_read(3, addr, 0x1a002b00u, half, false, 0x10001u) == 1;
+            sc_ok &= snd_read(3, addr ^ 8, 0, half ^ 4, true) == 0;
         }
         chk("snd_miss_all_halfword_lanes", sc_ok, sc_ok);
 
-        // Fill RAM reg 0, immediately hit via fill-buffer forwarding (snd_buf_hit, 0 ARs),
-        //    wait for the background fill, fill ROM reg 3, then verify
-        //    M20K hits on both RAM & ROM with 0 AXI ARs.
+        // Fill RAM region 0, read it immediately, then verify RAM
+        // and ROM both stay resident without more AXI requests.
         int ar1 = snd_read(0, 0x0010, 0xAAAA1111u, 0x1111u);
-        int ar_fwd = snd_read(0, 0x0010, 0xDEAD0000u, 0x1111u, true);
+        int ar_immediate = snd_read(0, 0x0010, 0xDEAD0000u, 0x1111u, true);
         for (int i = 0; i < 12; ++i) tick();
         int ar2 = snd_read(3, 0x0110, 0xBBBB2222u, 0x2222u);
         for (int i = 0; i < 12; ++i) tick();
         int ar3 = snd_read(0, 0x0010, 0xDEAD0000u, 0x1111u, true);
         int ar4 = snd_read(3, 0x0110, 0xDEAD0000u, 0x2222u, true);
-        chk("snd_cache_ram_rom_hit", sc_ok && ar1 == 1 && ar_fwd == 0 && ar2 == 1 && ar3 == 0 && ar4 == 0,
+        chk("snd_cache_ram_rom_hit", sc_ok && ar1 == 1 && ar_immediate == 0 && ar2 == 1 && ar3 == 0 && ar4 == 0,
             (ar1 << 12) | (ar2 << 8) | (ar3 << 4) | ar4);
 
         // Post stores separately from their B responses so reads see the
@@ -2505,7 +2508,7 @@ int main(int argc, char** argv) {
             tick();
         };
 
-        // A write arriving during refill must survive the final RAM write.
+        // A write immediately after refill must survive the next read.
         sc_ok &= snd_read(0, 0x0030, 0xEEEE6666u, 0x6666u) == 1;
         post_sound(0x0030, 0x7777, 3);
         sc_ok &= snd_read(0, 0x0030, 0, 0x7777, true) == 0;
@@ -2571,13 +2574,12 @@ int main(int argc, char** argv) {
         b_delay = 2;
         chk("snd_cache_two_way_replacement", sc_ok && !top->axi_fault, sc_ok);
 
-        // Reset during the four-word fill. Neither the old tag nor
-        // a read made during the directory scrub may survive it.
-        top->guest_rst = 1;
-        tick();
-        top->guest_rst = 0;
+        // Reset on the second half of a refill. Neither the old tag
+        // nor a read made during the directory scrub may survive it.
+        sc_ok &= snd_read(0, 0xc450, 0x7788, 0x7788, false, 1, true) == 1;
         sc_ok &= snd_read(0, b, 0x1234, 0x1234) == 1;
         for (int i = 0; i < 1024; ++i) tick();
+        sc_ok &= snd_read(0, 0xc458, 0x6620, 0x6624) == 1;
         sc_ok &= snd_read(0, a, 0x5678, 0x5678) == 1;
         sc_ok &= snd_read(0, b, 0x9ABC, 0x9ABC) == 1;
         for (int i = 0; i < 4; ++i) tick();

@@ -230,10 +230,6 @@ module m3_bankb_axi (
         ext_w32 = beat[lane * 32 +: 32];
     endfunction
 
-    function automatic logic [15:0] ext_w16(input logic [255:0] beat, input logic [3:0] lane);
-        ext_w16 = beat[lane * 16 +: 16];
-    endfunction
-
     // A passing z is non-negative or signed zero. The multiplier
     // flushes subnormals, leaving payload 1 available for minus zero.
     // The rasterizer only writes the line-of-sight bit of the stencil.
@@ -970,17 +966,14 @@ module m3_bankb_axi (
     logic [7:0] snd_set_q;
     logic [1:0] snd_be_q;
     logic [15:0] snd_wdata_q;
-    logic [63:0] snd_q [0:1];
+    logic [127:0] snd_q [0:1];
     logic snd_checked, snd_patch, snd_cold_q;
-    logic [255:0] snd_fill_buf;
-    logic [1:0] snd_fill_cnt;
-    logic snd_fill_busy, snd_fill_way;
+    logic [127:0] snd_upper;
+    logic snd_fill_tail, snd_fill_way;
     wire snd_cold = !(|tgv_init[10:8]);
     wire snd_ready = !tgv_reset && !req_ldr && !ldr_wr_inflight && !ldr_rd_inflight;
     wire snd_store = wf_push_c && wf_push_cls_c == CLS_SND;
-    wire snd_buf_hit = req_snd_rd && snd_ready && snd_fill_busy &&
-                       snd_byte_addr[27:5] == snd_addr_q[27:5];
-    wire snd_lookup = req_snd_rd && snd_ready && !snd_checked && !snd_fill_busy;
+    wire snd_lookup = req_snd_rd && snd_ready && !snd_checked && !snd_fill_tail;
     wire [1:0] snd_hits = {snd_tags_q[31:16] == {1'b1, snd_addr_q[27:13]},
                            snd_tags_q[15:0]  == {1'b1, snd_addr_q[27:13]}};
     wire snd_rd_hit = req_snd_rd && snd_ready && snd_checked && !snd_cold_q && |snd_hits;
@@ -1010,51 +1003,42 @@ module m3_bankb_axi (
             snd_wdata_q <= snd_mem_wdata;
         end
         snd_patch <= snd_store && !tgv_reset && !snd_cold;
-        if (!snd_ready || !req_snd_rd || snd_buf_hit || snd_rd_hit || snd_fill)
+        if (!snd_ready || !req_snd_rd || snd_rd_hit || snd_fill)
             snd_checked <= 1'b0;
         else if (snd_lookup)
             snd_checked <= 1'b1;
 
-        // Forward immediately, but reserve the RAM ports until all four
-        // words have landed. A reset discards the entire directory.
-        if (tgv_reset) begin
-            snd_fill_busy <= 1'b0;
-        end else if (snd_fill) begin
-            snd_fill_busy <= 1'b1;
-            snd_fill_buf  <= axi_rdata;
-            snd_fill_way  <= snd_victim;
-            snd_fill_cnt  <= 2'd0;
-        end else if (snd_fill_busy) begin
-            snd_fill_cnt  <= snd_fill_cnt + 2'd1;
-            snd_fill_busy <= !(&snd_fill_cnt);
+        // Write the lower half on the AXI response and the upper half
+        // during the registered ack. No requester can start a lookup in
+        // either cycle. The next request sees the complete line in RAM.
+        snd_fill_tail <= !tgv_reset && snd_fill;
+        if (snd_fill) begin
+            snd_upper    <= axi_rdata[255:128];
+            snd_fill_way <= snd_victim;
         end
     end
 
-    // A posted RAM write still goes through the normal AXI write fence.
-    // On a cache hit, update just the enabled bytes in the ack cycle.
-    // A write miss leaves both resident lines alone.
+    // Four 512 x 32 blocks per way support a native enable per byte.
+    // Patch a hit in the posted write's ack cycle without reading and
+    // merging the old word. The normal AXI write fence still covers misses.
+    wire snd_refill = snd_fill || snd_fill_tail;
+    wire [8:0] snd_dest = {snd_set_q, snd_refill ? snd_fill_tail : snd_addr_q[4]};
+    wire [127:0] snd_line_data = snd_fill ? axi_rdata[127:0] :
+                                 snd_fill_tail ? snd_upper : {8{snd_wdata_q}};
+    wire [15:0] snd_mask = snd_refill ? 16'hffff : {14'd0, snd_be_q} << {snd_addr_q[3:1], 1'b0};
     for (genvar w = 0; w < 2; w++) begin : gen_sound_way
-        (* ramstyle = "M20K, no_rw_check" *) logic [63:0] words [0:1023];
+        (* ramstyle = "M20K, no_rw_check" *) logic [127:0] words [0:511];
+        wire refill = snd_refill && (snd_fill ? snd_victim : snd_fill_way) == (w != 0);
         wire patch = snd_patch && snd_hits[w];
-        wire refill = snd_fill_busy && snd_fill_way == (w != 0);
-        wire [9:0] dest = {snd_set_q, snd_fill_busy ? snd_fill_cnt : snd_addr_q[4:3]};
-        // A byte write enable per lane costs eight separate M20Ks
-        // per way. Fetch the old word alongside the tags, then merge
-        // and write a full word during ack. The next request cannot
-        // read this port until the registered ack is gone.
-        wire [7:0] enables = {6'd0, snd_be_q} << {snd_addr_q[2:1], 1'b0};
-        wire [63:0] patched;
-        for (genvar i = 0; i < 8; i++) begin : gen_byte
-            assign patched[i*8 +: 8] = enables[i] ? snd_wdata_q[(i%2)*8 +: 8] : snd_q[w][i*8 +: 8];
-        end
         always_ff @(posedge clk) begin
             if (refill || patch)
-                words[dest] <= refill ? snd_fill_buf[snd_fill_cnt * 64 +: 64] : patched;
-            if (snd_lookup || snd_store)
-                snd_q[w] <= words[{snd_set, snd_byte_addr[4:3]}];
+                for (int i = 0; i < 16; ++i)
+                    if (snd_mask[i]) words[snd_dest][i*8 +: 8] <= snd_line_data[i*8 +: 8];
+            if (snd_lookup)
+                snd_q[w] <= words[{snd_set, snd_byte_addr[4]}];
         end
     end
-    wire [63:0] snd_hit_word = snd_hits[1] ? snd_q[1] : snd_q[0];
+    wire [127:0] snd_hit_word = snd_hits[1] ? snd_q[1] : snd_q[0];
     wire fbs_rd_hit   = fbs_valid && (fbs_tag == {scan_slot, fb_scan_addr[17:7]});
 
     // A 32-byte critical line is returned immediately. For aligned
@@ -1200,8 +1184,8 @@ module m3_bankb_axi (
     wire tgv_rd_elig  = req_tgv_rd && tgv_checked && !tgv_rd_hit && (wr_cls_cnt[CLS_TGV] == 6'd0);
     wire tgp_rd_elig  = req_tgp_rd && (wr_cls_cnt[CLS_TGP] == 6'd0);
     wire snd_outstanding = snd_follow || queued == NEXT_SND || (rd_state != RD_IDLE && rd_client == RCL_SND);
-    wire snd_rd_elig     = req_snd_rd && snd_checked && !snd_rd_hit && !snd_buf_hit &&
-                           !snd_outstanding && !snd_fill_busy &&
+    wire snd_rd_elig     = req_snd_rd && snd_checked && !snd_rd_hit &&
+                           !snd_outstanding && !snd_fill_tail &&
                            (snd_ro || (snd_wr_cnt[snd_group] == 6'd0));
 
     // Texture and geometry each hold their request through service.
@@ -1257,7 +1241,7 @@ module m3_bankb_axi (
     wire clearing = wr_state == WR_CLR_BURST || interleaved;
     wire [7:0] wr_reqv = {
         tri_wr_req && !axi_fault,
-        req_snd_wr && !snd_fill_busy, req_tgp_wr, req_tgv_wr, req_fb_wr && (!clearing || background), req_tex, req_r3d_wr, req_sys_wr && sys_port_free
+        req_snd_wr && !snd_fill_tail, req_tgp_wr, req_tgv_wr, req_fb_wr && (!clearing || background), req_tex, req_r3d_wr, req_sys_wr && sys_port_free
     };
 
     // Prefer clients above the last winner. If none are waiting,
@@ -1887,11 +1871,8 @@ module m3_bankb_axi (
                 sys_ack_q   <= 1'b1;
             end
             if (geo_re) geo_ack_q <= 1'b1;
-            if (snd_buf_hit) begin
-                snd_mem_rdata <= ext_w16(snd_fill_buf, snd_byte_addr[4:1]);
-                snd_mem_ack   <= 1'b1;
-            end else if (snd_rd_hit) begin
-                snd_mem_rdata <= snd_hit_word[snd_addr_q[2:1] * 16 +: 16];
+            if (snd_rd_hit) begin
+                snd_mem_rdata <= snd_hit_word[snd_addr_q[3:1] * 16 +: 16];
                 snd_mem_ack   <= 1'b1;
             end
             fbs_hit_pending <= fbs_re;
