@@ -1018,7 +1018,8 @@ module m3_bankb_axi (
         end
     end
 
-    // Four 512 x 32 blocks per way support a native enable per byte.
+    // A packed byte dimension lets Quartus infer byte enables on four
+    // 512 x 32 M20Ks per way. Flat part selects split into 16 RAMs.
     // Patch a hit in the posted write's ack cycle without reading and
     // merging the old word. The normal AXI write fence still covers misses.
     wire snd_refill = snd_fill || snd_fill_tail;
@@ -1027,13 +1028,13 @@ module m3_bankb_axi (
                                  snd_fill_tail ? snd_upper : {8{snd_wdata_q}};
     wire [15:0] snd_mask = snd_refill ? 16'hffff : {14'd0, snd_be_q} << {snd_addr_q[3:1], 1'b0};
     for (genvar w = 0; w < 2; w++) begin : gen_sound_way
-        (* ramstyle = "M20K, no_rw_check" *) logic [127:0] words [0:511];
+        (* ramstyle = "M20K, no_rw_check" *) logic [15:0][7:0] words [0:511];
         wire refill = snd_refill && (snd_fill ? snd_victim : snd_fill_way) == (w != 0);
         wire patch = snd_patch && snd_hits[w];
         always_ff @(posedge clk) begin
             if (refill || patch)
                 for (int i = 0; i < 16; ++i)
-                    if (snd_mask[i]) words[snd_dest][i*8 +: 8] <= snd_line_data[i*8 +: 8];
+                    if (snd_mask[i]) words[snd_dest][i] <= snd_line_data[i*8 +: 8];
             if (snd_lookup)
                 snd_q[w] <= words[{snd_set, snd_byte_addr[4]}];
         end
