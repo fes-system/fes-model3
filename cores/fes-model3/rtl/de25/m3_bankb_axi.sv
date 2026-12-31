@@ -632,7 +632,11 @@ module m3_bankb_axi (
     logic [3:0] wf_push_cls_c;
 
     logic [28:5] rd_beat;
+    // R replies are ordered. Every narrow return path can share one
+    // word selector, including scanout and the requested depth pixel.
+    // Sound puts its halfword select above the common three word bits.
     logic [3:0]  rd_sub;
+    wire [31:0] return_word = ext_w32(axi_rdata, rd_sub[2:0]);
     logic [3:0]  rd_fill_cnt;
     logic [17:0] rd_fb_addr_r, rd_ds_addr_r;
     logic        rd_fb_need_rgba_r;
@@ -2392,14 +2396,13 @@ module m3_bankb_axi (
             // retains its reservation through any earlier replies.
             if (follow_slot && (stream_active || ordinary_read) && snd_rd_elig) begin
                 queued      <= NEXT_SND;
-                follow_lane <= snd_byte_addr[4:1];
+                follow_lane <= {snd_byte_addr[1], snd_byte_addr[4:2]};
                 snd_aborted <= 1'b0;
                 axi_araddr  <= {1'b0, snd_byte_addr[27:5], 5'b0};
                 axi_arlen   <= 8'd0;
                 axi_arvalid <= 1'b1;
             end else if (allow_system && follow_slot && sys_rd_elig) begin
                 queued      <= NEXT_SYS;
-                follow_lane <= {2'b0, sys_byte_addr[4:3]};
                 sys_aborted <= 1'b0;
                 axi_araddr  <= {1'b0, sys_byte_addr[27:5], 5'b00000};
                 axi_arlen   <= 8'(read_ahead);
@@ -2409,6 +2412,7 @@ module m3_bankb_axi (
                 axi_arvalid <= 1'b1;
             end else if (follow_slot && allow_depth && follow_depth) begin
                 queued <= NEXT_DS;
+                follow_lane <= {1'b0, ds_read[2:0]};
                 rd_ds_addr_r <= ds_read;
                 rd_fb_need_rgba_r <= 1'b0;
                 ds_fill_error <= 1'b0;
@@ -2506,7 +2510,7 @@ module m3_bankb_axi (
                                 rd_client   <= RCL_SND;
                                 snd_aborted <= 1'b0;
                                 rd_beat     <= {1'b0, snd_byte_addr[27:5]};
-                                rd_sub      <= snd_byte_addr[4:1];
+                                rd_sub      <= {snd_byte_addr[1], snd_byte_addr[4:2]};
                                 axi_araddr  <= {1'b0, snd_byte_addr[27:5], 5'b00000};
                                 axi_arlen   <= 8'd0;
                                 axi_arvalid <= 1'b1;
@@ -2518,7 +2522,6 @@ module m3_bankb_axi (
                                     rd_client <= RCL_SYS;
                                     sys_aborted <= 1'b0;
                                     rd_beat   <= {1'b0, sys_byte_addr[27:5]};
-                                    rd_sub    <= {2'b00, sys_byte_addr[4:3]};
                                     axi_araddr  <= {1'b0, sys_byte_addr[27:5], 5'b00000};
                                     axi_arlen   <= 8'(read_ahead);
                                     sys_left    <= read_ahead;
@@ -2551,12 +2554,14 @@ module m3_bankb_axi (
                                     rd_client         <= RCL_FB_RD;
                                     rd_fb_addr_r      <= fb_rd_addr;
                                     rd_ds_addr_r      <= ds_read;
+                                    rd_sub            <= {1'b0, ds_read[2:0]};
                                     rd_fb_need_rgba_r <= fb_rd_need_rgba;
                                     rd_state          <= RD_FBDS_TAG;
                                 end
                                 3'd4: begin // fb_scan
                                     rd_client      <= map_busy ? RCL_MAP : RCL_FB_SCN;
                                     rd_fb_addr_r   <= fb_scan_addr;
+                                    rd_sub         <= {1'b0, fb_scan_addr[2:0]};
                                     rd_scan_slot_r <= scan_slot;
                                     rd_scan_tag_r  <= {scan_slot, fb_scan_addr[17:7]};
                                     rd_fill_cnt <= 4'd0;
@@ -2669,19 +2674,19 @@ module m3_bankb_axi (
                                 sys_ack_q   <= 1'b1;
                             end
                             RCL_TGV: begin
-                                tg_vram_rdata <= ext_w32(axi_rdata, rd_sub[2:0]);
+                                tg_vram_rdata <= return_word;
                                 tg_vram_ack   <= 1'b1;
                             end
                             RCL_TGP: begin
-                                tg_pal_rdata <= ext_w32(axi_rdata, rd_sub[2:0]);
+                                tg_pal_rdata <= return_word;
                                 tg_pal_ack   <= 1'b1;
                             end
                             RCL_SND: if (!snd_aborted && !guest_rst && memory_ready) begin
-                                snd_mem_rdata <= ext_w16(axi_rdata, rd_sub);
+                                snd_mem_rdata <= rd_sub[3] ? return_word[31:16] : return_word[15:0];
                                 snd_mem_ack   <= 1'b1;
                             end
                             RCL_LDR: begin
-                                ldr_rdata       <= ext_w32(axi_rdata, rd_sub[2:0]);
+                                ldr_rdata       <= return_word;
                                 ldr_ack         <= 1'b1;
                                 ldr_rd_inflight <= 1'b0;
                             end
@@ -2772,7 +2777,7 @@ module m3_bankb_axi (
                         if (axi_rlast != (!pair_depth && rd_fill_cnt == 4'd15)) axi_fault <= 1'b1;
                         if (!ds_replied && rd_fill_cnt == rd_ds_addr_r[6:3]) begin
                             logic [39:0] dw;
-                            dw             = ext_ds(axi_rdata, rd_ds_addr_r[2:0]);
+                            dw             = unpack_ds(return_word);
                             fbrd_depth_r   <= dw[31:0];
                             fbrd_stencil_r <= dw[39:32];
                             if (!rd_fb_need_rgba_r && !axi_rlast && (pair_depth || rd_fill_cnt != 4'd15) &&
@@ -2795,7 +2800,7 @@ module m3_bankb_axi (
                                 rd_state <= RD_IDLE;
                             end else if (!rd_fb_need_rgba_r) begin
                                 {held_stencil, held_depth} <= rd_fill_cnt == rd_ds_addr_r[6:3] ?
-                                    ext_ds(axi_rdata, rd_ds_addr_r[2:0]) : {fbrd_stencil_r, fbrd_depth_r};
+                                    unpack_ds(return_word) : {fbrd_stencil_r, fbrd_depth_r};
                                 slow_ack     <= 1'b1;
                                 rd_state      <= RD_IDLE;
                             end else begin
@@ -2852,7 +2857,7 @@ module m3_bankb_axi (
                 RD_FBS_FILL: begin
                     if (axi_rvalid) begin
                         if (rd_client == RCL_FB_SCN && rd_fill_cnt == rd_fb_addr_r[6:3]) begin
-                            fb_scan_rgba <= ext_w32(axi_rdata, rd_fb_addr_r[2:0]);
+                            fb_scan_rgba <= return_word;
                         end
                         if (axi_rresp != 2'b00) axi_fault <= 1'b1;
                         if (axi_rlast || rd_fill_cnt == 4'd15) begin

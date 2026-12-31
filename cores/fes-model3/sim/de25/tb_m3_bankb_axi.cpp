@@ -2429,7 +2429,8 @@ int main(int argc, char** argv) {
         top->axi_arready = top->axi_awready = top->axi_wready = 1;
         top->axi_rvalid = top->axi_bvalid = 0;
 
-        auto snd_read = [&](uint32_t region, uint32_t waddr, uint32_t beat0, uint16_t exp, bool check_no_ar = false) -> int {
+        auto snd_read = [&](uint32_t region, uint32_t waddr, uint32_t beat0, uint16_t exp, bool check_no_ar = false,
+                            uint32_t stride = 1) -> int {
             top->snd_mem_req = 1;
             top->snd_mem_we = 0;
             top->snd_mem_region = region;
@@ -2443,7 +2444,7 @@ int main(int argc, char** argv) {
                     ++ar_seen;
                     if (check_no_ar) sc_ok = false;
                     top->axi_rvalid = top->axi_rlast = 1;
-                    for (int j = 0; j < 8; ++j) top->axi_rdata[j] = beat0 + j;
+                    for (int j = 0; j < 8; ++j) top->axi_rdata[j] = beat0 + j * stride;
                     sc_ok &= (araddr & ~31u) == (araddr);
                     tick();
                     top->axi_rvalid = top->axi_rlast = 0;
@@ -2454,6 +2455,14 @@ int main(int argc, char** argv) {
             tick();
             return ar_seen;
         };
+
+        // Each access is a new line. Distinguish both halves of all
+        // eight words on the first reply, before refill forwarding.
+        for (unsigned lane = 0; lane < 16; ++lane) {
+            uint16_t half = ((lane & 1) ? 0x1a00 : 0x2b00) + lane / 2;
+            sc_ok &= snd_read(3, 0x4000 + 17 * lane, 0x1a002b00u, half, false, 0x10001u) == 1;
+        }
+        chk("snd_miss_all_halfword_lanes", sc_ok, sc_ok);
 
         // Fill RAM reg 0, immediately hit via fill-buffer forwarding (snd_buf_hit, 0 ARs),
         //    wait for the background fill, fill ROM reg 3, then verify
