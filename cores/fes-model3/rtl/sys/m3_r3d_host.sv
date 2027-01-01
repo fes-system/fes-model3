@@ -520,7 +520,12 @@ module m3_r3d_host (
                             fifo_mem_addr   <= {5'd0, fifo_rd_ptr[17:0]};
                             fifo_mem_be     <= 4'hF;
                         end else begin
-                            // 1..2 trailing header words of an in-flight packet: preserve pointers.
+                            // 1..2 trailing words: discard if the CPU already closed the batch
+                            // with 0x8800_0000; preserve otherwise for in-flight headers.
+                            if (fifo_flushed_after_wr) begin
+                                fifo_wr_ptr <= 19'd0;
+                                fifo_rd_ptr <= 19'd0;
+                            end
                             flush_pend <= rearm_flush;
                             state      <= ST_IDLE;
                         end
