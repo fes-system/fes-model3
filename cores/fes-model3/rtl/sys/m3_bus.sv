@@ -203,8 +203,11 @@ module m3_bus (
             region = 2'd1;
             raddr  = {4'd0, fa[22:3]};
             ro     = 1'b1;
-        end else if (fa[31:23] == 9'b1111_1111_0) begin
-            // Banked CROM: 0xFF00_0000..0xFF7F_FFFF (16 x 8 MiB)
+        end else if (fa[31:23] == 9'b1111_1111_0 ||
+                     (step20 && fa[31:23] == 9'b1100_0011_0)) begin
+            // Banked CROM: 0xFF00_0000..0xFF7F_FFFF (16 x 8 MiB),
+            // and Step 2.x PCI Dev 16 (0x1827:0x11DB) CROM expansion window
+            // at 0xC300_0000..0xC37F_FFFF (used via DBAT3L remap for banks >= 8).
             is_sys_mem_addr = 1'b1;
             region = 2'd2;
             raddr  = {crom_bank, fa[22:3]};
@@ -706,6 +709,15 @@ module m3_bus (
                         r3d_dma_reg_wdata <= cur_wdata;
                         mm_src            <= MM_R3DDMA;
                         state             <= ST_MMIO_WT;
+                    end else if (step20 && a[31:23] == 9'b1100_0011_1) begin
+                        // Step 2.x PCI Dev 16 CROM expansion bank select register
+                        // (0xC380_0000, byte lane 0) mirrors sys_regs 0xFE10_0008 (addr 4'h2).
+                        sys_reg_req   <= 1'b1;
+                        sys_reg_we    <= tx_we;
+                        sys_reg_addr  <= 4'h2;
+                        sys_reg_wdata <= cur_wdata[31:24];
+                        mm_src        <= MM_SYS;
+                        state         <= ST_MMIO_WT;
                     end else if ((!step20 && a[31:24] == 8'hC0) || a[31:24] == 8'hC1 || a[31:24] == 8'hF9) begin
                         // NCR 53C810A byte registers
                         byte_tgt       <= BT_SCSI;

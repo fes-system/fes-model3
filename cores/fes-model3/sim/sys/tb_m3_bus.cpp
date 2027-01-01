@@ -339,4 +339,86 @@ int main(int argc, char** argv) {
     read(2, 0xc0000010, 0x0f, 0x90919293);
     read(1, 0xc0000014, 0x0f, 0x94959697);
     std::puts("PASS: mixed-width MMIO replies to all masters");
+
+    // Step 2.x PCI Dev 16 CROM expansion window (0xC300_0000..0xC37F_FFFF)
+    // and bank select mirror (0xC380_0000 -> sys_regs 4'h2).
+    dut.rst = 1;
+    dut.d_req = dut.i_req = dut.scsi_dma_req = dut.sys_mem_ack = 0;
+    dut.d_fill = dut.i_fill = 0;
+    dut.step20 = 1;
+    dut.crom_bank = 3;
+    tick();
+    dut.rst = 0;
+
+    // 1. step20 == 1: read from 0xC37F_E000 routes to sys_mem region 2, bank 3.
+    const uint64_t exp_c3 = 0x1122334455667788ULL;
+    dut.d_req = 1;
+    dut.d_we = 0;
+    dut.d_addr = 0xC37FE000u >> 3;
+    dut.d_be = 0xFF;
+    tick();
+    check(dut.sys_mem_req && !dut.sys_mem_we && dut.sys_mem_region == 2 &&
+          dut.sys_mem_addr == ((3u << 20) | (0x7FE000u >> 3)),
+          "step20 0xC37FE000 read did not route to banked CROM bank 3");
+    for (unsigned i = 0; i < 8; ++i) dut.sys_mem_line[i] = 0;
+    dut.sys_mem_line[7] = uint32_t(exp_c3 >> 32);
+    dut.sys_mem_line[6] = uint32_t(exp_c3);
+    dut.sys_mem_ack = 1;
+    tick();
+    check(dut.d_ack && dut.d_rdata == exp_c3, "step20 0xC37FE000 read data mismatch");
+    dut.d_req = dut.sys_mem_ack = 0;
+    tick();
+
+    // Write to 0xC300_0000 is read-only and silently ignored.
+    dut.d_req = 1;
+    dut.d_we = 1;
+    dut.d_addr = 0xC3000000u >> 3;
+    dut.d_be = 0xFF;
+    dut.d_wdata = 0xDEADBEEFCAFEBABEULL;
+    tick();
+    check(dut.d_ack && !dut.sys_mem_req, "step20 0xC3000000 write was not ignored as RO");
+    dut.d_req = dut.d_we = 0;
+    tick();
+
+    // 2. step20 == 1: byte write to 0xC380_0000 mirrors sys_regs addr 4'h2 (crom_bank_reg).
+    dut.d_req = 1;
+    dut.d_we = 1;
+    dut.d_addr = 0xC3800000u >> 3;
+    dut.d_be = 0x80;
+    dut.d_wdata = 0xFC00000000000000ULL;
+    bool saw_sys_reg = false;
+    for (unsigned n = 0; n < 8; ++n) {
+        tick();
+        if (dut.sys_reg_req) {
+            check(dut.sys_reg_we && dut.sys_reg_addr == 2 && dut.sys_reg_wdata == 0xFC,
+                  "step20 0xC3800000 write did not mirror sys_regs[2]");
+            saw_sys_reg = true;
+        }
+        if (dut.d_ack) break;
+    }
+    check(saw_sys_reg && dut.d_ack, "step20 0xC3800000 write missing sys_reg_req or d_ack");
+    dut.d_req = dut.d_we = 0;
+    tick();
+
+    // 3. step20 == 0: read from 0xC300_0000 must NOT route to sys_mem region 2.
+    dut.step20 = 0;
+    dut.d_req = 1;
+    dut.d_we = 0;
+    dut.d_addr = 0xC3000000u >> 3;
+    dut.d_be = 0xF0;
+    bool got_ack = false;
+    for (unsigned n = 0; n < 8; ++n) {
+        tick();
+        check(!dut.sys_mem_req, "step20==0 0xC3000000 read wrongly routed to sys_mem");
+        if (dut.d_ack) {
+            check(dut.d_rdata == 0xFFFFFFFF00000000ULL,
+                  "step20==0 0xC3000000 read did not return unmapped 0xFFFFFFFF");
+            got_ack = true;
+            break;
+        }
+    }
+    check(got_ack, "step20==0 0xC3000000 read timed out");
+    dut.d_req = 0;
+    tick();
+    std::puts("PASS: Step 2.x 0xC300_0000 CROM expansion window and 0xC380_0000 bank mirror");
 }
