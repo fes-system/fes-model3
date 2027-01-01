@@ -42,16 +42,19 @@ Supported titles on DE25-Nano:
   `315-5649` for *Ski Champ* (`skichamp`). Supports non-MPEG 64 MiB-VROM Step
   2.0 / 2.1 titles (`fvipers2`, `oceanhun`, `lamachin`, `eca`, `harley`,
   `von2`, `skichamp`, `magtruck` and clones).
+- DSB2 MPEG sound board: *Sega Rally 2* (Step 2.0), and *Daytona USA 2*,
+  *Daytona USA 2 - Power Edition*, *Star Wars Trilogy Arcade*, *Spikeout* and
+  *Spikeout Final Edition* (Step 2.1).
 
-Both steps use the same 150 MHz CPU clock and 100 MHz machine clock.
+All steps use the same 150 MHz CPU clock and 100 MHz machine clock.
 Tilegen advances every 4,100 machine clocks, even during CPU stalls or
 power saving. Its 424 lines give a 17.384 ms frame (57.52 Hz). Display
 refresh and the rate of completed 3D scenes are measured separately.
-The guest timebase and decrementer run at 16.5 MHz in both modes.
+The guest timebase and decrementer run at 16.5 MHz in every mode.
 
-Step 1.0 is staged for DE25 nightly qualification, with a held-back pin in
-draft
-[fes-distribution#43](https://github.com/fes-system/fes-distribution/pull/43).
+The package is pinned in
+[fes-distribution](https://github.com/fes-system/fes-distribution) and
+published on the nightly catalog, for the DE25-Nano only.
 
 | Directory | Contents |
 | --- | --- |
