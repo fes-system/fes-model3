@@ -756,6 +756,55 @@ int main(int argc, char** argv) {
             mem.fifo[65] == 0xE300003Fu,
         ua_15b, 0u);
 
+    // 16. Ski Champ trailing 1..2 pad words after command-port flush (0x8800_0000):
+    //     (16a) A valid 66-word packet (rawlen=0x0000020C) followed by 1 trailing pad
+    //           word and cmd_flush_pulse must upload packet 1 and reset pointers to 0,
+    //           so the next packet launches at offset 0 (not shifted by +1 word).
+    t->rst = 1; t->step15 = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 0;
+    t->txup_busy = 0;
+    t->txup_done = 0;
+    bool ok_16a1 = fifo_push(0x0000020Cu) && fifo_push(0x00F6F060u);
+    for (int i = 0; i < 64; ++i) ok_16a1 = ok_16a1 && fifo_push(0xA1000000u | uint32_t(i));
+    ok_16a1 = ok_16a1 && fifo_push(0xDEADBEEFu); // 1 trailing pad word
+    t->cmd_flush_pulse = 1; tick(t, &mem); t->cmd_flush_pulse = 0;
+    uint32_t ua_16a1 = 99; bool usf_16a1 = false, ude_16a1 = true;
+    bool launch_16a1 = wait_txup_start(32, ua_16a1, usf_16a1, ude_16a1);
+    t->txup_done = 1; tick(t, &mem); t->txup_done = 0;
+    for (int i = 0; i < 12; ++i) tick(t, &mem);
+    // Second packet must launch at offset 0 with its own header at mem.fifo[0..1].
+    bool ok_16a2 = fifo_push(0x0000020Cu) && fifo_push(0x00F6F068u);
+    for (int i = 0; i < 64; ++i) ok_16a2 = ok_16a2 && fifo_push(0xA2000000u | uint32_t(i));
+    t->cmd_flush_pulse = 1; tick(t, &mem); t->cmd_flush_pulse = 0;
+    uint32_t ua_16a2 = 99; bool usf_16a2 = false, ude_16a2 = true;
+    bool launch_16a2 = wait_txup_start(32, ua_16a2, usf_16a2, ude_16a2);
+    t->txup_done = 1; tick(t, &mem); t->txup_done = 0;
+    for (int i = 0; i < 12; ++i) tick(t, &mem);
+    chk("fifo_skichamp_discard_1word_tail_after_flush",
+        ok_16a1 && launch_16a1 && usf_16a1 && !ude_16a1 && ua_16a1 == 0u &&
+            ok_16a2 && launch_16a2 && usf_16a2 && !ude_16a2 && ua_16a2 == 0u &&
+            mem.fifo[0] == 0x0000020Cu && mem.fifo[1] == 0x00F6F068u,
+        ua_16a2, 0u);
+
+    //     (16b) 2 in-flight header words without cmd_flush_pulse must still be preserved
+    //           across a VBlank-triggered flush_pend so the full packet launches cleanly at 0.
+    t->rst = 1; t->step15 = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 0;
+    t->txup_busy = 0;
+    t->txup_done = 0;
+    bool ok_16b = fifo_push(0x0000020Cu) && fifo_push(0x00F6F070u);
+    t->tg_vbl = 1; tick(t, &mem); t->tg_vbl = 0;
+    for (int i = 0; i < 12; ++i) tick(t, &mem);
+    for (int i = 0; i < 64; ++i) ok_16b = ok_16b && fifo_push(0xB3000000u | uint32_t(i));
+    t->cmd_flush_pulse = 1; tick(t, &mem); t->cmd_flush_pulse = 0;
+    uint32_t ua_16b = 99; bool usf_16b = false, ude_16b = true;
+    bool launch_16b = wait_txup_start(32, ua_16b, usf_16b, ude_16b);
+    t->txup_done = 1; tick(t, &mem); t->txup_done = 0;
+    chk("fifo_preserve_2word_inflight_without_flush",
+        ok_16b && launch_16b && usf_16b && !ude_16b && ua_16b == 0u &&
+            mem.fifo[0] == 0x0000020Cu && mem.fifo[1] == 0x00F6F070u && mem.fifo[65] == 0xB300003Fu,
+        ua_16b, 0u);
+
     delete t;
     std::printf("%s: tb_r3d_host (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;
