@@ -703,6 +703,59 @@ int main(int argc, char** argv) {
     chk("full_autodrain_600_step15_desc", ok_14b && saw_full_14b && order_14b && got_14b == 600,
         got_14b, 600);
 
+    // 15. srally2 1-word-short CPU texture FIFO packets (rawlen % 8 == 4 -> floor(rawlen/8)
+    //     words written, so pkt_words == avail_words + 1):
+    //     (15a) Two consecutive 65-word packets claiming pkt_words=66 (rawlen=0x0000020C)
+    //           flush cleanly and reset pointers to 0 (second packet also across
+    //           tg_ping_pong_flip + tg_vbl).
+    t->rst = 1; t->step15 = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 0;
+    t->txup_busy = 0;
+    t->txup_done = 0;
+    bool ok_15a1 = fifo_push(0x0000020Cu) && fifo_push(0x01E6F450u);
+    for (int i = 0; i < 63; ++i) ok_15a1 = ok_15a1 && fifo_push(0xD1000000u | uint32_t(i));
+    t->cmd_flush_pulse = 1; tick(t, &mem); t->cmd_flush_pulse = 0;
+    uint32_t ua_15a1 = 99; bool usf_15a1 = false, ude_15a1 = true;
+    bool launch_15a1 = wait_txup_start(32, ua_15a1, usf_15a1, ude_15a1);
+    t->txup_done = 1; tick(t, &mem); t->txup_done = 0;
+    for (int i = 0; i < 12; ++i) tick(t, &mem);
+    // Second consecutive short packet flushed after tg_ping_pong_flip and released by tg_vbl.
+    t->tg_ping_pong_flip = 1; tick(t, &mem); t->tg_ping_pong_flip = 0;
+    bool ok_15a2 = fifo_push(0x0000020Cu) && fifo_push(0x01E6F450u);
+    for (int i = 0; i < 63; ++i) ok_15a2 = ok_15a2 && fifo_push(0xD2000000u | uint32_t(i));
+    t->cmd_flush_pulse = 1; tick(t, &mem); t->cmd_flush_pulse = 0;
+    t->tg_vbl = 1; tick(t, &mem); t->tg_vbl = 0;
+    uint32_t ua_15a2 = 99; bool usf_15a2 = false, ude_15a2 = true;
+    bool launch_15a2 = wait_txup_start(32, ua_15a2, usf_15a2, ude_15a2);
+    t->txup_done = 1; tick(t, &mem); t->txup_done = 0;
+    for (int i = 0; i < 12; ++i) tick(t, &mem);
+    chk("fifo_srally2_short_pkt_flush_and_reset",
+        ok_15a1 && launch_15a1 && usf_15a1 && !ude_15a1 && ua_15a1 == 0u &&
+            ok_15a2 && launch_15a2 && usf_15a2 && !ude_15a2 && ua_15a2 == 0u &&
+            mem.fifo[64] == 0xD200003Eu,
+        ua_15a2, 0u);
+
+    //     (15b) In-flight DMA passing through pkt_words - 1 after an earlier flush:
+    //           tex_fifo_ack clears fifo_flushed_after_wr, so dropping r3d_frame_busy
+    //           at word 65 of 66 must NOT launch prematurely. Pushing word 66 + flush
+    //           must launch cleanly at offset 0.
+    t->rst = 1; t->step15 = 1; tick(t); t->rst = 0;
+    t->r3d_frame_busy = 1;
+    t->cmd_flush_pulse = 1; tick(t, &mem); t->cmd_flush_pulse = 0;
+    bool ok_15b = fifo_push(0x0000020Cu) && fifo_push(0x01E6F450u);
+    for (int i = 0; i < 63; ++i) ok_15b = ok_15b && fifo_push(0xE3000000u | uint32_t(i));
+    t->r3d_frame_busy = 0;
+    uint32_t ua_15b = 99; bool usf_15b = false, ude_15b = true;
+    bool early_15b = wait_txup_start(24, ua_15b, usf_15b, ude_15b);
+    ok_15b = ok_15b && fifo_push(0xE300003Fu);
+    t->cmd_flush_pulse = 1; tick(t, &mem); t->cmd_flush_pulse = 0;
+    bool launch_15b = wait_txup_start(32, ua_15b, usf_15b, ude_15b);
+    t->txup_done = 1; tick(t, &mem); t->txup_done = 0;
+    chk("fifo_preserve_65_of_66_inflight_dma",
+        ok_15b && !early_15b && launch_15b && usf_15b && !ude_15b && ua_15b == 0u &&
+            mem.fifo[65] == 0xE300003Fu,
+        ua_15b, 0u);
+
     delete t;
     std::printf("%s: tb_r3d_host (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;

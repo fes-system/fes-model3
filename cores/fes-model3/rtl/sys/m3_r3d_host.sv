@@ -162,6 +162,7 @@ module m3_r3d_host (
     logic [18:0] fifo_rd_ptr;
     logic [23:0] cur_pkt_words;
     logic [31:0] fifo_hdr0;
+    logic        fifo_flushed_after_wr;
     logic [18:0] upd_wr_ptr;
     logic [18:0] upd_rd_ptr;
     logic        upd_drain_force;
@@ -218,6 +219,7 @@ module m3_r3d_host (
             fifo_rd_ptr        <= 19'd0;
             cur_pkt_words      <= 24'd0;
             fifo_hdr0          <= 32'd0;
+            fifo_flushed_after_wr <= 1'b0;
             upd_wr_ptr         <= 19'd0;
             upd_rd_ptr         <= 19'd0;
             upd_drain_force    <= 1'b0;
@@ -250,6 +252,11 @@ module m3_r3d_host (
             upd_bus_ack     <= 1'b0;
             txup_start      <= 1'b0;
             r3d_frame_start <= 1'b0;
+
+            // Track whether a command-port flush (0x8800_0000) has arrived
+            // since the last accepted CPU Texture FIFO word write.
+            if (cmd_flush_pulse)   fifo_flushed_after_wr <= 1'b1;
+            else if (tex_fifo_ack) fifo_flushed_after_wr <= 1'b0;
 
             // Configuration registers (0x9C00_0000..0x9C00_000F)
             if (cfg_we) begin
@@ -527,15 +534,18 @@ module m3_r3d_host (
                 ST_FIFO_PARSE: begin
                     logic [24:0] sum_h;
                     logic [23:0] pkt_words;
-                    sum_h     = 25'd2 + {1'b0, fifo_hdr0[24:1]};
-                    pkt_words = {2'd0, sum_h[23:2]};
+                    logic [23:0] avail_words;
+                    sum_h       = 25'd2 + {1'b0, fifo_hdr0[24:1]};
+                    pkt_words   = {2'd0, sum_h[23:2]};
+                    avail_words = {5'd0, fifo_wr_ptr} - {5'd0, fifo_rd_ptr};
                     if ((fifo_hdr0[31:25] != 7'd0) || (pkt_words < 24'd2) ||
                         ({5'd0, fifo_rd_ptr} + pkt_words > 24'd262144)) begin
                         fifo_wr_ptr <= 19'd0;
                         fifo_rd_ptr <= 19'd0;
                         flush_pend  <= rearm_flush;
                         state       <= ST_IDLE;
-                    end else if ({5'd0, fifo_rd_ptr} + pkt_words > {5'd0, fifo_wr_ptr}) begin
+                    end else if ((pkt_words > avail_words) &&
+                                 !(fifo_flushed_after_wr && (pkt_words == avail_words + 24'd1))) begin
                         // Valid header whose payload is still arriving via CPU/DMA: preserve pointers.
                         flush_pend <= rearm_flush;
                         state      <= ST_IDLE;
@@ -552,8 +562,15 @@ module m3_r3d_host (
 
                 ST_FIFO_WAIT: begin
                     if (txup_done) begin
-                        fifo_rd_ptr <= fifo_rd_ptr + cur_pkt_words[18:0];
-                        state       <= ST_FIFO_RD;
+                        if ({5'd0, fifo_rd_ptr} + cur_pkt_words >= {5'd0, fifo_wr_ptr}) begin
+                            fifo_wr_ptr <= 19'd0;
+                            fifo_rd_ptr <= 19'd0;
+                            flush_pend  <= rearm_flush;
+                            state       <= ST_IDLE;
+                        end else begin
+                            fifo_rd_ptr <= fifo_rd_ptr + cur_pkt_words[18:0];
+                            state       <= ST_FIFO_RD;
+                        end
                     end
                 end
 
