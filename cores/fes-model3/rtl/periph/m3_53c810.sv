@@ -244,9 +244,10 @@ module m3_53c810 (
 
     wire srst_wr       = reg_req && reg_we && reg_addr == 7'h14 && reg_wdata[6];
     wire cpu_wr_normal = reg_req && reg_we && reg_addr != 7'h14 && reg_addr != 7'h3B;
+    wire rmw_stall     = (reg_req && !reg_we) || cpu_wr_normal;
     wire rmw_is_op     = (state == ST_DECODE) &&
                          (dcmd[7:3] == 5'b01101 || dcmd[7:3] == 5'b01110 || dcmd[7:3] == 5'b01111) &&
-                         !(reg_req && !reg_we);
+                         !rmw_stall;
 
     logic [7:0] rmw_res;
     logic       rmw_ncarry;
@@ -384,8 +385,8 @@ module m3_53c810 (
                             end
                             finish_instr(1'b0);
                         end else if (dcmd[7:3] == 5'b01101 || dcmd[7:3] == 5'b01110 || dcmd[7:3] == 5'b01111) begin
-                            // Defer 1 cycle if a CPU register read is sharing read_reg_byte.
-                            if (reg_req && !reg_we) begin
+                            // Defer 1 cycle on CPU register read/write port contention.
+                            if (rmw_stall) begin
                                 state <= ST_DECODE;
                             end else begin
                                 carry <= rmw_ncarry;
