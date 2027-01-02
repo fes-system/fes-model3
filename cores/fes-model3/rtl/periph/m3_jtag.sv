@@ -102,8 +102,10 @@ module m3_jtag (
     logic [4:0] ir_sr10, ir_sr12, ir_sr13;
     logic [3:0] ir_sr4, ir_sr7, ir_sr8, ir_sr9;
     logic [3:0] ir_sr11, ir_sr14, ir_sr15, ir_sr16;
-    logic [4:0] ir_lat0, ir_lat1, ir_lat2, ir_lat3, ir_lat5, ir_lat6;
-    logic [4:0] ir_lat10, ir_lat12, ir_lat13;
+    logic [4:0] ir_lat1, ir_lat5;
+    // Non-modeword ASICs only distinguish {is_idcode, is_32b}.
+    logic [1:0] ir_lat0, ir_lat2, ir_lat3, ir_lat6;
+    logic [1:0] ir_lat10, ir_lat12, ir_lat13;
 
     // DR shift registers (ASICs: 32b except Mercury 57b for IR=0x09; 3DRAMs: 1b)
     logic [31:0] dr_sr0, dr_sr2, dr_sr3, dr_sr5, dr_sr6;
@@ -149,15 +151,15 @@ module m3_jtag (
 
     // Reset helper task
     task automatic reset_devices();
-        ir_lat0 <= IR_IDCODE;
-        ir_lat1 <= IR_IDCODE;
-        ir_lat2 <= IR_IDCODE;
-        ir_lat3 <= IR_IDCODE;
-        ir_lat5 <= IR_IDCODE;
-        ir_lat6 <= IR_IDCODE;
-        ir_lat10 <= IR_IDCODE;
-        ir_lat12 <= IR_IDCODE;
-        ir_lat13 <= IR_IDCODE;
+        ir_lat0  <= 2'b11;
+        ir_lat1  <= IR_IDCODE;
+        ir_lat2  <= 2'b11;
+        ir_lat3  <= 2'b11;
+        ir_lat5  <= IR_IDCODE;
+        ir_lat6  <= 2'b11;
+        ir_lat10 <= 2'b11;
+        ir_lat12 <= 2'b11;
+        ir_lat13 <= 2'b11;
         block_culling_reg <= 1'b0;
         sun_clamp_n_reg   <= 1'b0;
         upd_mem_cfg       <= 57'd0;
@@ -220,64 +222,64 @@ module m3_jtag (
                     end
 
                     TAP_CAP_DR: begin
-                        dr_sr0  <= (ir_lat0 == IR_IDCODE) ? id_jupiter : 32'd0;
+                        dr_sr0  <= ir_lat0[1] ? id_jupiter : 32'd0;
                         dr_sr1  <= (ir_lat1 == IR_IDCODE)   ? {25'd0, id_mercury} :
                                    (ir_lat1 == IR_MODEWORD) ? {54'd0, block_culling_reg, 2'd0} :
                                    (ir_lat1 == IR_MER_CFG)  ? upd_mem_cfg : 57'd0;
-                        dr_sr2  <= (ir_lat2 == IR_IDCODE) ? id_venus  : 32'd0;
-                        dr_sr3  <= (ir_lat3 == IR_IDCODE) ? id_earth0 : 32'd0;
+                        dr_sr2  <= ir_lat2[1] ? id_venus  : 32'd0;
+                        dr_sr3  <= ir_lat3[1] ? id_earth0 : 32'd0;
                         dr_sr4  <= 1'b0;
                         dr_sr5  <= (ir_lat5 == IR_IDCODE)   ? id_mars :
                                    (ir_lat5 == IR_MODEWORD) ? {13'd0, sun_clamp_n_reg, 18'd0} : 32'd0;
-                        dr_sr6  <= (ir_lat6 == IR_IDCODE) ? id_mars   : 32'd0;
+                        dr_sr6  <= ir_lat6[1] ? id_mars   : 32'd0;
                         dr_sr7  <= 1'b0;
                         dr_sr8  <= 1'b0;
                         dr_sr9  <= 1'b0;
-                        dr_sr10 <= (ir_lat10 == IR_IDCODE) ? id_earth0 : 32'd0;
+                        dr_sr10 <= ir_lat10[1] ? id_earth0 : 32'd0;
                         dr_sr11 <= 1'b0;
-                        dr_sr12 <= (ir_lat12 == IR_IDCODE) ? id_mars   : 32'd0;
-                        dr_sr13 <= (ir_lat13 == IR_IDCODE) ? id_mars   : 32'd0;
+                        dr_sr12 <= ir_lat12[1] ? id_mars   : 32'd0;
+                        dr_sr13 <= ir_lat13[1] ? id_mars   : 32'd0;
                         dr_sr14 <= 1'b0;
                         dr_sr15 <= 1'b0;
                         dr_sr16 <= 1'b0;
                     end
 
                     TAP_SHIFT_DR: begin
-                        if (is_32b_ir(ir_lat0)) dr_sr0 <= {tdi, dr_sr0[31:1]};
-                        else                    dr_sr0 <= {31'd0, tdi};
+                        if (ir_lat0[0]) dr_sr0 <= {tdi, dr_sr0[31:1]};
+                        else            dr_sr0 <= {31'd0, tdi};
 
                         if (ir_lat1 == IR_MER_CFG)      dr_sr1 <= {dr_sr0[0], dr_sr1[56:1]};
                         else if (is_32b_ir(ir_lat1))    dr_sr1 <= {25'd0, dr_sr0[0], dr_sr1[31:1]};
                         else                            dr_sr1 <= {56'd0, dr_sr0[0]};
 
-                        if (is_32b_ir(ir_lat2)) dr_sr2 <= {dr_sr1[0], dr_sr2[31:1]};
-                        else                    dr_sr2 <= {31'd0, dr_sr1[0]};
+                        if (ir_lat2[0]) dr_sr2 <= {dr_sr1[0], dr_sr2[31:1]};
+                        else            dr_sr2 <= {31'd0, dr_sr1[0]};
 
-                        if (is_32b_ir(ir_lat3)) dr_sr3 <= {dr_sr2[0], dr_sr3[31:1]};
-                        else                    dr_sr3 <= {31'd0, dr_sr2[0]};
+                        if (ir_lat3[0]) dr_sr3 <= {dr_sr2[0], dr_sr3[31:1]};
+                        else            dr_sr3 <= {31'd0, dr_sr2[0]};
 
                         dr_sr4 <= dr_sr3[0];
 
                         if (is_32b_ir(ir_lat5)) dr_sr5 <= {dr_sr4, dr_sr5[31:1]};
                         else                    dr_sr5 <= {31'd0, dr_sr4};
 
-                        if (is_32b_ir(ir_lat6)) dr_sr6 <= {dr_sr5[0], dr_sr6[31:1]};
-                        else                    dr_sr6 <= {31'd0, dr_sr5[0]};
+                        if (ir_lat6[0]) dr_sr6 <= {dr_sr5[0], dr_sr6[31:1]};
+                        else            dr_sr6 <= {31'd0, dr_sr5[0]};
 
                         dr_sr7 <= dr_sr6[0];
                         dr_sr8 <= dr_sr7;
                         dr_sr9 <= dr_sr8;
 
-                        if (is_32b_ir(ir_lat10)) dr_sr10 <= {dr_sr9, dr_sr10[31:1]};
-                        else                     dr_sr10 <= {31'd0, dr_sr9};
+                        if (ir_lat10[0]) dr_sr10 <= {dr_sr9, dr_sr10[31:1]};
+                        else             dr_sr10 <= {31'd0, dr_sr9};
 
                         dr_sr11 <= dr_sr10[0];
 
-                        if (is_32b_ir(ir_lat12)) dr_sr12 <= {dr_sr11, dr_sr12[31:1]};
-                        else                     dr_sr12 <= {31'd0, dr_sr11};
+                        if (ir_lat12[0]) dr_sr12 <= {dr_sr11, dr_sr12[31:1]};
+                        else             dr_sr12 <= {31'd0, dr_sr11};
 
-                        if (is_32b_ir(ir_lat13)) dr_sr13 <= {dr_sr12[0], dr_sr13[31:1]};
-                        else                     dr_sr13 <= {31'd0, dr_sr12[0]};
+                        if (ir_lat13[0]) dr_sr13 <= {dr_sr12[0], dr_sr13[31:1]};
+                        else             dr_sr13 <= {31'd0, dr_sr12[0]};
 
                         dr_sr14 <= dr_sr13[0];
                         dr_sr15 <= dr_sr14;
@@ -292,15 +294,15 @@ module m3_jtag (
                     TAP_SHIFT_IR: tdo <= step2x ? ir_sr16[0] : ir_sr9[0];
                     TAP_SHIFT_DR: tdo <= step2x ? dr_sr16    : dr_sr9;
                     TAP_UPDATE_IR: begin
-                        ir_lat0  <= ir_sr0;
+                        ir_lat0  <= {ir_sr0  == IR_IDCODE, is_32b_ir(ir_sr0)};
                         ir_lat1  <= ir_sr1;
-                        ir_lat2  <= ir_sr2;
-                        ir_lat3  <= ir_sr3;
+                        ir_lat2  <= {ir_sr2  == IR_IDCODE, is_32b_ir(ir_sr2)};
+                        ir_lat3  <= {ir_sr3  == IR_IDCODE, is_32b_ir(ir_sr3)};
                         ir_lat5  <= ir_sr5;
-                        ir_lat6  <= ir_sr6;
-                        ir_lat10 <= ir_sr10;
-                        ir_lat12 <= ir_sr12;
-                        ir_lat13 <= ir_sr13;
+                        ir_lat6  <= {ir_sr6  == IR_IDCODE, is_32b_ir(ir_sr6)};
+                        ir_lat10 <= {ir_sr10 == IR_IDCODE, is_32b_ir(ir_sr10)};
+                        ir_lat12 <= {ir_sr12 == IR_IDCODE, is_32b_ir(ir_sr12)};
+                        ir_lat13 <= {ir_sr13 == IR_IDCODE, is_32b_ir(ir_sr13)};
                     end
                     TAP_UPDATE_DR: begin
                         if (ir_lat1 == IR_MODEWORD) block_culling_reg <= dr_sr1[2];

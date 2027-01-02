@@ -202,7 +202,7 @@ module m3_dsb2 #(
     logic [1:0] remaining;
     logic [15:0] argument;
     logic [23:0] start_addr, end_addr, position, limit;
-    logic [23:0] dsb1_start_latch, dsb1_end_latch;
+    logic [15:0] dsb1_start_hi, dsb1_end_hi;
     logic [7:0] gain_l, gain_r;
     logic [1:0] mono;
     logic playing, looping, play_bank;
@@ -217,8 +217,8 @@ module m3_dsb2 #(
     wire flush = reset || play || stop;
     wire decoder_reset = flush || !playing;
     wire [23:0] value = {argument, data};
-    wire [23:0] dsb1_start_next = {dsb1_start_latch[23:8], z80_bus_wdata};
-    wire [23:0] dsb1_end_next   = {dsb1_end_latch[23:8], z80_bus_wdata};
+    wire [23:0] dsb1_start_next = {dsb1_start_hi, z80_bus_wdata};
+    wire [23:0] dsb1_end_next   = {dsb1_end_hi, z80_bus_wdata};
     wire set_start = dsb1_mode ? (z80_io_wr && z80_io_addr == 8'he4) :
                                  (command && remaining == 1 && opcode[7:1] == 7'h0a);
     wire dsb1_set_end = z80_io_wr && z80_io_addr == 8'he7;
@@ -243,24 +243,20 @@ module m3_dsb2 #(
             remaining <= '0;
             start_addr <= '0;
             end_addr <= '0;
-            dsb1_start_latch <= '0;
-            dsb1_end_latch <= '0;
+            dsb1_start_hi <= '0;
+            dsb1_end_hi <= '0;
             gain_l <= '1;
             gain_r <= '1;
             mono <= '0;
         end else if (dsb1_mode) begin
             if (z80_io_wr) begin
                 case (z80_io_addr)
-                    8'he2: dsb1_start_latch[23:16] <= z80_bus_wdata;
-                    8'he3: dsb1_start_latch[15:8]  <= z80_bus_wdata;
-                    8'he4: begin
-                        dsb1_start_latch[7:0] <= z80_bus_wdata;
-                        start_addr <= dsb1_start_next;
-                    end
-                    8'he5: dsb1_end_latch[23:16] <= z80_bus_wdata;
-                    8'he6: dsb1_end_latch[15:8]  <= z80_bus_wdata;
+                    8'he2: dsb1_start_hi[15:8] <= z80_bus_wdata;
+                    8'he3: dsb1_start_hi[7:0]  <= z80_bus_wdata;
+                    8'he4: start_addr <= dsb1_start_next;
+                    8'he5: dsb1_end_hi[15:8] <= z80_bus_wdata;
+                    8'he6: dsb1_end_hi[7:0]  <= z80_bus_wdata;
                     8'he7: begin
-                        dsb1_end_latch[7:0] <= z80_bus_wdata;
                         // Match Supermodel CDSB1: loopEnd == 0 keeps previous end marker.
                         if (!playing || dsb1_end_next != 24'd0)
                             end_addr <= dsb1_end_next;
