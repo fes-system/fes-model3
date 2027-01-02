@@ -15,6 +15,10 @@ M68K_PATH  := sources/misteross/cores/fes-common/rtl/m68000
 M68K_NAMES := m68000_pkg.sv m68000_ucode.sv m68000_decode.sv m68000_alu.sv \
               m68000_muldiv.sv m68000_bus.sv m68000.sv
 M68K_SRCS  := $(addprefix $(M68K_DIR)/,$(M68K_NAMES))
+Z80_DIR    := $(BUILD)/z80
+Z80_PATH   := sources/misteross/cores/fes-common/rtl/z80
+Z80_NAMES  := fes_z80_alu.sv fes_z80_engine.sv fes_z80_fast.sv
+Z80_SRCS   := $(addprefix $(Z80_DIR)/,$(Z80_NAMES))
 FES_SHR_DIR := $(BUILD)/fes
 PCM_CAP_SRC := $(FES_SHR_DIR)/fes_de25_pcm_capture.v
 PCM_CAP_PATH := sources/misteross/boards/de25nano/shared-rtl/fes_de25_pcm_capture.v
@@ -78,8 +82,8 @@ DE25_SRCS := \
 	$(DE25_DIR)/m3_hps_loader_bridge.sv \
 	$(DE25_DIR)/m3_de25_system.sv
 
-ALL_SRCS := $(PPC_SRCS) $(R3D_SRCS) $(PERIPH_SRCS) $(SYS_SRCS) $(M68K_SRCS) $(SOUND_SRCS) $(DE25_SRCS)
-INC_FLAGS := -I$(PPC_DIR) -I$(R3D_DIR) -I$(PERIPH_DIR) -I$(SYS_DIR) -I$(M68K_DIR) -I$(SOUND_DIR) -I$(DE25_DIR)
+ALL_SRCS := $(PPC_SRCS) $(R3D_SRCS) $(PERIPH_SRCS) $(SYS_SRCS) $(M68K_SRCS) $(Z80_SRCS) $(SOUND_SRCS) $(DE25_SRCS)
+INC_FLAGS := -I$(PPC_DIR) -I$(R3D_DIR) -I$(PERIPH_DIR) -I$(SYS_DIR) -I$(M68K_DIR) -I$(Z80_DIR) -I$(SOUND_DIR) -I$(DE25_DIR)
 LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM $(INC_FLAGS) ../sound/verilator.vlt
 
 .PHONY: all fetch-m68k lint test test-hdmi test-fvc1 test-loader test-hps-bridge test-bankb-axi test-de25 clean
@@ -87,12 +91,19 @@ LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDP
 all: test
 
 fetch-m68k:
-	@mkdir -p $(M68K_DIR) $(FES_SHR_DIR)
+	@mkdir -p $(M68K_DIR) $(Z80_DIR) $(FES_SHR_DIR)
 	@for f in $(M68K_NAMES); do \
 		if [ -f "../../../../cores/fes-common/rtl/m68000/$$f" ]; then \
 			cp "../../../../cores/fes-common/rtl/m68000/$$f" "$(M68K_DIR)/$$f"; \
 		else \
 			git -C $(FES_ROOT) show $(FES_REF):$(M68K_PATH)/$$f > "$(M68K_DIR)/$$f"; \
+		fi; \
+	done
+	@for f in $(Z80_NAMES); do \
+		if [ -f "../../../../cores/fes-common/rtl/z80/$$f" ]; then \
+			cp "../../../../cores/fes-common/rtl/z80/$$f" "$(Z80_DIR)/$$f"; \
+		else \
+			git -C $(FES_ROOT) show $(FES_REF):$(Z80_PATH)/$$f > "$(Z80_DIR)/$$f"; \
 		fi; \
 	done
 	@if [ -f "../../../../boards/de25nano/shared-rtl/fes_de25_pcm_capture.v" ]; then \
