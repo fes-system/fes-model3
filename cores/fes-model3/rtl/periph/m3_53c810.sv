@@ -109,8 +109,10 @@ module m3_53c810 (
         endcase
     endfunction
 
-    assign reg_rdata = read_reg_byte(reg_addr);
-    assign busy      = !idle;
+    wire [6:0] rd_addr = (reg_req && !reg_we) ? reg_addr : dbc[22:16];
+    wire [7:0] rd_val  = read_reg_byte(rd_addr);
+    assign reg_rdata   = rd_val;
+    assign busy        = !idle;
 
     // Level-sensitive interrupt output
     assign irq_out = istat[0] && ((dstat & dien & 8'h0F) != 8'd0);
@@ -360,13 +362,17 @@ module m3_53c810 (
                             end
                             finish_instr(1'b0);
                         end else if (dcmd[7:3] == 5'b01101 || dcmd[7:3] == 5'b01110 || dcmd[7:3] == 5'b01111) begin
+                            // Defer 1 cycle if a CPU register read is sharing read_reg_byte.
+                            if (reg_req && !reg_we) begin
+                                state <= ST_DECODE;
+                            end else begin
                             // Register Move / Read-Modify-Write
                             logic [6:0] ridx;
                             logic [7:0] rval, opa, opb, res8;
                             logic [8:0] sum9;
                             logic       ncarry;
                             ridx   = dbc[22:16];
-                            rval   = read_reg_byte(ridx);
+                            rval   = rd_val;
                             opa    = (dcmd[4:3] == 2'b01) ? sfbr : rval;
                             opb    = (dcmd[4:3] == 2'b11 && dbc[23]) ? sfbr : dbc[15:8];
                             ncarry = carry;
@@ -391,6 +397,7 @@ module m3_53c810 (
                             end
                             dsp <= dsp + 32'd8;
                             finish_instr(1'b0);
+                            end
                         end else begin
                             // Illegal instruction
                             halt     <= 1'b1;
