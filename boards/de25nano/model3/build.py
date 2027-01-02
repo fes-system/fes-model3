@@ -734,7 +734,7 @@ qsys_top soc_inst (
         extra_qsf += f'set_instance_assignment -name ALLOW_SYNCH_CTRL_USAGE OFF -to "u_model3|{cell}|u_m68k"\n'
     # Keep the 150 MHz CPU on the performance recipe. The 100 MHz
     # clients can share more logic during synthesis.
-    for cell in ("u_bankb", "u_sound", "u_dsb", "u_loader", "u_sys|u_r3d"):
+    for cell in ("u_bankb", "u_sound", "u_dsb", "u_loader", "u_sys|u_r3d", "u_sys|u_periph", "u_sys|u_bus"):
         extra_qsf += f'set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "u_model3|{cell}"\n'
         extra_qsf += f'set_instance_assignment -name AGGRESSIVE_MUX_AREA_OPTIMIZATION ON -to "u_model3|{cell}"\n'
     extra_qsf += f'set_global_assignment -name OPTIMIZATION_MODE "{OPTIMIZATION_MODE}"\n'

@@ -253,6 +253,12 @@ module m3_53c810 (
     endtask
 
     always_ff @(posedge clk) begin
+        logic       wr_en;
+        logic [6:0] wr_addr;
+        logic [7:0] wr_data;
+        wr_en   = 1'b0;
+        wr_addr = 7'd0;
+        wr_data = 8'd0;
         if (rst) begin
             state   <= ST_IDLE;
             dma_req <= 1'b0;
@@ -379,7 +385,9 @@ module m3_53c810 (
                             if (dcmd[4:3] == 2'b10) begin
                                 sfbr <= res8;
                             end else begin
-                                write_reg_byte(ridx, res8);
+                                wr_en   = 1'b1;
+                                wr_addr = ridx;
+                                wr_data = res8;
                             end
                             dsp <= dsp + 32'd8;
                             finish_instr(1'b0);
@@ -495,7 +503,9 @@ module m3_53c810 (
                             end
                         end
                     end else begin
-                        write_reg_byte(reg_addr, reg_wdata);
+                        wr_en   = 1'b1;
+                        wr_addr = reg_addr;
+                        wr_data = reg_wdata;
                         if (reg_addr == 7'h2F) begin
                             // Auto-start on DSP[31:24] write if DMODE.MAN == 0 (ignores SSM)
                             if (state == ST_IDLE) begin
@@ -508,6 +518,9 @@ module m3_53c810 (
                             end
                         end
                     end
+                end
+                if (wr_en) begin
+                    write_reg_byte(wr_addr, wr_data);
                 end
             end
         end
