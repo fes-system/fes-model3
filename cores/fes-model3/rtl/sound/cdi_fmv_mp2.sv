@@ -245,9 +245,8 @@ module cdi_fmv_mp2 (
     // Every referenced allocation is written anew in ALLOC. CODES
     // synthesizes zero above sbl and skips channel 1 for a mono frame.
     // Avoid a frame-wide clear and give each small RAM one write port.
-    (* ramstyle = "MLAB, no_rw_check" *) logic [3:0] alloc_l [32], alloc_r [32];
-    (* ramstyle = "MLAB, no_rw_check" *) logic [1:0] scfsi [64];
-    (* ramstyle = "MLAB, no_rw_check" *) logic [5:0] scf0 [64], scf1 [64], scf2 [64];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [7:0]  alloc_mem [32];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [19:0] scf_mem [64];
 
     // The loops.
     logic       c;                           // channel
@@ -258,9 +257,12 @@ module cdi_fmv_mp2 (
     logic [15:0] code [3];
     logic [9:0]  w;                          // a grouped code's digits still to take out
 
-    wire [5:0] slot = {c, sb};
-    wire [3:0] alloc = c ? alloc_r[sb] : alloc_l[sb];
-    wire [5:0] scale = gr[3] ? scf2[slot] : gr[2] ? scf1[slot] : scf0[slot];
+    wire [5:0]  slot      = {c, sb};
+    wire [7:0]  alloc_rd  = alloc_mem[sb];
+    wire [3:0]  alloc     = c ? alloc_rd[7:4] : alloc_rd[3:0];
+    wire [19:0] scf_rd    = scf_mem[slot];
+    wire [1:0]  cur_scfsi = scf_rd[19:18];
+    wire [5:0]  scale     = gr[3] ? scf_rd[17:12] : gr[2] ? scf_rd[11:6] : scf_rd[5:0];
 
     // The class of this subband's quantisation (the channel's allocation).
     logic [4:0]  cls;
@@ -443,8 +445,10 @@ module cdi_fmv_mp2 (
             ALLOC: if (complete) begin
                 logic [3:0] a;
                 a = value[3:0];
-                if (!c) alloc_l[sb] <= a;
-                if (c || 6'(sb) >= bound) alloc_r[sb] <= a;
+                alloc_mem[sb] <= {
+                    (c || 6'(sb) >= bound) ? a : alloc_rd[7:4],
+                    (!c)                   ? a : alloc_rd[3:0]
+                };
                 if (!c && nch2 && 6'(sb) < bound) c <= 1'b1;
                 else begin
                     c <= 1'b0; sb <= sb + 5'd1;
@@ -452,7 +456,7 @@ module cdi_fmv_mp2 (
                 end
             end
             SCFSI: if (alloc == 0 || complete) begin
-                if (complete) scfsi[slot] <= value[1:0];
+                if (complete) scf_mem[slot] <= {value[1:0], scf_rd[17:0]};
                 if (!c && nch2) c <= 1'b1;
                 else begin
                     c <= 1'b0; sb <= sb + 5'd1;
@@ -467,11 +471,12 @@ module cdi_fmv_mp2 (
                 if (alloc != 4'd0) begin
                     // Selection 0 sends all three. Selection 2 sends one.
                     // Selections 1 and 3 repeat the first and last respectively.
-                    if (ph == 0) scf0[slot] <= v6;
-                    if ((scfsi[slot] == 1 || scfsi[slot] == 2) ? ph == 0 : ph == 1)
-                        scf1[slot] <= v6;
-                    done = scfsi[slot] == 0 ? ph == 2 : scfsi[slot] == 2 || ph == 1;
-                    if (done) scf2[slot] <= v6;
+                    logic [5:0] n_scf0, n_scf1, n_scf2;
+                    done = cur_scfsi == 0 ? ph == 2 : cur_scfsi == 2 || ph == 1;
+                    n_scf0 = (ph == 0) ? v6 : scf_rd[5:0];
+                    n_scf1 = ((cur_scfsi == 1 || cur_scfsi == 2) ? ph == 0 : ph == 1) ? v6 : scf_rd[11:6];
+                    n_scf2 = done ? v6 : scf_rd[17:12];
+                    scf_mem[slot] <= {cur_scfsi, n_scf2, n_scf1, n_scf0};
                 end
                 ph <= done ? 2'd0 : ph + 2'd1;
                 if (done) begin
