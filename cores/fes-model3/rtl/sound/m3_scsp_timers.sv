@@ -79,11 +79,13 @@ module m3_scsp_timers
     logic [10:0] scilv0 [0:1], scilv1 [0:1], scilv2 [0:1];
     logic [10:0] mcieb [0:1], mcipd [0:1];
 
-    // Master MIDI RX FIFO (256 bytes)
-    (* ramstyle = "MLAB, no_rw_check" *) logic [7:0] mi_fifo [0:SCSP_MIDI_RX_DEPTH-1];
+    // Master MIDI RX FIFO (256 bytes, FWFT M20K with same-address write bypass)
+    (* ramstyle = "M20K, no_rw_check" *) logic [7:0] mi_fifo [0:SCSP_MIDI_RX_DEPTH-1];
     logic [7:0] mi_wr_ptr, mi_rd_ptr;
     logic [8:0] mi_cnt;
     logic       mi_ovf;
+    logic [7:0] mi_ram_q, mi_byp_data;
+    logic       mi_byp_valid;
 
     wire mi_emp  = (mi_cnt == 9'd0);
     wire mi_full = (mi_cnt == 9'd255);
@@ -135,6 +137,15 @@ module m3_scsp_timers
         ipl_n = ~max_lvl;
     end
 
+    // Combinational MIDI FIFO pop/push helpers
+    wire mi_pop     = reg_req && !reg_we && (reg_chip == 1'b0) && (reg_idx == 5'h02) && reg_be[0] && !mi_emp;
+    wire mi_push    = midi_in_valid && midi_in_ready;
+    wire mi_do_push = mi_push && (!mi_full || mi_pop);
+    wire [7:0] mi_rd_next = mi_pop ? (mi_rd_ptr + 8'd1) : mi_rd_ptr;
+    wire [7:0] mi_head    = mi_byp_valid ? mi_byp_data : mi_ram_q;
+    wire mo_push = reg_req && reg_we && (reg_chip == 1'b0) && (reg_idx == 5'h03) && reg_be[0] && !mo_full;
+    wire mo_pop  = sample_tick && !mo_emp && (mo_drain <= 4'd1);
+
     // Read mux (matches s_commonReadMask in SCSP.cpp)
     always_comb begin
         reg_rdata = 16'h0000;
@@ -142,7 +153,7 @@ module m3_scsp_timers
             5'h02: begin // 0x404 MIDI status + MIBUF
                 if (reg_chip == 1'b0)
                     reg_rdata = {3'b000, mo_full, mo_emp, mi_ovf, mi_full, mi_emp,
-                                 mi_emp ? 8'h00 : mi_fifo[mi_rd_ptr]};
+                                 mi_emp ? 8'h00 : mi_head};
                 else
                     reg_rdata = 16'h0900;
             end
@@ -156,11 +167,11 @@ module m3_scsp_timers
         endcase
     end
 
-    // Combinational MIDI FIFO pop/push helpers
-    wire mi_pop  = reg_req && !reg_we && (reg_chip == 1'b0) && (reg_idx == 5'h02) && reg_be[0] && !mi_emp;
-    wire mi_push = midi_in_valid && midi_in_ready;
-    wire mo_push = reg_req && reg_we && (reg_chip == 1'b0) && (reg_idx == 5'h03) && reg_be[0] && !mo_full;
-    wire mo_pop  = sample_tick && !mo_emp && (mo_drain <= 4'd1);
+    // Reset-free M20K SDP block for MIDI RX FIFO
+    always_ff @(posedge clk) begin
+        if (!rst && mi_do_push) mi_fifo[mi_wr_ptr] <= midi_in_data;
+        mi_ram_q <= mi_fifo[mi_rd_next];
+    end
 
     logic prev_irq_active;
 
@@ -200,6 +211,8 @@ module m3_scsp_timers
             mi_rd_ptr       <= 8'd0;
             mi_cnt          <= 9'd0;
             mi_ovf          <= 1'b0;
+            mi_byp_data     <= 8'd0;
+            mi_byp_valid    <= 1'b0;
             mo_wr_ptr       <= 2'd0;
             mo_rd_ptr       <= 2'd0;
             mo_cnt          <= 3'd0;
@@ -215,11 +228,13 @@ module m3_scsp_timers
                 dbg_irq_cnt <= dbg_irq_cnt + 8'd1;
 
             // MIDI RX FIFO
+            mi_byp_valid <= mi_do_push && (mi_wr_ptr == mi_rd_next);
+            if (mi_do_push && (mi_wr_ptr == mi_rd_next))
+                mi_byp_data <= midi_in_data;
             if (mi_push) begin
                 if (!mi_full || mi_pop) begin
-                    mi_fifo[mi_wr_ptr] <= midi_in_data;
-                    mi_wr_ptr          <= mi_wr_ptr + 8'd1;
-                    dbg_midi_rx_cnt    <= dbg_midi_rx_cnt + 16'd1;
+                    mi_wr_ptr       <= mi_wr_ptr + 8'd1;
+                    dbg_midi_rx_cnt <= dbg_midi_rx_cnt + 16'd1;
                 end else begin
                     mi_ovf <= 1'b1;
                 end
@@ -228,7 +243,7 @@ module m3_scsp_timers
                 mi_rd_ptr <= mi_rd_ptr + 8'd1;
                 mi_ovf    <= 1'b0;
             end
-            case ({(mi_push && (!mi_full || mi_pop)), mi_pop})
+            case ({mi_do_push, mi_pop})
                 2'b10:   mi_cnt <= mi_cnt + 9'd1;
                 2'b01:   mi_cnt <= mi_cnt - 9'd1;
                 default: ;
