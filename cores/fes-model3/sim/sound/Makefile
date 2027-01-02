@@ -10,6 +10,10 @@ M68K_PATH := sources/misteross/cores/fes-common/rtl/m68000
 M68K_NAMES := m68000_pkg.sv m68000_ucode.sv m68000_decode.sv m68000_alu.sv \
               m68000_muldiv.sv m68000_bus.sv m68000.sv
 M68K_SRCS := $(addprefix $(M68K_DIR)/,$(M68K_NAMES))
+Z80_DIR   := $(BUILD)/z80
+Z80_PATH  := sources/misteross/cores/fes-common/rtl/z80
+Z80_NAMES := fes_z80_alu.sv fes_z80_engine.sv fes_z80_fast.sv
+Z80_SRCS  := $(addprefix $(Z80_DIR)/,$(Z80_NAMES))
 
 SOUND_SRCS := \
 	$(SOUND_DIR)/m3_scsp_pkg.sv \
@@ -22,8 +26,8 @@ SOUND_SRCS := \
 	$(SOUND_DIR)/cdi_fmv_mp2.sv \
 	$(SOUND_DIR)/m3_dsb2.sv
 
-ALL_SRCS   := $(M68K_SRCS) $(SOUND_SRCS)
-INC_FLAGS  := -I$(M68K_DIR) -I$(SOUND_DIR)
+ALL_SRCS   := $(M68K_SRCS) $(Z80_SRCS) $(SOUND_SRCS)
+INC_FLAGS  := -I$(M68K_DIR) -I$(Z80_DIR) -I$(SOUND_DIR)
 LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM $(INC_FLAGS) verilator.vlt
 
 .PHONY: all fetch-m68k lint test test-sound test-resampler test-mp2 test-dsb2 clean
@@ -31,12 +35,19 @@ LINT_FLAGS := --no-timing -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDP
 all: test
 
 fetch-m68k:
-	@mkdir -p $(M68K_DIR)
+	@mkdir -p $(M68K_DIR) $(Z80_DIR)
 	@for f in $(M68K_NAMES); do \
 		if [ -f "../../../../cores/fes-common/rtl/m68000/$$f" ]; then \
 			cp "../../../../cores/fes-common/rtl/m68000/$$f" "$(M68K_DIR)/$$f"; \
 		else \
 			git -C $(FES_ROOT) show $(FES_REF):$(M68K_PATH)/$$f > "$(M68K_DIR)/$$f"; \
+		fi; \
+	done
+	@for f in $(Z80_NAMES); do \
+		if [ -f "../../../../cores/fes-common/rtl/z80/$$f" ]; then \
+			cp "../../../../cores/fes-common/rtl/z80/$$f" "$(Z80_DIR)/$$f"; \
+		else \
+			git -C $(FES_ROOT) show $(FES_REF):$(Z80_PATH)/$$f > "$(Z80_DIR)/$$f"; \
 		fi; \
 	done
 
@@ -76,7 +87,7 @@ test-dsb2: fetch-m68k
 	@mkdir -p $(BUILD)/dsb2
 	$(VERILATOR) --cc --exe --build -j $(shell nproc) -O3 \
 		$(LINT_FLAGS) --top-module m3_dsb2 -CFLAGS "-O2 -std=c++17" \
-		--Mdir $(BUILD)/dsb2 $(M68K_SRCS) $(SOUND_DIR)/cdi_fmv_mp2.sv \
+		--Mdir $(BUILD)/dsb2 $(M68K_SRCS) $(Z80_SRCS) $(SOUND_DIR)/cdi_fmv_mp2.sv \
 		$(SOUND_DIR)/m3_dsb2.sv $(CURDIR)/tb_m3_dsb2.cpp > $(BUILD)/dsb2.log \
 		|| { tail -40 $(BUILD)/dsb2.log; exit 1; }
 	./$(BUILD)/dsb2/Vm3_dsb2 $(SOUND_DIR)/cdi_fmv_mp2.sv

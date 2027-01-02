@@ -479,7 +479,8 @@ module m3_de25_system #(
     // Both boards hear each accepted mainboard MIDI byte. The optional
     // digital sound board has no path back to the mainboard receiver.
     m3_dsb2 #(.CLK_HZ(CYCLES_PER_SEC)) u_dsb (
-        .clk, .rst(guest_rst), .enable(cfg_dsb2), .banked(cfg_dsb2_32m),
+        .clk, .rst(guest_rst), .enable(cfg_dsb2), .banked(cfg_dsb2_32m && !cfg_step15),
+        .dsb1_mode(cfg_step15),
         .midi_valid(midi_tx_valid && midi_tx_ready), .midi_data(midi_tx_data),
         .scsp_req(snd_mem_req), .scsp_we(snd_mem_we), .scsp_region(snd_mem_region),
         .scsp_addr(snd_mem_addr), .scsp_be(snd_mem_be), .scsp_wdata(snd_mem_wdata),

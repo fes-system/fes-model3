@@ -94,6 +94,7 @@ M68K_SRCS = (
     "m68000_pkg.sv", "m68000_ucode.sv", "m68000_decode.sv",
     "m68000_alu.sv", "m68000_muldiv.sv", "m68000_bus.sv", "m68000.sv",
 )
+Z80_SRCS = ("fes_z80_alu.sv", "fes_z80_engine.sv", "fes_z80_fast.sv")
 SOUND_SRCS = (
     "m3_scsp_pkg.sv", "m3_scsp_sdpram.sv", "m3_scsp_timers.sv", "m3_scsp_dsp.sv",
     "m3_scsp_voice.sv", "m3_sound_board.sv", "m3_audio_resampler.sv",
@@ -139,6 +140,7 @@ SOURCES = (
     {CORE_RTL + "de25/" + n for n in (*DE25_CORE_SRCS, *DE25_SHELL_WRAPPER)} |
     {CORE_RTL + n for n in RTL_HEADERS} |
     {COMMON + "rtl/m68000/" + n for n in M68K_SRCS} |
+    {COMMON + "rtl/z80/" + n for n in Z80_SRCS} |
     {COMMON + "rtl/" + n for n in COMMON_RTL} |
     {BOARD + "shared-rtl/" + n for n in (*SHELL_FILES, "fes_de25_machine_audio.v", "fes_de25_pcm_capture.v",
                                            "generated/fes_firmware_upload.vh", "generated/fes_de25_hps_window.vh",
@@ -532,6 +534,11 @@ def _prepare(spec, vendor_archive, output, revision, model, *, package_build_id,
     for n in M68K_SRCS:
         (m3_m68k_dir / n).write_bytes(sources[COMMON + "rtl/m68000/" + n])
         m3_sv_files.append(f"model3/m68000/{n}")
+    m3_z80_dir = m3_proj / "z80"
+    m3_z80_dir.mkdir(parents=True, exist_ok=True)
+    for n in Z80_SRCS:
+        (m3_z80_dir / n).write_bytes(sources[COMMON + "rtl/z80/" + n])
+        m3_sv_files.append(f"model3/z80/{n}")
     (m3_proj / "fes_de25_pcm_capture.v").write_bytes(sources[BOARD + "shared-rtl/fes_de25_pcm_capture.v"])
     (m3_proj / "fes_mister_lpddr_calibration.v").write_bytes(sources[CALIBRATION_RTL])
     for subdir, names in (

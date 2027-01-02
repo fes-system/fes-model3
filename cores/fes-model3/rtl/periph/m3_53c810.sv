@@ -35,14 +35,43 @@ module m3_53c810 (
 );
 
     // Core operating registers (LE multi-byte)
-    logic [7:0]  scntl0, scntl1, sfbr, dstat, istat;
-    logic [7:0]  ctest0, ctest1, ctest2, ctest3;
+    logic [7:0]  scntl0, sfbr, dstat, istat;
+    logic [7:0]  ctest0;
     logic [7:0]  dcmd, dmode, dien, dcntl;
-    logic [7:0]  sien0, sien1, sist0, sist1, stest3;
     logic [23:0] dbc;
-    logic [31:0] dsa, temp, dnad, dsp, dsps, scratcha, scratchb;
+    logic [31:0] temp, dnad, dsp, dsps;
 
-    logic        halt, idle, single_step, carry;
+    // Passive zero-reset registers packed into MLAB with a cleared valid bitmap
+    (* ramstyle = "MLAB, no_rw_check" *) logic [7:0] passive_ram [0:31];
+    logic [31:0] passive_valid;
+
+    logic        idle, single_step, carry;
+
+    function automatic logic is_passive_reg(input logic [6:0] a);
+        case (a)
+            7'h01,
+            7'h10, 7'h11, 7'h12, 7'h13,
+            7'h1B,
+            7'h34, 7'h35, 7'h36, 7'h37,
+            7'h40, 7'h41, 7'h42, 7'h43,
+            7'h4F,
+            7'h5C, 7'h5D, 7'h5E, 7'h5F: is_passive_reg = 1'b1;
+            default: is_passive_reg = 1'b0;
+        endcase
+    endfunction
+
+    function automatic logic [4:0] passive_idx(input logic [6:0] a);
+        case (a[6:2])
+            5'b000_00: passive_idx = {3'd0, a[1:0]}; // 7'h01 scntl1
+            5'b001_00: passive_idx = {3'd1, a[1:0]}; // 7'h10..13 dsa
+            5'b001_10: passive_idx = {3'd2, a[1:0]}; // 7'h1B ctest3
+            5'b011_01: passive_idx = {3'd3, a[1:0]}; // 7'h34..37 scratcha
+            5'b100_00: passive_idx = {3'd4, a[1:0]}; // 7'h40..43 sien0/1, sist0/1
+            5'b100_11: passive_idx = {3'd5, a[1:0]}; // 7'h4F stest3
+            5'b101_11: passive_idx = {3'd6, a[1:0]}; // 7'h5C..5F scratchb
+            default:   passive_idx = 5'd0;
+        endcase
+    endfunction
 
     // Byte-swap helper for LE32 SCRIPTS fetches
     function automatic logic [31:0] bswap32(input logic [31:0] x);
@@ -50,22 +79,16 @@ module m3_53c810 (
     endfunction
 
     // Selected register read helper (for CPU reads and SCRIPTS RMW/Move)
-    function automatic logic [7:0] read_reg_byte(input logic [6:0] a);
+    function automatic logic [7:0] read_reg_byte(input logic [6:0] a, input logic [7:0] p_rdata);
         case (a)
             7'h00: read_reg_byte = scntl0;
-            7'h01: read_reg_byte = scntl1;
             7'h08: read_reg_byte = sfbr;
             7'h0C: read_reg_byte = dstat;
             7'h0F: read_reg_byte = 8'h02; // SSTAT2
-            7'h10: read_reg_byte = dsa[7:0];
-            7'h11: read_reg_byte = dsa[15:8];
-            7'h12: read_reg_byte = dsa[23:16];
-            7'h13: read_reg_byte = dsa[31:24];
             7'h14: read_reg_byte = istat;
             7'h18: read_reg_byte = ctest0;
-            7'h19: read_reg_byte = ctest1;
-            7'h1A: read_reg_byte = {ctest2[7], istat[5], ctest2[5:0]};
-            7'h1B: read_reg_byte = ctest3;
+            7'h19: read_reg_byte = 8'hF0; // CTEST1
+            7'h1A: read_reg_byte = {1'b0, istat[5], 6'h01}; // CTEST2
             7'h1C: read_reg_byte = temp[7:0];
             7'h1D: read_reg_byte = temp[15:8];
             7'h1E: read_reg_byte = temp[23:16];
@@ -86,31 +109,29 @@ module m3_53c810 (
             7'h31: read_reg_byte = dsps[15:8];
             7'h32: read_reg_byte = dsps[23:16];
             7'h33: read_reg_byte = dsps[31:24];
-            7'h34: read_reg_byte = scratcha[7:0];
-            7'h35: read_reg_byte = scratcha[15:8];
-            7'h36: read_reg_byte = scratcha[23:16];
-            7'h37: read_reg_byte = scratcha[31:24];
             7'h38: read_reg_byte = dmode;
             7'h39: read_reg_byte = dien;
             7'h3B: read_reg_byte = dcntl;
-            7'h40: read_reg_byte = sien0;
-            7'h41: read_reg_byte = sien1;
-            7'h42: read_reg_byte = sist0;
-            7'h43: read_reg_byte = sist1;
             7'h46: read_reg_byte = 8'h60; // MACNTL
             7'h47: read_reg_byte = 8'h0F; // GPCNTL
             7'h4C: read_reg_byte = 8'h03; // STEST0
-            7'h4F: read_reg_byte = stest3;
-            7'h5C: read_reg_byte = scratchb[7:0];
-            7'h5D: read_reg_byte = scratchb[15:8];
-            7'h5E: read_reg_byte = scratchb[23:16];
-            7'h5F: read_reg_byte = scratchb[31:24];
+            7'h01,
+            7'h10, 7'h11, 7'h12, 7'h13,
+            7'h1B,
+            7'h34, 7'h35, 7'h36, 7'h37,
+            7'h40, 7'h41, 7'h42, 7'h43,
+            7'h4F,
+            7'h5C, 7'h5D, 7'h5E, 7'h5F: read_reg_byte = p_rdata;
             default: read_reg_byte = 8'd0;
         endcase
     endfunction
 
-    assign reg_rdata = read_reg_byte(reg_addr);
-    assign busy      = !idle;
+    wire [6:0] rd_addr        = (reg_req && !reg_we) ? reg_addr : dbc[22:16];
+    wire [4:0] passive_rd_idx = passive_idx(rd_addr);
+    wire [7:0] passive_rdata  = passive_valid[passive_rd_idx] ? passive_ram[passive_rd_idx] : 8'd0;
+    wire [7:0] rd_val         = read_reg_byte(rd_addr, passive_rdata);
+    assign reg_rdata          = rd_val;
+    assign busy               = !idle;
 
     // Level-sensitive interrupt output
     assign irq_out = istat[0] && ((dstat & dien & 8'h0F) != 8'd0);
@@ -139,49 +160,31 @@ module m3_53c810 (
 
     // Reset helper task
     task automatic reset_core_regs();
-        scntl0   <= 8'hC0;
-        scntl1   <= 8'd0;
-        sfbr     <= 8'd0;
-        dstat    <= 8'h80; // DFE=1
-        istat    <= 8'd0;
-        ctest0   <= 8'hFF;
-        ctest1   <= 8'hF0;
-        ctest2   <= 8'h01;
-        ctest3   <= 8'd0;
-        dcmd     <= 8'd0;
-        dmode    <= 8'd0;
-        dien     <= 8'd0;
-        dcntl    <= 8'd0;
-        sien0    <= 8'd0;
-        sien1    <= 8'd0;
-        sist0    <= 8'd0;
-        sist1    <= 8'd0;
-        stest3   <= 8'd0;
-        dbc      <= 24'd0;
-        dsa      <= 32'd0;
-        temp     <= 32'd0;
-        dnad     <= 32'd0;
-        dsp      <= 32'd0;
-        dsps     <= 32'd0;
-        scratcha <= 32'd0;
-        scratchb <= 32'd0;
-        halt     <= 1'b0;
-        idle     <= 1'b1;
-        single_step <= 1'b0;
-        carry    <= 1'b0;
+        scntl0        <= 8'hC0;
+        sfbr          <= 8'd0;
+        dstat         <= 8'h80; // DFE=1
+        istat         <= 8'd0;
+        ctest0        <= 8'hFF;
+        dcmd          <= 8'd0;
+        dmode         <= 8'd0;
+        dien          <= 8'd0;
+        dcntl         <= 8'd0;
+        dbc           <= 24'd0;
+        temp          <= 32'd0;
+        dnad          <= 32'd0;
+        dsp           <= 32'd0;
+        dsps          <= 32'd0;
+        passive_valid <= 32'd0;
+        idle          <= 1'b1;
+        single_step   <= 1'b0;
+        carry         <= 1'b0;
     endtask
 
     task automatic write_reg_byte(input logic [6:0] a, input logic [7:0] v);
         case (a)
             7'h00: scntl0        <= v;
-            7'h01: scntl1        <= v;
             7'h08: sfbr          <= v;
-            7'h10: dsa[7:0]      <= v;
-            7'h11: dsa[15:8]     <= v;
-            7'h12: dsa[23:16]    <= v;
-            7'h13: dsa[31:24]    <= v;
             7'h18: ctest0        <= v;
-            7'h1B: ctest3        <= v & ~8'h04; // CLF self-clears
             7'h1C: temp[7:0]     <= v;
             7'h1D: temp[15:8]    <= v;
             7'h1E: temp[23:16]   <= v;
@@ -202,21 +205,8 @@ module m3_53c810 (
             7'h31: dsps[15:8]    <= v;
             7'h32: dsps[23:16]   <= v;
             7'h33: dsps[31:24]   <= v;
-            7'h34: scratcha[7:0]   <= v;
-            7'h35: scratcha[15:8]  <= v;
-            7'h36: scratcha[23:16] <= v;
-            7'h37: scratcha[31:24] <= v;
             7'h38: dmode         <= v;
             7'h39: dien          <= v;
-            7'h40: sien0         <= v;
-            7'h41: sien1         <= v;
-            7'h42: sist0         <= v;
-            7'h43: sist1         <= v;
-            7'h4F: stest3        <= v & ~8'h02; // CSF self-clears
-            7'h5C: scratchb[7:0]   <= v;
-            7'h5D: scratchb[15:8]  <= v;
-            7'h5E: scratchb[23:16] <= v;
-            7'h5F: scratchb[31:24] <= v;
             default: ;
         endcase
     endtask
@@ -251,6 +241,48 @@ module m3_53c810 (
             state <= ST_FETCH_W0;
         end
     endtask
+
+    wire srst_wr       = reg_req && reg_we && reg_addr == 7'h14 && reg_wdata[6];
+    wire cpu_wr_normal = reg_req && reg_we && reg_addr != 7'h14 && reg_addr != 7'h3B;
+    wire rmw_stall     = (reg_req && !reg_we) || cpu_wr_normal;
+    wire rmw_is_op     = (state == ST_DECODE) &&
+                         (dcmd[7:3] == 5'b01101 || dcmd[7:3] == 5'b01110 || dcmd[7:3] == 5'b01111) &&
+                         !rmw_stall;
+
+    logic [7:0] rmw_res;
+    logic       rmw_ncarry;
+    always_comb begin
+        logic [7:0] opa, opb;
+        logic [8:0] sum9;
+        opa        = (dcmd[4:3] == 2'b01) ? sfbr : rd_val;
+        opb        = (dcmd[4:3] == 2'b11 && dbc[23]) ? sfbr : dbc[15:8];
+        rmw_ncarry = carry;
+        sum9       = 9'd0;
+        case (dcmd[2:0])
+            3'd0: rmw_res = (dcmd[4:3] == 2'b11) ? opb : opa; // MOV
+            3'd1: begin rmw_res = {opa[6:0], carry}; rmw_ncarry = opa[7]; end // SHL
+            3'd2: rmw_res = opa | opb; // OR
+            3'd3: rmw_res = opa ^ opb; // XOR
+            3'd4: rmw_res = opa & opb; // AND
+            3'd5: begin rmw_res = {carry, opa[7:1]}; rmw_ncarry = opa[0]; end // SHR
+            3'd6: begin sum9 = {1'b0, opa} + {1'b0, opb}; rmw_res = sum9[7:0]; rmw_ncarry = sum9[8]; end // ADD
+            default: begin sum9 = {1'b0, opa} + {1'b0, opb} + {8'd0, carry}; rmw_res = sum9[7:0]; rmw_ncarry = sum9[8]; end // ADC
+        endcase
+    end
+
+    wire       rmw_reg_wr     = rmw_is_op && (dcmd[4:3] != 2'b10);
+    wire       wr_en          = !rst && !srst_wr && (cpu_wr_normal || rmw_reg_wr);
+    wire [6:0] wr_addr        = cpu_wr_normal ? reg_addr : dbc[22:16];
+    wire [7:0] wr_data        = cpu_wr_normal ? reg_wdata : rmw_res;
+    wire       passive_wr     = wr_en && is_passive_reg(wr_addr);
+    wire [4:0] passive_wr_idx = passive_idx(wr_addr);
+    wire [7:0] passive_wdata  = (wr_addr == 7'h1B) ? (wr_data & ~8'h04) : // CLF self-clears
+                                (wr_addr == 7'h4F) ? (wr_data & ~8'h02) : // CSF self-clears
+                                wr_data;
+
+    always_ff @(posedge clk) begin
+        if (passive_wr) passive_ram[passive_wr_idx] <= passive_wdata;
+    end
 
     always_ff @(posedge clk) begin
         if (rst) begin
@@ -328,7 +360,6 @@ module m3_53c810 (
                             // INT / INTFLY
                             if (cond_met(dbc, sfbr, carry)) begin
                                 // Leave DSP pointing at INT (VF3 single-step quirk!)
-                                halt     <= 1'b1;
                                 istat[0] <= 1'b1; // DIP
                                 dstat[2] <= 1'b1; // SIR
                                 finish_instr(1'b1);
@@ -354,38 +385,17 @@ module m3_53c810 (
                             end
                             finish_instr(1'b0);
                         end else if (dcmd[7:3] == 5'b01101 || dcmd[7:3] == 5'b01110 || dcmd[7:3] == 5'b01111) begin
-                            // Register Move / Read-Modify-Write
-                            logic [6:0] ridx;
-                            logic [7:0] rval, opa, opb, res8;
-                            logic [8:0] sum9;
-                            logic       ncarry;
-                            ridx   = dbc[22:16];
-                            rval   = read_reg_byte(ridx);
-                            opa    = (dcmd[4:3] == 2'b01) ? sfbr : rval;
-                            opb    = (dcmd[4:3] == 2'b11 && dbc[23]) ? sfbr : dbc[15:8];
-                            ncarry = carry;
-                            sum9   = 9'd0;
-                            case (dcmd[2:0])
-                                3'd0: res8 = (dcmd[4:3] == 2'b11) ? opb : opa; // MOV
-                                3'd1: begin res8 = {opa[6:0], carry}; ncarry = opa[7]; end // SHL
-                                3'd2: res8 = opa | opb; // OR
-                                3'd3: res8 = opa ^ opb; // XOR
-                                3'd4: res8 = opa & opb; // AND
-                                3'd5: begin res8 = {carry, opa[7:1]}; ncarry = opa[0]; end // SHR
-                                3'd6: begin sum9 = {1'b0, opa} + {1'b0, opb}; res8 = sum9[7:0]; ncarry = sum9[8]; end // ADD
-                                default: begin sum9 = {1'b0, opa} + {1'b0, opb} + {8'd0, carry}; res8 = sum9[7:0]; ncarry = sum9[8]; end // ADC
-                            endcase
-                            carry <= ncarry;
-                            if (dcmd[4:3] == 2'b10) begin
-                                sfbr <= res8;
+                            // Defer 1 cycle on CPU register read/write port contention.
+                            if (rmw_stall) begin
+                                state <= ST_DECODE;
                             end else begin
-                                write_reg_byte(ridx, res8);
+                                carry <= rmw_ncarry;
+                                if (dcmd[4:3] == 2'b10) sfbr <= rmw_res;
+                                dsp <= dsp + 32'd8;
+                                finish_instr(1'b0);
                             end
-                            dsp <= dsp + 32'd8;
-                            finish_instr(1'b0);
                         end else begin
                             // Illegal instruction
-                            halt     <= 1'b1;
                             istat[0] <= 1'b1;
                             dstat[0] <= 1'b1; // IID
                             finish_instr(1'b1);
@@ -481,33 +491,31 @@ module m3_53c810 (
                         if ((reg_wdata & 8'h14) == 8'h14) begin
                             // VF3 quirk: single-step executes one instruction even if halted
                             if (state == ST_IDLE) begin
-                                halt        <= 1'b0;
                                 idle        <= 1'b0;
                                 single_step <= 1'b1;
                                 state       <= ST_FETCH_W0;
                             end
                         end else if ((reg_wdata & 8'h14) == 8'h04) begin
                             if (state == ST_IDLE) begin
-                                halt        <= 1'b0;
                                 idle        <= 1'b0;
                                 single_step <= 1'b0;
                                 state       <= ST_FETCH_W0;
                             end
                         end
-                    end else begin
-                        write_reg_byte(reg_addr, reg_wdata);
-                        if (reg_addr == 7'h2F) begin
-                            // Auto-start on DSP[31:24] write if DMODE.MAN == 0 (ignores SSM)
-                            if (state == ST_IDLE) begin
-                                halt <= 1'b0;
-                                if (!dmode[0]) begin
-                                    idle        <= 1'b0;
-                                    single_step <= 1'b0;
-                                    state       <= ST_FETCH_W0;
-                                end
-                            end
+                    end else if (reg_addr == 7'h2F) begin
+                        // Auto-start on DSP[31:24] write if DMODE.MAN == 0 (ignores SSM)
+                        if (state == ST_IDLE && !dmode[0]) begin
+                            idle        <= 1'b0;
+                            single_step <= 1'b0;
+                            state       <= ST_FETCH_W0;
                         end
                     end
+                end
+                if (passive_wr) begin
+                    passive_valid[passive_wr_idx] <= 1'b1;
+                end
+                if (wr_en) begin
+                    write_reg_byte(wr_addr, wr_data);
                 end
             end
         end

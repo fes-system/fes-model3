@@ -80,12 +80,23 @@ Fog fills use the same burst addresses. The colour writer counts 62 accepted bea
 - `host_address[29:28] == 2'b01`: Register page (`0x00` ID `"M3L1"`, `0x04` STATUS, `0x08` CMD `"RUN!"`/`"STOP"`/`"CLR!"`, `0x0C` CLEAR_STATUS, `0x10` CAP_INFO, `0x14` CAP_SEQ, `0x18..0x30` telemetry, `0x34..0x3C` I/O, `0x40..0x44` 93C46 EEPROM, `0x48` CAP_DROPPED, `0xA8` `CFG`: bit 0 `step15`, bit 1 `step20`, bit 2 `step21`, bit 3 `cfg_vrom64`, bit 4 `cfg_ski`, bit 5 `cfg_dsb2`, bit 6 `cfg_dsb2_32m`, `0xAC` `SEC_KEY`: 32-bit `315-5881` encryption key, both writable while `!running`). Note: `EEP_CTRL`/`EEP_DATA` operates when `running == 1` (outside `guest_rst`).
 - `host_address[29:28] == 2'b10`: Upper 32 MiB Real3D VROM staging window `0x2000_0000..0x21FF_FFFF` mapped to physical Bank B `0x1000_0000..0x11FF_FFFF` (`ldr_addr[28] = host_address[29]`). Tilegen palette snooping is guarded with `!ldr_addr[28]` so upper-VROM uploads never alias onto Tilegen palette RAM.
 
-### Optional DSB2 audio
+### Optional DSB1 / DSB2 audio
 
 The default configuration leaves the digital sound board reset and passes
-the existing sound port and audio through unchanged. The Step 2.1 bit alone
-does not enable it. Loading a game through the current FES catalog still
-uses the main sound board alone. The following interface is for bring-up.
+the existing sound port and audio through unchanged. Setting `CFG` bit 5
+enables the board; combining it with `CFG` bit 0 (`step15`) selects DSB1
+mode (shared `fes_z80_fast` Z80 for *Scud Race*, ports `E0..E9` and
+`F0/F1`, always reading MPEG bank 0). Clearing `CFG` bit 0 selects DSB2
+mode (second shared `m68000` for *Sega Rally 2*, *Daytona USA 2*,
+*Spikeout*, and *Star Wars Trilogy*). Both modes share the same MIDI FIFO,
+Bank B regions (`0x0628_0000` program ROM, `0x062A_0000` work RAM,
+`0x1200_0000..0x13FF_FFFF` MPEG ROM), `cdi_fmv_mp2` decoder, resampler,
+and SCSP mixer.
+
+The Step 2.1 bit alone does not enable it. Loading a game through the
+current FES catalog still uses the main sound board alone for DSB1 until
+the matching `fes` loader update lands. The following interface is for
+bring-up.
 
 1. With the guest stopped, set `CFG` bit 5, plus bit 6 for a second 16 MiB
    bank. Set these before `CLR!` so the clear includes DSB2 work RAM.
